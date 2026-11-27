@@ -180,7 +180,7 @@ use geectl::gitea::{GiteaClient, GiteaUser};
 use geectl::obs::{BuildResults, CveId, NamedRole, ObsClient, Request, ResultsQuery, OBS_API_BASE};
 use geectl::pull_request::{
     OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
-    PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewComment,
+    PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewComment, ReviewOpinion,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1562,7 +1562,37 @@ pub trait PullRequestSource {
     /// (all repositories and architectures). The caller filters to
     /// the repositories and architectures the signal needs.
     fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError>;
-
+    /// The maintainers of `package` in `project`, as `(name, role)`
+    /// pairs (persons and groups flattened).
+    fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError>;
+    /// Post a comment on the pull request (step 5), through
+    /// geectl's `PullRequestClient::comment`. Returns the created
+    /// comment, or `None` in dry-run.
+    fn comment(
+        &self,
+        reference: &PullRequestRef,
+        body: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewComment>, GeectlError>;
+    /// List the comments on the pull request, oldest first (step
+    /// 5), through geectl's `PullRequestClient::comments`.
+    fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError>;
+    /// Request changes on the pull request (step 6), through
+    /// geectl's `PullRequestClient::request_changes`. This is a
+    /// review-level act: on OBS it declines the review asked of
+    /// the acting user, never the request itself — declining the
+    /// request is the PR-level act and stays human-only. `message`
+    /// is the review text; `commit` pins the review to that head
+    /// on a Gitea ref (refused on OBS) and is re-checked against
+    /// the live head inside geectl. Returns the recorded review
+    /// opinion, or `None` in dry-run.
+    fn request_changes(
+        &self,
+        reference: &PullRequestRef,
+        message: Option<&str>,
+        commit: Option<&str>,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewOpinion>, GeectlError>;
     /// The raw OBS submit request for an OBS id, through geectl's
     /// `ObsClient::show_request` — the full action list, not the
     /// unified first-action view. The signal readers fail closed
@@ -1603,25 +1633,6 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
                 ..ResultsQuery::default()
             },
         )
-
-    fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the raw OBS request needs the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        obs.show_request(&id.to_string())
-    }
-
-    fn whoami(&self) -> Result<GiteaUser, GeectlError> {
-        let gitea = self.gitea().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the Gitea token owner needs the Gitea arm: this client has no Gitea backend",
-            )
-        })?;
-        gitea.whoami()
     }
 
     fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
@@ -1645,6 +1656,36 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
 
     fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
         PullRequestClient::comments(self, reference)
+    }
+
+    fn request_changes(
+        &self,
+        reference: &PullRequestRef,
+        message: Option<&str>,
+        commit: Option<&str>,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewOpinion>, GeectlError> {
+        PullRequestClient::request_changes(self, reference, None, message, commit, dry_run)
+    }
+
+    fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
+        let obs = self.obs().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "the raw OBS request needs the OBS arm: this client has no OBS backend",
+            )
+        })?;
+        obs.show_request(&id.to_string())
+    }
+
+    fn whoami(&self) -> Result<GiteaUser, GeectlError> {
+        let gitea = self.gitea().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "the Gitea token owner needs the Gitea arm: this client has no Gitea backend",
+            )
+        })?;
+        gitea.whoami()
     }
 }
 
@@ -3946,18 +3987,7 @@ pub fn classify_records(
         }
     }
     queue.save(dry_run)?;
-    Ok(summary)
-}
-
-fn discover_with_scan(
-    config: &Config,
-    own_sr_ids: &[u64],
-    http: &dyn geectl::http::HttpClient,
-    queue: &mut ReviewQueue,
-    dry_run: &DryRun,
-    scan: InstanceScan,
-) -> Result<DiscoveryReport, ReviewQueueError> {
-    run_arms(http, scan, config, own_sr_ids, queue, dry_run, discover_on)
+    Ok(report)
 }
 
 /// The fingerprint of the snapshot a verdict was raised on: the
@@ -4060,7 +4090,7 @@ impl ReviewStage {
 }
 
 /// True when a review stage is ready to run: its config flag is
-/// on, and the stage before it is on too (stages start in order:
+/// on, and every earlier stage is on too (stages start in order:
 /// comment, then request-changes, then accept). Off is the
 /// normal state, not an error: it returns `Ok(false)` and the
 /// caller runs nothing. A later stage on while an earlier one is
@@ -4077,8 +4107,12 @@ pub fn review_stage_ready(config: &Config, stage: ReviewStage) -> Result<bool, R
         ),
         ReviewStage::Accept => (
             config.review_accept_stage,
-            config.review_request_changes_stage,
-            "request-changes",
+            config.review_comment_stage && config.review_request_changes_stage,
+            if config.review_comment_stage {
+                "request-changes"
+            } else {
+                "comment"
+            },
         ),
     };
     if !on {
@@ -4357,1626 +4391,6 @@ fn review_action_id(reviewer: &str, commit: Option<&str>) -> String {
         Some(commit) => format!("{reviewer}@{commit}"),
         None => reviewer.to_string(),
     }
-}
-
-/// The outcome of a comment run across all instances.
-/// The outcome of a signal-refresh run across all instances.
-#[derive(Debug, Default)]
-pub struct SignalReport {
-    pub instances: Vec<SignalInstanceReport>,
-    pub unscannable: Vec<(String, String)>,
-    /// Records whose snapshot was refreshed (including ones whose
-    /// reads failed and were recorded as unknown).
-    pub refreshed: usize,
-    /// Records whose snapshot carries a failed read.
-    pub failed: usize,
-}
-
-/// The outcome of refreshing one instance on one backend.
-#[derive(Debug, Default)]
-pub struct SignalInstanceReport {
-    pub alias: String,
-    pub url: String,
-    pub backend: String,
-    pub refreshed: usize,
-    pub failed: usize,
-    /// The refresh itself failed (no records refreshed on this arm).
-    pub error: Option<String>,
-    /// The arm was skipped before any refresh ran (a misconfigured
-    /// credential set).
-    pub skipped: bool,
-}
-
-/// Read the signal snapshot for one record through `source`.
-/// Never fails the run: every failed read is recorded as `unknown`
-/// with the failure named in `read_errors`, so the item goes to the
-/// human tier (step 3) instead of being silently skipped. The
-/// snapshot is the record's state at read time; a re-run re-reads
-/// it.
-pub fn read_signals(
-    source: &dyn PullRequestSource,
-    record: &ReviewRecord,
-    config: &Config,
-    own_sr_ids: &[u64],
-) -> SignalSnapshot {
-    let reference: PullRequestRef = match record.reference.parse() {
-        Ok(reference) => reference,
-        Err(e) => {
-            return SignalSnapshot::unknown(vec![format!(
-                "show: cannot parse stored review ref {:?}: {e}",
-                record.reference
-            )]);
-        }
-    };
-    let pr = match source.show(&reference) {
-        Ok(pr) => pr,
-        Err(e) => {
-            return SignalSnapshot::unknown(vec![format!("show: {e}")]);
-        }
-    };
-    let mut read_errors: Vec<String> = Vec::new();
-
-    let review = review_state(&pr);
-    if let Some(reason) = &review.reason {
-        read_errors.push(format!("review: {reason}"));
-    }
-
-    let diff = match source.diff(&reference) {
-        Ok(text) => parse_diff(&text),
-        Err(e) => {
-            read_errors.push(format!("diff: {e}"));
-            DiffSignal::unknown(Some(e.to_string()))
-        }
-    };
-    // CVE ids named by the title and description as well as the diff.
-    let mut cve_ids = diff.cve_ids.clone();
-    for found in cve_ids_in(&pr.title)
-        .into_iter()
-        .chain(cve_ids_in(&pr.description))
-    {
-        if !cve_ids.contains(&found) {
-            cve_ids.push(found);
-        }
-    }
-    cve_ids.sort();
-
-    let build = match record.backend.as_str() {
-        "obs" => build_signal(source, &pr),
-        _ => BuildSignal::unknown(Some("Gitea pull requests are not built".to_string())),
-    };
-    // A failed OBS build read is named; the Gitea "not built" is
-    // expected, not a failed read, so it is not counted as one.
-    if record.backend == "obs" {
-        if let Some(reason) = &build.reason {
-            read_errors.push(format!("build: {reason}"));
-        }
-        if let Some(target_reason) = &build.target_reason {
-            read_errors.push(format!("target_build: {target_reason}"));
-        }
-    }
-
-    let is_own = match &reference {
-        PullRequestRef::Obs(id) => own_sr_ids.contains(id),
-        _ => false,
-    };
-    // The author maintains the target package when their login is
-    // among its maintainers (OBS arm, via geectl's
-    // `ObsClient::maintainers`). Membership can only be proven,
-    // never disproven: the list flattens persons and groups with
-    // no discriminator, so a group-member author who matches no
-    // name reads as unknown, not as a non-maintainer. An empty
-    // list proves no maintainer in the package/project ancestry
-    // the owner search walks. Gitea has no such read here.
-    let is_package_maintainer = match record.backend.as_str() {
-        "obs" => match split_project_package(&pr.target.repository) {
-            Some((target_project, target_package)) => {
-                match source.maintainers(target_project, target_package) {
-                    Ok(maintainers) => {
-                        if maintainers.iter().any(|m| m.name == pr.author) {
-                            Some(true)
-                        } else if maintainers.is_empty() {
-                            Some(false)
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => {
-                        read_errors.push(format!("maintainers: {e}"));
-                        None
-                    }
-                }
-            }
-            None => None,
-        },
-        _ => None,
-    };
-    let author = AuthorSignal {
-        author: pr.author.clone(),
-        is_own_filing: Some(is_own),
-        is_package_maintainer,
-        first_time_submitter: None,
-    };
-
-    let package_name = target_package(&pr.target.repository).unwrap_or("");
-    let package = PackageSignal {
-        package: package_name.to_string(),
-        is_excluded: Some(config.exclusions.iter().any(|e| e == package_name)),
-        is_core: None,
-        is_security: Some(!cve_ids.is_empty()),
-        cve_ids,
-    };
-
-    let server = ServerSignal {
-        status: pr.status.as_str().to_string(),
-        draft: pr.draft,
-        mergeable: pr.mergeable,
-    };
-
-    SignalSnapshot {
-        read_at: now_iso(),
-        build,
-        review,
-        diff,
-        author,
-        package,
-        server,
-        read_errors,
-    }
-}
-
-/// The review-state signal from a read pull request. A review that
-/// requests changes dominates: one `changes_requested` is the state
-/// even beside approvals. `asked_pending` is an outstanding ask.
-/// `reviews_error` (the Gitea arm's reviews failed to fetch) is
-/// `unknown`, never `none`.
-fn review_state(pr: &PullRequest) -> ReviewSignal {
-    if let Some(error) = &pr.reviews_error {
-        return ReviewSignal::unknown(Some(error.clone()));
-    }
-    let reviews: Vec<ReviewEntry> = pr
-        .reviews
-        .iter()
-        .map(|r| ReviewEntry {
-            reviewer: r.reviewer.clone(),
-            state: r.state.as_str().to_string(),
-        })
-        .collect();
-    let state = if reviews
-        .iter()
-        .any(|r| r.state == OpinionState::ChangesRequested.as_str())
-    {
-        "changes_requested"
-    } else if reviews
-        .iter()
-        .any(|r| r.state == OpinionState::Approved.as_str())
-    {
-        "approved"
-    } else if reviews
-        .iter()
-        .any(|r| r.state == OpinionState::Asked.as_str())
-    {
-        "asked_pending"
-    } else {
-        "none"
-    };
-    ReviewSignal {
-        state: state.to_string(),
-        reviews,
-        reason: None,
-    }
-}
-
-/// The build-status signal for an OBS pull request: the build of
-/// the request's current sources (the source package in its source
-/// project), on Tumbleweed and Leap 16, x86_64 and aarch64, plus
-/// the target (devel) package's build in the target project. A
-/// failure the devel project already has is not the submitter's.
-/// A read failure is `unknown`, never green.
-fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal {
-    let (source_project, source_package) = match split_project_package(&pr.source.repository) {
-        Some((project, package)) => (project, package),
-        None => {
-            return BuildSignal::unknown(Some(
-                "source names no project/package to build".to_string(),
-            ));
-        }
-    };
-    let (status, cells, reason) = match build_status_for(source, source_project, source_package) {
-        Ok((status, cells)) => (status, cells, None),
-        Err(e) => ("unknown".to_string(), Vec::new(), Some(e.to_string())),
-    };
-    let (target_status, target_reason) = match split_project_package(&pr.target.repository) {
-        Some((target_project, target_package)) => {
-            match build_status_for(source, target_project, target_package) {
-                Ok((target_status, _)) => (target_status, None),
-                Err(e) => ("unknown".to_string(), Some(e.to_string())),
-            }
-        }
-        None => ("unknown".to_string(), None),
-    };
-    BuildSignal {
-        status,
-        cells,
-        target_status,
-        target_reason,
-        reason,
-    }
-}
-
-/// The build status of one package in one project, restricted to
-/// the Tumbleweed and Leap 16 repositories and the x86_64 and
-/// aarch64 architectures. Returns the aggregate status and the
-/// per-cell codes behind it. The build is the package's current
-/// status in the project: geectl 0.2.3's read surface does not tie
-/// a build to the request's exact source revision, so an older
-/// green build cannot be told from a current one here — that needs
-/// the build-test flow, not this read.
-fn build_status_for(
-    source: &dyn PullRequestSource,
-    project: &str,
-    package: &str,
-) -> Result<(String, Vec<BuildCell>), GeectlError> {
-    let matrix = source.build_results(project, package)?;
-    let mut cells: Vec<BuildCell> = Vec::new();
-    for cell in &matrix.results {
-        if !is_signal_repo(&cell.repository) {
-            continue;
-        }
-        if cell.arch != "x86_64" && cell.arch != "aarch64" {
-            continue;
-        }
-        for status in &cell.statuses {
-            if status.package == package {
-                cells.push(BuildCell {
-                    repository: cell.repository.clone(),
-                    arch: cell.arch.clone(),
-                    code: status.code.clone(),
-                });
-            }
-        }
-    }
-    Ok((classify_build(&cells), cells))
-}
-
-/// The aggregate build status over the cells the signal read:
-/// any failure dominates, then any in-progress build, then all
-/// green; no evidence at all is `unknown`. All green needs a green
-/// cell on Tumbleweed and on Leap 16: the design requires green on
-/// both, so a matrix with no evidence from one of them is unknown,
-/// not green.
-fn classify_build(cells: &[BuildCell]) -> String {
-    let mut tw_green = false;
-    let mut leap_green = false;
-    let mut any_building = false;
-    for cell in cells {
-        match build_code_kind(&cell.code) {
-            BuildCodeKind::Failed => return "any_failed".to_string(),
-            BuildCodeKind::Building => any_building = true,
-            BuildCodeKind::Green => {
-                if is_tumbleweed_repo(&cell.repository) {
-                    tw_green = true;
-                } else if is_leap16_repo(&cell.repository) {
-                    leap_green = true;
-                }
-            }
-            BuildCodeKind::NoEvidence => {}
-        }
-    }
-    if any_building {
-        return "building".to_string();
-    }
-    if tw_green && leap_green {
-        return "all_green".to_string();
-    }
-    "unknown".to_string()
-}
-
-enum BuildCodeKind {
-    Green,
-    Failed,
-    Building,
-    NoEvidence,
-}
-
-/// The kind of one OBS package build code. `disabled`, `excluded`,
-/// and `locked` carry no evidence either way: the package is not
-/// built in that cell, which is neither green nor failed.
-fn build_code_kind(code: &str) -> BuildCodeKind {
-    match code {
-        "succeeded" => BuildCodeKind::Green,
-        "failed" | "unresolvable" | "broken" => BuildCodeKind::Failed,
-        "building" | "scheduled" | "dispatching" | "signing" | "finishing" | "blocked" => {
-            BuildCodeKind::Building
-        }
-        _ => BuildCodeKind::NoEvidence,
-    }
-}
-
-/// True for a repository the build signal reads: Tumbleweed or
-/// Leap 16, matched by name. A home or devel project that builds
-/// against other repositories contributes no cells, so the signal
-/// reads `unknown` there.
-fn is_signal_repo(name: &str) -> bool {
-    is_tumbleweed_repo(name) || is_leap16_repo(name)
-}
-
-fn is_tumbleweed_repo(name: &str) -> bool {
-    name.to_lowercase().contains("tumbleweed")
-}
-
-fn is_leap16_repo(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.contains("leap_16") || lower.contains("leap-16") || lower.contains("leap16")
-}
-
-/// Split a `project/package` repository into its project and
-/// package. None when there is no `/` or the package is empty.
-fn split_project_package(repository: &str) -> Option<(&str, &str)> {
-    repository
-        .rsplit_once('/')
-        .filter(|(_, package)| !package.is_empty())
-}
-
-/// The CVE ids named in `text`, normalized and deduplicated.
-/// Uses geectl's `CveId::parse` as the validator, so the format
-/// is geectl's, not a copy of it here.
-fn cve_ids_in(text: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &text[i..];
-        let lower = rest.to_lowercase();
-        let Some(pos) = lower.find("cve-") else {
-            break;
-        };
-        let start = i + pos;
-        let mut end = start;
-        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
-            end += 1;
-        }
-        let candidate = &text[start..end];
-        // A token may carry a dash suffix (`CVE-2026-12345-fixed`):
-        // retry the longest dash-truncated prefix that parses, so
-        // the embedded CVE is not missed entirely.
-        let mut candidate = candidate;
-        while !candidate.is_empty() {
-            if let Ok(parsed) = CveId::parse(candidate) {
-                let id = parsed.to_string();
-                if !found.contains(&id) {
-                    found.push(id);
-                }
-                break;
-            }
-            match candidate.rfind('-') {
-                Some(idx) => candidate = &candidate[..idx],
-                None => break,
-            }
-        }
-        i = end.max(start + 1);
-    }
-    found
-}
-
-/// Parse a diff into the diff-scope signal. The diff is
-/// caller-consumed text (geectl returns it unparsed); the parsing
-/// here is freshcrab's own read of the text, not an OBS or Gitea
-/// API call. Two formats arrive: git-style (Gitea; `diff --git`,
-/// `a/`/`b/` prefixes) and OBS plain text (sectioned:
-/// `changes files:`, `spec files:`, `other changes:`, with bare
-/// `---`/`+++` lines and `++++++ new ... file:` markers). Under
-/// `other changes:` a `++++++` marker decides what follows: an
-/// archive (or an `old -> new` tarball change) means tarball
-/// contents to skip, while a plain file (`_patchinfo`, a service
-/// file) is a package file to parse — the section label alone
-/// cannot tell them apart. `version_bump_only` is a heuristic:
-/// every file is a spec or a changelog, every changed spec line
-/// is a version or release line (or a changelog entry line), and
-/// the changelog only gains lines.
-fn parse_diff(text: &str) -> DiffSignal {
-    let mut files: Vec<String> = Vec::new();
-    let mut new_files: Vec<String> = Vec::new();
-    let mut current: Option<String> = None;
-    // True once a `diff --git` header set `current`: the `---`/`+++`
-    // lines then carry `a/`/`b/` prefixes to strip. OBS plain-text
-    // diffs have no `diff --git` lines and bare paths.
-    let mut current_git_style = false;
-    // Set by a `++++++ new ... file:` marker or `--- /dev/null`:
-    // the next file header is a new file.
-    let mut pending_new = false;
-    // True while the hunks after a `++++++` marker are tarball
-    // contents: an archive (or an `old -> new` tarball change)
-    // names tarball contents to skip; a plain file names a package
-    // file to parse. Reset by every section header, so a new
-    // section starts with package files.
-    let mut in_tarball_contents = false;
-    // True inside a spec `%changelog` section (per file): only
-    // there is a `- ` bullet a changelog entry line.
-    let mut in_changelog = false;
-    let mut spec_changed = false;
-    let mut patches_changed = false;
-    let mut changelog_changed = false;
-    let mut new_version: Option<String> = None;
-    let mut cve_ids: Vec<String> = Vec::new();
-    // (file, added, content, changelog line) for the changed
-    // lines, so the version-bump check runs after the whole diff
-    // is read.
-    let mut changed: Vec<(String, bool, String, bool)> = Vec::new();
-
-    for line in text.lines() {
-        // OBS section headers reset the tarball-contents state: a
-        // new section starts with package files. A bare `other
-        // changes:` line can only be a section header: hunk lines
-        // carry a `+`, `-`, ` `, or `@@` prefix.
-        match line {
-            "changes files:" | "spec files:" | "dsc files:" | "old:" | "new:"
-            | "other changes:" => {
-                in_tarball_contents = false;
-            }
-            _ => {}
-        }
-        // A `++++++` marker names what follows: an archive (or an
-        // `old -> new` tarball change) means tarball contents to
-        // skip; a plain file means a package file to parse, and a
-        // ` (new)` suffix (or a `new ... file:` marker) marks it
-        // new.
-        if let Some(marker) = line.strip_prefix("++++++ ") {
-            if is_tarball_marker(marker) {
-                in_tarball_contents = true;
-            } else {
-                in_tarball_contents = false;
-                if marker.ends_with(" (new)") || marker.starts_with("new ") {
-                    pending_new = true;
-                }
-            }
-            continue;
-        }
-        if in_tarball_contents {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let path = rest
-                .rsplit_once(" b/")
-                .map(|(_, path)| path)
-                .unwrap_or(rest);
-            current = Some(path.to_string());
-            current_git_style = true;
-            in_changelog = false;
-            pending_new = false;
-            if !files.contains(&path.to_string()) {
-                files.push(path.to_string());
-            }
-            continue;
-        }
-        if line.starts_with("new file mode") {
-            if let Some(path) = &current {
-                if !new_files.contains(path) {
-                    new_files.push(path.clone());
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("--- ") {
-            let path = header_path(rest, if current_git_style { Some("a/") } else { None });
-            if path == "/dev/null" {
-                pending_new = true;
-            } else {
-                current = Some(path.clone());
-                in_changelog = false;
-                if !files.contains(&path) {
-                    files.push(path);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let path = header_path(rest, if current_git_style { Some("b/") } else { None });
-            if path != "/dev/null" {
-                current = Some(path.clone());
-                in_changelog = false;
-                if !files.contains(&path) {
-                    files.push(path.clone());
-                }
-                if pending_new {
-                    if !new_files.contains(&path) {
-                        new_files.push(path);
-                    }
-                    pending_new = false;
-                }
-            }
-            // `+++ /dev/null`: a deleted file; `current` stays
-            // from the `---` line.
-            continue;
-        }
-        if line.starts_with("@@ ") {
-            continue;
-        }
-        let Some(path) = &current else {
-            continue;
-        };
-        // Context lines carry the spec section state.
-        if let Some(context) = line.strip_prefix(' ') {
-            if let Some(is_changelog) = section_header(context) {
-                in_changelog = is_changelog;
-            }
-            continue;
-        }
-        if let Some(added) = line.strip_prefix('+') {
-            if line.starts_with("+++") {
-                continue;
-            }
-            if let Some(is_changelog) = section_header(added) {
-                in_changelog = is_changelog;
-            }
-            let is_changelog_line = path.ends_with(".changes") || in_changelog;
-            changed.push((path.clone(), true, added.to_string(), is_changelog_line));
-        } else if let Some(removed) = line.strip_prefix('-') {
-            if line.starts_with("---") {
-                continue;
-            }
-            if let Some(is_changelog) = section_header(removed) {
-                in_changelog = is_changelog;
-            }
-            let is_changelog_line = path.ends_with(".changes") || in_changelog;
-            changed.push((path.clone(), false, removed.to_string(), is_changelog_line));
-        }
-    }
-
-    for (path, added, content, _) in &changed {
-        if path.ends_with(".spec") {
-            spec_changed = true;
-            if *added && new_version.is_none() {
-                new_version = version_line(content);
-            }
-        } else if path.ends_with(".changes") {
-            changelog_changed = true;
-        }
-        if path.ends_with(".patch") || path.ends_with(".diff") {
-            patches_changed = true;
-        }
-        if *added {
-            for found in cve_ids_in(content) {
-                if !cve_ids.contains(&found) {
-                    cve_ids.push(found);
-                }
-            }
-        }
-    }
-    cve_ids.sort();
-
-    // A bump touches the spec (the Version: line) and the changelog
-    // (a new entry); a changelog-only change is not a bump.
-    let version_bump_only = !files.is_empty()
-        && spec_changed
-        && files
-            .iter()
-            .all(|f| f.ends_with(".spec") || f.ends_with(".changes"))
-        && changed.iter().all(|(path, added, content, is_changelog)| {
-            if path.ends_with(".changes") {
-                // A bump only adds changelog entries.
-                *added
-            } else {
-                // .spec: only version, release, and changelog lines.
-                is_version_line(content, *is_changelog)
-            }
-        });
-
-    DiffSignal {
-        files,
-        spec_changed,
-        version_bump_only,
-        patches_changed,
-        new_files,
-        changelog_changed,
-        new_version,
-        cve_ids,
-        reason: None,
-    }
-}
-
-/// True for a `++++++` marker naming tarball contents. OBS's
-/// diff generator (`BSSrcServer::Srcdiff::srcdiff`, the `doarchive`
-/// regex) tardiffs exactly `.tar`, `.tgz`, `.tar.gz`,
-/// `.tar.bz2`, `.tbz`, `.tar.xz`, `.tar.zst`, `.tar.zstd`,
-/// `.gem`, `.obscpio`, `.livebuild`, `.zip`; everything else gets
-/// a plain filediff — including bare `.gz`/`.bz2`/`.xz`/`.zst`
-/// (decompressed and diffed) and `.tbz2`/`.txz`/`.tzst`/`.7z`/`.rar`.
-/// A `old -> new` rename marker is a tardiff only when the new
-/// side is an archive; a renamed plain file gets a plain filediff.
-fn is_tarball_marker(marker: &str) -> bool {
-    // A rename names tarball contents only when the new side is
-    // an archive.
-    let name = match marker.split_once(" -> ") {
-        Some((_, new)) => new,
-        None => marker,
-    };
-    // A new archive is still an archive. No lowercasing: OBS's
-    // regex is case-sensitive, so an uppercase extension is a
-    // plain filediff there too.
-    let name = name.strip_suffix(" (new)").unwrap_or(name);
-    name.ends_with(".tar")
-        || name.ends_with(".tgz")
-        || name.ends_with(".tar.gz")
-        || name.ends_with(".tar.bz2")
-        || name.ends_with(".tbz")
-        || name.ends_with(".tar.xz")
-        || name.ends_with(".tar.zst")
-        || name.ends_with(".tar.zstd")
-        || name.ends_with(".gem")
-        || name.ends_with(".obscpio")
-        || name.ends_with(".livebuild")
-        || name.ends_with(".zip")
-}
-
-/// The file path from a `---`/`+++` header line: strip a trailing
-/// tab + revision/timestamp, and the `a/`/`b/` prefix of a
-/// git-style diff (OBS plain-text diffs carry bare paths).
-fn header_path(raw: &str, prefix: Option<&str>) -> String {
-    let path = raw.split('\t').next().unwrap_or(raw).trim_end();
-    match prefix {
-        Some(prefix) => path.strip_prefix(prefix).unwrap_or(path).to_string(),
-        None => path.to_string(),
-    }
-}
-
-/// A spec section header line (`%description`, `%changelog`,
-/// ...): `Some(true)` for `%changelog`, `Some(false)` for any
-/// other section, `None` when the line is not a section header.
-/// Section headers reset the `%changelog` tracking in
-/// `parse_diff`, so a `%description` bullet is not read as a
-/// changelog entry.
-fn section_header(content: &str) -> Option<bool> {
-    let trimmed = content.trim();
-    if !trimmed.starts_with('%') || trimmed.starts_with("%{") {
-        return None;
-    }
-    let name = trimmed[1..].split_whitespace().next().unwrap_or("");
-    match name {
-        "changelog" => Some(true),
-        "description"
-        | "prep"
-        | "build"
-        | "install"
-        | "check"
-        | "files"
-        | "post"
-        | "pre"
-        | "preun"
-        | "postun"
-        | "pretrans"
-        | "posttrans"
-        | "package"
-        | "triggerin"
-        | "triggerun"
-        | "triggerpostun"
-        | "verifyscript"
-        | "clean"
-        | "generate_buildrequires" => Some(false),
-        _ => None,
-    }
-}
-
-/// The `Version:` of an added spec line, when the line sets it.
-/// A trailing comment is not part of the version.
-fn version_line(content: &str) -> Option<String> {
-    let trimmed = content.trim_start();
-    let rest = trimmed.strip_prefix("Version:")?;
-    let version = rest.split('#').next().unwrap_or(rest).trim();
-    let version = version.split_whitespace().next().unwrap_or("");
-    if version.is_empty() {
-        return None;
-    }
-    Some(version.to_string())
-}
-
-/// True for a changed spec line a version bump may touch: a
-/// `Version:` or `Release:` tag, a version macro definition, or a
-/// changelog entry line (`* date ...` header or `- ...` bullet).
-/// Anything else (a dependency, a patch line, a build flag) makes
-/// the change more than a bump. The `- ` bullet only counts inside
-/// a changelog: a `%description` bullet is not one. The `* date`
-/// header is distinctive enough (it needs a weekday) to count on
-/// its own, even when the `%changelog` header sits outside the
-/// hunk.
-fn is_version_line(content: &str, is_changelog: bool) -> bool {
-    let trimmed = content.trim_start();
-    // A blank separator line carries no change.
-    if trimmed.is_empty() {
-        return true;
-    }
-    if trimmed.starts_with("Version:") || trimmed.starts_with("Release:") {
-        return true;
-    }
-    let lower = trimmed.to_lowercase();
-    if (lower.starts_with("%define") || lower.starts_with("%global")) && lower.contains("version") {
-        return true;
-    }
-    if is_changelog_header(trimmed) {
-        return true;
-    }
-    if is_changelog && trimmed.starts_with("- ") {
-        return true;
-    }
-    false
-}
-
-/// True for a `%changelog` entry header: `* <weekday> <month>
-/// <day> <year> ...`. The weekday pins it to a changelog header
-/// rather than any other `*` line in the spec.
-fn is_changelog_header(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("* ") else {
-        return false;
-    };
-    let mut words = rest.split_whitespace();
-    matches!(
-        words.next(),
-        Some("Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
-    )
-}
-
-/// Refresh the signal snapshots for every non-terminal record, on
-/// every run: read the signals for each record through the
-/// per-instance client, record the snapshot on the record, and
-/// save the review queue (DryRun-guarded). Report-only: no posts,
-/// no review-state changes, no filings. A failed read on one
-/// record is recorded as `unknown` on that record and the run
-/// continues with the rest; a failure to enumerate instances or to
-/// open/save the queue is returned to the caller (main logs it and
-/// continues — the review queue is sidecar state and must not
-/// break the update pipeline).
-pub fn refresh_signals(
-    config: &Config,
-    own_sr_ids: &[u64],
-    http: &dyn geectl::http::HttpClient,
-    path: &str,
-    dry_run: &DryRun,
-) -> Result<SignalReport, ReviewQueueError> {
-    let mut queue = ReviewQueue::open(path)?;
-    let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    refresh_with_scan(config, own_sr_ids, http, &mut queue, dry_run, scan)
-}
-
-/// Run the refresh over an already-enumerated scan, so tests drive
-/// the per-arm report construction without touching the real geectl
-/// config or environment.
-fn refresh_with_scan(
-    config: &Config,
-    own_sr_ids: &[u64],
-    http: &dyn geectl::http::HttpClient,
-    queue: &mut ReviewQueue,
-    dry_run: &DryRun,
-    scan: InstanceScan,
-) -> Result<SignalReport, ReviewQueueError> {
-    run_arms(http, scan, config, own_sr_ids, queue, dry_run, refresh_on)
-}
-
-/// Refresh the snapshots for the non-terminal records on one
-/// instance arm. Terminal records are skipped: their refs left the
-/// server, so there is nothing to read. A failed read is recorded
-/// as `unknown` on the record (never green) and counted, and the
-/// refresh continues with the next record.
-fn refresh_on(
-    source: &dyn PullRequestSource,
-    backend: PullRequestBackend,
-    instance_alias: &str,
-    config: &Config,
-    own_sr_ids: &[u64],
-    queue: &mut ReviewQueue,
-    _dry_run: &DryRun,
-) -> SignalInstanceReport {
-    let mut report = SignalInstanceReport {
-        alias: instance_alias.to_string(),
-        backend: backend.as_str().to_string(),
-        ..SignalInstanceReport::default()
-    };
-    let targets: Vec<ReviewRecord> = queue
-        .entries()
-        .iter()
-        .filter(|r| {
-            r.instance == instance_alias && r.backend == backend.as_str() && r.status != "terminal"
-        })
-        .cloned()
-        .collect();
-    for record in &targets {
-        let snapshot = read_signals(source, record, config, own_sr_ids);
-        let failed = !snapshot.read_errors.is_empty();
-        let json = match serde_json::to_value(&snapshot) {
-            Ok(json) => json,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot serialize signal snapshot for {} on {instance_alias}: {e}; leaving it as is",
-                    record.reference
-                );
-                report.failed += 1;
-                continue;
-            }
-        };
-        if queue.set_signal_snapshot(instance_alias, &record.reference, json) {
-            report.refreshed += 1;
-            if failed {
-                report.failed += 1;
-            }
-        }
-    }
-    report
-}
-
-/// The actions a ruleset rule can decide. `decline` is normalized
-/// to `comment` by the evaluator: OBS decline is human-only, so
-/// the queue comments in the ruleset cases instead of declining.
-pub const RULESET_ACTIONS: &[&str] = &[
-    "comment",
-    "request-changes",
-    "decline",
-    "escalate-human",
-    "hold",
-    "accept-trivial",
-];
-
-/// The signal-snapshot paths a rule condition may name. A path
-/// outside this set is a load error, never a silent never-match:
-/// a typo'd path must refuse the run, not misclassify every item.
-const RULESET_PATHS: &[&str] = &[
-    "read_errors",
-    "build.status",
-    "build.target_status",
-    "review.state",
-    "diff.files",
-    "diff.spec_changed",
-    "diff.version_bump_only",
-    "diff.patches_changed",
-    "diff.new_files",
-    "diff.changelog_changed",
-    "diff.new_version",
-    "diff.cve_ids",
-    "author.is_own_filing",
-    "author.is_package_maintainer",
-    "author.first_time_submitter",
-    "package.package",
-    "package.is_excluded",
-    "package.is_core",
-    "package.is_security",
-    "package.cve_ids",
-    "server.status",
-    "server.draft",
-    "server.mergeable",
-];
-
-/// The condition operators. `eq` / `ne` compare a scalar;
-/// `in` tests membership in an array of scalars; `contains`
-/// is a string substring (or an array element, exact);
-/// `contains_any` is a string substring against any of an array
-/// of strings; `starts_with` is a string prefix;
-/// `any_basename_in` matches when any file in an array has a
-/// basename in the array of names; `any_ends_with` matches when
-/// any string in an array ends with any of an array of suffixes;
-/// `is_empty` / `is_non_empty` match an absent, null, empty
-/// string, or empty array (and its negation).
-const RULESET_OPS: &[&str] = &[
-    "eq",
-    "ne",
-    "in",
-    "contains",
-    "contains_any",
-    "starts_with",
-    "any_basename_in",
-    "any_ends_with",
-    "is_empty",
-    "is_non_empty",
-];
-
-/// One condition in a ruleset rule's signal pattern: all of a
-/// rule's conditions must match for the rule to match.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuleCondition {
-    pub path: String,
-    pub op: String,
-    /// The compared value. Absent for `is_empty` /
-    /// `is_non_empty`; anything else is a load error.
-    #[serde(default)]
-    pub value: Option<serde_json::Value>,
-}
-
-/// One rule in the ruleset file: its signal pattern, its action,
-/// the finding text, and — for human-tier rules — the exact
-/// question for the human (step 4).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RulesetRule {
-    pub name: String,
-    #[serde(default)]
-    pub when: Vec<RuleCondition>,
-    pub action: String,
-    pub message: String,
-    #[serde(default)]
-    pub question: Option<String>,
-}
-
-/// The ruleset file shape (`review_ruleset.json`): a version
-/// plus the rules in evaluation order. Unknown fields are
-/// rejected, like the config file's unknown keys: a typo'd field
-/// must refuse the run, not be silently ignored.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RulesetFile {
-    pub version: String,
-    pub rules: Vec<RulesetRule>,
-}
-
-/// A loaded, validated ruleset.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Ruleset {
-    pub version: String,
-    pub rules: Vec<RulesetRule>,
-}
-
-impl Ruleset {
-    /// Load and validate the ruleset file at `path`. Any failure
-    /// (missing file, invalid JSON, unknown field, unknown action,
-    /// unknown path or operator, bad condition value) refuses the
-    /// run: the caller gets the error and classifies nothing,
-    /// never a default-allow fallback.
-    pub fn load(path: &str) -> Result<Self, ReviewQueueError> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| ReviewQueueError(format!("cannot read ruleset file {path}: {e}")))?;
-        Self::load_text(&text)
-    }
-
-    /// Load and validate a ruleset from its JSON text (used by the
-    /// tests; `load` is the file entry point).
-    pub fn load_text(text: &str) -> Result<Self, ReviewQueueError> {
-        let file: RulesetFile = serde_json::from_str(text)
-            .map_err(|e| ReviewQueueError(format!("invalid ruleset file: {e}")))?;
-        Self::validate(file)
-    }
-
-    /// Validate a parsed ruleset file: a non-empty version, unique
-    /// non-empty rule names, non-empty messages, known actions,
-    /// and well-formed conditions (known path and operator, a
-    /// value of the shape the operator needs).
-    fn validate(file: RulesetFile) -> Result<Self, ReviewQueueError> {
-        if file.version.trim().is_empty() {
-            return Err(ReviewQueueError(
-                "invalid ruleset file: version must be a non-empty string".to_string(),
-            ));
-        }
-        let mut names: HashSet<&str> = HashSet::new();
-        for rule in &file.rules {
-            if rule.name.trim().is_empty() {
-                return Err(ReviewQueueError(
-                    "invalid ruleset file: every rule needs a non-empty name".to_string(),
-                ));
-            }
-            if !names.insert(rule.name.as_str()) {
-                return Err(ReviewQueueError(format!(
-                    "invalid ruleset file: duplicate rule name {:?}",
-                    rule.name
-                )));
-            }
-            if !RULESET_ACTIONS.contains(&rule.action.as_str()) {
-                return Err(ReviewQueueError(format!(
-                    "invalid ruleset file: rule {:?} has unknown action {:?} (expected one of {})",
-                    rule.name,
-                    rule.action,
-                    RULESET_ACTIONS.join(", ")
-                )));
-            }
-            if rule.message.trim().is_empty() {
-                return Err(ReviewQueueError(format!(
-                    "invalid ruleset file: rule {:?} needs a non-empty message",
-                    rule.name
-                )));
-            }
-            for condition in &rule.when {
-                Self::validate_condition(&rule.name, condition)?;
-            }
-        }
-        Ok(Ruleset {
-            version: file.version,
-            rules: file.rules,
-        })
-    }
-
-    /// Validate one condition: a known path, a known operator,
-    /// and a value of the shape the operator needs (absent for
-    /// `is_empty` / `is_non_empty`, a scalar for `eq` / `ne`, a
-    /// non-empty string for `contains` / `starts_with`, a
-    /// non-empty array of strings for the rest).
-    fn validate_condition(rule: &str, condition: &RuleCondition) -> Result<(), ReviewQueueError> {
-        let invalid = |what: &str| {
-            ReviewQueueError(format!(
-                "invalid ruleset file: rule {rule:?} condition {:?} {}: {what}",
-                condition.path, condition.op
-            ))
-        };
-        if !RULESET_PATHS.contains(&condition.path.as_str()) {
-            return Err(invalid(&format!(
-                "unknown signal path (expected one of {})",
-                RULESET_PATHS.join(", ")
-            )));
-        }
-        if !RULESET_OPS.contains(&condition.op.as_str()) {
-            return Err(invalid(&format!(
-                "unknown operator (expected one of {})",
-                RULESET_OPS.join(", ")
-            )));
-        }
-        match condition.op.as_str() {
-            "is_empty" | "is_non_empty" => {
-                if condition.value.is_some() {
-                    return Err(invalid("takes no value"));
-                }
-            }
-            "eq" | "ne" => match &condition.value {
-                Some(value) if value.is_string() || value.is_boolean() || value.is_number() => {}
-                _ => return Err(invalid("needs a string, boolean, or number value")),
-            },
-            "contains" | "starts_with" => match &condition.value {
-                Some(serde_json::Value::String(s)) if !s.is_empty() => {}
-                _ => return Err(invalid("needs a non-empty string value")),
-            },
-            "in" => match &condition.value {
-                Some(serde_json::Value::Array(items))
-                    if !items.is_empty()
-                        && items.iter().all(|item| {
-                            item.is_boolean()
-                                || item.is_number()
-                                || item.as_str().is_some_and(|s| !s.is_empty())
-                        }) => {}
-                _ => {
-                    return Err(invalid(
-                        "needs a non-empty array of scalars (strings must be non-empty)",
-                    ));
-                }
-            },
-            "contains_any" | "any_basename_in" | "any_ends_with" => match &condition.value {
-                Some(serde_json::Value::Array(items))
-                    if !items.is_empty()
-                        && items
-                            .iter()
-                            .all(|item| item.as_str().is_some_and(|s| !s.is_empty())) => {}
-                _ => {
-                    return Err(invalid("needs a non-empty array of non-empty strings"));
-                }
-            },
-            _ => unreachable!("operator validated above"),
-        }
-        Ok(())
-    }
-}
-
-/// The evaluator's verdict for one record: the tier, the decided
-/// action, the matching rule (None when no rule matched), the
-/// finding text, and — for human-tier verdicts — the exact
-/// question for the human (step 4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Classification {
-    pub tier: String,
-    pub action: String,
-    pub rule: Option<String>,
-    pub reason: String,
-    pub question: Option<String>,
-}
-
-/// Classify one signal snapshot against the ruleset, in file
-/// order: the first matching rule wins. No rule matching means
-/// the human tier (fail-closed). A `decline` rule is normalized
-/// to `comment`: OBS decline is human-only, so the queue comments
-/// in the ruleset cases instead of declining.
-pub fn classify(ruleset: &Ruleset, snapshot: &SignalSnapshot) -> Classification {
-    let json = match serde_json::to_value(snapshot) {
-        Ok(json) => json,
-        Err(_) => {
-            // The snapshot is freshcrab's own serialization, so
-            // this is unreachable in practice; fail closed to the
-            // human tier rather than guessing a verdict.
-            return Classification {
-                tier: "human".to_string(),
-                action: "escalate-human".to_string(),
-                rule: None,
-                reason: "The signal snapshot cannot be read; fail-closed to the human tier."
-                    .to_string(),
-                question: Some(
-                    "The signal snapshot cannot be read — what does the server actually say for this submission?"
-                        .to_string(),
-                ),
-            };
-        }
-    };
-    for rule in &ruleset.rules {
-        if rule
-            .when
-            .iter()
-            .all(|condition| condition_matches(condition, &json))
-        {
-            return classification_for(rule);
-        }
-    }
-    Classification {
-        tier: "human".to_string(),
-        action: "escalate-human".to_string(),
-        rule: None,
-        reason: "No ruleset rule covers this item; fail-closed to the human tier.".to_string(),
-        question: Some("No ruleset rule covers this item — what should happen to it?".to_string()),
-    }
-}
-
-/// The verdict for one matching rule: the tier follows the
-/// action (`comment` / `request-changes` / `accept-trivial` are
-/// auto; `hold` is mid; `escalate-human` is human).
-fn classification_for(rule: &RulesetRule) -> Classification {
-    match rule.action.as_str() {
-        "comment" | "request-changes" | "accept-trivial" => Classification {
-            tier: "auto".to_string(),
-            action: rule.action.clone(),
-            rule: Some(rule.name.clone()),
-            reason: rule.message.clone(),
-            question: rule.question.clone(),
-        },
-        "hold" => Classification {
-            tier: "mid".to_string(),
-            action: "hold".to_string(),
-            rule: Some(rule.name.clone()),
-            reason: rule.message.clone(),
-            question: rule.question.clone(),
-        },
-        "decline" => Classification {
-            tier: "auto".to_string(),
-            action: "comment".to_string(),
-            rule: Some(rule.name.clone()),
-            reason: format!(
-                "{} (Rule {:?} says decline; OBS decline is human-only, so the queue comments instead.)",
-                rule.message, rule.name
-            ),
-            question: rule.question.clone(),
-        },
-        "escalate-human" => Classification {
-            tier: "human".to_string(),
-            action: "escalate-human".to_string(),
-            rule: Some(rule.name.clone()),
-            reason: rule.message.clone(),
-            question: rule.question.clone(),
-        },
-        _ => unreachable!("rule actions are validated at load"),
-    }
-}
-
-/// True when one condition matches the snapshot (as JSON): the
-/// condition's path resolves into the snapshot, and the operator
-/// holds. A null or missing value matches only `is_empty`
-/// (absence is empty); every other operator needs a real value.
-fn condition_matches(condition: &RuleCondition, snapshot: &serde_json::Value) -> bool {
-    let resolved = snapshot_value(snapshot, &condition.path);
-    match condition.op.as_str() {
-        "is_empty" => is_empty_value(resolved),
-        "is_non_empty" => !is_empty_value(resolved),
-        "eq" => {
-            matches!(resolved, Some(value) if !value.is_null() && Some(value) == condition.value.as_ref())
-        }
-        "ne" => {
-            matches!(resolved, Some(value) if !value.is_null() && Some(value) != condition.value.as_ref())
-        }
-        "in" => match (resolved, &condition.value) {
-            (Some(value), Some(serde_json::Value::Array(items)))
-                if !value.is_null() && !value.is_array() && !value.is_object() =>
-            {
-                items.iter().any(|item| item == value)
-            }
-            _ => false,
-        },
-        "contains" => match (resolved, &condition.value) {
-            (
-                Some(serde_json::Value::String(haystack)),
-                Some(serde_json::Value::String(needle)),
-            ) => haystack.contains(needle.as_str()),
-            (Some(serde_json::Value::Array(items)), Some(needle)) => {
-                items.iter().any(|item| item == needle)
-            }
-            _ => false,
-        },
-        "contains_any" => match (resolved, &condition.value) {
-            (
-                Some(serde_json::Value::String(haystack)),
-                Some(serde_json::Value::Array(needles)),
-            ) => needles.iter().any(|needle| {
-                needle
-                    .as_str()
-                    .is_some_and(|needle| haystack.contains(needle))
-            }),
-            _ => false,
-        },
-        "starts_with" => match (resolved, &condition.value) {
-            (
-                Some(serde_json::Value::String(haystack)),
-                Some(serde_json::Value::String(prefix)),
-            ) => haystack.starts_with(prefix.as_str()),
-            _ => false,
-        },
-        "any_basename_in" => match (resolved, &condition.value) {
-            (Some(serde_json::Value::Array(files)), Some(serde_json::Value::Array(names))) => {
-                files.iter().any(|file| {
-                    file.as_str().is_some_and(|file| {
-                        let basename = file.rsplit('/').next().unwrap_or(file);
-                        names
-                            .iter()
-                            .any(|name| name.as_str().is_some_and(|name| name == basename))
-                    })
-                })
-            }
-            _ => false,
-        },
-        "any_ends_with" => match (resolved, &condition.value) {
-            (Some(serde_json::Value::Array(items)), Some(serde_json::Value::Array(suffixes))) => {
-                items.iter().any(|item| {
-                    item.as_str().is_some_and(|item| {
-                        suffixes.iter().any(|suffix| {
-                            suffix.as_str().is_some_and(|suffix| item.ends_with(suffix))
-                        })
-                    })
-                })
-            }
-            _ => false,
-        },
-        _ => unreachable!("operators are validated at load"),
-    }
-}
-
-/// True for an absent, null, empty-string, or empty-array value.
-fn is_empty_value(value: Option<&serde_json::Value>) -> bool {
-    match value {
-        None => true,
-        Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::String(s)) => s.is_empty(),
-        Some(serde_json::Value::Array(items)) => items.is_empty(),
-        Some(_) => false,
-    }
-}
-
-/// Resolve a dotted path (`build.status`, `read_errors`) into the
-/// snapshot JSON. None when any step is missing.
-fn snapshot_value<'a>(
-    snapshot: &'a serde_json::Value,
-    path: &str,
-) -> Option<&'a serde_json::Value> {
-    let mut current = snapshot;
-    for part in path.split('.') {
-        current = current.get(part)?;
-    }
-    Some(current)
-}
-
-/// The outcome of a classification run over the queue file.
-#[derive(Debug, Default)]
-pub struct ClassifyReport {
-    pub classified: usize,
-    pub auto: usize,
-    pub mid: usize,
-    pub human: usize,
-    /// Terminal records: classified never; the ref left the server.
-    pub skipped_terminal: usize,
-    /// Escalated records whose server state is unchanged:
-    /// classification leaves them parked (step 4 re-opens them
-    /// only when the state changes).
-    pub skipped_escalated: usize,
-    /// Records with no signal snapshot yet (an unscannable
-    /// instance, or a record discovery just wrote): nothing to
-    /// classify.
-    pub skipped_no_snapshot: usize,
-    /// Records whose snapshot says the ref is no longer open
-    /// (merged, declined): discovery marks them terminal on its
-    /// next pass; classification leaves them alone.
-    pub skipped_not_open: usize,
-}
-
-/// Classify every classifiable record in the queue file against
-/// the ruleset at `ruleset_path`, record the tier, the decided
-/// action, the matching rule, and the ruleset version, and save
-/// the queue (DryRun-guarded). Report-only: it records the
-/// verdict; it posts nothing. A ruleset that fails to load
-/// refuses the run: the error is returned and nothing is
-/// classified. Terminal records are skipped. An escalated record
-/// is skipped while its server state is unchanged (step 4 parks
-/// it); when the state changes, the escalation is cleared and
-/// the record is re-classified, and a human verdict escalates it
-/// again with the new fingerprint. Records with no snapshot yet
-/// and records whose snapshot says the ref is no longer open are
-/// skipped. A snapshot that cannot be parsed is classified from
-/// an unknown snapshot, so the `failed-read` rule escalates it
-/// instead of dropping it.
-pub fn classify_records(
-    ruleset_path: &str,
-    queue_path: &str,
-    dry_run: &DryRun,
-) -> Result<ClassifyReport, ReviewQueueError> {
-    let ruleset = Ruleset::load(ruleset_path)?;
-    let mut queue = ReviewQueue::open(queue_path)?;
-    let mut report = ClassifyReport::default();
-    let targets: Vec<ReviewRecord> = queue.entries().to_vec();
-    for record in &targets {
-        if record.status == "terminal" {
-            report.skipped_terminal += 1;
-            continue;
-        }
-        if record.status == "escalated" {
-            // Parked (step 4): re-classify only when the server
-            // state changed. The fingerprint is over the current
-            // snapshot and the ruleset version that produced the
-            // escalation, so a new ruleset re-opens the record
-            // too. No snapshot cannot prove a change, so the
-            // record stays parked; an unparsable snapshot cannot
-            // prove the state is unchanged, so it re-opens.
-            let parked = match &record.signal_snapshot {
-                None => true,
-                Some(stored) => match serde_json::from_value::<SignalSnapshot>(stored.clone()) {
-                    Ok(snapshot) => {
-                        let fingerprint = classification_fingerprint(
-                            record.ruleset_version.as_deref().unwrap_or(""),
-                            &snapshot,
-                            &record.binding,
-                        );
-                        record.escalation_fingerprint.as_deref() == Some(fingerprint.as_str())
-                    }
-                    Err(_) => false,
-                },
-            };
-            if parked {
-                report.skipped_escalated += 1;
-                continue;
-            }
-            // The server state changed: clear the escalation and
-            // fall through to classify the new state.
-            queue.clear_escalation(&record.instance, &record.reference);
-        }
-        let Some(stored) = &record.signal_snapshot else {
-            report.skipped_no_snapshot += 1;
-            continue;
-        };
-        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                SignalSnapshot::unknown(vec![format!("cannot parse stored signal snapshot: {e}")])
-            }
-        };
-        if snapshot.server.status != "open" && snapshot.server.status != "unknown" {
-            report.skipped_not_open += 1;
-            continue;
-        }
-        let verdict = classify(&ruleset, &snapshot);
-        match verdict.tier.as_str() {
-            "auto" => report.auto += 1,
-            "mid" => report.mid += 1,
-            _ => report.human += 1,
-        }
-        if queue.set_classification(
-            &record.instance,
-            &record.reference,
-            &verdict.tier,
-            &verdict.action,
-            verdict.rule.as_deref(),
-            &ruleset.version,
-        ) {
-            report.classified += 1;
-        }
-        if verdict.tier == "human" {
-            // Escalate in place (step 4): the reason, the
-            // question, and the fingerprint of the snapshot this
-            // verdict was raised on, so the next run can tell a
-            // changed item from an unchanged one.
-            let fingerprint =
-                classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
-            queue.escalate(
-                &record.instance,
-                &record.reference,
-                &verdict.reason,
-                verdict.question.as_deref(),
-                &fingerprint,
-            );
-        }
-    }
-    queue.save(dry_run)?;
-    Ok(report)
-}
-
-/// The fingerprint of the snapshot a verdict was raised on: the
-/// ruleset version, the snapshot with its read time blanked (the
-/// read time changes on every run and is not server state), and
-/// the binding. Two runs over unchanged server state produce the
-/// same fingerprint; any server change — or a new ruleset
-/// version — produces a different one. Step 4 parks escalated
-/// records on it; steps 5-6 use it to tell a changed item (act
-/// again) from an unchanged one (skip).
-pub fn classification_fingerprint(
-    ruleset_version: &str,
-    snapshot: &SignalSnapshot,
-    binding: &Option<ReviewBinding>,
-) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut snapshot = snapshot.clone();
-    snapshot.read_at = String::new();
-    // The snapshot and binding are freshcrab's own serialization,
-    // so this cannot fail in practice; a failure hashes the empty
-    // string instead of refusing the run.
-    let text = serde_json::to_string(&(ruleset_version, snapshot, binding)).unwrap_or_default();
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
-/// One human-tier item in the run report (step 4): the ref, the
-/// tier, the signal snapshot, the ruleset version, and the exact
-/// question for the human.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HumanHandoffItem {
-    pub instance: String,
-    pub reference: String,
-    pub tier: String,
-    pub ruleset_version: Option<String>,
-    pub signal_snapshot: Option<serde_json::Value>,
-    pub question: String,
-}
-
-/// The human-tier items in the queue file at `queue_path` (step
-/// 4): every escalated record, with its snapshot and question.
-/// The report is the handoff; the human acts through the geectl
-/// `pull-request` CLI or the web UI.
-pub fn human_handoff_report(queue_path: &str) -> Result<Vec<HumanHandoffItem>, ReviewQueueError> {
-    let queue = ReviewQueue::open(queue_path)?;
-    Ok(queue
-        .entries()
-        .iter()
-        .filter(|r| r.status == "escalated")
-        .map(|r| HumanHandoffItem {
-            instance: r.instance.clone(),
-            reference: r.reference.clone(),
-            tier: r.tier.clone(),
-            ruleset_version: r.ruleset_version.clone(),
-            signal_snapshot: r.signal_snapshot.clone(),
-            question: r
-                .escalation_question
-                .clone()
-                .or_else(|| r.escalation_reason.clone())
-                .unwrap_or_else(|| "No ruleset rule covers this item.".to_string()),
-        })
-        .collect())
-}
-
-/// A review-queue action stage (steps 5-7): comment-only, then
-/// request-changes, then trivial-fix accept. Each stage starts
-/// only on an explicit go-ahead, in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReviewStage {
-    Comment,
-    RequestChanges,
-    Accept,
-}
-
-impl ReviewStage {
-    /// The stage's name, as the config key spells it.
-    pub fn name(&self) -> &'static str {
-        match self {
-            ReviewStage::Comment => "comment",
-            ReviewStage::RequestChanges => "request-changes",
-            ReviewStage::Accept => "accept",
-        }
-    }
-}
-
-/// True when a review stage is ready to run: its config flag is
-/// on, and the stage before it is on too (stages start in order:
-/// comment, then request-changes, then accept). Off is the
-/// normal state, not an error: it returns `Ok(false)` and the
-/// caller runs nothing. A later stage on while an earlier one is
-/// off is a misconfiguration: it refuses the run with an error.
-/// The kill switch is the caller's gate (main returns before the
-/// stages); the stage flags are the per-stage go-ahead.
-pub fn review_stage_ready(config: &Config, stage: ReviewStage) -> Result<bool, ReviewQueueError> {
-    let (on, earlier_on, earlier) = match stage {
-        ReviewStage::Comment => (config.review_comment_stage, true, ""),
-        ReviewStage::RequestChanges => (
-            config.review_request_changes_stage,
-            config.review_comment_stage,
-            "comment",
-        ),
-        ReviewStage::Accept => (
-            config.review_accept_stage,
-            config.review_request_changes_stage,
-            "request-changes",
-        ),
-    };
-    if !on {
-        return Ok(false);
-    }
-    if !earlier_on {
-        return Err(ReviewQueueError(format!(
-            "review {} stage is on but the {earlier} stage is off: stages start in order (comment, then request-changes, then accept); switch the {earlier} stage on first",
-            stage.name()
-        )));
-    }
-    Ok(true)
-}
-
-/// The triage comment body for one snapshot (step 5): the tier,
-/// the matching rule, the finding, and one line per signal. The
-/// body never carries the ruleset version, and it quotes no
-/// submission text — the signals are summarized, never pasted —
-/// so no quoted line can start with an approval trigger;
-/// `check_comment_body` still verifies the composed lines before
-/// posting.
-pub fn triage_comment_body(snapshot: &SignalSnapshot, verdict: &Classification) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    lines.push(format!(
-        "freshcrab triage: {} — {}: {}",
-        verdict.tier,
-        verdict.rule.as_deref().unwrap_or("unclassified"),
-        verdict.reason
-    ));
-    lines.push(format!(
-        "build: {} (target: {})",
-        snapshot.build.status, snapshot.build.target_status
-    ));
-    lines.push(format!("review: {}", snapshot.review.state));
-    let diff = if snapshot.diff.version_bump_only {
-        "version bump only".to_string()
-    } else if snapshot.diff.spec_changed {
-        format!("spec changed, {} file(s)", snapshot.diff.files.len())
-    } else {
-        format!("{} file(s)", snapshot.diff.files.len())
-    };
-    let changelog = if snapshot.diff.changelog_changed {
-        ", changelog updated"
-    } else {
-        ""
-    };
-    let version = snapshot
-        .diff
-        .new_version
-        .as_deref()
-        .map_or_else(String::new, |v| format!(", version {v}"));
-    lines.push(format!("diff: {diff}{changelog}{version}"));
-    let author = match (
-        snapshot.author.is_own_filing,
-        snapshot.author.is_package_maintainer,
-    ) {
-        (Some(true), _) => format!("{} (freshcrab's own filing)", snapshot.author.author),
-        (_, Some(true)) => format!("{} (package maintainer)", snapshot.author.author),
-        _ => snapshot.author.author.clone(),
-    };
-    lines.push(format!("author: {author}"));
-    let package = if snapshot.package.is_security == Some(true) {
-        format!("{} (security update)", snapshot.package.package)
-    } else if snapshot.package.is_excluded == Some(true) {
-        format!("{} (excluded)", snapshot.package.package)
-    } else {
-        snapshot.package.package.clone()
-    };
-    lines.push(format!("package: {package}"));
-    let server = if snapshot.server.draft {
-        "draft".to_string()
-    } else {
-        snapshot.server.status.clone()
-    };
-    lines.push(format!("server: {server}"));
-    lines.join("\n")
-}
-
-/// Refuse a comment body carrying a line that would read as an
-/// approval on the server: a line starting with `merge ok` or
-/// `@group : approve` (case-insensitive, after leading
-/// whitespace — the server may trim the line before matching).
-/// The check runs before posting, on the composed body.
-pub fn check_comment_body(body: &str) -> Result<(), ReviewQueueError> {
-    for line in body.lines() {
-        let trimmed = line.trim_start().to_lowercase();
-        if trimmed.starts_with("merge ok") || trimmed.starts_with("@group : approve") {
-            return Err(ReviewQueueError(format!(
-                "refusing to post a comment carrying a line starting with {line:?}: it would read as an approval"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// The outcome of a comment run across all instances.
@@ -6395,6 +4809,561 @@ pub fn comment_on(
     report
 }
 
+/// The binding of a freshly read pull request (step 6): the
+/// source and target repositories and their commits — the OBS
+/// source revision when the action pins one, the PR head and
+/// base on Gitea. Compared with the record's stored binding
+/// right before acting.
+fn binding_of(pr: &PullRequest) -> ReviewBinding {
+    ReviewBinding {
+        source_repository: pr.source.repository.clone(),
+        source_commit: pr.source.commit.clone(),
+        target_repository: pr.target.repository.clone(),
+        target_commit: pr.target.commit.clone(),
+    }
+}
+
+/// The outcome of a request-changes run across all instances.
+#[derive(Debug, Default)]
+pub struct RequestChangesReport {
+    pub instances: Vec<RequestChangesInstanceReport>,
+    pub unscannable: Vec<(String, String)>,
+    /// Changes requested.
+    pub requested: usize,
+    /// Items whose request-changes was already recorded for the
+    /// current fingerprint: skipped, never re-requested.
+    pub skipped_unchanged: usize,
+    /// Items whose review state is already changes-requested on
+    /// the server: skipped, never re-requested.
+    pub skipped_already_requested: usize,
+    /// Items whose snapshot this run did not refresh: skipped,
+    /// never acted on a stale snapshot.
+    pub skipped_not_refreshed: usize,
+    /// Items that would request changes in dry-run: planned,
+    /// nothing written.
+    pub planned: usize,
+    /// Items skipped for another reason (not actionable, a stale
+    /// verdict, a body the guard refused, a binding mismatch, a
+    /// failed server read): counted, never acted on.
+    pub skipped: usize,
+    /// Items whose request failed.
+    pub failed: usize,
+}
+
+/// The outcome of requesting changes on one instance on one
+/// backend.
+#[derive(Debug, Default)]
+pub struct RequestChangesInstanceReport {
+    pub alias: String,
+    pub url: String,
+    pub backend: String,
+    pub requested: usize,
+    pub skipped_unchanged: usize,
+    pub skipped_already_requested: usize,
+    pub skipped_not_refreshed: usize,
+    pub planned: usize,
+    /// Items skipped for another reason (not actionable, a stale
+    /// verdict, a body the guard refused, a binding mismatch, a
+    /// failed server read): counted, never acted on.
+    pub skipped_other: usize,
+    pub failed: usize,
+    /// The request-changes run itself failed (no records acted
+    /// on this arm).
+    pub error: Option<String>,
+    /// The arm was skipped before any request ran (a
+    /// misconfigured credential set).
+    pub skipped: bool,
+}
+
+impl ArmReport for RequestChangesInstanceReport {
+    fn failed(alias: String, url: String, backend: String, error: String, skipped: bool) -> Self {
+        RequestChangesInstanceReport {
+            alias,
+            url,
+            backend,
+            error: Some(error),
+            skipped,
+            ..RequestChangesInstanceReport::default()
+        }
+    }
+
+    fn set_url(&mut self, url: String) {
+        self.url = url;
+    }
+}
+
+impl ArmSummary<RequestChangesInstanceReport> for RequestChangesReport {
+    fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
+        self.unscannable = unscannable;
+    }
+
+    fn push_instance(&mut self, report: RequestChangesInstanceReport) {
+        self.instances.push(report);
+    }
+
+    fn accumulate(&mut self, report: &RequestChangesInstanceReport) {
+        self.requested += report.requested;
+        self.skipped_unchanged += report.skipped_unchanged;
+        self.skipped_already_requested += report.skipped_already_requested;
+        self.skipped_not_refreshed += report.skipped_not_refreshed;
+        self.planned += report.planned;
+        self.skipped += report.skipped_other;
+        self.failed += report.failed;
+    }
+}
+
+/// Request changes (step 6, reject stage): records whose decided
+/// action is `request-changes`, on every scannable instance arm,
+/// through geectl's `PullRequestClient::request_changes`. A
+/// review-level act only: it never declines the request itself.
+/// The stage must be ready (`review_stage_ready`): off runs
+/// nothing, a misordered stage refuses the run. A ruleset that
+/// fails to load refuses the run. In dry-run the run prints what
+/// it would do and writes nothing (no requests, no state file).
+/// A failure on one arm is recorded on that arm and the run
+/// continues with the rest; a failure to enumerate instances or
+/// to open/save the queue is returned to the caller.
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget and the freshness token push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+pub fn request_changes(
+    config: &Config,
+    own_sr_ids: &[(String, u64)],
+    http: &dyn geectl::http::HttpClient,
+    path: &str,
+    ruleset_path: &str,
+    dry_run: &DryRun,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+) -> Result<RequestChangesReport, ReviewQueueError> {
+    if !review_stage_ready(config, ReviewStage::RequestChanges)? {
+        return Ok(RequestChangesReport::default());
+    }
+    let ruleset = Ruleset::load(ruleset_path)?;
+    let mut queue = ReviewQueue::open(path)?;
+    let scan = enumerate_instances()
+        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    request_changes_with_scan(
+        config, own_sr_ids, http, &mut queue, dry_run, scan, &ruleset, budget, freshness,
+    )
+}
+
+/// Run the request-changes stage over an already-enumerated
+/// scan, so tests drive the per-arm report construction without
+/// touching the real geectl config or environment.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget pushes this one past clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+fn request_changes_with_scan(
+    config: &Config,
+    own_sr_ids: &[(String, u64)],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    scan: InstanceScan,
+    ruleset: &Ruleset,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+) -> Result<RequestChangesReport, ReviewQueueError> {
+    run_arms(
+        http,
+        scan,
+        config,
+        own_sr_ids,
+        queue,
+        dry_run,
+        |source, backend, instance, _config, _own_sr_ids, queue, dry_run| {
+            request_changes_on(
+                source, backend, instance, queue, dry_run, ruleset, budget, freshness,
+            )
+        },
+    )
+}
+
+/// Request changes on the records on one instance arm whose
+/// decided action is `request-changes`. Each record's verdict is
+/// re-derived from its snapshot and the ruleset: a record whose
+/// stored verdict no longer matches the re-derived one is stale
+/// (the ruleset changed since classification) and is skipped,
+/// never acted on. The binding is re-checked right before acting:
+/// the pull request is re-read and its fresh binding compared
+/// with the recorded one — a mismatch, a missing binding, a
+/// failed re-read, or a no-longer-open request fails closed and
+/// the item is skipped. The review state is re-read too: changes
+/// already requested mean the item is skipped, never re-requested
+/// — and when the server's changes-requested review is ours (the
+/// acting identity, on the pinned head, with this body) it is
+/// adopted into the action history, so a post whose local record
+/// was lost is recovered instead of re-requested. Authority is
+/// verified, not assumed: the acting identity must hold an
+/// outstanding asked review (a direct user ask — a team or group
+/// ask cannot be proven in geectl 0.2.3, so it does not
+/// authorize). A re-run acts only on change: a request already
+/// recorded for the current fingerprint is skipped. On a Gitea
+/// ref the review is pinned to the fresh head commit; on OBS no
+/// pin is passed. The review text is the triage comment body,
+/// checked by the same guard as a posted comment. After a post,
+/// the request is re-read and the review verified on the pinned
+/// head: a definite mismatch escalates the record for a human,
+/// and a failed re-read records nothing (the next run recovers
+/// it). The shared action budget caps the run and paces the
+/// posts; repeated failures stop the arm. A snapshot this run
+/// did not refresh is stale: the acting stage skips it, like
+/// classification does, so a refresh outage for an instance
+/// never leaves last run's signals driving an action.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget and the freshness token push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+pub fn request_changes_on(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &Instance,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    ruleset: &Ruleset,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+) -> RequestChangesInstanceReport {
+    let instance_alias = &instance.alias;
+    let mut report = RequestChangesInstanceReport {
+        alias: instance_alias.to_string(),
+        backend: backend.as_str().to_string(),
+        ..RequestChangesInstanceReport::default()
+    };
+    let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+    // The acting identity is resolved once per arm, not once per
+    // record, so a flaky `whoami` cannot change the adoption or
+    // authority decision mid-arm.
+    let acting = acting_login(source, backend, instance);
+    let targets: Vec<ReviewRecord> = queue
+        .entries()
+        .iter()
+        .filter(|r| {
+            r.instance == *instance_alias
+                && r.backend == backend.as_str()
+                && r.status != "terminal"
+                && r.status != "escalated"
+                && r.action.as_deref() == Some("request-changes")
+        })
+        .cloned()
+        .collect();
+    for (i, record) in targets.iter().enumerate() {
+        let Some(stored) = &record.signal_snapshot else {
+            report.skipped_other += 1;
+            continue;
+        };
+        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse stored signal snapshot for {} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        // A snapshot this run did not refresh is stale: skip it
+        // rather than acting on last run's signals after a
+        // failed refresh.
+        if let Some(token) = freshness {
+            if snapshot.freshness != token {
+                eprintln!(
+                    "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
+                    record.reference
+                );
+                report.skipped_not_refreshed += 1;
+                continue;
+            }
+        }
+        let reference: PullRequestRef = match record.reference.parse() {
+            Ok(reference) => reference,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse stored review ref {:?} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        // Re-derive the verdict: the stored one may be stale.
+        let verdict = classify(ruleset, &snapshot);
+        if verdict.action != "request-changes"
+            || verdict.tier != record.tier
+            || verdict.rule.as_deref() != record.matched_rule.as_deref()
+        {
+            eprintln!(
+                "warning: stored verdict for {} on {instance_alias} no longer matches the ruleset; skipping",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        let body = triage_comment_body(&snapshot, &verdict);
+        if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
+            eprintln!(
+                "warning: refusing to request changes on {} on {instance_alias}: {e}",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
+        if queue.action_recorded(
+            instance_alias,
+            &record.reference,
+            "request-changes",
+            &fingerprint,
+        ) {
+            report.skipped_unchanged += 1;
+            continue;
+        }
+        // No binding recorded: nothing to re-check against —
+        // fail closed, never act unpinned.
+        let Some(stored_binding) = &record.binding else {
+            eprintln!(
+                "warning: no binding recorded for {} on {instance_alias}; skipping (cannot re-check before acting)",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        };
+        // Binding re-check, right before acting: re-read the
+        // pull request and compare its fresh binding with the
+        // recorded one.
+        let fresh = match source.show(&reference) {
+            Ok(pr) => pr,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot re-read {} on {instance_alias}: {e}; skipping (never act unverified)",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        if fresh.status != PullRequestStatus::Open {
+            eprintln!(
+                "warning: {} on {instance_alias} is no longer open ({}); skipping",
+                record.reference,
+                fresh.status.as_str()
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        if binding_of(&fresh) != *stored_binding {
+            eprintln!(
+                "warning: binding for {} on {instance_alias} changed since classification; skipping",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        // The head the review would pin to: the Gitea head, or
+        // the OBS binding's source revision (None when the
+        // request carries no pinned rev).
+        let expected_head: Option<&str> = match backend {
+            PullRequestBackend::Obs => stored_binding.source_commit.as_deref(),
+            PullRequestBackend::Gitea => fresh.source.commit.as_deref(),
+        };
+        let fresh_review = review_state(&fresh);
+        if fresh_review.state == "changes_requested" {
+            // Already requested on the server. Adopt it when it
+            // is ours — the acting identity, with this body —
+            // so a post whose local record was lost (a crash
+            // between the post and the save) is recovered
+            // instead of re-requested. Anyone else's
+            // changes-requested review is just skipped, never
+            // adopted. The head check below is vacuous by
+            // construction — on Gitea the expected head IS the
+            // fresh head, on OBS the binding-equality check
+            // above already implies it — because geectl 0.2.3
+            // exposes no commit on a review: adoption matches
+            // on (reviewer, state, body) only, and the durable
+            // id records the head the review was read at.
+            let adopted = match &acting {
+                Some(login) => {
+                    let reviewer = asked_reviewer_for(backend, login);
+                    let head_ok = match expected_head {
+                        Some(head) => fresh.source.commit.as_deref() == Some(head),
+                        None => true,
+                    };
+                    head_ok
+                        && fresh.reviews.iter().any(|r| {
+                            r.state == OpinionState::ChangesRequested
+                                && r.reviewer == reviewer
+                                && r.comment == body
+                        })
+                }
+                None => false,
+            };
+            if adopted {
+                let reviewer = asked_reviewer_for(backend, acting.as_deref().unwrap_or_default());
+                queue.record_action(
+                    instance_alias,
+                    &record.reference,
+                    "request-changes",
+                    &review_action_id(&reviewer, expected_head),
+                    &fingerprint,
+                );
+            }
+            report.skipped_already_requested += 1;
+            continue;
+        }
+        if fresh_review.state == "unknown" {
+            eprintln!(
+                "warning: cannot read the review state of {} on {instance_alias}; skipping (never act unverified)",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        // Authority: only act when a review is outstanding for
+        // the acting identity. The token owner can act without
+        // one; the aggregate state does not prove assignment.
+        // A team or group ask cannot be proven in geectl 0.2.3
+        // (no membership read), so it does not authorize.
+        let Some(login) = &acting else {
+            eprintln!(
+                "warning: cannot resolve the acting identity for {} on {instance_alias}; skipping (authority unverifiable)",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        };
+        let asked_reviewer = asked_reviewer_for(backend, login);
+        if !fresh
+            .reviews
+            .iter()
+            .any(|r| r.state == OpinionState::Asked && r.reviewer == asked_reviewer)
+        {
+            eprintln!(
+                "warning: no review is asked of {asked_reviewer} for {} on {instance_alias}; skipping (no authority to request changes)",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        if !budget.can_spend(queue) {
+            eprintln!(
+                "warning: review action budget exhausted; skipping request-changes on {} on {instance_alias}",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        if !dry_run.allow(&format!(
+            "request changes on {} on {instance_alias}",
+            record.reference
+        )) {
+            budget.spend();
+            report.planned += 1;
+            continue;
+        }
+        // On Gitea the review is pinned to the fresh head commit
+        // (geectl re-checks the head itself); on OBS no pin is
+        // passed — geectl refuses one.
+        let commit = match backend {
+            PullRequestBackend::Obs => None,
+            PullRequestBackend::Gitea => fresh.source.commit.as_deref(),
+        };
+        budget.pace();
+        match source.request_changes(&reference, Some(&body), commit, &geectl_dry) {
+            Ok(Some(opinion)) => {
+                // Post-read verification: geectl 0.2.3's pin is
+                // best-effort — a push landing between the
+                // re-read and the post attaches the review to
+                // the old head. Re-read and verify the review is
+                // visible, on the pinned head, by the acting
+                // identity, with this body. A failed re-read is
+                // not a mismatch: the action is not recorded and
+                // the next run recovers it through the
+                // already-requested adoption above. A definite
+                // mismatch escalates the record for a human.
+                match source.show(&reference) {
+                    Ok(post) => {
+                        let head_ok = post.source.commit.as_deref() == expected_head;
+                        let review_visible = post.reviews.iter().any(|r| {
+                            r.state == OpinionState::ChangesRequested
+                                && r.reviewer == opinion.reviewer
+                                && r.comment == body
+                        });
+                        if post.status == PullRequestStatus::Open && head_ok && review_visible {
+                            queue.record_action(
+                                instance_alias,
+                                &record.reference,
+                                "request-changes",
+                                &review_action_id(&opinion.reviewer, expected_head),
+                                &fingerprint,
+                            );
+                            budget.spend();
+                            report.requested += 1;
+                        } else {
+                            eprintln!(
+                                "warning: request-changes posted for {} on {instance_alias} but the post-read does not show it on the pinned head; escalating",
+                                record.reference
+                            );
+                            queue.escalate(
+                                instance_alias,
+                                &record.reference,
+                                "Request-changes was posted but the post-read does not show it on the pinned head.",
+                                Some(
+                                    "Did the request-changes review land on the right commit?",
+                                ),
+                                &fingerprint,
+                            );
+                            report.failed += 1;
+                            if budget.note_failed() {
+                                report.skipped_other += targets.len() - i - 1;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: cannot re-read {} on {instance_alias} after requesting changes ({e}); not recording the action",
+                            record.reference
+                        );
+                        report.failed += 1;
+                        if budget.note_failed() {
+                            report.skipped_other += targets.len() - i - 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                eprintln!(
+                    "warning: request changes on {} on {instance_alias} returned no review in live mode; skipping",
+                    record.reference
+                );
+                report.failed += 1;
+                if budget.note_failed() {
+                    report.skipped_other += targets.len() - i - 1;
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot request changes on {} on {instance_alias}: {e}",
+                    record.reference
+                );
+                report.failed += 1;
+                if budget.note_failed() {
+                    report.skipped_other += targets.len() - i - 1;
+                    break;
+                }
+            }
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6673,6 +5642,12 @@ mod tests {
         fn posted(&self) -> Vec<(String, ReviewComment)> {
             self.posted_comments.borrow().clone()
         }
+
+        /// The request-changes calls this fake served, as (ref,
+        /// message, commit) in call order.
+        fn requested(&self) -> Vec<RequestedChange> {
+            self.requested_changes.borrow().clone()
+        }
     }
 
     impl PullRequestSource for FakeSource {
@@ -6761,17 +5736,122 @@ mod tests {
             ))
         }
 
-    /// The raw OBS submit request for an OBS id, through geectl's
-    /// `ObsClient::show_request` — the full action list, not the
-    /// unified first-action view. The signal readers fail closed
-    /// on a request with anything but exactly one supported
-    /// submit action (see `read_signals`).
-    fn obs_request(&self, id: u64) -> Result<Request, GeectlError>;
-    /// The Gitea token owner, through geectl's
-    /// `GiteaClient::whoami` — the acting identity for the Gitea
-    /// arm. The OBS arm has no such read: its acting identity is
-    /// the Basic username of the instance's OBS credentials.
-    fn whoami(&self) -> Result<GiteaUser, GeectlError>;
+        fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
+            let key = format!("{project}/{package}");
+            for (stored, answer) in &self.maintainers_answers {
+                if *stored == key {
+                    return match answer {
+                        Ok(maintainers) => Ok(maintainers.clone()),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("fake source has no maintainers answer for {key}"),
+            ))
+        }
+
+        fn comment(
+            &self,
+            reference: &PullRequestRef,
+            body: &str,
+            dry_run: &geectl::obs::DryRun,
+        ) -> Result<Option<ReviewComment>, GeectlError> {
+            if dry_run.enabled() {
+                return Ok(None);
+            }
+            let id = self.next_comment_id.get() + 1;
+            self.next_comment_id.set(id);
+            let comment = ReviewComment {
+                id,
+                author: "freshcrab".to_string(),
+                created: "0".to_string(),
+                body: body.to_string(),
+                parent_id: None,
+                diff_target: None,
+                diff_file: None,
+                diff_line: None,
+            };
+            self.posted_comments
+                .borrow_mut()
+                .push((reference.to_string(), comment.clone()));
+            Ok(Some(comment))
+        }
+
+        fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
+            let key = reference.to_string();
+            let mut comments: Vec<ReviewComment> = self
+                .comments_answers
+                .iter()
+                .find(|(stored, _)| *stored == key)
+                .map(|(_, comments)| comments.clone())
+                .unwrap_or_default();
+            comments.extend(
+                self.posted_comments
+                    .borrow()
+                    .iter()
+                    .filter(|(stored, _)| *stored == key)
+                    .map(|(_, comment)| comment.clone()),
+            );
+            Ok(comments)
+        }
+
+        fn request_changes(
+            &self,
+            reference: &PullRequestRef,
+            message: Option<&str>,
+            commit: Option<&str>,
+            dry_run: &geectl::obs::DryRun,
+        ) -> Result<Option<ReviewOpinion>, GeectlError> {
+            if dry_run.enabled() {
+                return Ok(None);
+            }
+            self.requested_changes.borrow_mut().push((
+                reference.to_string(),
+                message.map(str::to_string),
+                commit.map(str::to_string),
+            ));
+            // The reviewer is the form geectl returns: `user
+            // <login>` on OBS, the bare login on Gitea.
+            let reviewer = match reference {
+                PullRequestRef::Obs(_) => "user freshcrab".to_string(),
+                PullRequestRef::Gitea { .. } => "freshcrab".to_string(),
+            };
+            let opinion = ReviewOpinion {
+                reviewer,
+                state: OpinionState::ChangesRequested,
+                comment: message.unwrap_or_default().to_string(),
+                when: None,
+            };
+            self.requested_reviews
+                .borrow_mut()
+                .push((reference.to_string(), opinion.clone()));
+            Ok(Some(opinion))
+        }
+
+        fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
+            for (stored, answer) in &self.obs_request_answers {
+                if *stored == id {
+                    return match answer {
+                        Ok(request) => Ok(request.clone()),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("fake source has no obs_request answer for {id}"),
+            ))
+        }
+
+        fn whoami(&self) -> Result<GiteaUser, GeectlError> {
+            Ok(GiteaUser {
+                login: self.whoami_login.clone(),
+                full_name: String::new(),
+                email: String::new(),
+            })
+        }
     }
 
     fn err(kind: ErrorKind, message: &str) -> GeectlError {
@@ -6920,14 +6000,14 @@ mod tests {
             updated_at: now.to_string(),
             ..ReviewRecord::new("obs:124", "default", "obs", "recent", "someone", None)
         };
-        // An unparseable `updated_at` is kept: the prune cannot
+        // An unparsable `updated_at` is kept: the prune cannot
         // prove it is old, so it fails closed.
-        let unparseable = ReviewRecord {
+        let unparsable = ReviewRecord {
             status: "terminal".to_string(),
             updated_at: "not-a-timestamp".to_string(),
-            ..ReviewRecord::new("obs:125", "default", "obs", "unparseable", "someone", None)
+            ..ReviewRecord::new("obs:125", "default", "obs", "unparsable", "someone", None)
         };
-        let text = serde_json::to_string_pretty(&vec![old, recent, unparseable]).unwrap();
+        let text = serde_json::to_string_pretty(&vec![old, recent, unparsable]).unwrap();
         fs::write(&path, format!("{text}\n")).unwrap();
         {
             let queue = ReviewQueue::open(&path).unwrap();
@@ -8437,114 +7517,6 @@ mod tests {
         // The BuildRequires lines and the _patchinfo file make it
         // more than a bump.
         assert!(!diff.version_bump_only);
-        assert_eq!(diff.new_version.as_deref(), Some("5.49.0"));
-        assert_eq!(diff.cve_ids, vec!["CVE-2026-33186"]);
-        // _patchinfo is a real package file under the second
-        // `other changes:` section, not tarball contents.
-        assert_eq!(diff.new_files, vec!["_patchinfo"]);
-    }
-
-    #[test]
-    fn parse_diff_obs_bump_only() {
-        let diff = parse_diff(OBS_BUMP_DIFF);
-        assert_eq!(diff.files, vec!["foo.changes", "foo.spec"]);
-        assert!(diff.spec_changed);
-        assert!(diff.version_bump_only);
-        assert!(diff.changelog_changed);
-        assert_eq!(diff.new_version.as_deref(), Some("1.1"));
-        assert!(diff.new_files.is_empty());
-    }
-
-    #[test]
-    fn parse_diff_obs_new_package() {
-        let diff = parse_diff(OBS_NEW_DIFF);
-        assert_eq!(
-            diff.files,
-            vec![
-                "python-pyproject-examples.changes",
-                "python-pyproject-examples.spec",
-            ]
-        );
-        assert_eq!(
-            diff.new_files,
-            vec![
-                "python-pyproject-examples.changes",
-                "python-pyproject-examples.spec",
-            ]
-        );
-        assert!(diff.spec_changed);
-        assert!(diff.changelog_changed);
-        // A new package is not a version bump.
-        assert!(!diff.version_bump_only);
-        assert_eq!(diff.new_version.as_deref(), Some("2023.6.30"));
-    }
-
-    #[test]
-    fn parse_diff_obs_archive_markers() {
-        let diff = parse_diff(OBS_ARCHIVE_MARKERS_DIFF);
-        // The gem's contents are tarball contents: skipped.
-        // The .txz, the bare .gz, and the renamed patch are plain
-        // filediffs: parsed.
-        assert_eq!(
-            diff.files,
-            vec!["bar-1.0.txz", "data.gz", "foo-1.0.patch", "foo-2.0.patch"]
-        );
-        assert!(diff.patches_changed);
-        assert!(!diff.version_bump_only);
-    }
-
-    #[test]
-    fn parse_diff_description_bullet_is_not_a_bump() {
-        let diff = parse_diff(DESCRIPTION_BULLET_DIFF);
-        assert!(diff.spec_changed);
-        assert!(!diff.version_bump_only);
-    }
-
-    #[test]
-    fn parse_diff_spec_changelog_section_is_a_bump() {
-        let diff = parse_diff(SPEC_CHANGELOG_DIFF);
-        assert!(diff.spec_changed);
-        assert!(diff.version_bump_only);
-        assert_eq!(diff.new_version.as_deref(), Some("1.1"));
-    }
-
-    #[test]
-    fn version_line_strips_trailing_comment() {
-        assert_eq!(
-            version_line("Version:        1.1 # comment").as_deref(),
-            Some("1.1")
-        );
-        assert_eq!(version_line("Version:        1.1").as_deref(), Some("1.1"));
-        assert_eq!(version_line("Version:").as_deref(), None);
-    }
-
-    #[test]
-    fn cve_ids_scan_retries_dash_suffix() {
-        assert_eq!(
-            cve_ids_in("Fix CVE-2026-12345-fixed and CVE-2026-99999"),
-            vec!["CVE-2026-12345", "CVE-2026-99999"]
-        );
-    }
-
-    #[test]
-    fn cve_ids_scan_validates_and_dedups() {
-        let found = cve_ids_in("Fix CVE-2026-12345 and cve-2026-12345, not CVE-123 or CVE-2026-12.");
-
-    fn parse_diff_obs_modify_format() {
-        let diff = parse_diff(OBS_MODIFY_DIFF);
-        assert_eq!(
-            diff.files,
-            vec![
-                "shadowsocks-v2ray-plugin.changes",
-                "shadowsocks-v2ray-plugin.spec",
-                "_patchinfo",
-            ]
-        );
-        assert!(diff.spec_changed);
-        assert!(diff.changelog_changed);
-        // The BuildRequires lines and the _patchinfo file make it
-        // more than a bump.
-        assert!(!diff.version_bump_only);
         // The tarball change is recorded, not silently skipped.
         assert!(diff.tarball_changed);
         assert_eq!(diff.new_version.as_deref(), Some("5.49.0"));
@@ -9001,126 +7973,6 @@ mod tests {
             )
             .with_maintainers("devel:foo", "foo", Err(err(ErrorKind::ServerError, "boom")));
         let snapshot = read_signals(&failed, &record, &test_config(), &[], "test-token");
-        assert_eq!(snapshot.author.is_package_maintainer, None);
-        assert!(snapshot
-            .read_errors
-            .iter()
-            .any(|e| e.starts_with("maintainers: ")));
-    }
-
-    fn named_role(name: &str) -> NamedRole {
-        NamedRole {
-            name: name.to_string(),
-            role: "maintainer".to_string(),
-            email: None,
-            realname: None,
-        }
-    }
-
-    #[test]
-    fn read_signals_maintainer_check() {
-        // The author is a maintainer of the target package.
-        let maintainer = FakeSource::new(vec![])
-            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
-            .with_build(
-                "home:alice",
-                "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
-            )
-            .with_build(
-                "devel:foo",
-                "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
-            )
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
-        let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&maintainer, &record, &test_config(), &[]);
-        assert_eq!(snapshot.author.is_package_maintainer, Some(true));
-        // The author matches no name, but the list is non-empty:
-        // a group in the list could hold them, so it is unknown,
-        // not a false claim of non-maintainership.
-        let not_maintainer = FakeSource::new(vec![])
-            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
-            .with_build(
-                "home:alice",
-                "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
-            )
-            .with_build(
-                "devel:foo",
-                "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
-            )
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
-        let snapshot = read_signals(&not_maintainer, &record, &test_config(), &[]);
-        assert_eq!(snapshot.author.is_package_maintainer, None);
-        // An empty maintainers list proves there is no maintainer.
-        let nobody = FakeSource::new(vec![])
-            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
-            .with_build(
-                "home:alice",
-                "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
-            )
-            .with_build(
-                "devel:foo",
-                "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
-            )
-            .with_maintainers("devel:foo", "foo", Ok(vec![]));
-        let snapshot = read_signals(&nobody, &record, &test_config(), &[]);
-        assert_eq!(snapshot.author.is_package_maintainer, Some(false));
-        // A failed maintainers read is unknown, never a false claim.
-        let failed = FakeSource::new(vec![])
-            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
-            .with_build(
-                "home:alice",
-                "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
-            )
-            .with_build(
-                "devel:foo",
-                "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
-            )
-            .with_maintainers("devel:foo", "foo", Err(err(ErrorKind::ServerError, "boom")));
-        let snapshot = read_signals(&failed, &record, &test_config(), &[]);
         assert_eq!(snapshot.author.is_package_maintainer, None);
         assert!(snapshot
             .read_errors
@@ -10098,6 +8950,12 @@ mod tests {
         config.review_request_changes_stage = true;
         config.review_comment_stage = false;
         assert!(review_stage_ready(&config, ReviewStage::RequestChanges).is_err());
+        // Accept on while request-changes is on but comment is off:
+        // refused too — accept needs both earlier stages, and the
+        // error names the first-off stage.
+        config.review_accept_stage = true;
+        let err = review_stage_ready(&config, ReviewStage::Accept).unwrap_err();
+        assert!(err.0.contains("comment stage is off"), "{}", err.0);
     }
 
     #[test]
@@ -10791,10 +9649,12 @@ mod tests {
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_already_requested, 1);
@@ -10810,9 +9670,16 @@ mod tests {
         // A record with no binding recorded: the re-check has
         // nothing to compare against, so the run fails closed
         // without even reading the server.
-        comment_queue(&path);
         {
             let mut queue = ReviewQueue::open(&path).unwrap();
+            queue.upsert(ReviewRecord::new(
+                "obs:123", "default", "obs", "bump foo", "someone", None,
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
             assert!(queue.set_classification(
                 "default",
                 "obs:123",
@@ -10829,10 +9696,12 @@ mod tests {
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_other, 1);
@@ -10853,10 +9722,12 @@ mod tests {
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_other, 1);
@@ -10882,10 +9753,12 @@ mod tests {
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_other, 1);
@@ -10899,15 +9772,23 @@ mod tests {
         let path = tmp_path("request-dry");
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::Asked,
+            )])),
+        );
         let mut queue = ReviewQueue::open(&path).unwrap();
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &dry(),
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.planned, 1);
@@ -10915,6 +9796,54 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert!(record.action_history.is_empty());
         assert_eq!(record.status, "triaged");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_dry_run_spends_budget() {
+        // A dry-run plan spends a budget slot, so the plan is
+        // accurate: with the budget pre-spent to 24, one plan
+        // exhausts it and the next plan is skipped.
+        let path = tmp_path("request-dry-budget");
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::Asked,
+            )])),
+        );
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let budget = ActionBudget::for_tests();
+        for _ in 0..24 {
+            budget.spend();
+        }
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &dry(),
+            &ruleset,
+            &budget,
+            None,
+        );
+        assert_eq!(report.planned, 1);
+        assert!(source.requested().is_empty());
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &dry(),
+            &ruleset,
+            &budget,
+            None,
+        );
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.skipped_other, 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -10933,10 +9862,12 @@ mod tests {
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_other, 1);
@@ -10948,6 +9879,84 @@ mod tests {
     #[test]
     fn request_changes_on_pins_gitea_head() {
         let path = tmp_path("request-gitea");
+        let live_run = live();
+        let reference = PullRequestRef::Gitea {
+            owner: "someone".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        };
+        // A real Gitea head is a 40-hex SHA, and geectl refuses
+        // anything else as a pin: use one here so the test would
+        // fail if production passed a garbage pin. The stored
+        // binding carries the same head, or the binding
+        // re-check would skip the record.
+        let head = "a".repeat(40);
+        let mut binding = fake_pr_binding();
+        binding.source_commit = Some(head.clone());
+        {
+            let mut queue = ReviewQueue::open(&path).unwrap();
+            queue.upsert(ReviewRecord::new(
+                &reference.to_string(),
+                "default",
+                "gitea",
+                "bump foo",
+                "someone",
+                Some(binding),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                &reference.to_string(),
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            assert!(queue.set_classification(
+                "default",
+                &reference.to_string(),
+                "auto",
+                "request-changes",
+                Some("test-reject"),
+                "9"
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = test_reject_ruleset();
+        let mut pr = fake_pr(
+            reference.clone(),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        // The review is asked of freshcrab (the Gitea token
+        // owner), so freshcrab has the authority to request
+        // changes.
+        pr.reviews = vec![review_opinion("freshcrab", OpinionState::Asked)];
+        pr.source.commit = Some(head.clone());
+        let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 1);
+        // The review is pinned to the fresh head commit.
+        assert_eq!(source.requested().len(), 1);
+        assert_eq!(source.requested()[0].2, Some(head));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_gitea_skips_when_whoami_differs() {
+        // On Gitea the acting identity is the token owner: when
+        // `whoami` returns a login the review was not asked of,
+        // the ask does not authorize.
+        let path = tmp_path("request-gitea-whoami");
         let live_run = live();
         let reference = PullRequestRef::Gitea {
             owner: "someone".to_string(),
@@ -10980,907 +9989,504 @@ mod tests {
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
-        let pr = fake_pr(
+        let mut pr = fake_pr(
             reference.clone(),
             PullRequestStatus::Open,
             "devel:foo/foo",
             None,
         );
+        pr.reviews = vec![review_opinion("freshcrab", OpinionState::Asked)];
+        let source = FakeSource::new(vec![])
+            .with_show(&reference.to_string(), Ok(pr))
+            .with_whoami("other");
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_skips_not_refreshed() {
+        // A snapshot this run did not refresh is never acted
+        // on, even when the verdict, binding, and authority are
+        // current.
+        let path = tmp_path("request-stale-snapshot");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::Asked,
+            )])),
+        );
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            Some("run-token"),
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_not_refreshed, 1);
+        assert!(source.requested().is_empty());
+        // After the refresh stamps the token, the same run
+        // requests.
+        {
+            let mut snapshot = base_snapshot();
+            snapshot.freshness = "run-token".to_string();
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(snapshot).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            Some("run-token"),
+        );
+        assert_eq!(report.requested, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_post_read_error_records_nothing() {
+        // The post lands, but the post-read fails: the action
+        // is not recorded (the next run recovers it through
+        // adoption), the record is not escalated, and the run
+        // counts the failure.
+        let path = tmp_path("request-postread-error");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user freshcrab",
+                    OpinionState::Asked,
+                )])),
+            )
+            .with_fail_show_on_call(2);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(source.requested().len(), 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.action_history.is_empty());
+        assert_eq!(record.status, "triaged");
+        assert_eq!(record.escalation_reason, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_gitea_skips_team_ask() {
+        // A review asked of a team cannot be proven to be
+        // freshcrab's on Gitea either: `@team` asks do not
+        // authorize.
+        let path = tmp_path("request-gitea-team");
+        let live_run = live();
+        let reference = PullRequestRef::Gitea {
+            owner: "someone".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        };
+        {
+            let mut queue = ReviewQueue::open(&path).unwrap();
+            queue.upsert(ReviewRecord::new(
+                &reference.to_string(),
+                "default",
+                "gitea",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                &reference.to_string(),
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            assert!(queue.set_classification(
+                "default",
+                &reference.to_string(),
+                "auto",
+                "request-changes",
+                Some("test-reject"),
+                "9"
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = test_reject_ruleset();
+        let mut pr = fake_pr(
+            reference.clone(),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        pr.reviews = vec![review_opinion("@reviewers", OpinionState::Asked)];
         let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
         let mut queue = ReviewQueue::open(&path).unwrap();
         let report = request_changes_on(
             &source,
             PullRequestBackend::Gitea,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
-        assert_eq!(report.requested, 1);
-        // The review is pinned to the fresh head commit.
-        assert_eq!(source.requested().len(), 1);
-        assert_eq!(source.requested()[0].2, Some("srcmd5".to_string()));
-        queue.save(&live_run).unwrap();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    // Step 3: ruleset and evaluator.
-
-    /// A clean all-green version-bump snapshot: the baseline every
-    /// classify test mutates.
-    fn base_snapshot() -> SignalSnapshot {
-        SignalSnapshot {
-            read_at: "0".to_string(),
-            build: BuildSignal {
-                status: "all_green".to_string(),
-                cells: Vec::new(),
-                target_status: "all_green".to_string(),
-                target_reason: None,
-                reason: None,
-            },
-            review: ReviewSignal {
-                state: "none".to_string(),
-                reviews: Vec::new(),
-                reason: None,
-            },
-            diff: DiffSignal {
-                files: vec!["foo.spec".to_string(), "foo.changes".to_string()],
-                spec_changed: true,
-                version_bump_only: true,
-                patches_changed: false,
-                new_files: Vec::new(),
-                changelog_changed: true,
-                new_version: Some("2.0".to_string()),
-                cve_ids: Vec::new(),
-                reason: None,
-            },
-            author: AuthorSignal {
-                author: "someone".to_string(),
-                is_own_filing: Some(false),
-                is_package_maintainer: Some(true),
-                first_time_submitter: None,
-            },
-            package: PackageSignal {
-                package: "foo".to_string(),
-                is_excluded: Some(false),
-                is_core: None,
-                is_security: Some(false),
-                cve_ids: Vec::new(),
-            },
-            server: ServerSignal {
-                status: "open".to_string(),
-                draft: false,
-                mergeable: None,
-            },
-            read_errors: Vec::new(),
-        }
-    }
-
-    fn shipped_ruleset() -> Ruleset {
-        // The test runs with the crate root as the working
-        // directory, like `repo_config_loads`.
-        Ruleset::load("review_ruleset.json").unwrap()
-    }
-
-    #[test]
-    fn ruleset_load_rejects_bad_files() {
-        // No version.
-        assert!(Ruleset::load_text(r#"{"rules": []}"#).is_err());
-        // Empty version.
-        assert!(Ruleset::load_text(r#"{"version": "", "rules": []}"#).is_err());
-        // Unknown top-level key.
-        assert!(Ruleset::load_text(r#"{"version": "1", "rules": [], "extra": 1}"#).is_err());
-        // Unknown action.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [{"name": "x", "when": [], "action": "merge", "message": "m"}]}"#
-        )
-        .is_err());
-        // Unknown signal path.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [{"name": "x", "when": [{"path": "build.colour", "op": "eq", "value": "green"}], "action": "hold", "message": "m"}]}"#
-        )
-        .is_err());
-        // Unknown operator.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [{"name": "x", "when": [{"path": "build.status", "op": "matches", "value": "green"}], "action": "hold", "message": "m"}]}"#
-        )
-        .is_err());
-        // Duplicate rule name.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [
-                {"name": "x", "when": [], "action": "hold", "message": "m"},
-                {"name": "x", "when": [], "action": "hold", "message": "m"}]}"#
-        )
-        .is_err());
-        // `eq` with an array value.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [{"name": "x", "when": [{"path": "build.status", "op": "eq", "value": ["green"]}], "action": "hold", "message": "m"}]}"#
-        )
-        .is_err());
-        // `is_empty` with a value.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [{"name": "x", "when": [{"path": "read_errors", "op": "is_empty", "value": true}], "action": "hold", "message": "m"}]}"#
-        )
-        .is_err());
-        // Empty message.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [{"name": "x", "when": [], "action": "hold", "message": "  "}]}"#
-        )
-        .is_err());
-        // Not JSON at all.
-        assert!(Ruleset::load_text("not json").is_err());
-        // An empty rule list is a valid fail-closed ruleset:
-        // everything falls through to the human tier.
-        assert!(Ruleset::load_text(r#"{"version": "1", "rules": []}"#).is_ok());
-        // `in` accepts booleans as well as strings.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [{"name": "x", "when": [{"path": "package.is_excluded", "op": "in", "value": [true]}], "action": "hold", "message": "m"}]}"#
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn ruleset_shipped_file_loads() {
-        let ruleset = shipped_ruleset();
-        assert_eq!(ruleset.version, "1");
-        assert!(
-            ruleset.rules.iter().any(|r| r.name == "clean-bump"),
-            "shipped ruleset carries the clean-bump rule"
-        );
-        assert!(
-            ruleset.rules.iter().any(|r| r.name == "failed-read"),
-            "shipped ruleset carries the failed-read rule"
-        );
-    }
-
-    #[test]
-    fn classify_clean_bump_is_auto_comment() {
-        let ruleset = shipped_ruleset();
-        let verdict = classify(&ruleset, &base_snapshot());
-        assert_eq!(verdict.tier, "auto");
-        assert_eq!(verdict.action, "comment");
-        assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
-        // An approved review is green too.
-        let mut approved = base_snapshot();
-        approved.review.state = "approved".to_string();
-        let verdict = classify(&ruleset, &approved);
-        assert_eq!(verdict.tier, "auto");
-        assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
-    }
-
-    #[test]
-    fn classify_failed_read_is_human_and_wins_over_draft() {
-        let ruleset = shipped_ruleset();
-        let mut snapshot = base_snapshot();
-        snapshot.read_errors = vec!["build: connection refused".to_string()];
-        snapshot.server.draft = true;
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.tier, "human");
-        assert_eq!(verdict.action, "escalate-human");
-        assert_eq!(verdict.rule.as_deref(), Some("failed-read"));
-        assert!(verdict.question.is_some());
-    }
-
-    #[test]
-    fn classify_draft_is_mid_hold() {
-        let ruleset = shipped_ruleset();
-        let mut snapshot = base_snapshot();
-        snapshot.server.draft = true;
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.tier, "mid");
-        assert_eq!(verdict.action, "hold");
-        assert_eq!(verdict.rule.as_deref(), Some("draft"));
-    }
-
-    #[test]
-    fn classify_risk_flag_files_and_versions_are_human() {
-        let ruleset = shipped_ruleset();
-        // A changed _service, by basename, wherever it sits.
-        let mut snapshot = base_snapshot();
-        snapshot.diff.files = vec!["foo/_service".to_string()];
-        snapshot.diff.version_bump_only = false;
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.rule.as_deref(), Some("risk-flag-service-files"));
-        assert_eq!(verdict.tier, "human");
-        // A pre-release version.
-        let mut snapshot = base_snapshot();
-        snapshot.diff.new_version = Some("1.0~rc1".to_string());
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.rule.as_deref(), Some("pre-release-version"));
-        // A leading v.
-        let mut snapshot = base_snapshot();
-        snapshot.diff.new_version = Some("v2.0".to_string());
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.rule.as_deref(), Some("leading-v-version"));
-        // No version at all: the version rules need a value, so
-        // they do not match on null.
-        let mut snapshot = base_snapshot();
-        snapshot.diff.new_version = None;
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
-    }
-
-    #[test]
-    fn classify_failed_build_depends_on_the_target() {
-        let ruleset = shipped_ruleset();
-        // The submitter's failure (the target builds): human.
-        let mut snapshot = base_snapshot();
-        snapshot.build.status = "any_failed".to_string();
-        snapshot.build.target_status = "all_green".to_string();
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.rule.as_deref(), Some("failed-build-submit"));
-        assert_eq!(verdict.tier, "human");
-        // The target fails the same way: parked, not the
-        // submitter's.
-        let mut snapshot = base_snapshot();
-        snapshot.build.status = "any_failed".to_string();
-        snapshot.build.target_status = "any_failed".to_string();
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.rule.as_deref(), Some("failed-build-target"));
-        assert_eq!(verdict.tier, "mid");
-        assert_eq!(verdict.action, "hold");
-    }
-
-    #[test]
-    fn classify_no_rule_match_is_human() {
-        let ruleset = shipped_ruleset();
-        // Green build and no outstanding review, but the diff is
-        // more than a bump (a patch changed): no rule covers it.
-        let mut snapshot = base_snapshot();
-        snapshot.diff.version_bump_only = false;
-        snapshot.diff.patches_changed = true;
-        snapshot.diff.files.push("fix.patch".to_string());
-        snapshot.diff.new_version = None;
-        let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.tier, "human");
-        assert_eq!(verdict.action, "escalate-human");
-        assert_eq!(verdict.rule, None);
-    }
-
-    #[test]
-    fn classify_decline_normalizes_to_comment() {
-        let ruleset = Ruleset::load_text(
-            r#"{"version": "1", "rules": [
-                {"name": "would-decline", "when": [{"path": "build.status", "op": "eq", "value": "all_green"}], "action": "decline", "message": "Would decline this."}]}"#,
-        )
-        .unwrap();
-        let verdict = classify(&ruleset, &base_snapshot());
-        assert_eq!(verdict.tier, "auto");
-        assert_eq!(verdict.action, "comment");
-        assert_eq!(verdict.rule.as_deref(), Some("would-decline"));
-        assert!(verdict.reason.contains("OBS decline is human-only"));
-    }
-
-    #[test]
-    fn classify_first_match_wins() {
-        let ruleset = Ruleset::load_text(
-            r#"{"version": "1", "rules": [
-                {"name": "first", "when": [{"path": "build.status", "op": "eq", "value": "all_green"}], "action": "escalate-human", "message": "First."},
-                {"name": "second", "when": [{"path": "build.status", "op": "eq", "value": "all_green"}], "action": "comment", "message": "Second."}]}"#,
-        )
-        .unwrap();
-        let verdict = classify(&ruleset, &base_snapshot());
-        assert_eq!(verdict.rule.as_deref(), Some("first"));
-        assert_eq!(verdict.tier, "human");
-    }
-
-    #[test]
-    fn set_classification_opens_to_triaged() {
-        let path = tmp_path("classify-set");
-        let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
-        queue.upsert(ReviewRecord::new(
-            "obs:123", "default", "obs", "bump foo", "someone", None,
-        ));
-        assert!(queue.set_classification(
-            "default",
-            "obs:123",
-            "auto",
-            "comment",
-            Some("clean-bump"),
-            "1"
-        ));
-        let record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(record.status, "triaged");
-        assert_eq!(record.tier, "auto");
-        assert_eq!(record.action.as_deref(), Some("comment"));
-        assert_eq!(record.matched_rule.as_deref(), Some("clean-bump"));
-        assert_eq!(record.ruleset_version.as_deref(), Some("1"));
-        assert!(!queue.set_classification("default", "obs:999", "auto", "comment", None, "1"));
-        queue.save(&live_run).unwrap();
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
-    fn classify_records_persists_verdicts() {
-        let path = tmp_path("classify-run");
+    fn request_changes_on_adopts_our_review_without_pinned_head() {
+        // An OBS binding with no pinned rev adopts our review
+        // with the bare reviewer id (no `@commit`): the head
+        // check is vacuous when there is no pin.
+        let path = tmp_path("request-adopt-nopin");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
-        queue.upsert(ReviewRecord::new(
-            "obs:123", "default", "obs", "bump foo", "someone", None,
-        ));
-        let clean = serde_json::to_value(base_snapshot()).unwrap();
-        queue.set_signal_snapshot("default", "obs:123", clean);
-        queue.upsert(ReviewRecord::new(
-            "obs:124", "default", "obs", "bump bar", "someone", None,
-        ));
-        let mut failed = base_snapshot();
-        failed.read_errors = vec!["build: connection refused".to_string()];
-        queue.set_signal_snapshot("default", "obs:124", serde_json::to_value(failed).unwrap());
-        // No snapshot: skipped.
-        queue.upsert(ReviewRecord::new(
-            "obs:125", "default", "obs", "bump baz", "someone", None,
-        ));
-        // Terminal: skipped.
-        queue.upsert(ReviewRecord::new(
-            "obs:126", "default", "obs", "bump qux", "someone", None,
-        ));
-        queue.mark_terminal("default", "obs:126");
-        queue.save(&live_run).unwrap();
-        drop(queue);
-
-        let report = classify_records("review_ruleset.json", &path, &live_run).unwrap();
-        assert_eq!(report.classified, 2);
-        assert_eq!(report.auto, 1);
-        assert_eq!(report.human, 1);
-        assert_eq!(report.skipped_no_snapshot, 1);
-        assert_eq!(report.skipped_terminal, 1);
-
-        let queue = ReviewQueue::open(&path).unwrap();
-        let clean_record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(clean_record.tier, "auto");
-        assert_eq!(clean_record.action.as_deref(), Some("comment"));
-        assert_eq!(clean_record.matched_rule.as_deref(), Some("clean-bump"));
-        assert_eq!(clean_record.ruleset_version.as_deref(), Some("1"));
-        assert_eq!(clean_record.status, "triaged");
-        let failed_record = queue.find("default", "obs:124").unwrap();
-        assert_eq!(failed_record.tier, "human");
-        assert_eq!(failed_record.matched_rule.as_deref(), Some("failed-read"));
-        let skipped = queue.find("default", "obs:125").unwrap();
-        assert_eq!(skipped.tier, "");
-        assert_eq!(skipped.ruleset_version, None);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn classify_records_refuses_a_bad_ruleset() {
-        let ruleset_path = tmp_path("bad-ruleset");
-        fs::write(&ruleset_path, "not json").unwrap();
-        let queue_path = tmp_path("classify-refused");
-        let live_run = live();
-        {
-            let mut queue = ReviewQueue::open(&queue_path).unwrap();
-            queue.upsert(ReviewRecord::new(
-                "obs:123", "default", "obs", "bump foo", "someone", None,
-            ));
-            queue.save(&live_run).unwrap();
-        }
-        assert!(classify_records(&ruleset_path, &queue_path, &live_run).is_err());
-        let queue = ReviewQueue::open(&queue_path).unwrap();
-        assert_eq!(queue.find("default", "obs:123").unwrap().tier, "");
-        let _ = fs::remove_file(&ruleset_path);
-        let _ = fs::remove_file(&queue_path);
-        let _ = fs::remove_file(format!("{queue_path}.lock"));
-    }
-
-    // Step 4: human handoff.
-
-    #[test]
-    fn escalate_and_clear_escalation() {
-        let path = tmp_path("escalate");
-        let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
-        queue.upsert(ReviewRecord::new(
-            "obs:123", "default", "obs", "bump foo", "someone", None,
-        ));
-        let fingerprint = "0123456789abcdef".to_string();
-        assert!(queue.escalate(
-            "default",
-            "obs:123",
-            "A signal read failed.",
-            Some("What does the server say?"),
-            &fingerprint,
-        ));
-        let record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(record.status, "escalated");
-        assert_eq!(
-            record.escalation_reason.as_deref(),
-            Some("A signal read failed.")
-        );
-        assert_eq!(
-            record.escalation_question.as_deref(),
-            Some("What does the server say?")
-        );
-        assert_eq!(
-            record.escalation_fingerprint.as_deref(),
-            Some("0123456789abcdef")
-        );
-        assert!(record.escalated_at.is_some());
-        assert!(!queue.escalate("default", "obs:999", "r", None, "f"));
-        assert!(queue.clear_escalation("default", "obs:123"));
-        let record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(record.status, "open");
-        assert_eq!(record.escalation_reason, None);
-        assert_eq!(record.escalated_at, None);
-        assert_eq!(record.escalation_question, None);
-        assert_eq!(record.escalation_fingerprint, None);
-        assert!(!queue.clear_escalation("default", "obs:999"));
-        queue.save(&live_run).unwrap();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn record_human_decision_moves_to_terminal() {
-        let path = tmp_path("decide");
-        let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
-        queue.upsert(ReviewRecord::new(
-            "obs:123", "default", "obs", "bump foo", "someone", None,
-        ));
-        queue.escalate("default", "obs:123", "No rule covers this.", None, "fp");
-        assert!(queue
-            .record_human_decision("default", "obs:123", "dismissed")
-            .unwrap());
-        let record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(record.status, "terminal");
-        assert_eq!(record.human_decision.as_deref(), Some("dismissed"));
-        assert!(record.human_decision_at.is_some());
-        // The escalation stays recorded: the decision, not a
-        // re-run, closed the item.
-        assert_eq!(
-            record.escalation_reason.as_deref(),
-            Some("No rule covers this.")
-        );
-        assert!(!queue
-            .record_human_decision("default", "obs:999", "approved")
-            .unwrap());
-        assert!(queue
-            .record_human_decision("default", "obs:123", "maybe")
-            .is_err());
-        queue.save(&live_run).unwrap();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn classification_fingerprint_ignores_read_time() {
-        let mut first = base_snapshot();
-        first.read_at = "111".to_string();
-        let mut second = base_snapshot();
-        second.read_at = "222".to_string();
-        assert_eq!(
-            classification_fingerprint("1", &first, &None),
-            classification_fingerprint("1", &second, &None)
-        );
-        // A server change changes the fingerprint.
-        second.build.status = "any_failed".to_string();
-        assert_ne!(
-            classification_fingerprint("1", &first, &None),
-            classification_fingerprint("1", &second, &None)
-        );
-        // So does a new ruleset version.
-        assert_ne!(
-            classification_fingerprint("1", &first, &None),
-            classification_fingerprint("2", &first, &None)
-        );
-    }
-
-    /// A queue file with one clean record (obs:123) and one
-    /// failed-read record (obs:124), snapshots recorded, for the
-    /// step-4 classify tests.
-    fn handoff_queue(path: &str) {
-        let live_run = live();
-        let mut queue = ReviewQueue::open(path).unwrap();
-        queue.upsert(ReviewRecord::new(
-            "obs:123", "default", "obs", "bump foo", "someone", None,
-        ));
-        queue.set_signal_snapshot(
-            "default",
-            "obs:123",
-            serde_json::to_value(base_snapshot()).unwrap(),
-        );
-        queue.upsert(ReviewRecord::new(
-            "obs:124", "default", "obs", "bump bar", "someone", None,
-        ));
-        let mut failed = base_snapshot();
-        failed.read_errors = vec!["build: connection refused".to_string()];
-        queue.set_signal_snapshot("default", "obs:124", serde_json::to_value(failed).unwrap());
-        queue.save(&live_run).unwrap();
-    }
-
-    #[test]
-    fn classify_records_escalates_human_verdicts_and_parks_them() {
-        let path = tmp_path("handoff-park");
-        let live_run = live();
-        handoff_queue(&path);
-
-        let report = classify_records("review_ruleset.json", &path, &live_run).unwrap();
-        assert_eq!(report.classified, 2);
-        assert_eq!(report.human, 1);
-        let escalated_at = {
-            let queue = ReviewQueue::open(&path).unwrap();
-            let record = queue.find("default", "obs:124").unwrap();
-            assert_eq!(record.status, "escalated");
-            assert_eq!(record.tier, "human");
-            assert_eq!(record.matched_rule.as_deref(), Some("failed-read"));
-            assert!(record.escalation_reason.is_some());
-            assert!(record.escalation_question.is_some());
-            assert!(record.escalation_fingerprint.is_some());
-            assert!(record.escalated_at.is_some());
-            record.escalated_at.clone().unwrap()
-        };
-
-        // A second run over unchanged state parks the escalated
-        // record: it is skipped, not re-escalated, and the
-        // escalation timestamp does not move. The clean record
-        // re-classifies as before.
-        let report = classify_records("review_ruleset.json", &path, &live_run).unwrap();
-        assert_eq!(report.skipped_escalated, 1);
-        assert_eq!(report.classified, 1);
-        assert_eq!(report.auto, 1);
-        let queue = ReviewQueue::open(&path).unwrap();
-        assert_eq!(
-            queue
-                .find("default", "obs:124")
-                .unwrap()
-                .escalated_at
-                .as_deref(),
-            Some(escalated_at.as_str())
-        );
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn classify_records_reopens_escalated_on_state_change() {
-        let path = tmp_path("handoff-reopen");
-        let live_run = live();
-        handoff_queue(&path);
-        classify_records("review_ruleset.json", &path, &live_run).unwrap();
-        {
-            let queue = ReviewQueue::open(&path).unwrap();
-            assert_eq!(
-                queue.find("default", "obs:124").unwrap().status,
-                "escalated"
-            );
-        }
-        // The read now succeeds: the snapshot changes, so the
-        // record re-opens and re-classifies as a clean bump.
+        let mut binding = fake_pr_binding();
+        binding.source_commit = None;
         {
             let mut queue = ReviewQueue::open(&path).unwrap();
-            queue.set_signal_snapshot(
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
                 "default",
-                "obs:124",
-                serde_json::to_value(base_snapshot()).unwrap(),
-            );
-            queue.save(&live_run).unwrap();
-        }
-        let report = classify_records("review_ruleset.json", &path, &live_run).unwrap();
-        assert_eq!(report.skipped_escalated, 0);
-        // Both records classify: the re-opened one and the clean
-        // one, which re-classifies as before.
-        assert_eq!(report.classified, 2);
-        assert_eq!(report.auto, 2);
-        let queue = ReviewQueue::open(&path).unwrap();
-        let record = queue.find("default", "obs:124").unwrap();
-        assert_eq!(record.status, "triaged");
-        assert_eq!(record.tier, "auto");
-        assert_eq!(record.escalation_reason, None);
-        assert_eq!(record.escalated_at, None);
-        assert_eq!(record.escalation_fingerprint, None);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn human_handoff_report_lists_escalated_only() {
-        let path = tmp_path("handoff-report");
-        let live_run = live();
-        handoff_queue(&path);
-        classify_records("review_ruleset.json", &path, &live_run).unwrap();
-
-        let items = human_handoff_report(&path).unwrap();
-        assert_eq!(items.len(), 1);
-        let item = &items[0];
-        assert_eq!(item.reference, "obs:124");
-        assert_eq!(item.instance, "default");
-        assert_eq!(item.tier, "human");
-        assert_eq!(item.ruleset_version.as_deref(), Some("1"));
-        assert!(item.signal_snapshot.is_some());
-        assert!(item.question.contains("signal read failed"));
-
-        // A recorded decision closes the item: the report empties
-        // and a re-run never re-escalates it.
-        {
-            let mut queue = ReviewQueue::open(&path).unwrap();
-            assert!(queue
-                .record_human_decision("default", "obs:124", "approved")
-                .unwrap());
-            queue.save(&live_run).unwrap();
-        }
-        assert!(human_handoff_report(&path).unwrap().is_empty());
-        let report = classify_records("review_ruleset.json", &path, &live_run).unwrap();
-        assert_eq!(report.skipped_terminal, 1);
-        // The clean record still classifies; the decided one stays
-        // terminal and is never re-escalated.
-        assert_eq!(report.classified, 1);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    // Step 5: comment action.
-
-    #[test]
-    fn review_stage_ready_off_on_misordered() {
-        let mut config = Config::default();
-        assert!(!review_stage_ready(&config, ReviewStage::Comment).unwrap());
-        config.review_comment_stage = true;
-        assert!(review_stage_ready(&config, ReviewStage::Comment).unwrap());
-        assert!(!review_stage_ready(&config, ReviewStage::RequestChanges).unwrap());
-        config.review_request_changes_stage = true;
-        assert!(review_stage_ready(&config, ReviewStage::RequestChanges).unwrap());
-        // Accept on while request-changes is off: refused.
-        config.review_request_changes_stage = false;
-        config.review_accept_stage = true;
-        assert!(review_stage_ready(&config, ReviewStage::Accept).is_err());
-        // Request-changes on while comment is off: refused the
-        // other way (a later stage needs the earlier one on).
-        config.review_request_changes_stage = true;
-        config.review_comment_stage = false;
-        assert!(review_stage_ready(&config, ReviewStage::RequestChanges).is_err());
-    }
-
-    #[test]
-    fn triage_comment_body_has_no_ruleset_version() {
-        let ruleset = shipped_ruleset();
-        let snapshot = base_snapshot();
-        let verdict = classify(&ruleset, &snapshot);
-        let body = triage_comment_body(&snapshot, &verdict);
-        assert!(body.contains("freshcrab triage: auto — clean-bump"));
-        assert!(body.contains("Version bump only"));
-        assert!(body.contains("build: all_green"));
-        assert!(body.contains("review: none"));
-        assert!(body.contains("diff: version bump only, changelog updated, version 2.0"));
-        assert!(body.contains("author: someone (package maintainer)"));
-        assert!(body.contains("package: foo"));
-        assert!(body.contains("server: open"));
-        assert!(!body.contains("ruleset"));
-        assert!(check_comment_body(&body).is_ok());
-    }
-
-    #[test]
-    fn check_comment_body_refuses_approval_lines() {
-        assert!(check_comment_body("freshcrab triage: auto\nbuild: all_green").is_ok());
-        // Only a line START carries the trigger: mid-line is fine.
-        assert!(check_comment_body("the note says merge ok mid-line").is_ok());
-        assert!(check_comment_body("merge ok, ship it").is_err());
-        assert!(check_comment_body("  merge ok, ship it").is_err());
-        assert!(check_comment_body("Merge OK, ship it").is_err());
-        assert!(check_comment_body("@group : approve").is_err());
-        assert!(check_comment_body("  @group : approve this").is_err());
-        assert!(check_comment_body("first line\n@group : approve").is_err());
-    }
-
-    #[test]
-    fn record_action_marks_actioned() {
-        let path = tmp_path("record-action");
-        let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
-        queue.upsert(ReviewRecord::new(
-            "obs:123", "default", "obs", "bump foo", "someone", None,
-        ));
-        assert!(queue.record_action("default", "obs:123", "comment", "7", "fp1"));
-        let record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(record.status, "actioned");
-        assert_eq!(record.action_history.len(), 1);
-        assert_eq!(record.action_history[0].action, "comment");
-        assert_eq!(record.action_history[0].id, "7");
-        assert_eq!(record.action_history[0].fingerprint, "fp1");
-        assert!(queue.action_recorded("default", "obs:123", "comment", "fp1"));
-        assert!(!queue.action_recorded("default", "obs:123", "comment", "fp2"));
-        assert!(!queue.action_recorded("default", "obs:123", "request-changes", "fp1"));
-        assert!(!queue.record_action("default", "obs:999", "comment", "7", "fp1"));
-        assert!(!queue.action_recorded("default", "obs:999", "comment", "fp1"));
-        queue.save(&live_run).unwrap();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    /// A queue file with one clean record (obs:123), snapshot
-    /// recorded and classified, for the step-5 comment tests.
-    fn comment_queue(path: &str) {
-        let live_run = live();
-        {
-            let mut queue = ReviewQueue::open(path).unwrap();
-            queue.upsert(ReviewRecord::new(
-                "obs:123", "default", "obs", "bump foo", "someone", None,
+                "obs",
+                "bump foo",
+                "someone",
+                Some(binding),
             ));
             queue.set_signal_snapshot(
                 "default",
                 "obs:123",
                 serde_json::to_value(base_snapshot()).unwrap(),
             );
+            assert!(queue.set_classification(
+                "default",
+                "obs:123",
+                "auto",
+                "request-changes",
+                Some("test-reject"),
+                "9"
+            ));
             queue.save(&live_run).unwrap();
         }
-        classify_records("review_ruleset.json", path, &live_run).unwrap();
-    }
-
-    #[test]
-    fn comment_on_posts_once_then_skips() {
-        let path = tmp_path("comment-once");
-        let live_run = live();
-        comment_queue(&path);
-        let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]);
-        let mut queue = ReviewQueue::open(&path).unwrap();
-        let report = comment_on(
-            &source,
-            PullRequestBackend::Obs,
-            "default",
-            &mut queue,
-            &live_run,
-            &ruleset,
-        );
-        assert_eq!(report.posted, 1);
-        assert_eq!(source.posted().len(), 1);
-        let record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(record.status, "actioned");
-        assert_eq!(record.action_history.len(), 1);
-        assert_eq!(record.action_history[0].action, "comment");
-        assert_eq!(record.action_history[0].id, "1");
-        // A re-run over the unchanged snapshot posts nothing.
-        let report = comment_on(
-            &source,
-            PullRequestBackend::Obs,
-            "default",
-            &mut queue,
-            &live_run,
-            &ruleset,
-        );
-        assert_eq!(report.posted, 0);
-        assert_eq!(report.skipped_unchanged, 1);
-        assert_eq!(source.posted().len(), 1);
-        queue.save(&live_run).unwrap();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn comment_on_adopts_server_comment() {
-        let path = tmp_path("comment-adopt");
-        let live_run = live();
-        comment_queue(&path);
-        let ruleset = shipped_ruleset();
+        let ruleset = test_reject_ruleset();
         let snapshot = base_snapshot();
-        let verdict = classify(&ruleset, &snapshot);
-        let body = triage_comment_body(&snapshot, &verdict);
-        let server_comment = ReviewComment {
-            id: 99,
-            author: "freshcrab".to_string(),
-            created: "0".to_string(),
-            body,
-            parent_id: None,
-            diff_target: None,
-            diff_file: None,
-            diff_line: None,
-        };
-        let source = FakeSource::new(vec![]).with_comments("obs:123", vec![server_comment]);
+        let body = triage_comment_body(&snapshot, &classify(&ruleset, &snapshot));
+        let mut pr = obs_pr_with_reviews(vec![ReviewOpinion {
+            reviewer: "user freshcrab".to_string(),
+            state: OpinionState::ChangesRequested,
+            comment: body,
+            when: None,
+        }]);
+        pr.source.commit = None;
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
         let mut queue = ReviewQueue::open(&path).unwrap();
-        let report = comment_on(
+        let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
-        assert_eq!(report.posted, 0);
-        assert_eq!(report.skipped_adopted, 1);
-        assert!(source.posted().is_empty());
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_already_requested, 1);
+        assert!(source.requested().is_empty());
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.action_history.len(), 1);
-        assert_eq!(record.action_history[0].id, "99");
-        queue.save(&live_run).unwrap();
+        assert_eq!(record.action_history[0].action, "request-changes");
+        assert_eq!(record.action_history[0].id, "user freshcrab");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
-    fn comment_on_dry_run_plans_only() {
-        let path = tmp_path("comment-dry");
-        comment_queue(&path);
-        let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]);
+    fn request_changes_on_skips_without_asked_review() {
+        // No review is asked of freshcrab: the token owner
+        // must not act without an outstanding request.
+        let path = tmp_path("request-noauth");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let pr = obs_pr_with_reviews(vec![review_opinion("alice", OpinionState::Approved)]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
         let mut queue = ReviewQueue::open(&path).unwrap();
-        let report = comment_on(
+        let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
-            &dry(),
+            &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
-        assert_eq!(report.posted, 0);
-        assert_eq!(report.planned, 1);
-        assert!(source.posted().is_empty());
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_skips_group_ask() {
+        // A review asked of a group cannot be proven to be
+        // freshcrab's: geectl 0.2.3 has no membership read, so
+        // a group ask does not authorize.
+        let path = tmp_path("request-group");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let pr = obs_pr_with_reviews(vec![review_opinion("group reviewers", OpinionState::Asked)]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_adopts_our_review() {
+        // The server already shows our changes-requested review
+        // (a post whose local record was lost): it is adopted
+        // into the action history, not re-requested.
+        let path = tmp_path("request-adopt");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let snapshot = base_snapshot();
+        let body = triage_comment_body(&snapshot, &classify(&ruleset, &snapshot));
+        let pr = obs_pr_with_reviews(vec![ReviewOpinion {
+            reviewer: "user freshcrab".to_string(),
+            state: OpinionState::ChangesRequested,
+            comment: body,
+            when: None,
+        }]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_already_requested, 1);
+        assert!(source.requested().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].action, "request-changes");
+        assert_eq!(record.action_history[0].id, "user freshcrab@srcmd5");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_post_read_mismatch_escalates() {
+        // The post lands, but the post-read does not show the
+        // review on the pinned head: the action is not recorded
+        // and the record escalates for a human.
+        let path = tmp_path("request-mismatch");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user freshcrab",
+                    OpinionState::Asked,
+                )])),
+            )
+            .with_suppressed_posted_reviews();
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(source.requested().len(), 1);
         let record = queue.find("default", "obs:123").unwrap();
         assert!(record.action_history.is_empty());
-        assert_eq!(record.status, "triaged");
+        assert_eq!(record.status, "escalated");
+        assert!(record
+            .escalation_reason
+            .as_deref()
+            .unwrap()
+            .contains("post-read"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
-    fn comment_on_skips_stale_verdict() {
-        let path = tmp_path("comment-stale");
+    fn action_budget_per_day_cap_counts_today_only() {
+        // The per-day cap counts this UTC day's actions from
+        // the queue's history: 100 spent today blocks the next
+        // one, 99 leaves room, and yesterday's actions do not
+        // count.
+        let path = tmp_path("budget-day");
         let live_run = live();
-        comment_queue(&path);
-        // A different ruleset re-derives a different verdict (an
-        // empty ruleset: everything falls through to human), so
-        // the stored `comment` verdict is stale and skipped.
-        let ruleset = Ruleset::load_text(r#"{"version": "2", "rules": []}"#).unwrap();
-        let source = FakeSource::new(vec![]);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let day_start = now - (now % 86_400);
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        for i in 0..99 {
+            record.action_history.push(ReviewAction {
+                action: "comment".to_string(),
+                id: i.to_string(),
+                at: now.to_string(),
+                fingerprint: format!("fp{i}"),
+            });
+        }
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "old".to_string(),
+            at: (day_start - 1).to_string(),
+            fingerprint: "fp-old".to_string(),
+        });
         let mut queue = ReviewQueue::open(&path).unwrap();
-        let report = comment_on(
-            &source,
-            PullRequestBackend::Obs,
-            "default",
-            &mut queue,
-            &live_run,
-            &ruleset,
-        );
-        assert_eq!(report.posted, 0);
-        assert_eq!(report.skipped_other, 1);
-        assert!(source.posted().is_empty());
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn comment_on_reposts_on_change() {
-        let path = tmp_path("comment-change");
-        let live_run = live();
-        comment_queue(&path);
-        let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]);
-        let mut queue = ReviewQueue::open(&path).unwrap();
-        let report = comment_on(
-            &source,
-            PullRequestBackend::Obs,
-            "default",
-            &mut queue,
-            &live_run,
-            &ruleset,
-        );
-        assert_eq!(report.posted, 1);
-        // The review lands (approved): the verdict is still a
-        // clean bump, but the snapshot — and the comment body —
-        // changed, so the run posts again.
-        let mut approved = base_snapshot();
-        approved.review.state = "approved".to_string();
-        queue.set_signal_snapshot(
-            "default",
-            "obs:123",
-            serde_json::to_value(approved).unwrap(),
-        );
-        let report = comment_on(
-            &source,
-            PullRequestBackend::Obs,
-            "default",
-            &mut queue,
-            &live_run,
-            &ruleset,
-        );
-        assert_eq!(report.posted, 1);
-        assert_eq!(source.posted().len(), 2);
-        let record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(record.action_history.len(), 2);
+        queue.upsert(record);
         queue.save(&live_run).unwrap();
+        let budget = ActionBudget::for_tests();
+        assert!(budget.can_spend(&queue));
+        // One more today reaches the cap.
+        queue.record_action("default", "obs:123", "comment", "100", "fp100");
+        assert!(!budget.can_spend(&queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_counts_unparsable_timestamps_as_today() {
+        // An action whose timestamp cannot be parsed counts
+        // toward today's cap: the cap fails closed, like the
+        // retention rule keeps unparsable `updated_at`.
+        let path = tmp_path("budget-unparsable");
+        let live_run = live();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        for i in 0..99 {
+            record.action_history.push(ReviewAction {
+                action: "comment".to_string(),
+                id: i.to_string(),
+                at: now.to_string(),
+                fingerprint: format!("fp{i}"),
+            });
+        }
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "bad".to_string(),
+            at: "not-a-timestamp".to_string(),
+            fingerprint: "fp-bad".to_string(),
+        });
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let budget = ActionBudget::for_tests();
+        assert!(!budget.can_spend(&queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_caps_run_failures_and_body_size() {
+        // The per-run cap binds after 25 spends.
+        let budget = ActionBudget::for_tests();
+        let path = tmp_path("budget");
+        let queue = ReviewQueue::open(&path).unwrap();
+        for _ in 0..25 {
+            assert!(budget.can_spend(&queue));
+            budget.spend();
+        }
+        assert!(!budget.can_spend(&queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // Three consecutive failures stop the arm; a spend
+        // resets the streak.
+        let budget = ActionBudget::for_tests();
+        assert!(!budget.note_failed());
+        assert!(!budget.note_failed());
+        assert!(budget.note_failed());
+        budget.spend();
+        assert!(!budget.note_failed());
+        // A body past the cap is refused.
+        assert!(check_body_size(&"x".repeat(8_000)).is_ok());
+        assert!(check_body_size(&"x".repeat(8_001)).is_err());
     }
 }

@@ -5,13 +5,16 @@ use freshcrab::config::Config;
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::{QueueEntry, UpdateKind};
 use freshcrab::review_queue::{
-    classify_records, comment_on, discover_on, own_sr_ids, ReviewQueue, ReviewRecord, Ruleset,
+    classify_records, comment_on, discover_on, own_sr_ids, request_changes_on, ActionBudget,
+    Instance, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
 };
 use freshcrab::target::Target;
+use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
+use geectl::gitea::GiteaUser;
 use geectl::pull_request::{
     PullRequest, PullRequestBackend, PullRequestEndpoint, PullRequestRef, PullRequestSearch,
-    PullRequestStatus, PullRequestSummary, ReviewComment,
+    PullRequestStatus, PullRequestSummary, ReviewComment, ReviewOpinion,
 };
 use std::cell::{Cell, RefCell};
 use std::env;
@@ -51,11 +54,32 @@ fn test_config() -> Config {
     }
 }
 
+fn test_instance() -> Instance {
+    Instance {
+        alias: "default".to_string(),
+        url: "https://api.opensuse.org".to_string(),
+        obs_credentials: Some(Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "test".to_string(),
+        }),
+        gitea_credentials: Some(Credentials::Bearer {
+            token: "test".to_string(),
+        }),
+        obs_error: None,
+        gitea_error: None,
+    }
+}
+
+/// A recorded request-changes call: ref, message, commit pin.
+type RequestedChange = (String, Option<String>, Option<String>);
+
 struct FakeSource {
     search_results: Vec<PullRequestSummary>,
     show_answers: Vec<(String, Result<PullRequest, GeectlError>)>,
     posted_comments: RefCell<Vec<(String, ReviewComment)>>,
     next_comment_id: Cell<u64>,
+    requested_changes: RefCell<Vec<RequestedChange>>,
+    requested_reviews: RefCell<Vec<(String, ReviewOpinion)>>,
 }
 
 impl FakeSource {
@@ -65,6 +89,8 @@ impl FakeSource {
             show_answers: Vec::new(),
             posted_comments: RefCell::new(Vec::new()),
             next_comment_id: Cell::new(0),
+            requested_changes: RefCell::new(Vec::new()),
+            requested_reviews: RefCell::new(Vec::new()),
         }
     }
 
@@ -78,6 +104,12 @@ impl FakeSource {
     fn posted(&self) -> Vec<(String, ReviewComment)> {
         self.posted_comments.borrow().clone()
     }
+
+    /// The request-changes calls this fake served, as (ref,
+    /// message, commit) in call order.
+    fn requested(&self) -> Vec<RequestedChange> {
+        self.requested_changes.borrow().clone()
+    }
 }
 
 impl freshcrab::review_queue::PullRequestSource for FakeSource {
@@ -90,7 +122,17 @@ impl freshcrab::review_queue::PullRequestSource for FakeSource {
         for (stored, answer) in &self.show_answers {
             if *stored == key {
                 return match answer {
-                    Ok(pr) => Ok(pr.clone()),
+                    Ok(pr) => {
+                        let mut pr = pr.clone();
+                        pr.reviews.extend(
+                            self.requested_reviews
+                                .borrow()
+                                .iter()
+                                .filter(|(stored, _)| *stored == key)
+                                .map(|(_, opinion)| opinion.clone()),
+                        );
+                        Ok(pr)
+                    }
                     Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
                 };
             }
@@ -167,6 +209,54 @@ impl freshcrab::review_queue::PullRequestSource for FakeSource {
             .map(|(_, comment)| comment.clone())
             .collect())
     }
+
+    fn request_changes(
+        &self,
+        reference: &PullRequestRef,
+        message: Option<&str>,
+        commit: Option<&str>,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewOpinion>, GeectlError> {
+        if dry_run.enabled() {
+            return Ok(None);
+        }
+        self.requested_changes.borrow_mut().push((
+            reference.to_string(),
+            message.map(str::to_string),
+            commit.map(str::to_string),
+        ));
+        // The reviewer is the form geectl returns: `user
+        // <login>` on OBS, the bare login on Gitea.
+        let reviewer = match reference {
+            PullRequestRef::Obs(_) => "user freshcrab".to_string(),
+            PullRequestRef::Gitea { .. } => "freshcrab".to_string(),
+        };
+        let opinion = ReviewOpinion {
+            reviewer,
+            state: geectl::pull_request::OpinionState::ChangesRequested,
+            comment: message.unwrap_or_default().to_string(),
+            when: None,
+        };
+        self.requested_reviews
+            .borrow_mut()
+            .push((reference.to_string(), opinion.clone()));
+        Ok(Some(opinion))
+    }
+
+    fn obs_request(&self, id: u64) -> Result<geectl::obs::Request, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no obs_request answer for {id}"),
+        ))
+    }
+
+    fn whoami(&self) -> Result<GiteaUser, GeectlError> {
+        Ok(GiteaUser {
+            login: "freshcrab".to_string(),
+            full_name: String::new(),
+            email: String::new(),
+        })
+    }
 }
 
 fn summary(reference: PullRequestRef, target_repository: &str) -> PullRequestSummary {
@@ -224,7 +314,7 @@ fn discovery_persists_and_reloads() {
         let report = discover_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &config,
             &[],
             &mut queue,
@@ -254,7 +344,7 @@ fn discovery_in_dry_run_writes_nothing() {
     let report = discover_on(
         &source,
         PullRequestBackend::Obs,
-        "default",
+        &test_instance(),
         &config,
         &[],
         &mut queue,
@@ -277,7 +367,7 @@ fn discovery_marks_merged_records_terminal_across_runs() {
         discover_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &config,
             &[],
             &mut queue,
@@ -296,7 +386,7 @@ fn discovery_marks_merged_records_terminal_across_runs() {
         let report = discover_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &config,
             &[],
             &mut queue,
@@ -330,7 +420,10 @@ fn own_sr_ids_from_update_queue_entries() {
         &Target::Factory,
         UpdateKind::Routine,
     );
-    assert_eq!(own_sr_ids(&[foo, bar]), vec![123]);
+    assert_eq!(
+        own_sr_ids(&[foo, bar], "https://api.opensuse.org"),
+        vec![("https://api.opensuse.org".to_string(), 123)]
+    );
 }
 
 #[test]
@@ -435,4 +528,140 @@ fn comment_stage_posts_once_across_runs() {
     }
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn request_changes_stage_posts_once_across_runs() {
+    let path = tmp_path("request");
+    let ruleset_path = tmp_path("reject-ruleset");
+    let live_run = live();
+    // A ruleset whose one rule matches the clean bump snapshot
+    // and yields `request-changes`: the driver acts on the
+    // decided action, and the rule exists only so the test can
+    // drive it — no shipped rule yields `request-changes` yet.
+    fs::write(
+        &ruleset_path,
+        r#"{"version": "9", "rules": [{"name": "test-reject", "when": [{"path": "diff.files", "op": "contains", "value": "foo.spec"}], "action": "request-changes", "message": "The test rule matches.", "question": "Why does the test rule match?"}]}"#,
+    )
+    .unwrap();
+    {
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        queue.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                source_commit: Some("srcmd5".to_string()),
+                target_repository: "devel:foo/foo".to_string(),
+                target_commit: Some("targetmd5".to_string()),
+            }),
+        ));
+        // A clean all-green bump snapshot, as JSON (the same
+        // shape as the comment-stage test).
+        let snapshot = serde_json::json!({
+            "read_at": "0",
+            "build": {"status": "all_green", "cells": [], "target_status": "all_green"},
+            "review": {"state": "none", "reviews": []},
+            "diff": {
+                "files": ["foo.spec", "foo.changes"],
+                "spec_changed": true,
+                "version_bump_only": true,
+                "patches_changed": false,
+                "new_files": [],
+                "changelog_changed": true,
+                "new_version": "2.0",
+                "cve_ids": []
+            },
+            "author": {"author": "someone", "is_own_filing": false, "is_package_maintainer": true},
+            "package": {"package": "foo", "is_excluded": false, "is_security": false, "cve_ids": []},
+            "server": {"status": "open", "draft": false, "mergeable": null},
+            "read_errors": []
+        });
+        queue.set_signal_snapshot("default", "obs:42", snapshot);
+        queue.save(&live_run).unwrap();
+    }
+    classify_records(&ruleset_path, &path, &live_run, None).unwrap();
+    let ruleset = Ruleset::load(&ruleset_path).unwrap();
+    let mut show = PullRequest {
+        reference: PullRequestRef::Obs(42),
+        title: "bump foo".to_string(),
+        description: String::new(),
+        author: "someone".to_string(),
+        status: PullRequestStatus::Open,
+        draft: false,
+        merged: false,
+        mergeable: None,
+        merge_base: None,
+        source: PullRequestEndpoint {
+            repository: "home:alice/foo".to_string(),
+            branch: None,
+            commit: Some("srcmd5".to_string()),
+        },
+        target: PullRequestEndpoint {
+            repository: "devel:foo/foo".to_string(),
+            branch: None,
+            commit: Some("targetmd5".to_string()),
+        },
+        reviews: Vec::new(),
+        reviews_error: None,
+        labels: Vec::new(),
+    };
+    // The review is asked of freshcrab, so freshcrab has the
+    // authority to request changes.
+    show.reviews = vec![ReviewOpinion {
+        reviewer: "user freshcrab".to_string(),
+        state: geectl::pull_request::OpinionState::Asked,
+        comment: String::new(),
+        when: None,
+    }];
+    let source = FakeSource::new(vec![]).with_show("obs:42", show);
+    {
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        assert_eq!(
+            queue.find("default", "obs:42").unwrap().action.as_deref(),
+            Some("request-changes")
+        );
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 1);
+        assert_eq!(source.requested().len(), 1);
+        assert_eq!(source.requested()[0].0, "obs:42");
+        // OBS takes no commit pin.
+        assert_eq!(source.requested()[0].2, None);
+        assert_eq!(queue.find("default", "obs:42").unwrap().status, "actioned");
+        queue.save(&live_run).unwrap();
+    }
+    {
+        // A second run over the unchanged snapshot requests
+        // nothing.
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_unchanged, 1);
+        assert_eq!(source.requested().len(), 1);
+        queue.save(&live_run).unwrap();
+    }
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+    let _ = fs::remove_file(&ruleset_path);
 }
