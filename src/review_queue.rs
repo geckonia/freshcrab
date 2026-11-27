@@ -180,7 +180,7 @@ use geectl::gitea::{GiteaClient, GiteaUser};
 use geectl::obs::{BuildResults, CveId, NamedRole, ObsClient, Request, ResultsQuery, OBS_API_BASE};
 use geectl::pull_request::{
     OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
-    PullRequestSearch, PullRequestStatus, PullRequestSummary,
+    PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewComment,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -246,6 +246,12 @@ pub struct ReviewAction {
     pub id: String,
     /// When the action was recorded (epoch seconds, like `updated_at`).
     pub at: String,
+    /// The fingerprint of the snapshot (and ruleset version) the
+    /// action was raised on (step 5): a re-run posts again only
+    /// when the fingerprint changed. Empty for actions recorded
+    /// before fingerprints existed.
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 /// The review-record statuses (see the design's Queue state).
@@ -1289,6 +1295,58 @@ impl ReviewQueue {
         }
     }
 
+    /// Record a posted action on the record for (`instance`,
+    /// `reference`) (step 5): the action name (`comment`,
+    /// `request-changes`), the server-side id it produced, and
+    /// the fingerprint of the snapshot it was raised on. The
+    /// record becomes `actioned`. Returns false when no such
+    /// record exists.
+    pub fn record_action(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        action: &str,
+        id: &str,
+        fingerprint: &str,
+    ) -> bool {
+        let now = now_iso();
+        match self.position(instance, reference) {
+            Some(i) => {
+                let existing = &mut self.records[i];
+                existing.action_history.push(ReviewAction {
+                    action: action.to_string(),
+                    id: id.to_string(),
+                    at: now.clone(),
+                    fingerprint: fingerprint.to_string(),
+                });
+                existing.status = "actioned".to_string();
+                existing.last_checked = now.clone();
+                existing.updated_at = now;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// True when the record for (`instance`, `reference`) already
+    /// carries an action named `action` raised on `fingerprint`
+    /// (step 5): a re-run skips it instead of acting again.
+    /// False when no such record exists.
+    pub fn action_recorded(
+        &self,
+        instance: &str,
+        reference: &str,
+        action: &str,
+        fingerprint: &str,
+    ) -> bool {
+        self.find(instance, reference).is_some_and(|record| {
+            record
+                .action_history
+                .iter()
+                .any(|a| a.action == action && a.fingerprint == fingerprint)
+        })
+    }
+
     /// The records, in file order.
     pub fn entries(&self) -> &[ReviewRecord] {
         &self.records
@@ -1296,16 +1354,34 @@ impl ReviewQueue {
 }
 
 /// The OBS submit-request ids freshcrab filed, from the update queue
-/// entries (their `sr_id`). Discovery treats those requests as in
-/// scope even when their target is not a watched package. An `sr_id`
-/// that does not parse as a request id is not an OBS id and is
-/// ignored.
-pub fn own_sr_ids(entries: &[QueueEntry]) -> Vec<u64> {
+/// entries (their `sr_id`), keyed by the filing instance: the OBS
+/// URL the update pipeline files to. An SR id is never an identity
+/// on its own — the same number on another OBS instance is another
+/// request entirely, so discovery only treats a request as
+/// freshcrab's own when its id AND its instance match. `filing_url`
+/// is the effective OBS URL (the pipeline files to one OBS); an
+/// `sr_id` that does not parse as a request id is not an OBS id
+/// and is ignored.
+pub fn own_sr_ids(entries: &[QueueEntry], filing_url: &str) -> Vec<(String, u64)> {
     entries
         .iter()
         .filter_map(|e| e.sr_id.as_deref())
         .filter_map(|s| s.parse::<u64>().ok())
+        .map(|id| (filing_url.to_string(), id))
         .collect()
+}
+
+/// The OBS URL the update pipeline files submit requests to: the
+/// effective geectl `obs_url`, or the API default. Used to key
+/// freshcrab's own filings by filing instance (see `own_sr_ids`).
+pub fn effective_obs_url() -> Result<String, GeectlError> {
+    let file_config = geectl_config::load_config()?;
+    let effective = geectl_config::effective_config(&file_config)?;
+    Ok(effective
+        .config
+        .obs_url
+        .clone()
+        .unwrap_or_else(|| OBS_API_BASE.to_string()))
 }
 
 /// One scannable instance: a geectl config instance (alias + URL)
@@ -1556,6 +1632,19 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
             )
         })?;
         obs.maintainers(project, package)
+    }
+
+    fn comment(
+        &self,
+        reference: &PullRequestRef,
+        body: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewComment>, GeectlError> {
+        PullRequestClient::comment(self, reference, body, None, dry_run)
+    }
+
+    fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
+        PullRequestClient::comments(self, reference)
     }
 }
 
@@ -4098,6 +4187,178 @@ pub fn check_comment_body(body: &str) -> Result<(), ReviewQueueError> {
     Ok(())
 }
 
+/// The most characters of a submission version the triage comment
+/// carries (code-formatted): a crafted version cannot smuggle
+/// Markdown or a wall of text into a trusted bot comment.
+const MAX_TRIAGE_VERSION_CHARS: usize = 64;
+
+/// The most characters a triage comment or request-changes body
+/// may carry: a body past this is skipped, never posted.
+const MAX_TRIAGE_BODY_CHARS: usize = 8_000;
+
+/// Refuse a body past the size cap: a runaway body (a huge
+/// version, a long reason) is skipped, never posted.
+fn check_body_size(body: &str) -> Result<(), ReviewQueueError> {
+    if body.chars().count() > MAX_TRIAGE_BODY_CHARS {
+        return Err(ReviewQueueError(format!(
+            "refusing to post a {}-character body (cap {MAX_TRIAGE_BODY_CHARS})",
+            body.chars().count()
+        )));
+    }
+    Ok(())
+}
+
+/// The shared per-run and per-day budget for review actions
+/// (comments and request-changes, steps 5-6): the concurrency and
+/// daily SR caps govern SR filing only, so a PR flood could
+/// otherwise spam comments and reviews and exhaust the forge
+/// limits. One budget is shared across both stages in a run
+/// (main creates it and passes it to both), with pacing between
+/// posts and a stop after repeated failures. Interior mutability
+/// so the budget can be shared as `&ActionBudget` through the
+/// arm drivers.
+pub struct ActionBudget {
+    per_run_limit: usize,
+    per_day_limit: usize,
+    delay_ms: u64,
+    used_this_run: std::cell::Cell<usize>,
+    consecutive_failures: std::cell::Cell<usize>,
+}
+
+/// The most review actions one run may post, across both stages.
+const MAX_REVIEW_ACTIONS_PER_RUN: usize = 25;
+/// The most review actions one day may post, across all runs.
+const MAX_REVIEW_ACTIONS_PER_DAY: usize = 100;
+/// The pacing delay between two posted actions.
+const REVIEW_ACTION_PACING_MS: u64 = 250;
+/// Stop the arm after this many consecutive failed actions.
+const MAX_CONSECUTIVE_ACTION_FAILURES: usize = 3;
+
+impl ActionBudget {
+    /// The production budget: 25 actions per run, 100 per day,
+    /// 250 ms pacing between posts.
+    pub fn new() -> Self {
+        ActionBudget {
+            per_run_limit: MAX_REVIEW_ACTIONS_PER_RUN,
+            per_day_limit: MAX_REVIEW_ACTIONS_PER_DAY,
+            delay_ms: REVIEW_ACTION_PACING_MS,
+            used_this_run: std::cell::Cell::new(0),
+            consecutive_failures: std::cell::Cell::new(0),
+        }
+    }
+
+    /// A budget for tests: the same limits, no pacing delay.
+    pub fn for_tests() -> Self {
+        ActionBudget {
+            per_run_limit: MAX_REVIEW_ACTIONS_PER_RUN,
+            per_day_limit: MAX_REVIEW_ACTIONS_PER_DAY,
+            delay_ms: 0,
+            used_this_run: std::cell::Cell::new(0),
+            consecutive_failures: std::cell::Cell::new(0),
+        }
+    }
+
+    /// True when another action may be spent: the per-run cap and
+    /// the per-day cap (counted from the queue's action history,
+    /// this UTC day) both still have room.
+    pub fn can_spend(&self, queue: &ReviewQueue) -> bool {
+        if self.used_this_run.get() >= self.per_run_limit {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let day_start = now - (now % 86_400);
+        let today = queue
+            .entries()
+            .iter()
+            .flat_map(|r| r.action_history.iter())
+            // An unparsable timestamp counts as today's: the
+            // cap fails closed, like the retention rule keeps
+            // unparsable `updated_at`.
+            .filter(|a| a.at.parse::<u64>().map_or(true, |ts| ts >= day_start))
+            .count();
+        today < self.per_day_limit
+    }
+
+    /// Record a spent action (a posted comment or review): the
+    /// per-run count grows and the failure streak resets.
+    pub fn spend(&self) {
+        self.used_this_run.set(self.used_this_run.get() + 1);
+        self.consecutive_failures.set(0);
+    }
+
+    /// Record a failed action. True when the failure streak hit
+    /// the threshold: the arm stops, so a broken forge or a
+    /// systematic refusal does not burn the run on retries.
+    pub fn note_failed(&self) -> bool {
+        let failures = self.consecutive_failures.get() + 1;
+        self.consecutive_failures.set(failures);
+        failures >= MAX_CONSECUTIVE_ACTION_FAILURES
+    }
+
+    /// Sleep the pacing delay before the next post. A no-op when
+    /// the delay is zero (tests).
+    pub fn pace(&self) {
+        if self.delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+        }
+    }
+}
+
+impl Default for ActionBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The acting identity for a review action on one arm: the login
+/// that would post the comment or request the changes. OBS has no
+/// token-owner read, so the identity is the Basic username of the
+/// instance's OBS credentials; Gitea resolves it from the token
+/// owner (`whoami`). None when it cannot be resolved (an OBS
+/// token with no username, a failed `whoami`): the caller fails
+/// closed on any check that needs the identity.
+fn acting_login(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &Instance,
+) -> Option<String> {
+    match backend {
+        PullRequestBackend::Obs => match &instance.obs_credentials {
+            Some(Credentials::Basic { username, .. }) => Some(username.clone()),
+            _ => None,
+        },
+        PullRequestBackend::Gitea => source.whoami().ok().map(|user| user.login),
+    }
+}
+
+/// The reviewer string an outstanding ask must carry for the
+/// acting identity to hold it: geectl reads an OBS review's
+/// asked-of target as `user <login>` (see
+/// `ReviewTarget::describe`), and a Gitea review's as the login
+/// (`@team` for a team review, which no login matches — a team
+/// ask is not proven authority for any one identity).
+fn asked_reviewer_for(backend: PullRequestBackend, login: &str) -> String {
+    match backend {
+        PullRequestBackend::Obs => format!("user {login}"),
+        PullRequestBackend::Gitea => login.to_string(),
+    }
+}
+
+/// The durable id of a recorded request-changes action: the
+/// reviewer's server-side name plus the head it was pinned to.
+/// geectl 0.2.3 exposes no server review id, so this composite
+/// is the identity the recovery path matches on (actor + commit
+/// + body).
+fn review_action_id(reviewer: &str, commit: Option<&str>) -> String {
+    match commit {
+        Some(commit) => format!("{reviewer}@{commit}"),
+        None => reviewer.to_string(),
+    }
+}
+
 /// The outcome of a comment run across all instances.
 /// The outcome of a signal-refresh run across all instances.
 #[derive(Debug, Default)]
@@ -5582,6 +5843,558 @@ pub fn human_handoff_report(queue_path: &str) -> Result<Vec<HumanHandoffItem>, R
         .collect())
 }
 
+/// A review-queue action stage (steps 5-7): comment-only, then
+/// request-changes, then trivial-fix accept. Each stage starts
+/// only on an explicit go-ahead, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewStage {
+    Comment,
+    RequestChanges,
+    Accept,
+}
+
+impl ReviewStage {
+    /// The stage's name, as the config key spells it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ReviewStage::Comment => "comment",
+            ReviewStage::RequestChanges => "request-changes",
+            ReviewStage::Accept => "accept",
+        }
+    }
+}
+
+/// True when a review stage is ready to run: its config flag is
+/// on, and the stage before it is on too (stages start in order:
+/// comment, then request-changes, then accept). Off is the
+/// normal state, not an error: it returns `Ok(false)` and the
+/// caller runs nothing. A later stage on while an earlier one is
+/// off is a misconfiguration: it refuses the run with an error.
+/// The kill switch is the caller's gate (main returns before the
+/// stages); the stage flags are the per-stage go-ahead.
+pub fn review_stage_ready(config: &Config, stage: ReviewStage) -> Result<bool, ReviewQueueError> {
+    let (on, earlier_on, earlier) = match stage {
+        ReviewStage::Comment => (config.review_comment_stage, true, ""),
+        ReviewStage::RequestChanges => (
+            config.review_request_changes_stage,
+            config.review_comment_stage,
+            "comment",
+        ),
+        ReviewStage::Accept => (
+            config.review_accept_stage,
+            config.review_request_changes_stage,
+            "request-changes",
+        ),
+    };
+    if !on {
+        return Ok(false);
+    }
+    if !earlier_on {
+        return Err(ReviewQueueError(format!(
+            "review {} stage is on but the {earlier} stage is off: stages start in order (comment, then request-changes, then accept); switch the {earlier} stage on first",
+            stage.name()
+        )));
+    }
+    Ok(true)
+}
+
+/// The triage comment body for one snapshot (step 5): the tier,
+/// the matching rule, the finding, and one line per signal. The
+/// body never carries the ruleset version, and it quotes no
+/// submission text — the signals are summarized, never pasted —
+/// so no quoted line can start with an approval trigger;
+/// `check_comment_body` still verifies the composed lines before
+/// posting.
+pub fn triage_comment_body(snapshot: &SignalSnapshot, verdict: &Classification) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "freshcrab triage: {} — {}: {}",
+        verdict.tier,
+        verdict.rule.as_deref().unwrap_or("unclassified"),
+        verdict.reason
+    ));
+    lines.push(format!(
+        "build: {} (target: {})",
+        snapshot.build.status, snapshot.build.target_status
+    ));
+    lines.push(format!("review: {}", snapshot.review.state));
+    let diff = if snapshot.diff.version_bump_only {
+        "version bump only".to_string()
+    } else if snapshot.diff.spec_changed {
+        format!("spec changed, {} file(s)", snapshot.diff.files.len())
+    } else {
+        format!("{} file(s)", snapshot.diff.files.len())
+    };
+    let changelog = if snapshot.diff.changelog_changed {
+        ", changelog updated"
+    } else {
+        ""
+    };
+    let version = snapshot
+        .diff
+        .new_version
+        .as_deref()
+        .map_or_else(String::new, |v| format!(", version {v}"));
+    lines.push(format!("diff: {diff}{changelog}{version}"));
+    let author = match (
+        snapshot.author.is_own_filing,
+        snapshot.author.is_package_maintainer,
+    ) {
+        (Some(true), _) => format!("{} (freshcrab's own filing)", snapshot.author.author),
+        (_, Some(true)) => format!("{} (package maintainer)", snapshot.author.author),
+        _ => snapshot.author.author.clone(),
+    };
+    lines.push(format!("author: {author}"));
+    let package = if snapshot.package.is_security == Some(true) {
+        format!("{} (security update)", snapshot.package.package)
+    } else if snapshot.package.is_excluded == Some(true) {
+        format!("{} (excluded)", snapshot.package.package)
+    } else {
+        snapshot.package.package.clone()
+    };
+    lines.push(format!("package: {package}"));
+    let server = if snapshot.server.draft {
+        "draft".to_string()
+    } else {
+        snapshot.server.status.clone()
+    };
+    lines.push(format!("server: {server}"));
+    lines.join("\n")
+}
+
+/// Refuse a comment body carrying a line that would read as an
+/// approval on the server: a line starting with `merge ok` or
+/// `@group : approve` (case-insensitive, after leading
+/// whitespace — the server may trim the line before matching).
+/// The check runs before posting, on the composed body.
+pub fn check_comment_body(body: &str) -> Result<(), ReviewQueueError> {
+    for line in body.lines() {
+        let trimmed = line.trim_start().to_lowercase();
+        if trimmed.starts_with("merge ok") || trimmed.starts_with("@group : approve") {
+            return Err(ReviewQueueError(format!(
+                "refusing to post a comment carrying a line starting with {line:?}: it would read as an approval"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The outcome of a comment run across all instances.
+#[derive(Debug, Default)]
+pub struct CommentReport {
+    pub instances: Vec<CommentInstanceReport>,
+    pub unscannable: Vec<(String, String)>,
+    /// Comments posted.
+    pub posted: usize,
+    /// Items whose comment was already recorded for the current
+    /// fingerprint: skipped, never double-posted.
+    pub skipped_unchanged: usize,
+    /// Items whose comment was already on the server: adopted
+    /// into the action history, not posted again.
+    pub skipped_adopted: usize,
+    /// Items whose snapshot this run did not refresh: skipped,
+    /// never acted on a stale snapshot.
+    pub skipped_not_refreshed: usize,
+    /// Items that would post in dry-run: planned, nothing written.
+    pub planned: usize,
+    /// Items skipped for another reason (not actionable, a stale
+    /// verdict, a body the guard refused, a failed server read):
+    /// counted, never posted.
+    pub skipped: usize,
+    /// Items whose post failed.
+    pub failed: usize,
+}
+
+/// The outcome of commenting on one instance on one backend.
+#[derive(Debug, Default)]
+pub struct CommentInstanceReport {
+    pub alias: String,
+    pub url: String,
+    pub backend: String,
+    pub posted: usize,
+    pub skipped_unchanged: usize,
+    pub skipped_adopted: usize,
+    pub skipped_not_refreshed: usize,
+    pub planned: usize,
+    /// Items skipped for another reason (not actionable, a stale
+    /// verdict, a body the guard refused, a failed server read):
+    /// counted, never posted.
+    pub skipped_other: usize,
+    pub failed: usize,
+    /// The comment run itself failed (no records commented on
+    /// this arm).
+    pub error: Option<String>,
+    /// The arm was skipped before any comment ran (a misconfigured
+    /// credential set).
+    pub skipped: bool,
+}
+
+impl ArmReport for CommentInstanceReport {
+    fn failed(alias: String, url: String, backend: String, error: String, skipped: bool) -> Self {
+        CommentInstanceReport {
+            alias,
+            url,
+            backend,
+            error: Some(error),
+            skipped,
+            ..CommentInstanceReport::default()
+        }
+    }
+
+    fn set_url(&mut self, url: String) {
+        self.url = url;
+    }
+}
+
+impl ArmSummary<CommentInstanceReport> for CommentReport {
+    fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
+        self.unscannable = unscannable;
+    }
+
+    fn push_instance(&mut self, report: CommentInstanceReport) {
+        self.instances.push(report);
+    }
+
+    fn accumulate(&mut self, report: &CommentInstanceReport) {
+        self.posted += report.posted;
+        self.skipped_unchanged += report.skipped_unchanged;
+        self.skipped_adopted += report.skipped_adopted;
+        self.skipped_not_refreshed += report.skipped_not_refreshed;
+        self.planned += report.planned;
+        self.skipped += report.skipped_other;
+        self.failed += report.failed;
+    }
+}
+
+/// Post triage comments (step 5, comment-only stage): records
+/// whose decided action is `comment`, on every scannable
+/// instance arm, through geectl's `PullRequestClient::comment`.
+/// No review-state changes. The stage must be ready
+/// (`review_stage_ready`): off runs nothing, a misordered stage
+/// refuses the run. A ruleset that fails to load refuses the run.
+/// In dry-run the run prints what it would do and writes nothing
+/// (no posts, no state file). A failure on one arm is recorded on
+/// that arm and the run continues with the rest; a failure to
+/// enumerate instances or to open/save the queue is returned to
+/// the caller.
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget and the freshness token push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+pub fn post_comments(
+    config: &Config,
+    own_sr_ids: &[(String, u64)],
+    http: &dyn geectl::http::HttpClient,
+    path: &str,
+    ruleset_path: &str,
+    dry_run: &DryRun,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+) -> Result<CommentReport, ReviewQueueError> {
+    if !review_stage_ready(config, ReviewStage::Comment)? {
+        return Ok(CommentReport::default());
+    }
+    let ruleset = Ruleset::load(ruleset_path)?;
+    let mut queue = ReviewQueue::open(path)?;
+    let scan = enumerate_instances()
+        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    post_comments_with_scan(
+        config, own_sr_ids, http, &mut queue, dry_run, scan, &ruleset, budget, freshness,
+    )
+}
+
+/// Run the comment stage over an already-enumerated scan, so
+/// tests drive the per-arm report construction without touching
+/// the real geectl config or environment.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget pushes this one past clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+fn post_comments_with_scan(
+    config: &Config,
+    own_sr_ids: &[(String, u64)],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    scan: InstanceScan,
+    ruleset: &Ruleset,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+) -> Result<CommentReport, ReviewQueueError> {
+    run_arms(
+        http,
+        scan,
+        config,
+        own_sr_ids,
+        queue,
+        dry_run,
+        |source, backend, instance, _config, _own_sr_ids, queue, dry_run| {
+            comment_on(
+                source, backend, instance, queue, dry_run, ruleset, budget, freshness,
+            )
+        },
+    )
+}
+
+/// Post triage comments for the records on one instance arm whose
+/// decided action is `comment`. Each record's verdict is
+/// re-derived from its snapshot and the ruleset: a record whose
+/// stored verdict no longer matches the re-derived one is stale
+/// (the ruleset changed since classification) and is skipped,
+/// never acted on. The pull request is re-read right before
+/// acting: only an Open request with the exact recorded binding
+/// gets a comment, so a head or base change or a close between
+/// classify and post produces a stale verdict, never a stale
+/// comment. A re-run acts only on change: a comment already
+/// recorded for the current fingerprint is skipped, and a comment
+/// already on the server is adopted into the action history
+/// instead of posted again — but only when it is ours (posted by
+/// the acting identity, carrying the `freshcrab triage:` marker,
+/// top-level). A failed server read fails closed: the item is
+/// skipped, never posted blind. The shared action budget caps
+/// the run and paces the posts; repeated failures stop the arm.
+/// A snapshot this run did not refresh is stale: the acting stage
+/// skips it, like classification does, so a refresh outage for an
+/// instance never leaves last run's signals driving an action.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget and the freshness token push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+pub fn comment_on(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &Instance,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    ruleset: &Ruleset,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+) -> CommentInstanceReport {
+    let instance_alias = &instance.alias;
+    let mut report = CommentInstanceReport {
+        alias: instance_alias.to_string(),
+        backend: backend.as_str().to_string(),
+        ..CommentInstanceReport::default()
+    };
+    let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+    // The acting identity is resolved once per arm, not once per
+    // record, so a flaky `whoami` cannot change the adoption
+    // decision mid-arm.
+    let acting = acting_login(source, backend, instance);
+    let targets: Vec<ReviewRecord> = queue
+        .entries()
+        .iter()
+        .filter(|r| {
+            r.instance == *instance_alias
+                && r.backend == backend.as_str()
+                && r.status != "terminal"
+                && r.status != "escalated"
+                && r.action.as_deref() == Some("comment")
+        })
+        .cloned()
+        .collect();
+    for (i, record) in targets.iter().enumerate() {
+        let Some(stored) = &record.signal_snapshot else {
+            report.skipped_other += 1;
+            continue;
+        };
+        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse stored signal snapshot for {} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        // A snapshot this run did not refresh is stale: skip it
+        // rather than acting on last run's signals after a
+        // failed refresh.
+        if let Some(token) = freshness {
+            if snapshot.freshness != token {
+                eprintln!(
+                    "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
+                    record.reference
+                );
+                report.skipped_not_refreshed += 1;
+                continue;
+            }
+        }
+        let reference: PullRequestRef = match record.reference.parse() {
+            Ok(reference) => reference,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse stored review ref {:?} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        // Re-derive the verdict: the stored one may be stale.
+        let verdict = classify(ruleset, &snapshot);
+        if verdict.action != "comment"
+            || verdict.tier != record.tier
+            || verdict.rule.as_deref() != record.matched_rule.as_deref()
+        {
+            eprintln!(
+                "warning: stored verdict for {} on {instance_alias} no longer matches the ruleset; skipping",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        let body = triage_comment_body(&snapshot, &verdict);
+        if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
+            eprintln!(
+                "warning: refusing to comment on {} on {instance_alias}: {e}",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
+        if queue.action_recorded(instance_alias, &record.reference, "comment", &fingerprint) {
+            report.skipped_unchanged += 1;
+            continue;
+        }
+        // Live binding and status re-check, right before acting:
+        // the pull request is re-read and its fresh binding
+        // compared with the recorded one — a head or base change
+        // or a close between classify and post produces a stale
+        // verdict, so anything but Open with the exact recorded
+        // binding fails closed and the item is skipped.
+        let Some(stored_binding) = &record.binding else {
+            eprintln!(
+                "warning: no binding recorded for {} on {instance_alias}; skipping (cannot re-check before acting)",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        };
+        let fresh = match source.show(&reference) {
+            Ok(pr) => pr,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot re-read {} on {instance_alias}: {e}; skipping (never act unverified)",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        if fresh.status != PullRequestStatus::Open {
+            eprintln!(
+                "warning: {} on {instance_alias} is no longer open ({}); skipping",
+                record.reference,
+                fresh.status.as_str()
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        if binding_of(&fresh) != *stored_binding {
+            eprintln!(
+                "warning: binding for {} on {instance_alias} changed since classification; skipping",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        let server_comments = match source.comments(&reference) {
+            Ok(comments) => comments,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot list comments on {} on {instance_alias}: {e}; skipping (never post blind)",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        // Adoption needs more than the body: the comment must be
+        // ours — posted by the acting identity, carrying the
+        // stable `freshcrab triage:` marker, and top-level (not a
+        // diff or threaded reply). A body anyone can predict is
+        // not an identity: without the actor, a participant who
+        // posts the deterministic body first would suppress ours.
+        // An unresolvable acting identity never adopts: the
+        // comment is posted instead.
+        if let Some(existing) = server_comments.iter().find(|c| {
+            c.body == body
+                && c.body.starts_with("freshcrab triage: ")
+                && c.parent_id.is_none()
+                && c.diff_target.is_none()
+                && acting.as_deref().is_some_and(|login| c.author == login)
+        }) {
+            queue.record_action(
+                instance_alias,
+                &record.reference,
+                "comment",
+                &existing.id.to_string(),
+                &fingerprint,
+            );
+            report.skipped_adopted += 1;
+            continue;
+        }
+        if !budget.can_spend(queue) {
+            eprintln!(
+                "warning: review action budget exhausted; skipping comment on {} on {instance_alias}",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        if !dry_run.allow(&format!(
+            "comment on {} on {instance_alias}",
+            record.reference
+        )) {
+            budget.spend();
+            report.planned += 1;
+            continue;
+        }
+        budget.pace();
+        match source.comment(&reference, &body, &geectl_dry) {
+            Ok(Some(comment)) => {
+                queue.record_action(
+                    instance_alias,
+                    &record.reference,
+                    "comment",
+                    &comment.id.to_string(),
+                    &fingerprint,
+                );
+                budget.spend();
+                report.posted += 1;
+            }
+            Ok(None) => {
+                eprintln!(
+                    "warning: comment on {} on {instance_alias} returned no comment in live mode; skipping",
+                    record.reference
+                );
+                report.failed += 1;
+                if budget.note_failed() {
+                    report.skipped_other += targets.len() - i - 1;
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot comment on {} on {instance_alias}: {e}",
+                    record.reference
+                );
+                report.failed += 1;
+                if budget.note_failed() {
+                    report.skipped_other += targets.len() - i - 1;
+                    break;
+                }
+            }
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5847,6 +6660,18 @@ mod tests {
             self.maintainers_answers
                 .push((format!("{project}/{package}"), answer));
             self
+        }
+
+        fn with_comments(mut self, reference: &str, comments: Vec<ReviewComment>) -> Self {
+            self.comments_answers
+                .push((reference.to_string(), comments));
+            self
+        }
+
+        /// The comments this fake posted, as (ref, comment) pairs,
+        /// in posting order.
+        fn posted(&self) -> Vec<(String, ReviewComment)> {
+            self.posted_comments.borrow().clone()
         }
     }
 
@@ -9285,7 +10110,7 @@ mod tests {
         assert!(body.contains("Version bump only"));
         assert!(body.contains("build: all_green"));
         assert!(body.contains("review: none"));
-        assert!(body.contains("diff: version bump only, changelog updated, version 2.0"));
+        assert!(body.contains("diff: version bump only, changelog updated, version `2.0`"));
         assert!(body.contains("author: someone (package maintainer)"));
         assert!(body.contains("package: foo"));
         assert!(body.contains("server: open"));
@@ -9332,13 +10157,25 @@ mod tests {
     }
 
     /// A queue file with one clean record (obs:123), snapshot
-    /// recorded and classified, for the step-5 comment tests.
+    /// recorded and classified, for the step-5 comment tests. The
+    /// record carries the binding the comment re-check requires:
+    /// it matches the PR `obs_pr_with_reviews` returns.
     fn comment_queue(path: &str) {
         let live_run = live();
         {
             let mut queue = ReviewQueue::open(path).unwrap();
             queue.upsert(ReviewRecord::new(
-                "obs:123", "default", "obs", "bump foo", "someone", None,
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "home:alice/foo".to_string(),
+                    source_commit: Some("srcmd5".to_string()),
+                    target_repository: "devel:foo/foo".to_string(),
+                    target_commit: Some("targetmd5".to_string()),
+                }),
             ));
             queue.set_signal_snapshot(
                 "default",
@@ -9347,7 +10184,7 @@ mod tests {
             );
             queue.save(&live_run).unwrap();
         }
-        classify_records("review_ruleset.json", path, &live_run).unwrap();
+        classify_records("review_ruleset.json", path, &live_run, None).unwrap();
     }
 
     #[test]
@@ -9356,15 +10193,17 @@ mod tests {
         let live_run = live();
         comment_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
         let mut queue = ReviewQueue::open(&path).unwrap();
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.posted, 1);
         assert_eq!(source.posted().len(), 1);
@@ -9377,10 +10216,12 @@ mod tests {
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.posted, 0);
         assert_eq!(report.skipped_unchanged, 1);
@@ -9409,15 +10250,19 @@ mod tests {
             diff_file: None,
             diff_line: None,
         };
-        let source = FakeSource::new(vec![]).with_comments("obs:123", vec![server_comment]);
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
         let mut queue = ReviewQueue::open(&path).unwrap();
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.posted, 0);
         assert_eq!(report.skipped_adopted, 1);
@@ -9435,15 +10280,17 @@ mod tests {
         let path = tmp_path("comment-dry");
         comment_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
         let mut queue = ReviewQueue::open(&path).unwrap();
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &dry(),
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.posted, 0);
         assert_eq!(report.planned, 1);
@@ -9451,6 +10298,48 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert!(record.action_history.is_empty());
         assert_eq!(record.status, "triaged");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_dry_run_spends_budget() {
+        // A dry-run plan spends a budget slot, so the plan is
+        // accurate: with the budget pre-spent to 24, one plan
+        // exhausts it and the next plan is skipped.
+        let path = tmp_path("comment-dry-budget");
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let budget = ActionBudget::for_tests();
+        for _ in 0..24 {
+            budget.spend();
+        }
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &dry(),
+            &ruleset,
+            &budget,
+            None,
+        );
+        assert_eq!(report.planned, 1);
+        assert!(source.posted().is_empty());
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &dry(),
+            &ruleset,
+            &budget,
+            None,
+        );
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.skipped_other, 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -9469,10 +10358,12 @@ mod tests {
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.posted, 0);
         assert_eq!(report.skipped_other, 1);
@@ -9487,15 +10378,17 @@ mod tests {
         let live_run = live();
         comment_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
         let mut queue = ReviewQueue::open(&path).unwrap();
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.posted, 1);
         // The review lands (approved): the verdict is still a
@@ -9511,16 +10404,232 @@ mod tests {
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.posted, 1);
         assert_eq!(source.posted().len(), 2);
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.action_history.len(), 2);
         queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_skips_closed_or_retargeted() {
+        // The live re-check fails closed: a closed request, or
+        // one whose head moved since classify, is never
+        // commented on.
+        let path = tmp_path("comment-closed");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let closed = fake_pr(
+            PullRequestRef::Obs(123),
+            PullRequestStatus::Closed,
+            "devel:foo/foo",
+            None,
+        );
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(closed));
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        let path = tmp_path("comment-retarget");
+        comment_queue(&path);
+        let mut moved = obs_pr_with_reviews(vec![]);
+        moved.source.commit = Some("other-rev".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(moved));
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_skips_not_refreshed() {
+        // A snapshot this run did not refresh is never acted
+        // on, even when the verdict and binding are current.
+        let path = tmp_path("comment-stale-snapshot");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            Some("run-token"),
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_not_refreshed, 1);
+        assert!(source.posted().is_empty());
+        // After the refresh stamps the token, the same run
+        // posts.
+        {
+            let mut snapshot = base_snapshot();
+            snapshot.freshness = "run-token".to_string();
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(snapshot).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            Some("run-token"),
+        );
+        assert_eq!(report.posted, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_rejects_foreign_same_body_comment() {
+        // The deterministic body alone is not an identity: a
+        // comment with the same body posted by someone else is
+        // not adopted, and neither is a threaded reply by
+        // freshcrab.
+        let path = tmp_path("comment-foreign");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let snapshot = base_snapshot();
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        let foreign = ReviewComment {
+            id: 99,
+            author: "mallory".to_string(),
+            created: "0".to_string(),
+            body: body.clone(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![foreign]);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.skipped_adopted, 0);
+        assert_eq!(source.posted().len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        let path = tmp_path("comment-threaded");
+        comment_queue(&path);
+        let threaded = ReviewComment {
+            id: 100,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: body.clone(),
+            parent_id: Some(5),
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![threaded]);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.skipped_adopted, 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        // A diff comment by freshcrab with the same body is not
+        // adopted either: adoption is top-level comments only.
+        let path = tmp_path("comment-diff");
+        comment_queue(&path);
+        let diff_comment = ReviewComment {
+            id: 101,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: body.clone(),
+            parent_id: None,
+            diff_target: Some("src/foo.spec".to_string()),
+            diff_file: Some("foo.spec".to_string()),
+            diff_line: Some(1),
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![diff_comment]);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.skipped_adopted, 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -9587,15 +10696,25 @@ mod tests {
         let live_run = live();
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        // The review is asked of freshcrab, so freshcrab has the
+        // authority to request changes.
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::Asked,
+            )])),
+        );
         let mut queue = ReviewQueue::open(&path).unwrap();
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 1);
         let snapshot = base_snapshot();
@@ -9608,15 +10727,19 @@ mod tests {
         assert_eq!(record.status, "actioned");
         assert_eq!(record.action_history.len(), 1);
         assert_eq!(record.action_history[0].action, "request-changes");
-        assert_eq!(record.action_history[0].id, "freshcrab");
+        // The durable checkpoint is the reviewer at the pinned
+        // head, so a lost local record is recovered by identity.
+        assert_eq!(record.action_history[0].id, "user freshcrab@srcmd5");
         // A re-run over the unchanged snapshot requests nothing.
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_unchanged, 1);
@@ -9639,10 +10762,12 @@ mod tests {
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &mut queue,
             &live_run,
             &ruleset,
+            &ActionBudget::for_tests(),
+            None,
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_other, 1);
@@ -10483,6 +11608,278 @@ mod tests {
         // The clean record still classifies; the decided one stays
         // terminal and is never re-escalated.
         assert_eq!(report.classified, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    // Step 5: comment action.
+
+    #[test]
+    fn review_stage_ready_off_on_misordered() {
+        let mut config = Config::default();
+        assert!(!review_stage_ready(&config, ReviewStage::Comment).unwrap());
+        config.review_comment_stage = true;
+        assert!(review_stage_ready(&config, ReviewStage::Comment).unwrap());
+        assert!(!review_stage_ready(&config, ReviewStage::RequestChanges).unwrap());
+        config.review_request_changes_stage = true;
+        assert!(review_stage_ready(&config, ReviewStage::RequestChanges).unwrap());
+        // Accept on while request-changes is off: refused.
+        config.review_request_changes_stage = false;
+        config.review_accept_stage = true;
+        assert!(review_stage_ready(&config, ReviewStage::Accept).is_err());
+        // Request-changes on while comment is off: refused the
+        // other way (a later stage needs the earlier one on).
+        config.review_request_changes_stage = true;
+        config.review_comment_stage = false;
+        assert!(review_stage_ready(&config, ReviewStage::RequestChanges).is_err());
+    }
+
+    #[test]
+    fn triage_comment_body_has_no_ruleset_version() {
+        let ruleset = shipped_ruleset();
+        let snapshot = base_snapshot();
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        assert!(body.contains("freshcrab triage: auto — clean-bump"));
+        assert!(body.contains("Version bump only"));
+        assert!(body.contains("build: all_green"));
+        assert!(body.contains("review: none"));
+        assert!(body.contains("diff: version bump only, changelog updated, version 2.0"));
+        assert!(body.contains("author: someone (package maintainer)"));
+        assert!(body.contains("package: foo"));
+        assert!(body.contains("server: open"));
+        assert!(!body.contains("ruleset"));
+        assert!(check_comment_body(&body).is_ok());
+    }
+
+    #[test]
+    fn check_comment_body_refuses_approval_lines() {
+        assert!(check_comment_body("freshcrab triage: auto\nbuild: all_green").is_ok());
+        // Only a line START carries the trigger: mid-line is fine.
+        assert!(check_comment_body("the note says merge ok mid-line").is_ok());
+        assert!(check_comment_body("merge ok, ship it").is_err());
+        assert!(check_comment_body("  merge ok, ship it").is_err());
+        assert!(check_comment_body("Merge OK, ship it").is_err());
+        assert!(check_comment_body("@group : approve").is_err());
+        assert!(check_comment_body("  @group : approve this").is_err());
+        assert!(check_comment_body("first line\n@group : approve").is_err());
+    }
+
+    #[test]
+    fn record_action_marks_actioned() {
+        let path = tmp_path("record-action");
+        let live_run = live();
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert!(queue.record_action("default", "obs:123", "comment", "7", "fp1"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].action, "comment");
+        assert_eq!(record.action_history[0].id, "7");
+        assert_eq!(record.action_history[0].fingerprint, "fp1");
+        assert!(queue.action_recorded("default", "obs:123", "comment", "fp1"));
+        assert!(!queue.action_recorded("default", "obs:123", "comment", "fp2"));
+        assert!(!queue.action_recorded("default", "obs:123", "request-changes", "fp1"));
+        assert!(!queue.record_action("default", "obs:999", "comment", "7", "fp1"));
+        assert!(!queue.action_recorded("default", "obs:999", "comment", "fp1"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A queue file with one clean record (obs:123), snapshot
+    /// recorded and classified, for the step-5 comment tests.
+    fn comment_queue(path: &str) {
+        let live_run = live();
+        {
+            let mut queue = ReviewQueue::open(path).unwrap();
+            queue.upsert(ReviewRecord::new(
+                "obs:123", "default", "obs", "bump foo", "someone", None,
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        classify_records("review_ruleset.json", path, &live_run).unwrap();
+    }
+
+    #[test]
+    fn comment_on_posts_once_then_skips() {
+        let path = tmp_path("comment-once");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            "default",
+            &mut queue,
+            &live_run,
+            &ruleset,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(source.posted().len(), 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].action, "comment");
+        assert_eq!(record.action_history[0].id, "1");
+        // A re-run over the unchanged snapshot posts nothing.
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            "default",
+            &mut queue,
+            &live_run,
+            &ruleset,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_unchanged, 1);
+        assert_eq!(source.posted().len(), 1);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_adopts_server_comment() {
+        let path = tmp_path("comment-adopt");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let snapshot = base_snapshot();
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        let server_comment = ReviewComment {
+            id: 99,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body,
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![]).with_comments("obs:123", vec![server_comment]);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            "default",
+            &mut queue,
+            &live_run,
+            &ruleset,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_adopted, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].id, "99");
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_dry_run_plans_only() {
+        let path = tmp_path("comment-dry");
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            "default",
+            &mut queue,
+            &dry(),
+            &ruleset,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.planned, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.action_history.is_empty());
+        assert_eq!(record.status, "triaged");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_skips_stale_verdict() {
+        let path = tmp_path("comment-stale");
+        let live_run = live();
+        comment_queue(&path);
+        // A different ruleset re-derives a different verdict (an
+        // empty ruleset: everything falls through to human), so
+        // the stored `comment` verdict is stale and skipped.
+        let ruleset = Ruleset::load_text(r#"{"version": "2", "rules": []}"#).unwrap();
+        let source = FakeSource::new(vec![]);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            "default",
+            &mut queue,
+            &live_run,
+            &ruleset,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_reposts_on_change() {
+        let path = tmp_path("comment-change");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            "default",
+            &mut queue,
+            &live_run,
+            &ruleset,
+        );
+        assert_eq!(report.posted, 1);
+        // The review lands (approved): the verdict is still a
+        // clean bump, but the snapshot — and the comment body —
+        // changed, so the run posts again.
+        let mut approved = base_snapshot();
+        approved.review.state = "approved".to_string();
+        queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(approved).unwrap(),
+        );
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            "default",
+            &mut queue,
+            &live_run,
+            &ruleset,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(source.posted().len(), 2);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.action_history.len(), 2);
+        queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
