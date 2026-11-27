@@ -160,7 +160,7 @@ use geectl::gitea::{GiteaClient, GiteaUser};
 use geectl::obs::{BuildResults, CveId, NamedRole, ObsClient, Request, ResultsQuery, OBS_API_BASE};
 use geectl::pull_request::{
     OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
-    PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewOpinion,
+    PullRequestSearch, PullRequestStatus, PullRequestSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -583,7 +583,7 @@ impl Default for DiffSignal {
 /// tell a maintainer from any other submitter. `first_time_submitter`
 /// is `None` (unknown): it needs the author's submission history,
 /// which step 2 does not read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorSignal {
     #[serde(default)]
     pub author: String,
@@ -595,23 +595,12 @@ pub struct AuthorSignal {
     pub first_time_submitter: Option<bool>,
 }
 
-impl Default for AuthorSignal {
-    fn default() -> Self {
-        AuthorSignal {
-            author: String::new(),
-            is_own_filing: false,
-            is_package_maintainer: None,
-            first_time_submitter: None,
-        }
-    }
-}
-
 /// The package-risk signal: the target package. `is_excluded` is
 /// true for the config's exclusions (hand-maintained or special
 /// packages). `is_core` is `None` (unknown): no core-package list
 /// lives in the config. `is_security` is true when the submission
 /// names CVE ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageSignal {
     #[serde(default)]
     pub package: String,
@@ -623,18 +612,6 @@ pub struct PackageSignal {
     pub is_security: bool,
     #[serde(default)]
     pub cve_ids: Vec<String>,
-}
-
-impl Default for PackageSignal {
-    fn default() -> Self {
-        PackageSignal {
-            package: String::new(),
-            is_excluded: false,
-            is_core: None,
-            is_security: false,
-            cve_ids: Vec::new(),
-        }
-    }
 }
 
 /// The server-state signal: the submission's state on the server.
@@ -3910,7 +3887,10 @@ pub fn read_signals(
     };
     // CVE ids named by the title and description as well as the diff.
     let mut cve_ids = diff.cve_ids.clone();
-    for found in cve_ids_in(&pr.title).into_iter().chain(cve_ids_in(&pr.description)) {
+    for found in cve_ids_in(&pr.title)
+        .into_iter()
+        .chain(cve_ids_in(&pr.description))
+    {
         if !cve_ids.contains(&found) {
             cve_ids.push(found);
         }
@@ -3919,9 +3899,7 @@ pub fn read_signals(
 
     let build = match record.backend.as_str() {
         "obs" => build_signal(source, &pr),
-        _ => BuildSignal::unknown(Some(
-            "Gitea pull requests are not built".to_string(),
-        )),
+        _ => BuildSignal::unknown(Some("Gitea pull requests are not built".to_string())),
     };
     if let Some(reason) = &build.reason {
         read_errors.push(format!("build: {reason}"));
@@ -4024,11 +4002,7 @@ fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal
     };
     let (status, cells, reason) = match build_status_for(source, source_project, source_package) {
         Ok((status, cells)) => (status, cells, None),
-        Err(e) => (
-            "unknown".to_string(),
-            Vec::new(),
-            Some(e.to_string()),
-        ),
+        Err(e) => ("unknown".to_string(), Vec::new(), Some(e.to_string())),
     };
     let target_status = match split_project_package(&pr.target.repository) {
         Some((target_project, target_package)) => {
@@ -4262,10 +4236,8 @@ fn parse_diff(text: &str) -> DiffSignal {
     for (path, added, content) in &changed {
         if path.ends_with(".spec") {
             spec_changed = true;
-            if *added {
-                if new_version.is_none() {
-                    new_version = version_line(content);
-                }
+            if *added && new_version.is_none() {
+                new_version = version_line(content);
             }
         } else if path.ends_with(".changes") {
             changelog_changed = true;
@@ -4335,9 +4307,7 @@ fn is_version_line(content: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_lowercase();
-    if (lower.starts_with("%define") || lower.starts_with("%global"))
-        && lower.contains("version")
-    {
+    if (lower.starts_with("%define") || lower.starts_with("%global")) && lower.contains("version") {
         return true;
     }
     if is_changelog_header(trimmed) || trimmed.starts_with("- ") {
@@ -4401,10 +4371,9 @@ fn refresh_with_scan(
     for instance in &scan.instances {
         for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
             let (credentials, credential_error) = match backend {
-                PullRequestBackend::Obs => (
-                    instance.obs_credentials.clone(),
-                    instance.obs_error.clone(),
-                ),
+                PullRequestBackend::Obs => {
+                    (instance.obs_credentials.clone(), instance.obs_error.clone())
+                }
                 PullRequestBackend::Gitea => (
                     instance.gitea_credentials.clone(),
                     instance.gitea_error.clone(),
@@ -4505,9 +4474,7 @@ fn refresh_on(
         .entries()
         .iter()
         .filter(|r| {
-            r.instance == instance_alias
-                && r.backend == backend.as_str()
-                && r.status != "terminal"
+            r.instance == instance_alias && r.backend == backend.as_str() && r.status != "terminal"
         })
         .cloned()
         .collect();
