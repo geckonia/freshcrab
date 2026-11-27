@@ -26,7 +26,7 @@ use freshcrab::factory::FactoryClient;
 use freshcrab::http::{map_obs_credentials_error, UreqClient};
 use freshcrab::queue::{DedupChecks, Queue, QueueEntry};
 use freshcrab::review_queue::{
-    discover, effective_obs_url, freshness_token, own_sr_ids, refresh_signals,
+    classify_records, discover, effective_obs_url, freshness_token, own_sr_ids, refresh_signals,
 };
 use freshcrab::watcher::Watcher;
 use freshcrab::worker::{DryRunExecutor, Worker};
@@ -40,6 +40,7 @@ fn main() -> ExitCode {
     let packages = cli.packages;
     let queue_path = cli.queue;
     let review_queue_path = cli.review_queue;
+    let review_ruleset_path = cli.review_ruleset;
     let cli_dry_run = if cli.dry_run {
         Some(true)
     } else if cli.live {
@@ -347,6 +348,45 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("review queue signal refresh failed: {e}");
+        }
+    }
+
+    // The review queue classifies every snapshot against the
+    // ruleset (step 3, report-only: it records the tier and the
+    // decided action; it posts nothing). It runs after the signal
+    // refresh, so the snapshots it classifies are current. A
+    // ruleset that fails to load refuses the run: the failure is
+    // logged loudly and the run classifies nothing (the
+    // classification is skipped, not defaulted). Like discovery
+    // and refresh, a classification failure is sidecar state and
+    // must not break the update pipeline or its stdout JSON.
+    match classify_records(
+        &review_ruleset_path,
+        &review_queue_path,
+        &dry_run,
+        Some(&freshness),
+    ) {
+        Ok(report) => {
+            eprintln!(
+                "review queue: classified {} records ({} auto, {} mid, {} human; {} skipped: {} terminal, {} escalated, {} without snapshot, {} no longer open, {} not refreshed this run)",
+                report.classified,
+                report.auto,
+                report.mid,
+                report.human,
+                report.skipped_terminal
+                    + report.skipped_escalated
+                    + report.skipped_no_snapshot
+                    + report.skipped_not_open
+                    + report.skipped_not_refreshed,
+                report.skipped_terminal,
+                report.skipped_escalated,
+                report.skipped_no_snapshot,
+                report.skipped_not_open,
+                report.skipped_not_refreshed
+            );
+        }
+        Err(e) => {
+            eprintln!("review queue classification failed: {e}");
         }
     }
 

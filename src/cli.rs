@@ -40,6 +40,10 @@ pub struct Cli {
     #[arg(long, value_name = "path", default_value = "review_queue.json")]
     pub review_queue: String,
 
+    /// path to the review ruleset file
+    #[arg(long, value_name = "path", default_value = "review_ruleset.json")]
+    pub review_ruleset: String,
+
     /// force dry-run mode (default)
     #[arg(long, conflicts_with = "live")]
     pub dry_run: bool,
@@ -65,6 +69,7 @@ mod tests {
         assert_eq!(cli.packages, None);
         assert_eq!(cli.queue, "queue.json");
         assert_eq!(cli.review_queue, "review_queue.json");
+        assert_eq!(cli.review_ruleset, "review_ruleset.json");
         assert!(!cli.dry_run);
         assert!(!cli.live);
     }
@@ -82,6 +87,8 @@ mod tests {
             "q.json",
             "--review-queue",
             "r.json",
+            "--review-ruleset",
+            "rules.json",
             "--live",
         ])
         .unwrap();
@@ -92,6 +99,7 @@ mod tests {
         );
         assert_eq!(cli.queue, "q.json");
         assert_eq!(cli.review_queue, "r.json");
+        assert_eq!(cli.review_ruleset, "rules.json");
         assert!(cli.live);
         assert!(!cli.dry_run);
     }
