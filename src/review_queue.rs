@@ -3950,8 +3950,8 @@ pub fn read_signals(
     // never disproven: the list flattens persons and groups with
     // no discriminator, so a group-member author who matches no
     // name reads as unknown, not as a non-maintainer. An empty
-    // list proves there is no maintainer at all. Gitea has no
-    // such read here.
+    // list proves no maintainer in the package/project ancestry
+    // the owner search walks. Gitea has no such read here.
     let is_package_maintainer = match record.backend.as_str() {
         "obs" => match split_project_package(&pr.target.repository) {
             Some((target_project, target_package)) => {
@@ -4294,7 +4294,8 @@ fn parse_diff(text: &str) -> DiffSignal {
         // changes:` line can only be a section header: hunk lines
         // carry a `+`, `-`, ` `, or `@@` prefix.
         match line {
-            "changes files:" | "spec files:" | "old:" | "new:" | "other changes:" => {
+            "changes files:" | "spec files:" | "dsc files:" | "old:" | "new:"
+            | "other changes:" => {
                 in_tarball_contents = false;
             }
             _ => {}
@@ -4458,36 +4459,36 @@ fn parse_diff(text: &str) -> DiffSignal {
     }
 }
 
-/// True for a `++++++` marker naming tarball contents: an archive
-/// filename, or an `old -> new` tarball change. A plain file
-/// (`_patchinfo`, a spec, a service file) is a package file, not
-/// tarball contents — the `other changes:` section label alone
-/// cannot tell them apart.
+/// True for a `++++++` marker naming tarball contents. OBS's
+/// diff generator (`BSSrcServer::Srcdiff::srcdiff`, the `doarchive`
+/// regex) tardiffs exactly `.tar`, `.tgz`, `.tar.gz`,
+/// `.tar.bz2`, `.tbz`, `.tar.xz`, `.tar.zst`, `.tar.zstd`,
+/// `.gem`, `.obscpio`, `.livebuild`, `.zip`; everything else gets
+/// a plain filediff — including bare `.gz`/`.bz2`/`.xz`/`.zst`
+/// (decompressed and diffed) and `.tbz2`/`.txz`/`.tzst`/`.7z`/`.rar`.
+/// A `old -> new` rename marker is a tardiff only when the new
+/// side is an archive; a renamed plain file gets a plain filediff.
 fn is_tarball_marker(marker: &str) -> bool {
-    if marker.contains(" -> ") {
-        return true;
-    }
+    // A rename names tarball contents only when the new side is
+    // an archive.
+    let name = match marker.split_once(" -> ") {
+        Some((_, new)) => new,
+        None => marker,
+    };
     // A new archive is still an archive.
-    let name = marker
-        .strip_suffix(" (new)")
-        .unwrap_or(marker)
-        .to_lowercase();
-    name.ends_with(".tar.gz")
+    let name = name.strip_suffix(" (new)").unwrap_or(name).to_lowercase();
+    name.ends_with(".tar")
         || name.ends_with(".tgz")
+        || name.ends_with(".tar.gz")
         || name.ends_with(".tar.bz2")
-        || name.ends_with(".tbz2")
+        || name.ends_with(".tbz")
         || name.ends_with(".tar.xz")
-        || name.ends_with(".txz")
         || name.ends_with(".tar.zst")
-        || name.ends_with(".tzst")
-        || name.ends_with(".tar")
+        || name.ends_with(".tar.zstd")
+        || name.ends_with(".gem")
+        || name.ends_with(".obscpio")
+        || name.ends_with(".livebuild")
         || name.ends_with(".zip")
-        || name.ends_with(".gz")
-        || name.ends_with(".bz2")
-        || name.ends_with(".xz")
-        || name.ends_with(".zst")
-        || name.ends_with(".7z")
-        || name.ends_with(".rar")
 }
 
 /// The file path from a `---`/`+++` header line: strip a trailing
@@ -6697,6 +6698,20 @@ mod tests {
         // A new package is not a version bump.
         assert!(!diff.version_bump_only);
         assert_eq!(diff.new_version.as_deref(), Some("2023.6.30"));
+    }
+
+    #[test]
+    fn parse_diff_obs_archive_markers() {
+        let diff = parse_diff(OBS_ARCHIVE_MARKERS_DIFF);
+        // The gem's contents are tarball contents: skipped.
+        // The .txz, the bare .gz, and the renamed patch are plain
+        // filediffs: parsed.
+        assert_eq!(
+            diff.files,
+            vec!["bar-1.0.txz", "data.gz", "foo-1.0.patch", "foo-2.0.patch"]
+        );
+        assert!(diff.patches_changed);
+        assert!(!diff.version_bump_only);
     }
 
     #[test]
