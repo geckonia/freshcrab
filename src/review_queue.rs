@@ -4291,6 +4291,7 @@ mod tests {
         let path = tmp_path("discover-skipped");
         let config = test_config();
         let http = FailingHttp;
+        let mut queue = open_queue(&path);
         // One instance whose OBS arm is misconfigured (credentials
         // unusable) and whose Gitea arm has nothing at all: the OBS
         // arm is reported skipped, the Gitea arm stays silent, and
@@ -4306,7 +4307,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let report = discover_with_scan(&config, &[], &http, &path, &dry(), scan).unwrap();
+        let report = discover_with_scan(&config, &[], &http, &mut queue, &dry(), scan).unwrap();
         assert_eq!(report.instances.len(), 1);
         let arm = &report.instances[0];
         assert_eq!(arm.alias, "staging");
