@@ -36,6 +36,10 @@ pub struct Cli {
     #[arg(long, value_name = "path", default_value = "queue.json")]
     pub queue: String,
 
+    /// path to the review queue state file
+    #[arg(long, value_name = "path", default_value = "review_queue.json")]
+    pub review_queue: String,
+
     /// force dry-run mode (default)
     #[arg(long, conflicts_with = "live")]
     pub dry_run: bool,
@@ -60,6 +64,7 @@ mod tests {
         assert_eq!(cli.config, "config.yaml");
         assert_eq!(cli.packages, None);
         assert_eq!(cli.queue, "queue.json");
+        assert_eq!(cli.review_queue, "review_queue.json");
         assert!(!cli.dry_run);
         assert!(!cli.live);
     }
@@ -75,6 +80,8 @@ mod tests {
             "bar",
             "--queue",
             "q.json",
+            "--review-queue",
+            "r.json",
             "--live",
         ])
         .unwrap();
@@ -84,6 +91,7 @@ mod tests {
             Some(vec!["foo".to_string(), "bar".to_string()])
         );
         assert_eq!(cli.queue, "q.json");
+        assert_eq!(cli.review_queue, "r.json");
         assert!(cli.live);
         assert!(!cli.dry_run);
     }

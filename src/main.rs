@@ -25,6 +25,7 @@ use freshcrab::dry_run::resolve as resolve_dry_run;
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::{map_obs_credentials_error, UreqClient};
 use freshcrab::queue::{DedupChecks, Queue, QueueEntry};
+use freshcrab::review_queue::{discover, effective_obs_url, own_sr_ids};
 use freshcrab::watcher::Watcher;
 use freshcrab::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
     let config_path = cli.config;
     let packages = cli.packages;
     let queue_path = cli.queue;
+    let review_queue_path = cli.review_queue;
     let cli_dry_run = if cli.dry_run {
         Some(true)
     } else if cli.live {
@@ -242,6 +244,55 @@ fn main() -> ExitCode {
     if let Err(e) = queue.save(&dry_run) {
         eprintln!("{e}");
         return ExitCode::from(1);
+    }
+
+    // The review queue discovers submissions across all configured
+    // instances on every run (report-only: it reads and records,
+    // posts nothing). It runs after the update queue is saved, so
+    // the sr_ids it matches freshcrab's own filings against are
+    // current. Own filings are keyed by the filing instance (the
+    // effective OBS URL the pipeline files to) plus the SR id, so
+    // the same number on another OBS instance is never treated as
+    // freshcrab's own. The review queue reads through geectl's
+    // pull-request surface with geectl's own credentials
+    // (GEECTL_*), not the update pipeline's OSC_* pair. A
+    // discovery failure is logged loudly and the run continues:
+    // the review queue is sidecar state, and a corrupt review
+    // queue or a malformed geectl config must not break the update
+    // pipeline or its stdout JSON.
+    let filing_url = effective_obs_url().unwrap_or_else(|e| {
+        eprintln!(
+            "review queue: cannot read the effective OBS URL ({e}); own filings will not match"
+        );
+        String::new()
+    });
+    let sr_ids = own_sr_ids(queue.entries(), &filing_url);
+    match discover(&config, &sr_ids, &geectl_http, &review_queue_path, &dry_run) {
+        Ok(report) => {
+            eprintln!(
+                "review queue: {} instance arm(s) scanned, {} discovered, {} new, {} updated, {} terminal, {} unresolved",
+                report.instances.len(),
+                report.discovered,
+                report.new_records,
+                report.updated_records,
+                report.terminal_marked,
+                report.unresolved
+            );
+            for (alias, reason) in &report.unscannable {
+                eprintln!("review queue: instance {alias} unscannable: {reason}");
+            }
+            for instance in &report.instances {
+                if let Some(error) = &instance.error {
+                    eprintln!(
+                        "review queue: {} {} search failed: {error}",
+                        instance.alias, instance.backend
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("review queue discovery failed: {e}");
+        }
     }
 
     // Report-only gates the dispatcher only: the watcher above has
