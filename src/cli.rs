@@ -44,6 +44,10 @@ pub struct Cli {
     #[arg(long, value_name = "path", default_value = "review_ruleset.json")]
     pub review_ruleset: String,
 
+    /// record a human decision (approved | declined | dismissed) on a review item and exit
+    #[arg(long, value_name = "INSTANCE REF DECISION", num_args = 3)]
+    pub review_decide: Option<Vec<String>>,
+
     /// force dry-run mode (default)
     #[arg(long, conflicts_with = "live")]
     pub dry_run: bool,
@@ -70,6 +74,7 @@ mod tests {
         assert_eq!(cli.queue, "queue.json");
         assert_eq!(cli.review_queue, "review_queue.json");
         assert_eq!(cli.review_ruleset, "review_ruleset.json");
+        assert_eq!(cli.review_decide, None);
         assert!(!cli.dry_run);
         assert!(!cli.live);
     }
