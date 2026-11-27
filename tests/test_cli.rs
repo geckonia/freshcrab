@@ -50,3 +50,68 @@ fn bare_packages_fails_on_stderr_with_exit_two_and_empty_stdout() {
     assert!(out.stdout.is_empty());
     assert!(!out.stderr.is_empty());
 }
+#[test]
+fn hygiene_config_equals_form_reaches_usage() {
+    // The `=` form is parsed by the hygiene subcommand, not clap:
+    // `--help` prints the usage to stdout and exits 0 without
+    // reading any config or OBS.
+    let out = freshcrab()
+        .args(["hygiene", "--config=missing.yaml", "--help"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Usage: freshcrab hygiene"));
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn hygiene_config_before_subcommand_reaches_usage() {
+    // A `--config` before `hygiene` is forwarded to the subcommand:
+    // `--help` still prints the usage to stdout and exits 0.
+    let out = freshcrab()
+        .args(["--config=missing.yaml", "hygiene", "--help"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Usage: freshcrab hygiene"));
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn hygiene_unknown_argument_usage_goes_to_stderr() {
+    // An unknown argument prints the usage to stderr (not stdout)
+    // and exits 2 without reading any config or OBS.
+    let out = freshcrab()
+        .args(["hygiene", "--bogus"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unknown argument: --bogus"));
+    assert!(stderr.contains("Usage: freshcrab hygiene"));
+}
+
+#[test]
+fn hygiene_project_equals_form_reaches_usage() {
+    // The `--project=` form is parsed by the hygiene subcommand,
+    // not clap: `--help` prints the usage to stdout and exits 0.
+    let out = freshcrab()
+        .args(["hygiene", "--project=devel:languages:python", "--help"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Usage: freshcrab hygiene"));
+    assert!(out.stderr.is_empty());
+}
