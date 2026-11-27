@@ -53,11 +53,13 @@ pub const BROKEN_DURATION_DAYS: u64 = 90;
 pub const BROKEN_DURATION_SECS: u64 = BROKEN_DURATION_DAYS * 24 * 60 * 60;
 
 /// How many job-history entries to read per repository when dating
-/// the last success. The entries are the newest ones, returned
-/// oldest-first; the sustained check is order-independent (max last
-/// success, min oldest entry), so the order does not matter. A window
-/// that reaches back past the threshold with no success proves no
-/// success in the threshold.
+/// the last success. The entries arrive newest-first — geectl's
+/// `job_history` sorts by endtime descending (geectl #489, fixed in
+/// #490), entries without an endtime last — so the sustained check
+/// reads the latest success as the first success in the list, dated
+/// by its endtime, and the window's reach as the earliest endtime in
+/// the window. A window that reaches back past the threshold with no
+/// success proves no success in the threshold.
 const JOB_HISTORY_LIMIT: u32 = 200;
 
 /// A build code that means the package failed to build.
@@ -256,34 +258,46 @@ pub fn request_integrated_package(req: &Request, project: &str, package: &str) -
 }
 
 /// True when the job history proves no success in the threshold
-/// before `now_unix`: the last success (when there is one) predates
+/// before `now_unix`: the latest success (when there is one) predates
 /// the threshold, or the window reaches back past the threshold with
-/// no success at all. An empty history, a success with no usable
-/// time, or a window that does not reach back past the threshold
+/// no success at all. The entries arrive newest-first — geectl's
+/// `job_history` sorts by endtime descending (geectl #489, fixed in
+/// #490), entries without an endtime last — so the latest success is
+/// the first success in the list, dated by its endtime, and the
+/// window's reach is the earliest endtime in the window. An empty
+/// history, or a window that does not reach back past the threshold,
 /// proves nothing: false (fail-closed). The boundary is exclusive: a
 /// success exactly at the 90-day cutoff counts as in the threshold
 /// (not sustained).
 pub fn sustained_broken(entries: &[JobHistoryEntry], now_unix: u64) -> bool {
     let cutoff = now_unix.saturating_sub(BROKEN_DURATION_SECS);
-    let mut last_success: Option<u64> = None;
-    for entry in entries.iter().filter(|e| is_success_code(&e.code)) {
-        let Some(t) = entry.endtime.or(entry.starttime).or(entry.readytime) else {
-            // A success with no usable time cannot be dated: the
-            // duration is unproven.
-            return false;
-        };
-        last_success = Some(last_success.map_or(t, |m| m.max(t)));
+    // Fail-closed: a success without an endtime cannot be dated, so
+    // any endtime-less success vetoes — including one sorted after a
+    // dated success (undated entries sort last whatever their
+    // starttime is). Only endtime dates an entry: it is the sort key
+    // (geectl #489), and a job's starttime and readytime never exceed
+    // its endtime.
+    if entries
+        .iter()
+        .filter(|e| is_success_code(&e.code))
+        .any(|e| e.endtime.is_none())
+    {
+        return false;
     }
-    match last_success {
-        Some(t) => t < cutoff,
+    // Newest-first is the contract: the first success is the latest
+    // success, dated by its endtime.
+    match entries.iter().find(|e| is_success_code(&e.code)) {
+        Some(first) => {
+            let Some(t) = first.endtime else {
+                return false;
+            };
+            t < cutoff
+        }
         None => {
-            // No success in the window: sustained only when the
-            // window reaches back past the cutoff.
-            match entries
-                .iter()
-                .filter_map(|e| e.endtime.or(e.starttime).or(e.readytime))
-                .min()
-            {
+            // No success: sustained only when the window reaches
+            // back past the cutoff — the earliest endtime in the
+            // window.
+            match entries.iter().filter_map(|e| e.endtime).min() {
                 Some(oldest) => oldest < cutoff,
                 None => false,
             }
@@ -851,6 +865,15 @@ mod tests {
     }
 
     fn job(code: &str, endtime: Option<u64>) -> JobHistoryEntry {
+        job_full(code, endtime, None, None)
+    }
+
+    fn job_full(
+        code: &str,
+        endtime: Option<u64>,
+        starttime: Option<u64>,
+        readytime: Option<u64>,
+    ) -> JobHistoryEntry {
         JobHistoryEntry {
             repository: None,
             arch: None,
@@ -859,8 +882,8 @@ mod tests {
             srcmd5: None,
             versrel: None,
             bcnt: None,
-            readytime: None,
-            starttime: None,
+            readytime,
+            starttime,
             endtime,
             code: code.to_string(),
             uri: None,
@@ -1064,6 +1087,78 @@ mod tests {
         assert!(!sustained_broken(&[], now));
         // An undated success: unproven.
         assert!(!sustained_broken(&[job("succeeded", None)], now));
+    }
+
+    #[test]
+    fn sustained_broken_trusts_newest_first() {
+        let now = 1_800_000_000u64;
+        let cutoff = now - BROKEN_DURATION_SECS;
+        // Entries arrive newest-first (geectl #489, fixed in #490):
+        // the first success is the latest success, dated by its
+        // endtime, and the window's reach is the earliest endtime.
+        // The order is the contract, not a tolerance — an
+        // oldest-first list is a geectl bug, and the job_history
+        // contract test pins the order at the boundary.
+        // The newest success is inside the threshold and an older
+        // success is past it: not sustained.
+        assert!(!sustained_broken(
+            &[
+                job("succeeded", Some(cutoff + 100)),
+                job("succeeded", Some(cutoff - 100)),
+                job("failed", Some(cutoff - 200)),
+            ],
+            now
+        ));
+        // Failures-only: the window reaches past the cutoff, so the
+        // break is sustained.
+        assert!(sustained_broken(
+            &[
+                job("failed", Some(cutoff + 100)),
+                job("failed", Some(cutoff - 100)),
+            ],
+            now
+        ));
+        // An undated latest success vetoes: its time is unknown, so
+        // the duration is unproven.
+        assert!(!sustained_broken(
+            &[job("succeeded", None), job("succeeded", Some(cutoff - 100)),],
+            now
+        ));
+        // An undated entry last does not defeat the no-success
+        // proof: an earlier entry past the cutoff already proves the
+        // window reaches back.
+        assert!(sustained_broken(
+            &[
+                job("failed", Some(cutoff + 100)),
+                job("failed", Some(cutoff - 100)),
+                job("failed", None),
+            ],
+            now
+        ));
+        // An endtime-less success vetoes even after a dated one:
+        // it sorts last whatever its starttime is, so its time is
+        // unknown and the duration is unproven. This is the
+        // reachable mixed case (undated first can never arrive).
+        assert!(!sustained_broken(
+            &[job("succeeded", Some(cutoff - 100)), job("succeeded", None),],
+            now
+        ));
+        // A success dated only by starttime vetoes too: only
+        // endtime dates a success (the sort key).
+        assert!(!sustained_broken(
+            &[job_full("succeeded", None, Some(cutoff - 100), None)],
+            now
+        ));
+        // The window's reach is the earliest endtime, not the tail
+        // entry's starttime.
+        assert!(sustained_broken(
+            &[
+                job("failed", Some(cutoff + 100)),
+                job("failed", Some(cutoff - 100)),
+                job_full("failed", None, Some(cutoff + 100), None),
+            ],
+            now
+        ));
     }
 
     #[test]

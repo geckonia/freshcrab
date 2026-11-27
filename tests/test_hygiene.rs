@@ -7,7 +7,10 @@
 //! which geectl tests itself. The request-search URL is a literal
 //! (geectl builds it; the test only needs the key to can a response
 //! under), and the canned XML is fixture input, not a re-test of
-//! geectl's parsing.
+//! geectl's parsing. The one exception is the `job_history` order
+//! contract test: the sustained check trusts geectl's newest-first
+//! order, so that contract is pinned here through the real client
+//! (fail-first: red until geectl 0.3.0, see the test).
 
 use std::collections::HashSet;
 
@@ -134,7 +137,10 @@ fn results_xml(cells: &[ResultCell]) -> String {
     )
 }
 
-/// A job-history document: (code, endtime) pairs, newest first.
+/// A job-history document: (code, endtime) pairs in wire order —
+/// roughly oldest-first, as the OBS backend emits them. Geectl's
+/// `job_history` returns them newest-first (endtime descending,
+/// undated last).
 fn jobhist_xml(jobs: &[(&str, u64)]) -> String {
     let mut out = String::from("<jobhistlist>");
     for (code, endtime) in jobs {
@@ -337,6 +343,44 @@ fn obsolete_sweep_fails_loudly_on_target_server_error() {
 }
 
 #[test]
+fn job_history_returns_newest_first() {
+    // Fail-first (geectl #489, fixed in #490): `job_history` must return entries
+    // newest-first — endtime descending, entries without an endtime
+    // last. The sustained check trusts that order, so the contract
+    // is pinned here through the real client, over a canned wire
+    // document whose endtimes interleave (jobs from concurrent
+    // workers): a plain reversal of the wire order does not put the
+    // newest job first. This test fails against geectl 0.2.3 (which
+    // reverses) and goes green when freshcrab bumps to geectl 0.3.0;
+    // the PR stays red until then.
+    let http = FakeHttpClient::new().with(
+        &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "foo"),
+        "<jobhistlist>\
+            <jobhist repository=\"r\" arch=\"x86_64\" package=\"foo\" endtime=\"1700000100\" code=\"failed\"/>\
+            <jobhist repository=\"r\" arch=\"x86_64\" package=\"foo\" endtime=\"1700000300\" code=\"succeeded\"/>\
+            <jobhist repository=\"r\" arch=\"x86_64\" package=\"foo\" endtime=\"1700000200\" code=\"failed\"/>\
+            <jobhist repository=\"r\" arch=\"x86_64\" package=\"foo\" code=\"failed\"/>\
+        </jobhistlist>",
+    );
+    let obs = obs_with_creds(&http);
+    let history = obs
+        .job_history(
+            PROJECT,
+            "openSUSE_Leap_15.6",
+            "x86_64",
+            Some("foo"),
+            Some(200),
+            None,
+        )
+        .unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[0].endtime, Some(1_700_000_300));
+    assert_eq!(history[1].endtime, Some(1_700_000_200));
+    assert_eq!(history[2].endtime, Some(1_700_000_100));
+    assert_eq!(history[3].endtime, None);
+}
+
+#[test]
 fn long_broken_lists_only_sustained_never_integrated() {
     // foo: devel-only, fails on Leap (counts, both Leap repos) with
     // no success in the threshold, never integrated -> listed. Its
@@ -381,7 +425,7 @@ fn long_broken_lists_only_sustained_never_integrated() {
         )
         .with(
             &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "foo"),
-            &jobhist_xml(&[("failed", CUTOFF + 1000), ("failed", CUTOFF - 1000)]),
+            &jobhist_xml(&[("failed", CUTOFF - 1000), ("failed", CUTOFF + 1000)]),
         )
         .with(
             &jobhist_url(PROJECT, "15.7", "x86_64", "foo"),
@@ -389,7 +433,7 @@ fn long_broken_lists_only_sustained_never_integrated() {
         )
         .with(
             &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "baz"),
-            &jobhist_xml(&[("succeeded", CUTOFF + 1000), ("failed", CUTOFF - 1000)]),
+            &jobhist_xml(&[("failed", CUTOFF - 1000), ("succeeded", CUTOFF + 1000)]),
         )
         .with(
             &jobhist_url(PROJECT, "15.7", "x86_64", "baz"),
@@ -439,7 +483,7 @@ fn tumbleweed_counts_for_a_factory_package() {
         )
         .with(
             &jobhist_url(PROJECT, "openSUSE_Tumbleweed", "x86_64", "qux"),
-            &jobhist_xml(&[("failed", CUTOFF + 1000), ("failed", CUTOFF - 1000)]),
+            &jobhist_xml(&[("failed", CUTOFF - 1000), ("failed", CUTOFF + 1000)]),
         )
         .with(
             &jobhist_url(PROJECT, "openSUSE_Factory_zSystems", "s390x", "qux"),
