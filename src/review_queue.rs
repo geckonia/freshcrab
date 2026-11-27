@@ -11,8 +11,16 @@
 //! watch list is the broad default. Report-only:
 //! discovery reads and records; it posts nothing, changes no
 //! review state, files nothing, and merges nothing. The ruleset
-//! (step 3), the signal readers (step 2), the human handoff (step 4)
-//! and the actions (steps 5-7) are not built here.
+//! (step 3), the human handoff (step 4) and the actions (steps 5-7)
+//! are not built here.
+//!
+//! Step 2 (this module): the signal readers — build status, review
+//! state, diff scope, author trust, package risk, server state —
+//! read for every non-terminal record on every run and recorded on
+//! the record as its signal snapshot. Report-only, like discovery:
+//! the readers read and record; they post nothing, change no
+//! review state, file nothing, and merge nothing. The tier stays
+//! empty until the ruleset (step 3) classifies the snapshot.
 //!
 //! The initial rule set encodes only the clear cases the step-2
 //! snapshot supports: signal statuses (build, review, server),
@@ -151,8 +159,8 @@ use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaClient, GiteaUser};
 use geectl::obs::{BuildResults, CveId, NamedRole, ObsClient, Request, ResultsQuery, OBS_API_BASE};
 use geectl::pull_request::{
-    PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef, PullRequestSearch,
-    PullRequestStatus, PullRequestSummary,
+    OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
+    PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewOpinion,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -312,6 +320,347 @@ impl ReviewRecord {
             created_at: now.clone(),
             updated_at: now,
         }
+    }
+}
+
+/// The signal snapshot (step 2): the confidence signals read for one
+/// review record, stored as JSON on the record. Report-only: the
+/// snapshot describes the submission; it changes no review state and
+/// files nothing. A failed read is never green: the failing signal
+/// reads `unknown` and the failure is named in `read_errors`, so the
+/// item goes to the human tier (step 3) instead of being silently
+/// skipped. Unknown fields default on load, like the record itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalSnapshot {
+    /// When the signals were read (epoch seconds, like `updated_at`).
+    #[serde(default)]
+    pub read_at: String,
+    /// The per-run freshness token of the refresh that read this
+    /// snapshot (see `refresh_signals`): classification only
+    /// trusts a snapshot whose token matches the current run, so
+    /// a failed refresh can never hand an old clean snapshot to
+    /// the ruleset. Empty for snapshots written before the token
+    /// existed.
+    #[serde(default)]
+    pub freshness: String,
+    /// The target repository and branch the signals were read for
+    /// (the PR's target at read time): refresh re-checks the watch
+    /// scope from these before storing, so a retargeted PR stops
+    /// refreshing instead of carrying stale in-scope signals.
+    /// Empty for snapshots written before they were recorded.
+    #[serde(default)]
+    pub target_repository: String,
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub build: BuildSignal,
+    #[serde(default)]
+    pub review: ReviewSignal,
+    #[serde(default)]
+    pub diff: DiffSignal,
+    #[serde(default)]
+    pub author: AuthorSignal,
+    #[serde(default)]
+    pub package: PackageSignal,
+    #[serde(default)]
+    pub server: ServerSignal,
+    /// Signal reads that failed, in the form `signal: error`.
+    #[serde(default)]
+    pub read_errors: Vec<String>,
+}
+
+impl SignalSnapshot {
+    /// A snapshot where every signal is unknown: used when the
+    /// record cannot be read at all (its ref does not parse, or the
+    /// `show` fails). The failures are named, never silent.
+    pub fn unknown(read_errors: Vec<String>) -> Self {
+        SignalSnapshot {
+            read_at: now_iso(),
+            freshness: String::new(),
+            target_repository: String::new(),
+            target_branch: None,
+            build: BuildSignal::unknown(None),
+            review: ReviewSignal::unknown(None),
+            diff: DiffSignal::unknown(None),
+            author: AuthorSignal {
+                author: String::new(),
+                is_own_filing: false,
+                is_package_maintainer: None,
+                first_time_submitter: None,
+            },
+            package: PackageSignal {
+                package: String::new(),
+                is_excluded: false,
+                is_core: None,
+                is_security: false,
+                cve_ids: Vec::new(),
+            },
+            server: ServerSignal::unknown(),
+            read_errors,
+        }
+    }
+}
+
+/// The build-status signal: the build of the request's current
+/// sources, on Tumbleweed and Leap 16, x86_64 and aarch64. `status`
+/// is `all_green` | `any_failed` | `building` | `unknown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildSignal {
+    #[serde(default = "default_unknown")]
+    pub status: String,
+    /// The per-cell build codes behind `status`, one per
+    /// (repository, arch) cell the signal read.
+    #[serde(default)]
+    pub cells: Vec<BuildCell>,
+    /// The target (devel) package's build status, same vocabulary
+    /// as `status`: a failure the devel project already has is not
+    /// the submitter's.
+    #[serde(default = "default_unknown")]
+    pub target_status: String,
+    /// Why the status is `unknown`, when it is.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl BuildSignal {
+    pub fn unknown(reason: Option<String>) -> Self {
+        BuildSignal {
+            status: "unknown".to_string(),
+            cells: Vec::new(),
+            target_status: "unknown".to_string(),
+            reason,
+        }
+    }
+}
+
+impl Default for BuildSignal {
+    fn default() -> Self {
+        Self::unknown(None)
+    }
+}
+
+fn default_unknown() -> String {
+    "unknown".to_string()
+}
+
+/// One (repository, arch) cell of the build-status signal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildCell {
+    pub repository: String,
+    pub arch: String,
+    pub code: String,
+    /// True when the cell is marked for re-scheduling: its state
+    /// may already be stale, so a `succeeded` here is not green
+    /// evidence. False for cells written before the flag existed.
+    #[serde(default)]
+    pub dirty: bool,
+    /// The repository's own state (`published`, `broken`, ...):
+    /// a `broken` repository is not green evidence either, even
+    /// when the package code still reads `succeeded`. Empty for
+    /// cells written before the field existed.
+    #[serde(default)]
+    pub repository_code: String,
+}
+
+/// The review-state signal: the reviews on the submission.
+/// `state` is `approved` | `changes_requested` | `asked_pending` |
+/// `none` | `unknown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSignal {
+    #[serde(default = "default_unknown")]
+    pub state: String,
+    /// One entry per review, in server order.
+    #[serde(default)]
+    pub reviews: Vec<ReviewEntry>,
+    /// The head commit the reviews were read at (the PR's source
+    /// commit). Recorded for future use; the state does not
+    /// re-check it, because geectl 0.2.3 exposes no commit on a
+    /// review and approvals persist across pushes. None for
+    /// snapshots written before the head was recorded.
+    #[serde(default)]
+    pub head_commit: Option<String>,
+    /// Why the state is `unknown`, when it is.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl ReviewSignal {
+    pub fn unknown(reason: Option<String>) -> Self {
+        ReviewSignal {
+            state: "unknown".to_string(),
+            reviews: Vec::new(),
+            head_commit: None,
+            reason,
+        }
+    }
+}
+
+impl Default for ReviewSignal {
+    fn default() -> Self {
+        Self::unknown(None)
+    }
+}
+
+/// One review on the submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewEntry {
+    pub reviewer: String,
+    pub state: String,
+}
+
+/// The diff-scope signal: what the submission changes, parsed from
+/// the unified diff. `version_bump_only` is true only when the diff
+/// touches nothing but the spec (version/release lines) and the
+/// changelog (a new entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffSignal {
+    /// The files the diff touches, in diff order.
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub spec_changed: bool,
+    #[serde(default)]
+    pub version_bump_only: bool,
+    #[serde(default)]
+    pub patches_changed: bool,
+    /// Files the diff adds.
+    #[serde(default)]
+    pub new_files: Vec<String>,
+    #[serde(default)]
+    pub changelog_changed: bool,
+    /// The new version, when the diff bumps the spec's `Version:`.
+    #[serde(default)]
+    pub new_version: Option<String>,
+    /// The CVE ids the added changelog lines name.
+    #[serde(default)]
+    pub cve_ids: Vec<String>,
+    /// True when the diff changed tarball contents the parser
+    /// skipped uninspected (a `++++++` tarball marker): the
+    /// change is not just a version bump, and the skipped files
+    /// are recorded here instead of silently dropped. False for
+    /// snapshots written before the flag existed.
+    #[serde(default)]
+    pub tarball_changed: bool,
+    /// True when the diff hit a parse cap (lines or files) and
+    /// the tail went uninspected: the signal is a lower bound,
+    /// never a clean bill. False for snapshots written before
+    /// the flag existed.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Why the diff is empty, when it is (the diff could not be read).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl DiffSignal {
+    pub fn unknown(reason: Option<String>) -> Self {
+        DiffSignal {
+            files: Vec::new(),
+            spec_changed: false,
+            version_bump_only: false,
+            patches_changed: false,
+            new_files: Vec::new(),
+            changelog_changed: false,
+            new_version: None,
+            cve_ids: Vec::new(),
+            tarball_changed: false,
+            truncated: false,
+            reason,
+        }
+    }
+}
+
+impl Default for DiffSignal {
+    fn default() -> Self {
+        Self::unknown(None)
+    }
+}
+
+/// The author-trust signal: the submission author. `is_own_filing`
+/// is true for freshcrab's own filings (matched by `sr_id`).
+/// `is_package_maintainer` is `None` (unknown): geectl 0.2.3 has no
+/// read surface for a package's maintainers, so the signal cannot
+/// tell a maintainer from any other submitter. `first_time_submitter`
+/// is `None` (unknown): it needs the author's submission history,
+/// which step 2 does not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorSignal {
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub is_own_filing: bool,
+    #[serde(default)]
+    pub is_package_maintainer: Option<bool>,
+    #[serde(default)]
+    pub first_time_submitter: Option<bool>,
+}
+
+impl Default for AuthorSignal {
+    fn default() -> Self {
+        AuthorSignal {
+            author: String::new(),
+            is_own_filing: false,
+            is_package_maintainer: None,
+            first_time_submitter: None,
+        }
+    }
+}
+
+/// The package-risk signal: the target package. `is_excluded` is
+/// true for the config's exclusions (hand-maintained or special
+/// packages). `is_core` is `None` (unknown): no core-package list
+/// lives in the config. `is_security` is true when the submission
+/// names CVE ids.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSignal {
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub is_excluded: bool,
+    #[serde(default)]
+    pub is_core: Option<bool>,
+    #[serde(default)]
+    pub is_security: bool,
+    #[serde(default)]
+    pub cve_ids: Vec<String>,
+}
+
+impl Default for PackageSignal {
+    fn default() -> Self {
+        PackageSignal {
+            package: String::new(),
+            is_excluded: false,
+            is_core: None,
+            is_security: false,
+            cve_ids: Vec::new(),
+        }
+    }
+}
+
+/// The server-state signal: the submission's state on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSignal {
+    #[serde(default = "default_unknown")]
+    pub status: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub mergeable: Option<bool>,
+}
+
+impl ServerSignal {
+    pub fn unknown() -> Self {
+        ServerSignal {
+            status: "unknown".to_string(),
+            draft: false,
+            mergeable: None,
+        }
+    }
+}
+
+impl Default for ServerSignal {
+    fn default() -> Self {
+        Self::unknown()
     }
 }
 
@@ -732,6 +1081,29 @@ impl ReviewQueue {
         }
     }
 
+    /// Record a fresh signal snapshot on the record for
+    /// (`instance`, `reference`): only the snapshot and the check
+    /// timestamps change; the status, tier, binding, and action
+    /// history are kept. Returns false when no such record exists.
+    pub fn set_signal_snapshot(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        snapshot: serde_json::Value,
+    ) -> bool {
+        let now = now_iso();
+        match self.position(instance, reference) {
+            Some(i) => {
+                let existing = &mut self.records[i];
+                existing.signal_snapshot = Some(snapshot);
+                existing.last_checked = now.clone();
+                existing.updated_at = now;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The records, in file order.
     pub fn entries(&self) -> &[ReviewRecord] {
         &self.records
@@ -917,11 +1289,19 @@ pub fn enumerate_instances_with(
     scan
 }
 
-/// The pull-request reads discovery needs, as a trait so tests
-/// inject a fake. Production passes `PullRequestClient`.
+/// The pull-request reads discovery and the signal readers need, as
+/// a trait so tests inject a fake. Production passes
+/// `PullRequestClient`.
 pub trait PullRequestSource {
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError>;
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError>;
+    /// The unified diff of the pull request (plain text, not XML).
+    fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError>;
+    /// The build-results matrix for `package` in `project`
+    /// (all repositories and architectures). The caller filters to
+    /// the repositories and architectures the signal needs.
+    fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError>;
+
     /// The raw OBS submit request for an OBS id, through geectl's
     /// `ObsClient::show_request` — the full action list, not the
     /// unified first-action view. The signal readers fail closed
@@ -943,6 +1323,25 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
         PullRequestClient::show(self, reference)
     }
+
+    fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError> {
+        PullRequestClient::diff(self, reference, false)
+    }
+
+    fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
+        let obs = self.obs().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "build results need the OBS arm: this client has no OBS backend",
+            )
+        })?;
+        obs.results(
+            project,
+            &ResultsQuery {
+                package: Some(package.to_string()),
+                ..ResultsQuery::default()
+            },
+        )
 
     fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
         let obs = self.obs().ok_or_else(|| {
@@ -1539,6 +1938,9 @@ pub struct SignalReport {
     pub refreshed: usize,
     /// Records whose snapshot carries a failed read.
     pub failed: usize,
+    /// Records whose fresh snapshot is out of scope (a retargeted
+    /// submission): not stored.
+    pub skipped_out_of_scope: usize,
 }
 
 /// The outcome of refreshing one instance on one backend.
@@ -1549,6 +1951,10 @@ pub struct SignalInstanceReport {
     pub backend: String,
     pub refreshed: usize,
     pub failed: usize,
+    /// Records whose fresh snapshot is out of scope (a retargeted
+    /// submission): not stored, so the record keeps its last
+    /// in-scope signals.
+    pub skipped_out_of_scope: usize,
     /// The refresh itself failed (no records refreshed on this arm).
     pub error: Option<String>,
     /// The arm was skipped before any refresh ran (a misconfigured
@@ -1561,29 +1967,74 @@ pub struct SignalInstanceReport {
 /// with the failure named in `read_errors`, so the item goes to the
 /// human tier (step 3) instead of being silently skipped. The
 /// snapshot is the record's state at read time; a re-run re-reads
-/// it.
+/// it. `freshness` is the per-run token (see `refresh_signals`):
+/// every snapshot this read returns carries it, including unknown
+/// ones, so classification can tell a snapshot this run read from
+/// one an earlier run left behind.
 pub fn read_signals(
     source: &dyn PullRequestSource,
     record: &ReviewRecord,
     config: &Config,
-    own_sr_ids: &[u64],
+    own_sr_ids: &[(String, u64)],
+    freshness: &str,
 ) -> SignalSnapshot {
     let reference: PullRequestRef = match record.reference.parse() {
         Ok(reference) => reference,
         Err(e) => {
-            return SignalSnapshot::unknown(vec![format!(
+            let mut snapshot = SignalSnapshot::unknown(vec![format!(
                 "show: cannot parse stored review ref {:?}: {e}",
                 record.reference
             )]);
+            snapshot.freshness = freshness.to_string();
+            return snapshot;
         }
     };
     let pr = match source.show(&reference) {
         Ok(pr) => pr,
         Err(e) => {
-            return SignalSnapshot::unknown(vec![format!("show: {e}")]);
+            let mut snapshot = SignalSnapshot::unknown(vec![format!("show: {e}")]);
+            snapshot.freshness = freshness.to_string();
+            return snapshot;
         }
     };
     let mut read_errors: Vec<String> = Vec::new();
+
+    // The unified pull-request view reads only the first action:
+    // a request whose first action is a clean submit can hide a
+    // second add_role, delete, or other-target action. Read the
+    // raw request and fail closed unless it carries exactly one
+    // supported submit action — anything else is unknown, never
+    // classified from the first action's endpoints. (A geectl
+    // issue is owed for the unified surface silently taking the
+    // first action.)
+    if let PullRequestRef::Obs(id) = &reference {
+        let action_error = match source.obs_request(*id) {
+            Ok(request) => {
+                let types: Vec<&str> = request
+                    .actions
+                    .iter()
+                    .map(|action| action.type_name())
+                    .collect();
+                if request.actions.len() == 1 && types.first() == Some(&"submit") {
+                    None
+                } else {
+                    Some(format!(
+                        "request carries {} action(s) ({}); only a single submit action is supported",
+                        request.actions.len(),
+                        types.join(", ")
+                    ))
+                }
+            }
+            Err(e) => Some(format!("obs_request: {e}")),
+        };
+        if let Some(reason) = action_error {
+            let mut snapshot = SignalSnapshot::unknown(vec![reason]);
+            snapshot.freshness = freshness.to_string();
+            snapshot.target_repository = pr.target.repository.clone();
+            snapshot.target_branch = pr.target.branch.clone();
+            return snapshot;
+        }
+    }
 
     let review = review_state(&pr);
     if let Some(reason) = &review.reason {
@@ -1599,11 +2050,12 @@ pub fn read_signals(
     };
     // CVE ids named by the title and description as well as the diff.
     let mut cve_ids = diff.cve_ids.clone();
+    let mut seen_cves: HashSet<String> = cve_ids.iter().cloned().collect();
     for found in cve_ids_in(&pr.title)
         .into_iter()
         .chain(cve_ids_in(&pr.description))
     {
-        if !cve_ids.contains(&found) {
+        if seen_cves.insert(found.clone()) {
             cve_ids.push(found);
         }
     }
@@ -1624,8 +2076,13 @@ pub fn read_signals(
         }
     }
 
+    // An own filing is one freshcrab filed on this instance: the
+    // SR id AND the filing instance must match. The same number on
+    // another OBS instance is another request entirely.
     let is_own = match &reference {
-        PullRequestRef::Obs(id) => own_sr_ids.contains(id),
+        PullRequestRef::Obs(id) => own_sr_ids.iter().any(|(filing_url, own_id)| {
+            *own_id == *id && same_api_url(filing_url, &record.instance_url).unwrap_or(false)
+        }),
         _ => false,
     };
     // The author maintains the target package when their login is
@@ -1683,6 +2140,9 @@ pub fn read_signals(
 
     SignalSnapshot {
         read_at: now_iso(),
+        freshness: freshness.to_string(),
+        target_repository: pr.target.repository.clone(),
+        target_branch: pr.target.branch.clone(),
         build,
         review,
         diff,
@@ -1695,7 +2155,13 @@ pub fn read_signals(
 
 /// The review-state signal from a read pull request. A review that
 /// requests changes dominates: one `changes_requested` is the state
-/// even beside approvals. `asked_pending` is an outstanding ask.
+/// even beside approvals. An outstanding ask dominates an approval
+/// too: an old approval does not answer a new ask. Note the state
+/// is NOT head-aware: geectl 0.2.3 exposes no commit on a review,
+/// and both Gitea approvals and OBS reviews persist across pushes,
+/// so an approval recorded on an old head still reads `approved`
+/// at the new head. `head_commit` records the head the reviews
+/// were read at for future use, but nothing re-checks it here.
 /// `reviews_error` (the Gitea arm's reviews failed to fetch) is
 /// `unknown`, never `none`.
 fn review_state(pr: &PullRequest) -> ReviewSignal {
@@ -1717,20 +2183,21 @@ fn review_state(pr: &PullRequest) -> ReviewSignal {
         "changes_requested"
     } else if reviews
         .iter()
-        .any(|r| r.state == OpinionState::Approved.as_str())
-    {
-        "approved"
-    } else if reviews
-        .iter()
         .any(|r| r.state == OpinionState::Asked.as_str())
     {
         "asked_pending"
+    } else if reviews
+        .iter()
+        .any(|r| r.state == OpinionState::Approved.as_str())
+    {
+        "approved"
     } else {
         "none"
     };
     ReviewSignal {
         state: state.to_string(),
         reviews,
+        head_commit: pr.source.commit.clone(),
         reason: None,
     }
 }
@@ -1800,6 +2267,8 @@ fn build_status_for(
                     repository: cell.repository.clone(),
                     arch: cell.arch.clone(),
                     code: status.code.clone(),
+                    dirty: cell.dirty,
+                    repository_code: cell.code.clone(),
                 });
             }
         }
@@ -1809,23 +2278,41 @@ fn build_status_for(
 
 /// The aggregate build status over the cells the signal read:
 /// any failure dominates, then any in-progress build, then all
-/// green; no evidence at all is `unknown`. All green needs a green
-/// cell on Tumbleweed and on Leap 16: the design requires green on
-/// both, so a matrix with no evidence from one of them is unknown,
-/// not green.
+/// green; no evidence at all is `unknown`. All green needs a
+/// settled clean cell on Tumbleweed and on Leap 16, on BOTH
+/// required arches (x86_64 and aarch64): a dirty cell or a cell
+/// in a broken repository is stale evidence, not green, so a
+/// matrix missing a settled clean cell for any of the four
+/// combos is unknown, not green.
 fn classify_build(cells: &[BuildCell]) -> String {
-    let mut tw_green = false;
-    let mut leap_green = false;
+    let mut tw_x86 = false;
+    let mut tw_aarch64 = false;
+    let mut leap_x86 = false;
+    let mut leap_aarch64 = false;
     let mut any_building = false;
     for cell in cells {
         match build_code_kind(&cell.code) {
             BuildCodeKind::Failed => return "any_failed".to_string(),
             BuildCodeKind::Building => any_building = true,
             BuildCodeKind::Green => {
+                // A green code in a dirty cell or a broken
+                // repository is stale, not settled: it earns no
+                // green credit.
+                if cell.dirty || cell.repository_code == "broken" {
+                    continue;
+                }
                 if is_tumbleweed_repo(&cell.repository) {
-                    tw_green = true;
+                    if cell.arch == "x86_64" {
+                        tw_x86 = true;
+                    } else if cell.arch == "aarch64" {
+                        tw_aarch64 = true;
+                    }
                 } else if is_leap16_repo(&cell.repository) {
-                    leap_green = true;
+                    if cell.arch == "x86_64" {
+                        leap_x86 = true;
+                    } else if cell.arch == "aarch64" {
+                        leap_aarch64 = true;
+                    }
                 }
             }
             BuildCodeKind::NoEvidence => {}
@@ -1834,7 +2321,7 @@ fn classify_build(cells: &[BuildCell]) -> String {
     if any_building {
         return "building".to_string();
     }
-    if tw_green && leap_green {
+    if tw_x86 && tw_aarch64 && leap_x86 && leap_aarch64 {
         return "all_green".to_string();
     }
     "unknown".to_string()
@@ -1862,20 +2349,30 @@ fn build_code_kind(code: &str) -> BuildCodeKind {
 }
 
 /// True for a repository the build signal reads: Tumbleweed or
-/// Leap 16, matched by name. A home or devel project that builds
-/// against other repositories contributes no cells, so the signal
-/// reads `unknown` there.
+/// Leap 16, matched by exact repository name. A home or devel
+/// project that builds against other repositories contributes no
+/// cells, so the signal reads `unknown` there. The match is
+/// anchored — a substring match would let a staging repository
+/// whose name merely contains `tumbleweed` earn green credit.
 fn is_signal_repo(name: &str) -> bool {
     is_tumbleweed_repo(name) || is_leap16_repo(name)
 }
 
 fn is_tumbleweed_repo(name: &str) -> bool {
-    name.to_lowercase().contains("tumbleweed")
+    name.eq_ignore_ascii_case("openSUSE_Tumbleweed")
 }
 
 fn is_leap16_repo(name: &str) -> bool {
+    // Anchored to the Leap 16 series: `openSUSE_Leap_16.0`,
+    // `16.1`, and later minors — but not a staging repository
+    // whose name merely starts with one (`16.0_staging`).
     let lower = name.to_lowercase();
-    lower.contains("leap_16") || lower.contains("leap-16") || lower.contains("leap16")
+    if lower == "opensuse_leap_16" {
+        return true;
+    }
+    lower.strip_prefix("opensuse_leap_16.").is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    })
 }
 
 /// Split a `project/package` repository into its project and
@@ -1888,41 +2385,71 @@ fn split_project_package(repository: &str) -> Option<(&str, &str)> {
 
 /// The CVE ids named in `text`, normalized and deduplicated.
 /// Uses geectl's `CveId::parse` as the validator, so the format
-/// is geectl's, not a copy of it here.
+/// is geectl's, not a copy of it here. A single pass over the
+/// bytes, ASCII-casefolded in place: the text is never lowercased
+/// (a non-ASCII letter such as Turkish İ expands under
+/// `to_lowercase`, so byte offsets from the lowercased copy can
+/// exceed the original and slice it out of bounds — this scan
+/// only ever indexes the original bytes). Inputs are capped:
+/// only the first `MAX_CVE_SCAN_BYTES` bytes are scanned and at
+/// most `MAX_CVE_IDS` ids are collected, so an attacker-controlled
+/// title or diff cannot grow the snapshot without bound.
+const MAX_CVE_SCAN_BYTES: usize = 1_000_000;
+const MAX_CVE_IDS: usize = 1_000;
+
+/// The most diff lines `parse_diff` reads, and the most files it
+/// tracks: a diff is attacker-controlled text, so an unbounded
+/// parse would let one submission grow the snapshot without bound.
+/// Past the line cap the parse stops (the diff is not a version
+/// bump — the uninspected tail may hold anything); past the file
+/// cap new files are no longer recorded.
+const MAX_DIFF_LINES: usize = 200_000;
+const MAX_DIFF_FILES: usize = 10_000;
+
 fn cve_ids_in(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let bytes = text.as_bytes();
+    let limit = bytes.len().min(MAX_CVE_SCAN_BYTES);
     let mut i = 0;
-    while i < bytes.len() {
-        let rest = &text[i..];
-        let lower = rest.to_lowercase();
-        let Some(pos) = lower.find("cve-") else {
-            break;
-        };
-        let start = i + pos;
-        let mut end = start;
-        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
-            end += 1;
-        }
-        let candidate = &text[start..end];
-        // A token may carry a dash suffix (`CVE-2026-12345-fixed`):
-        // retry the longest dash-truncated prefix that parses, so
-        // the embedded CVE is not missed entirely.
-        let mut candidate = candidate;
-        while !candidate.is_empty() {
-            if let Ok(parsed) = CveId::parse(candidate) {
-                let id = parsed.to_string();
-                if !found.contains(&id) {
-                    found.push(id);
+    while i + 4 <= limit {
+        // ASCII-casefold "cve-" in place: only the four letters
+        // are compared, so the offsets are the original's.
+        if bytes[i].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'v')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'e')
+            && bytes[i + 3] == b'-'
+        {
+            let start = i;
+            let mut end = start;
+            while end < limit && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+                end += 1;
+            }
+            let mut candidate = &text[start..end];
+            // A token may carry a dash suffix
+            // (`CVE-2026-12345-fixed`): retry the longest
+            // dash-truncated prefix that parses, so the embedded
+            // CVE is not missed entirely.
+            while !candidate.is_empty() {
+                if let Ok(parsed) = CveId::parse(candidate) {
+                    let id = parsed.to_string();
+                    if seen.insert(id.clone()) {
+                        found.push(id);
+                    }
+                    break;
                 }
+                match candidate.rfind('-') {
+                    Some(idx) => candidate = &candidate[..idx],
+                    None => break,
+                }
+            }
+            if found.len() >= MAX_CVE_IDS {
                 break;
             }
-            match candidate.rfind('-') {
-                Some(idx) => candidate = &candidate[..idx],
-                None => break,
-            }
+            i = end.max(start + 1);
+        } else {
+            i += 1;
         }
-        i = end.max(start + 1);
     }
     found
 }
@@ -1944,7 +2471,9 @@ fn cve_ids_in(text: &str) -> Vec<String> {
 /// the changelog only gains lines.
 fn parse_diff(text: &str) -> DiffSignal {
     let mut files: Vec<String> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
     let mut new_files: Vec<String> = Vec::new();
+    let mut seen_new_files: HashSet<String> = HashSet::new();
     let mut current: Option<String> = None;
     // True once a `diff --git` header set `current`: the `---`/`+++`
     // lines then carry `a/`/`b/` prefixes to strip. OBS plain-text
@@ -1959,20 +2488,41 @@ fn parse_diff(text: &str) -> DiffSignal {
     // file to parse. Reset by every section header, so a new
     // section starts with package files.
     let mut in_tarball_contents = false;
+    // True when the diff changed tarball contents the parser
+    // skipped uninspected: the change is not just a version bump,
+    // and the skipped files are recorded here instead of silently
+    // dropped.
+    let mut tarball_changed = false;
     // True inside a spec `%changelog` section (per file): only
     // there is a `- ` bullet a changelog entry line.
     let mut in_changelog = false;
     let mut spec_changed = false;
     let mut patches_changed = false;
     let mut changelog_changed = false;
+    // True when the diff adds a version: a `Version:` tag or a
+    // `%define` / `%global` whose macro name is exactly `version`.
+    // A bump must add one; a Release-only change is not a bump.
+    let mut version_changed = false;
     let mut new_version: Option<String> = None;
     let mut cve_ids: Vec<String> = Vec::new();
+    let mut seen_cves: HashSet<String> = HashSet::new();
     // (file, added, content, changelog line) for the changed
     // lines, so the version-bump check runs after the whole diff
     // is read.
     let mut changed: Vec<(String, bool, String, bool)> = Vec::new();
+    // A diff is attacker-controlled text: cap what is parsed, so
+    // a huge diff cannot grow the snapshot without bound. Past
+    // the cap the parse stops and the diff is not a version bump
+    // (the uninspected tail may hold anything).
+    let mut lines_seen = 0usize;
+    let mut truncated = false;
 
     for line in text.lines() {
+        lines_seen += 1;
+        if lines_seen > MAX_DIFF_LINES {
+            truncated = true;
+            break;
+        }
         // OBS section headers reset the tarball-contents state: a
         // new section starts with package files. A bare `other
         // changes:` line can only be a section header: hunk lines
@@ -1992,6 +2542,7 @@ fn parse_diff(text: &str) -> DiffSignal {
         if let Some(marker) = line.strip_prefix("++++++ ") {
             if is_tarball_marker(marker) {
                 in_tarball_contents = true;
+                tarball_changed = true;
             } else {
                 in_tarball_contents = false;
                 if marker.ends_with(" (new)") || marker.starts_with("new ") {
@@ -2012,15 +2563,23 @@ fn parse_diff(text: &str) -> DiffSignal {
             current_git_style = true;
             in_changelog = false;
             pending_new = false;
-            if !files.contains(&path.to_string()) {
-                files.push(path.to_string());
+            if seen_files.insert(path.to_string()) {
+                if files.len() < MAX_DIFF_FILES {
+                    files.push(path.to_string());
+                } else {
+                    truncated = true;
+                }
             }
             continue;
         }
         if line.starts_with("new file mode") {
             if let Some(path) = &current {
-                if !new_files.contains(path) {
-                    new_files.push(path.clone());
+                if seen_new_files.insert(path.clone()) {
+                    if new_files.len() < MAX_DIFF_FILES {
+                        new_files.push(path.clone());
+                    } else {
+                        truncated = true;
+                    }
                 }
             }
             continue;
@@ -2032,8 +2591,12 @@ fn parse_diff(text: &str) -> DiffSignal {
             } else {
                 current = Some(path.clone());
                 in_changelog = false;
-                if !files.contains(&path) {
-                    files.push(path);
+                if seen_files.insert(path.clone()) {
+                    if files.len() < MAX_DIFF_FILES {
+                        files.push(path);
+                    } else {
+                        truncated = true;
+                    }
                 }
             }
             continue;
@@ -2043,12 +2606,20 @@ fn parse_diff(text: &str) -> DiffSignal {
             if path != "/dev/null" {
                 current = Some(path.clone());
                 in_changelog = false;
-                if !files.contains(&path) {
-                    files.push(path.clone());
+                if seen_files.insert(path.clone()) {
+                    if files.len() < MAX_DIFF_FILES {
+                        files.push(path.clone());
+                    } else {
+                        truncated = true;
+                    }
                 }
                 if pending_new {
-                    if !new_files.contains(&path) {
-                        new_files.push(path);
+                    if seen_new_files.insert(path.clone()) {
+                        if new_files.len() < MAX_DIFF_FILES {
+                            new_files.push(path);
+                        } else {
+                            truncated = true;
+                        }
                     }
                     pending_new = false;
                 }
@@ -2097,6 +2668,9 @@ fn parse_diff(text: &str) -> DiffSignal {
             if *added && new_version.is_none() {
                 new_version = version_line(content);
             }
+            if *added && is_version_definition(content) {
+                version_changed = true;
+            }
         } else if path.ends_with(".changes") {
             changelog_changed = true;
         }
@@ -2105,7 +2679,7 @@ fn parse_diff(text: &str) -> DiffSignal {
         }
         if *added {
             for found in cve_ids_in(content) {
-                if !cve_ids.contains(&found) {
+                if seen_cves.insert(found.clone()) {
                     cve_ids.push(found);
                 }
             }
@@ -2114,9 +2688,16 @@ fn parse_diff(text: &str) -> DiffSignal {
     cve_ids.sort();
 
     // A bump touches the spec (the Version: line) and the changelog
-    // (a new entry); a changelog-only change is not a bump.
+    // (a new entry); a changelog-only change is not a bump. A bump
+    // must add a Version: (a Release-only change is not one), must
+    // not change tarball contents the parser skipped, and must not
+    // have been truncated at the parse cap (the uninspected tail
+    // may hold anything).
     let version_bump_only = !files.is_empty()
         && spec_changed
+        && version_changed
+        && !tarball_changed
+        && !truncated
         && files
             .iter()
             .all(|f| f.ends_with(".spec") || f.ends_with(".changes"))
@@ -2139,7 +2720,10 @@ fn parse_diff(text: &str) -> DiffSignal {
         changelog_changed,
         new_version,
         cve_ids,
-        reason: None,
+        tarball_changed,
+        truncated,
+        reason: truncated
+            .then_some("diff truncated at the parse cap; uninspected tail".to_string()),
     }
 }
 
@@ -2238,6 +2822,35 @@ fn version_line(content: &str) -> Option<String> {
     Some(version.to_string())
 }
 
+/// True for a `%define` / `%global` whose macro name is exactly
+/// `version` (ASCII-casefolded on the keyword and the name — spec
+/// macros are ASCII). A define that merely mentions "version" in
+/// its value (`%define foo_version 1`) or in another macro's name
+/// does not define the version.
+fn is_version_macro_definition(content: &str) -> bool {
+    let lower = content.trim_start().to_ascii_lowercase();
+    let rest = if let Some(rest) = lower.strip_prefix("%define") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("%global") {
+        rest
+    } else {
+        return false;
+    };
+    // The keyword needs a following space: `%defineversion` is a
+    // macro invocation, not a definition.
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    rest.split_whitespace().next() == Some("version")
+}
+
+/// True for an added spec line that sets the version: a `Version:`
+/// tag, or a `%define` / `%global` whose macro name is exactly
+/// `version`.
+fn is_version_definition(content: &str) -> bool {
+    version_line(content).is_some() || is_version_macro_definition(content)
+}
+
 /// True for a changed spec line a version bump may touch: a
 /// `Version:` or `Release:` tag, a version macro definition, or a
 /// changelog entry line (`* date ...` header or `- ...` bullet).
@@ -2256,8 +2869,7 @@ fn is_version_line(content: &str, is_changelog: bool) -> bool {
     if trimmed.starts_with("Version:") || trimmed.starts_with("Release:") {
         return true;
     }
-    let lower = trimmed.to_lowercase();
-    if (lower.starts_with("%define") || lower.starts_with("%global")) && lower.contains("version") {
+    if is_version_macro_definition(content) {
         return true;
     }
     if is_changelog_header(trimmed) {
@@ -2293,17 +2905,33 @@ fn is_changelog_header(line: &str) -> bool {
 /// open/save the queue is returned to the caller (main logs it and
 /// continues — the review queue is sidecar state and must not
 /// break the update pipeline).
+/// The per-run freshness token: unique to this run (process id
+/// plus the nanosecond clock), so a snapshot a run read carries
+/// the token of its own run and classification can tell it from a
+/// snapshot an earlier run left behind. One token per run, shared
+/// by the refresh and the classification of that run.
+pub fn freshness_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("run-{}-{nanos}", std::process::id())
+}
+
 pub fn refresh_signals(
     config: &Config,
-    own_sr_ids: &[u64],
+    own_sr_ids: &[(String, u64)],
     http: &dyn geectl::http::HttpClient,
     path: &str,
     dry_run: &DryRun,
+    freshness: &str,
 ) -> Result<SignalReport, ReviewQueueError> {
     let mut queue = ReviewQueue::open(path)?;
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    refresh_with_scan(config, own_sr_ids, http, &mut queue, dry_run, scan)
+    refresh_with_scan(
+        config, own_sr_ids, http, &mut queue, dry_run, scan, freshness,
+    )
 }
 
 /// Run the refresh over an already-enumerated scan, so tests drive
@@ -2311,29 +2939,53 @@ pub fn refresh_signals(
 /// config or environment.
 fn refresh_with_scan(
     config: &Config,
-    own_sr_ids: &[u64],
+    own_sr_ids: &[(String, u64)],
     http: &dyn geectl::http::HttpClient,
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
     scan: InstanceScan,
+    freshness: &str,
 ) -> Result<SignalReport, ReviewQueueError> {
-    run_arms(http, scan, config, own_sr_ids, queue, dry_run, refresh_on)
+    run_arms(
+        http,
+        scan,
+        config,
+        own_sr_ids,
+        queue,
+        dry_run,
+        |source, backend, instance, config, own_sr_ids, queue, dry_run| {
+            refresh_on(
+                source, backend, instance, config, own_sr_ids, freshness, queue, dry_run,
+            )
+        },
+    )
 }
 
 /// Refresh the snapshots for the non-terminal records on one
 /// instance arm. Terminal records are skipped: their refs left the
 /// server, so there is nothing to read. A failed read is recorded
 /// as `unknown` on the record (never green) and counted, and the
-/// refresh continues with the next record.
+/// refresh continues with the next record. A fresh snapshot whose
+/// target is out of scope (the submission retargeted) is not
+/// stored: the record keeps its last in-scope signals, so a
+/// retargeted submission never carries fresh signals for a target
+/// the queue no longer watches.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the freshness token and the budget push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
 fn refresh_on(
     source: &dyn PullRequestSource,
     backend: PullRequestBackend,
-    instance_alias: &str,
+    instance: &Instance,
     config: &Config,
-    own_sr_ids: &[u64],
+    own_sr_ids: &[(String, u64)],
+    freshness: &str,
     queue: &mut ReviewQueue,
     _dry_run: &DryRun,
 ) -> SignalInstanceReport {
+    let instance_alias = &instance.alias;
     let mut report = SignalInstanceReport {
         alias: instance_alias.to_string(),
         backend: backend.as_str().to_string(),
@@ -2343,12 +2995,36 @@ fn refresh_on(
         .entries()
         .iter()
         .filter(|r| {
-            r.instance == instance_alias && r.backend == backend.as_str() && r.status != "terminal"
+            r.instance == *instance_alias && r.backend == backend.as_str() && r.status != "terminal"
         })
         .cloned()
         .collect();
     for record in &targets {
-        let snapshot = read_signals(source, record, config, own_sr_ids);
+        // A legacy record carries no instance URL: stamp the
+        // arm's URL on the clone so the own-filing check reads
+        // it, instead of misclassifying own filings as
+        // third-party until discovery re-saves the record.
+        let mut record = record.clone();
+        if record.instance_url.is_empty() {
+            record.instance_url = instance.url.clone();
+        }
+        let snapshot = read_signals(source, &record, config, own_sr_ids, freshness);
+        if !snapshot.target_repository.is_empty() {
+            if let Ok(reference) = record.reference.parse::<PullRequestRef>() {
+                if !in_scope(
+                    &snapshot.target_repository,
+                    &snapshot.target_branch,
+                    backend,
+                    &reference,
+                    config,
+                    own_sr_ids,
+                    &instance.url,
+                ) {
+                    report.skipped_out_of_scope += 1;
+                    continue;
+                }
+            }
+        }
         let failed = !snapshot.read_errors.is_empty();
         let json = match serde_json::to_value(&snapshot) {
             Ok(json) => json,
@@ -2399,6 +3075,8 @@ const RULESET_PATHS: &[&str] = &[
     "diff.changelog_changed",
     "diff.new_version",
     "diff.cve_ids",
+    "diff.tarball_changed",
+    "diff.truncated",
     "author.is_own_filing",
     "author.is_package_maintainer",
     "author.first_time_submitter",
@@ -2948,6 +3626,915 @@ pub fn classify_records(
     Ok(report)
 }
 
+/// The fingerprint of the snapshot a verdict was raised on: the
+/// ruleset version, the snapshot with its read time blanked (the
+/// read time changes on every run and is not server state), and
+/// the binding. Two runs over unchanged server state produce the
+/// same fingerprint; any server change — or a new ruleset
+/// version — produces a different one. Step 4 parks escalated
+/// records on it; steps 5-6 use it to tell a changed item (act
+/// again) from an unchanged one (skip).
+pub fn classification_fingerprint(
+    ruleset_version: &str,
+    snapshot: &SignalSnapshot,
+    binding: &Option<ReviewBinding>,
+) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut snapshot = snapshot.clone();
+    snapshot.read_at = String::new();
+    // The snapshot and binding are freshcrab's own serialization,
+    // so this cannot fail in practice; a failure hashes the empty
+    // string instead of refusing the run.
+    let text = serde_json::to_string(&(ruleset_version, snapshot, binding)).unwrap_or_default();
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// One human-tier item in the run report (step 4): the ref, the
+/// tier, the signal snapshot, the ruleset version, and the exact
+/// question for the human.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HumanHandoffItem {
+    pub instance: String,
+    pub reference: String,
+    pub tier: String,
+    pub ruleset_version: Option<String>,
+    pub signal_snapshot: Option<serde_json::Value>,
+    pub question: String,
+}
+
+/// The human-tier items in the queue file at `queue_path` (step
+/// 4): every escalated record, with its snapshot and question.
+/// The report is the handoff; the human acts through the geectl
+/// `pull-request` CLI or the web UI.
+pub fn human_handoff_report(queue_path: &str) -> Result<Vec<HumanHandoffItem>, ReviewQueueError> {
+    let queue = ReviewQueue::open(queue_path)?;
+    Ok(queue
+        .entries()
+        .iter()
+        .filter(|r| r.status == "escalated")
+        .map(|r| HumanHandoffItem {
+            instance: r.instance.clone(),
+            reference: r.reference.clone(),
+            tier: r.tier.clone(),
+            ruleset_version: r.ruleset_version.clone(),
+            signal_snapshot: r.signal_snapshot.clone(),
+            question: r
+                .escalation_question
+                .clone()
+                .or_else(|| r.escalation_reason.clone())
+                .unwrap_or_else(|| "No ruleset rule covers this item.".to_string()),
+        })
+        .collect())
+}
+
+/// A review-queue action stage (steps 5-7): comment-only, then
+/// request-changes, then trivial-fix accept. Each stage starts
+/// only on an explicit go-ahead, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewStage {
+    Comment,
+    RequestChanges,
+    Accept,
+}
+
+impl ReviewStage {
+    /// The stage's name, as the config key spells it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ReviewStage::Comment => "comment",
+            ReviewStage::RequestChanges => "request-changes",
+            ReviewStage::Accept => "accept",
+        }
+    }
+}
+
+/// True when a review stage is ready to run: its config flag is
+/// on, and the stage before it is on too (stages start in order:
+/// comment, then request-changes, then accept). Off is the
+/// normal state, not an error: it returns `Ok(false)` and the
+/// caller runs nothing. A later stage on while an earlier one is
+/// off is a misconfiguration: it refuses the run with an error.
+/// The kill switch is the caller's gate (main returns before the
+/// stages); the stage flags are the per-stage go-ahead.
+pub fn review_stage_ready(config: &Config, stage: ReviewStage) -> Result<bool, ReviewQueueError> {
+    let (on, earlier_on, earlier) = match stage {
+        ReviewStage::Comment => (config.review_comment_stage, true, ""),
+        ReviewStage::RequestChanges => (
+            config.review_request_changes_stage,
+            config.review_comment_stage,
+            "comment",
+        ),
+        ReviewStage::Accept => (
+            config.review_accept_stage,
+            config.review_request_changes_stage,
+            "request-changes",
+        ),
+    };
+    if !on {
+        return Ok(false);
+    }
+    if !earlier_on {
+        return Err(ReviewQueueError(format!(
+            "review {} stage is on but the {earlier} stage is off: stages start in order (comment, then request-changes, then accept); switch the {earlier} stage on first",
+            stage.name()
+        )));
+    }
+    Ok(true)
+}
+
+/// The triage comment body for one snapshot (step 5): the tier,
+/// the matching rule, the finding, and one line per signal. The
+/// body never carries the ruleset version, and it quotes no
+/// submission text — the signals are summarized, never pasted —
+/// so no quoted line can start with an approval trigger;
+/// `check_comment_body` still verifies the composed lines before
+/// posting.
+pub fn triage_comment_body(snapshot: &SignalSnapshot, verdict: &Classification) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "freshcrab triage: {} — {}: {}",
+        verdict.tier,
+        verdict.rule.as_deref().unwrap_or("unclassified"),
+        verdict.reason
+    ));
+    lines.push(format!(
+        "build: {} (target: {})",
+        snapshot.build.status, snapshot.build.target_status
+    ));
+    lines.push(format!("review: {}", snapshot.review.state));
+    let diff = if snapshot.diff.version_bump_only {
+        "version bump only".to_string()
+    } else if snapshot.diff.spec_changed {
+        format!("spec changed, {} file(s)", snapshot.diff.files.len())
+    } else {
+        format!("{} file(s)", snapshot.diff.files.len())
+    };
+    let changelog = if snapshot.diff.changelog_changed {
+        ", changelog updated"
+    } else {
+        ""
+    };
+    let version = snapshot
+        .diff
+        .new_version
+        .as_deref()
+        // The version is submission text reaching a trusted bot
+        // comment: code-format it and cap it, so a crafted
+        // version cannot smuggle Markdown or a wall of text into
+        // the body.
+        .map_or_else(String::new, |v| {
+            // Strip backticks so the version cannot close the
+            // code span it is wrapped in.
+            let capped: String = v
+                .chars()
+                .filter(|c| *c != '`')
+                .take(MAX_TRIAGE_VERSION_CHARS)
+                .collect();
+            format!(", version `{capped}`")
+        });
+    lines.push(format!("diff: {diff}{changelog}{version}"));
+    let author = match (
+        snapshot.author.is_own_filing,
+        snapshot.author.is_package_maintainer,
+    ) {
+        (Some(true), _) => format!("{} (freshcrab's own filing)", snapshot.author.author),
+        (_, Some(true)) => format!("{} (package maintainer)", snapshot.author.author),
+        _ => snapshot.author.author.clone(),
+    };
+    lines.push(format!("author: {author}"));
+    let package = if snapshot.package.is_security == Some(true) {
+        format!("{} (security update)", snapshot.package.package)
+    } else if snapshot.package.is_excluded == Some(true) {
+        format!("{} (excluded)", snapshot.package.package)
+    } else {
+        snapshot.package.package.clone()
+    };
+    lines.push(format!("package: {package}"));
+    let server = if snapshot.server.draft {
+        "draft".to_string()
+    } else {
+        snapshot.server.status.clone()
+    };
+    lines.push(format!("server: {server}"));
+    lines.join("\n")
+}
+
+/// Refuse a comment body carrying a line that would read as an
+/// approval on the server: a line starting with `merge ok` or
+/// `@group : approve` (case-insensitive, after leading
+/// whitespace — the server may trim the line before matching).
+/// The check runs before posting, on the composed body.
+pub fn check_comment_body(body: &str) -> Result<(), ReviewQueueError> {
+    for line in body.lines() {
+        let trimmed = line.trim_start().to_lowercase();
+        if trimmed.starts_with("merge ok") || trimmed.starts_with("@group : approve") {
+            return Err(ReviewQueueError(format!(
+                "refusing to post a comment carrying a line starting with {line:?}: it would read as an approval"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The outcome of a comment run across all instances.
+/// The outcome of a signal-refresh run across all instances.
+#[derive(Debug, Default)]
+pub struct SignalReport {
+    pub instances: Vec<SignalInstanceReport>,
+    pub unscannable: Vec<(String, String)>,
+    /// Records whose snapshot was refreshed (including ones whose
+    /// reads failed and were recorded as unknown).
+    pub refreshed: usize,
+    /// Records whose snapshot carries a failed read.
+    pub failed: usize,
+}
+
+/// The outcome of refreshing one instance on one backend.
+#[derive(Debug, Default)]
+pub struct SignalInstanceReport {
+    pub alias: String,
+    pub url: String,
+    pub backend: String,
+    pub refreshed: usize,
+    pub failed: usize,
+    /// The refresh itself failed (no records refreshed on this arm).
+    pub error: Option<String>,
+    /// The arm was skipped before any refresh ran (a misconfigured
+    /// credential set).
+    pub skipped: bool,
+}
+
+/// Read the signal snapshot for one record through `source`.
+/// Never fails the run: every failed read is recorded as `unknown`
+/// with the failure named in `read_errors`, so the item goes to the
+/// human tier (step 3) instead of being silently skipped. The
+/// snapshot is the record's state at read time; a re-run re-reads
+/// it.
+pub fn read_signals(
+    source: &dyn PullRequestSource,
+    record: &ReviewRecord,
+    config: &Config,
+    own_sr_ids: &[u64],
+) -> SignalSnapshot {
+    let reference: PullRequestRef = match record.reference.parse() {
+        Ok(reference) => reference,
+        Err(e) => {
+            return SignalSnapshot::unknown(vec![format!(
+                "show: cannot parse stored review ref {:?}: {e}",
+                record.reference
+            )]);
+        }
+    };
+    let pr = match source.show(&reference) {
+        Ok(pr) => pr,
+        Err(e) => {
+            return SignalSnapshot::unknown(vec![format!("show: {e}")]);
+        }
+    };
+    let mut read_errors: Vec<String> = Vec::new();
+
+    let review = review_state(&pr);
+    if let Some(reason) = &review.reason {
+        read_errors.push(format!("review: {reason}"));
+    }
+
+    let diff = match source.diff(&reference) {
+        Ok(text) => parse_diff(&text),
+        Err(e) => {
+            read_errors.push(format!("diff: {e}"));
+            DiffSignal::unknown(Some(e.to_string()))
+        }
+    };
+    // CVE ids named by the title and description as well as the diff.
+    let mut cve_ids = diff.cve_ids.clone();
+    for found in cve_ids_in(&pr.title).into_iter().chain(cve_ids_in(&pr.description)) {
+        if !cve_ids.contains(&found) {
+            cve_ids.push(found);
+        }
+    }
+    cve_ids.sort();
+
+    let build = match record.backend.as_str() {
+        "obs" => build_signal(source, &pr),
+        _ => BuildSignal::unknown(Some(
+            "Gitea pull requests are not built".to_string(),
+        )),
+    };
+    if let Some(reason) = &build.reason {
+        read_errors.push(format!("build: {reason}"));
+    }
+
+    let is_own = match &reference {
+        PullRequestRef::Obs(id) => own_sr_ids.contains(id),
+        _ => false,
+    };
+    let author = AuthorSignal {
+        author: pr.author.clone(),
+        is_own_filing: is_own,
+        is_package_maintainer: None,
+        first_time_submitter: None,
+    };
+
+    let package_name = target_package(&pr.target.repository).unwrap_or("");
+    let package = PackageSignal {
+        package: package_name.to_string(),
+        is_excluded: config.exclusions.iter().any(|e| e == package_name),
+        is_core: None,
+        is_security: !cve_ids.is_empty(),
+        cve_ids,
+    };
+
+    let server = ServerSignal {
+        status: pr.status.as_str().to_string(),
+        draft: pr.draft,
+        mergeable: pr.mergeable,
+    };
+
+    SignalSnapshot {
+        read_at: now_iso(),
+        build,
+        review,
+        diff,
+        author,
+        package,
+        server,
+        read_errors,
+    }
+}
+
+/// The review-state signal from a read pull request. A review that
+/// requests changes dominates: one `changes_requested` is the state
+/// even beside approvals. `asked_pending` is an outstanding ask.
+/// `reviews_error` (the Gitea arm's reviews failed to fetch) is
+/// `unknown`, never `none`.
+fn review_state(pr: &PullRequest) -> ReviewSignal {
+    if let Some(error) = &pr.reviews_error {
+        return ReviewSignal::unknown(Some(error.clone()));
+    }
+    let reviews: Vec<ReviewEntry> = pr
+        .reviews
+        .iter()
+        .map(|r| ReviewEntry {
+            reviewer: r.reviewer.clone(),
+            state: r.state.as_str().to_string(),
+        })
+        .collect();
+    let state = if reviews
+        .iter()
+        .any(|r| r.state == OpinionState::ChangesRequested.as_str())
+    {
+        "changes_requested"
+    } else if reviews
+        .iter()
+        .any(|r| r.state == OpinionState::Approved.as_str())
+    {
+        "approved"
+    } else if reviews
+        .iter()
+        .any(|r| r.state == OpinionState::Asked.as_str())
+    {
+        "asked_pending"
+    } else {
+        "none"
+    };
+    ReviewSignal {
+        state: state.to_string(),
+        reviews,
+        reason: None,
+    }
+}
+
+/// The build-status signal for an OBS pull request: the build of
+/// the request's current sources (the source package in its source
+/// project), on Tumbleweed and Leap 16, x86_64 and aarch64, plus
+/// the target (devel) package's build in the target project. A
+/// failure the devel project already has is not the submitter's.
+/// A read failure is `unknown`, never green.
+fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal {
+    let (source_project, source_package) = match split_project_package(&pr.source.repository) {
+        Some((project, package)) => (project, package),
+        None => {
+            return BuildSignal::unknown(Some(
+                "source names no project/package to build".to_string(),
+            ));
+        }
+    };
+    let (status, cells, reason) = match build_status_for(source, source_project, source_package) {
+        Ok((status, cells)) => (status, cells, None),
+        Err(e) => (
+            "unknown".to_string(),
+            Vec::new(),
+            Some(e.to_string()),
+        ),
+    };
+    let target_status = match split_project_package(&pr.target.repository) {
+        Some((target_project, target_package)) => {
+            match build_status_for(source, target_project, target_package) {
+                Ok((target_status, _)) => target_status,
+                Err(_) => "unknown".to_string(),
+            }
+        }
+        None => "unknown".to_string(),
+    };
+    BuildSignal {
+        status,
+        cells,
+        target_status,
+        reason,
+    }
+}
+
+/// The build status of one package in one project, restricted to
+/// the Tumbleweed and Leap 16 repositories and the x86_64 and
+/// aarch64 architectures. Returns the aggregate status and the
+/// per-cell codes behind it. The build is the package's current
+/// status in the project: geectl 0.2.3's read surface does not tie
+/// a build to the request's exact source revision, so an older
+/// green build cannot be told from a current one here — that needs
+/// the build-test flow, not this read.
+fn build_status_for(
+    source: &dyn PullRequestSource,
+    project: &str,
+    package: &str,
+) -> Result<(String, Vec<BuildCell>), GeectlError> {
+    let matrix = source.build_results(project, package)?;
+    let mut cells: Vec<BuildCell> = Vec::new();
+    for cell in &matrix.results {
+        if !is_signal_repo(&cell.repository) {
+            continue;
+        }
+        if cell.arch != "x86_64" && cell.arch != "aarch64" {
+            continue;
+        }
+        for status in &cell.statuses {
+            if status.package == package {
+                cells.push(BuildCell {
+                    repository: cell.repository.clone(),
+                    arch: cell.arch.clone(),
+                    code: status.code.clone(),
+                });
+            }
+        }
+    }
+    Ok((classify_build(&cells), cells))
+}
+
+/// The aggregate build status over the cells the signal read:
+/// any failure dominates, then any in-progress build, then all
+/// green; no evidence at all is `unknown`.
+fn classify_build(cells: &[BuildCell]) -> String {
+    let mut any_green = false;
+    let mut any_building = false;
+    for cell in cells {
+        match build_code_kind(&cell.code) {
+            BuildCodeKind::Failed => return "any_failed".to_string(),
+            BuildCodeKind::Building => any_building = true,
+            BuildCodeKind::Green => any_green = true,
+            BuildCodeKind::NoEvidence => {}
+        }
+    }
+    if any_building {
+        return "building".to_string();
+    }
+    if any_green {
+        return "all_green".to_string();
+    }
+    "unknown".to_string()
+}
+
+enum BuildCodeKind {
+    Green,
+    Failed,
+    Building,
+    NoEvidence,
+}
+
+/// The kind of one OBS package build code. `disabled`, `excluded`,
+/// and `locked` carry no evidence either way: the package is not
+/// built in that cell, which is neither green nor failed.
+fn build_code_kind(code: &str) -> BuildCodeKind {
+    match code {
+        "succeeded" => BuildCodeKind::Green,
+        "failed" | "unresolvable" | "broken" => BuildCodeKind::Failed,
+        "building" | "scheduled" | "dispatching" | "signing" | "finishing" | "blocked" => {
+            BuildCodeKind::Building
+        }
+        _ => BuildCodeKind::NoEvidence,
+    }
+}
+
+/// True for a repository the build signal reads: Tumbleweed or
+/// Leap 16, matched by name. A home or devel project that builds
+/// against other repositories contributes no cells, so the signal
+/// reads `unknown` there.
+fn is_signal_repo(name: &str) -> bool {
+    is_tumbleweed_repo(name) || is_leap16_repo(name)
+}
+
+fn is_tumbleweed_repo(name: &str) -> bool {
+    name.to_lowercase().contains("tumbleweed")
+}
+
+fn is_leap16_repo(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("leap_16") || lower.contains("leap-16") || lower.contains("leap16")
+}
+
+/// Split a `project/package` repository into its project and
+/// package. None when there is no `/` or the package is empty.
+fn split_project_package(repository: &str) -> Option<(&str, &str)> {
+    repository
+        .rsplit_once('/')
+        .filter(|(_, package)| !package.is_empty())
+}
+
+/// The CVE ids named in `text`, normalized and deduplicated.
+/// Uses geectl's `CveId::parse` as the validator, so the format
+/// is geectl's, not a copy of it here.
+fn cve_ids_in(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let lower = rest.to_lowercase();
+        let Some(pos) = lower.find("cve-") else {
+            break;
+        };
+        let start = i + pos;
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+            end += 1;
+        }
+        let candidate = &text[start..end];
+        if let Ok(parsed) = CveId::parse(candidate) {
+            let id = parsed.to_string();
+            if !found.contains(&id) {
+                found.push(id);
+            }
+        }
+        i = end.max(start + 1);
+    }
+    found
+}
+
+/// Parse a unified diff into the diff-scope signal. The diff is
+/// caller-consumed text (geectl returns it unparsed); the parsing
+/// here is freshcrab's own read of the text, not an OBS or Gitea
+/// API call. `version_bump_only` is a heuristic: every file is a
+/// spec or a changelog, every changed spec line is a version or
+/// release line (or a changelog entry line), and the changelog only
+/// gains lines.
+fn parse_diff(text: &str) -> DiffSignal {
+    let mut files: Vec<String> = Vec::new();
+    let mut new_files: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    let mut spec_changed = false;
+    let mut patches_changed = false;
+    let mut changelog_changed = false;
+    let mut new_version: Option<String> = None;
+    let mut cve_ids: Vec<String> = Vec::new();
+    // (file, added, content) for the changed lines, so the
+    // version-bump check runs after the whole diff is read.
+    let mut changed: Vec<(String, bool, String)> = Vec::new();
+
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let path = rest
+                .rsplit_once(" b/")
+                .map(|(_, path)| path)
+                .unwrap_or(rest);
+            current = Some(path.to_string());
+            if !files.contains(&path.to_string()) {
+                files.push(path.to_string());
+            }
+            continue;
+        }
+        if line == "new file mode" {
+            if let Some(path) = &current {
+                if !new_files.contains(path) {
+                    new_files.push(path.clone());
+                }
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            if current.is_none() {
+                current = Some(path.to_string());
+                if !files.contains(&path.to_string()) {
+                    files.push(path.to_string());
+                }
+            }
+            continue;
+        }
+        if line == "+++ /dev/null" {
+            continue;
+        }
+        if line.starts_with("--- ") {
+            if line == "--- /dev/null" {
+                if let Some(path) = &current {
+                    if !new_files.contains(path) {
+                        new_files.push(path.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(path) = &current else {
+            continue;
+        };
+        if let Some(added) = line.strip_prefix('+') {
+            if line.starts_with("+++") {
+                continue;
+            }
+            changed.push((path.clone(), true, added.to_string()));
+        } else if let Some(removed) = line.strip_prefix('-') {
+            if line.starts_with("---") {
+                continue;
+            }
+            changed.push((path.clone(), false, removed.to_string()));
+        }
+    }
+
+    for (path, added, content) in &changed {
+        if path.ends_with(".spec") {
+            spec_changed = true;
+            if *added {
+                if new_version.is_none() {
+                    new_version = version_line(content);
+                }
+            }
+        } else if path.ends_with(".changes") {
+            changelog_changed = true;
+        }
+        if path.ends_with(".patch") || path.ends_with(".diff") {
+            patches_changed = true;
+        }
+        if *added {
+            for found in cve_ids_in(content) {
+                if !cve_ids.contains(&found) {
+                    cve_ids.push(found);
+                }
+            }
+        }
+    }
+    cve_ids.sort();
+
+    // A bump touches the spec (the Version: line) and the changelog
+    // (a new entry); a changelog-only change is not a bump.
+    let version_bump_only = !files.is_empty()
+        && spec_changed
+        && files
+            .iter()
+            .all(|f| f.ends_with(".spec") || f.ends_with(".changes"))
+        && changed.iter().all(|(path, added, content)| {
+            if path.ends_with(".changes") {
+                // A bump only adds changelog entries.
+                *added
+            } else {
+                // .spec: only version, release, and changelog lines.
+                is_version_line(content)
+            }
+        });
+
+    DiffSignal {
+        files,
+        spec_changed,
+        version_bump_only,
+        patches_changed,
+        new_files,
+        changelog_changed,
+        new_version,
+        cve_ids,
+        reason: None,
+    }
+}
+
+/// The `Version:` of an added spec line, when the line sets it.
+fn version_line(content: &str) -> Option<String> {
+    let trimmed = content.trim_start();
+    let rest = trimmed.strip_prefix("Version:")?;
+    let version = rest.trim();
+    if version.is_empty() {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+/// True for a changed spec line a version bump may touch: a
+/// `Version:` or `Release:` tag, a version macro definition, or a
+/// changelog entry line (`* date ...` header or `- ...` bullet).
+/// Anything else (a dependency, a patch line, a build flag) makes
+/// the change more than a bump.
+fn is_version_line(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    if trimmed.starts_with("Version:") || trimmed.starts_with("Release:") {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if (lower.starts_with("%define") || lower.starts_with("%global"))
+        && lower.contains("version")
+    {
+        return true;
+    }
+    if is_changelog_header(trimmed) || trimmed.starts_with("- ") {
+        return true;
+    }
+    false
+}
+
+/// True for a `%changelog` entry header: `* <weekday> <month>
+/// <day> <year> ...`. The weekday pins it to a changelog header
+/// rather than any other `*` line in the spec.
+fn is_changelog_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("* ") else {
+        return false;
+    };
+    let mut words = rest.split_whitespace();
+    matches!(
+        words.next(),
+        Some("Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
+    )
+}
+
+/// Refresh the signal snapshots for every non-terminal record, on
+/// every run: read the signals for each record through the
+/// per-instance client, record the snapshot on the record, and
+/// save the review queue (DryRun-guarded). Report-only: no posts,
+/// no review-state changes, no filings. A failed read on one
+/// record is recorded as `unknown` on that record and the run
+/// continues with the rest; a failure to enumerate instances or to
+/// open/save the queue is returned to the caller (main logs it and
+/// continues — the review queue is sidecar state and must not
+/// break the update pipeline).
+pub fn refresh_signals(
+    config: &Config,
+    own_sr_ids: &[u64],
+    http: &dyn geectl::http::HttpClient,
+    path: &str,
+    dry_run: &DryRun,
+) -> Result<SignalReport, ReviewQueueError> {
+    let mut queue = ReviewQueue::open(path)?;
+    let scan = enumerate_instances()
+        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    refresh_with_scan(config, own_sr_ids, http, &mut queue, dry_run, scan)
+}
+
+/// Run the refresh over an already-enumerated scan, so tests drive
+/// the per-arm report construction without touching the real geectl
+/// config or environment.
+fn refresh_with_scan(
+    config: &Config,
+    own_sr_ids: &[u64],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    scan: InstanceScan,
+) -> Result<SignalReport, ReviewQueueError> {
+    let mut report = SignalReport {
+        unscannable: scan.unscannable,
+        ..SignalReport::default()
+    };
+    for instance in &scan.instances {
+        for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
+            let (credentials, credential_error) = match backend {
+                PullRequestBackend::Obs => (
+                    instance.obs_credentials.clone(),
+                    instance.obs_error.clone(),
+                ),
+                PullRequestBackend::Gitea => (
+                    instance.gitea_credentials.clone(),
+                    instance.gitea_error.clone(),
+                ),
+            };
+            let Some(creds) = credentials else {
+                if let Some(error) = credential_error {
+                    report.instances.push(SignalInstanceReport {
+                        alias: instance.alias.clone(),
+                        url: instance.url.clone(),
+                        backend: backend.as_str().to_string(),
+                        error: Some(error),
+                        skipped: true,
+                        ..SignalInstanceReport::default()
+                    });
+                }
+                continue;
+            };
+            let instance_report = match backend {
+                PullRequestBackend::Obs => {
+                    match ObsClient::with_base_and_credentials(http, &instance.url, creds) {
+                        Ok(obs) => {
+                            let client = PullRequestClient::new(Some(&obs), None);
+                            refresh_on(
+                                &client,
+                                backend,
+                                &instance.alias,
+                                config,
+                                own_sr_ids,
+                                queue,
+                                dry_run,
+                            )
+                        }
+                        Err(e) => SignalInstanceReport {
+                            alias: instance.alias.clone(),
+                            url: instance.url.clone(),
+                            backend: backend.as_str().to_string(),
+                            error: Some(e.to_string()),
+                            ..SignalInstanceReport::default()
+                        },
+                    }
+                }
+                PullRequestBackend::Gitea => {
+                    match GiteaClient::with_base(http, &instance.url, creds) {
+                        Ok(gitea) => {
+                            let client = PullRequestClient::new(None, Some(&gitea));
+                            refresh_on(
+                                &client,
+                                backend,
+                                &instance.alias,
+                                config,
+                                own_sr_ids,
+                                queue,
+                                dry_run,
+                            )
+                        }
+                        Err(e) => SignalInstanceReport {
+                            alias: instance.alias.clone(),
+                            url: instance.url.clone(),
+                            backend: backend.as_str().to_string(),
+                            error: Some(e.to_string()),
+                            ..SignalInstanceReport::default()
+                        },
+                    }
+                }
+            };
+            let mut instance_report = instance_report;
+            instance_report.url = instance.url.clone();
+            report.refreshed += instance_report.refreshed;
+            report.failed += instance_report.failed;
+            report.instances.push(instance_report);
+        }
+    }
+    queue.save(dry_run)?;
+    Ok(report)
+}
+
+/// Refresh the snapshots for the non-terminal records on one
+/// instance arm. Terminal records are skipped: their refs left the
+/// server, so there is nothing to read. A failed read is recorded
+/// as `unknown` on the record (never green) and counted, and the
+/// refresh continues with the next record.
+fn refresh_on(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance_alias: &str,
+    config: &Config,
+    own_sr_ids: &[u64],
+    queue: &mut ReviewQueue,
+    _dry_run: &DryRun,
+) -> SignalInstanceReport {
+    let mut report = SignalInstanceReport {
+        alias: instance_alias.to_string(),
+        backend: backend.as_str().to_string(),
+        ..SignalInstanceReport::default()
+    };
+    let targets: Vec<ReviewRecord> = queue
+        .entries()
+        .iter()
+        .filter(|r| {
+            r.instance == instance_alias
+                && r.backend == backend.as_str()
+                && r.status != "terminal"
+        })
+        .cloned()
+        .collect();
+    for record in &targets {
+        let snapshot = read_signals(source, record, config, own_sr_ids);
+        let failed = !snapshot.read_errors.is_empty();
+        let json = match serde_json::to_value(&snapshot) {
+            Ok(json) => json,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot serialize signal snapshot for {} on {instance_alias}: {e}; leaving it as is",
+                    record.reference
+                );
+                report.failed += 1;
+                continue;
+            }
+        };
+        if queue.set_signal_snapshot(instance_alias, &record.reference, json) {
+            report.refreshed += 1;
+            if failed {
+                report.failed += 1;
+            }
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3187,6 +4774,22 @@ mod tests {
             self.show_answers.push((reference.to_string(), answer));
             self
         }
+
+        fn with_diff(mut self, reference: &str, answer: Result<String, GeectlError>) -> Self {
+            self.diff_answers.push((reference.to_string(), answer));
+            self
+        }
+
+        fn with_build(
+            mut self,
+            project: &str,
+            package: &str,
+            answer: Result<BuildResults, GeectlError>,
+        ) -> Self {
+            self.build_answers
+                .push((format!("{project}/{package}"), answer));
+            self
+        }
     }
 
     impl PullRequestSource for FakeSource {
@@ -3242,17 +4845,50 @@ mod tests {
                 format!("fake source has no show answer for {key}"),
             ))
         }
-        /// The raw OBS submit request for an OBS id, through geectl's
-        /// `ObsClient::show_request` — the full action list, not the
-        /// unified first-action view. The signal readers fail closed
-        /// on a request with anything but exactly one supported
-        /// submit action (see `read_signals`).
-        fn obs_request(&self, id: u64) -> Result<Request, GeectlError>;
-        /// The Gitea token owner, through geectl's
-        /// `GiteaClient::whoami` — the acting identity for the Gitea
-        /// arm. The OBS arm has no such read: its acting identity is
-        /// the Basic username of the instance's OBS credentials.
-        fn whoami(&self) -> Result<GiteaUser, GeectlError>;
+
+        fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError> {
+            let key = reference.to_string();
+            for (stored, answer) in &self.diff_answers {
+                if *stored == key {
+                    return match answer {
+                        Ok(text) => Ok(text.clone()),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("fake source has no diff answer for {key}"),
+            ))
+        }
+
+        fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
+            let key = format!("{project}/{package}");
+            for (stored, answer) in &self.build_answers {
+                if *stored == key {
+                    return match answer {
+                        Ok(matrix) => Ok(matrix.clone()),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("fake source has no build answer for {key}"),
+            ))
+        }
+
+    /// The raw OBS submit request for an OBS id, through geectl's
+    /// `ObsClient::show_request` — the full action list, not the
+    /// unified first-action view. The signal readers fail closed
+    /// on a request with anything but exactly one supported
+    /// submit action (see `read_signals`).
+    fn obs_request(&self, id: u64) -> Result<Request, GeectlError>;
+    /// The Gitea token owner, through geectl's
+    /// `GiteaClient::whoami` — the acting identity for the Gitea
+    /// arm. The OBS arm has no such read: its acting identity is
+    /// the Basic username of the instance's OBS credentials.
+    fn whoami(&self) -> Result<GiteaUser, GeectlError>;
     }
 
     fn err(kind: ErrorKind, message: &str) -> GeectlError {
@@ -4601,7 +6237,12 @@ mod tests {
     }
 
     fn signal_record(reference: &str, backend: &str) -> ReviewRecord {
-        ReviewRecord::new(reference, "default", backend, "bump foo", "someone", None)
+        let mut record =
+            ReviewRecord::new(reference, "default", backend, "bump foo", "someone", None);
+        // The record lives on the test filing instance, so the
+        // own-filing check can match it.
+        record.instance_url = OBS_FILING_URL.to_string();
+        record
     }
 
     fn obs_pr_with_reviews(reviews: Vec<ReviewOpinion>) -> PullRequest {
@@ -4640,6 +6281,22 @@ mod tests {
     // spec `Version:` and a new changelog entry.
     const OBS_BUMP_DIFF: &str = "changes files:\n--------------\n--- foo.changes\n+++ foo.changes\n@@ -1,0 +1,5 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\nspec files:\n-----------\n--- foo.spec\n+++ foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n-Version:        1.0\n+Version:        1.1\n Release:        0\n";
 
+    // OBS plain-text diff for a version bump whose tarball
+    // changed too: the spec only bumps the version, but the
+    // archive was never inspected, so it is not a bump-only
+    // change.
+    const TARBALL_BUMP_DIFF: &str = "changes files:\n--------------\n--- foo.changes\n+++ foo.changes\n@@ -1,0 +1,5 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\nspec files:\n-----------\n--- foo.spec\n+++ foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n-Version:        1.0\n+Version:        1.1\n Release:        0\n\nother changes:\n--------------\n\n++++++ foo-1.0.tar.gz -> foo-1.1.tar.gz\n--- README.md\n+++ README.md\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+
+    // A version bump through a `%define version` macro.
+    const VERSION_MACRO_DIFF: &str = "diff --git a/foo.spec b/foo.spec\nindex 111..222 100644\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n-%define version 1.0\n+%define version 1.1\n Release:        0\n %description\n Some text\ndiff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
+
+    // The same shape, but the macro is `foo_version`: not a
+    // version definition.
+    const FOO_VERSION_MACRO_DIFF: &str = "diff --git a/foo.spec b/foo.spec\nindex 111..222 100644\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n-%define foo_version 1.0\n+%define foo_version 1.1\n Release:        0\n %description\n Some text\ndiff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
+
+    // A Release-only change: not a version bump.
+    const RELEASE_ONLY_DIFF: &str = "diff --git a/foo.spec b/foo.spec\nindex 111..222 100644\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n Version:        1.1\n-Release:        0\n+Release:        1\n %description\n Some text\ndiff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
+
     // OBS plain-text diff for a new package (obs:1274565, trimmed):
     // `++++++ new ... file:` markers, no `--- /dev/null`.
     const OBS_NEW_DIFF: &str = "changes files:\n--------------\n\n++++++ new changes file:\n--- python-pyproject-examples.changes\n+++ python-pyproject-examples.changes\n@@ -0,0 +1,9 @@\n+-------------------------------------------------------------------\n+Thu Feb 27 10:00:28 UTC 2025 - ecsos <ecsos@opensuse.org>\n+\n+- Add %{?sle15_python_module_pythons}\n+\n+-------------------------------------------------------------------\n+Fri Jul 26 07:14:39 UTC 2024 - Steve Kowalik <steven.kowalik@suse.com>\n+\n+- Initial release of 2023.6.30\n\nnew:\n----\n  pyproject_examples-2023.6.30.tar.gz\n  python-pyproject-examples.changes\n  python-pyproject-examples.spec\n\nspec files:\n-----------\n\n++++++ new spec file:\n--- python-pyproject-examples.spec\n+++ python-pyproject-examples.spec\n@@ -0,0 +1,61 @@\n+#\n+# spec file for package python-pyproject-examples\n+#\n+# Copyright (c) 2024 SUSE LLC\n+#\n+Name:           python-pyproject-examples\n+Version:        2023.6.30\n+Release:        0\n+Summary:        Example pyproject.toml configs for testing\n+License:        MIT\n";
@@ -4663,12 +6320,17 @@ mod tests {
     fn signal_snapshot_serde_roundtrip() {
         let snapshot = SignalSnapshot {
             read_at: "123".to_string(),
+            freshness: "tok".to_string(),
+            target_repository: "devel:foo/foo".to_string(),
+            target_branch: None,
             build: BuildSignal {
                 status: "all_green".to_string(),
                 cells: vec![BuildCell {
                     repository: "openSUSE_Tumbleweed".to_string(),
                     arch: "x86_64".to_string(),
                     code: "succeeded".to_string(),
+                    dirty: false,
+                    repository_code: "published".to_string(),
                 }],
                 target_status: "all_green".to_string(),
                 target_reason: None,
@@ -4680,12 +6342,15 @@ mod tests {
                     reviewer: "alice".to_string(),
                     state: "approved".to_string(),
                 }],
+                head_commit: Some("srcmd5".to_string()),
                 reason: None,
             },
             diff: DiffSignal {
                 files: vec!["foo.spec".to_string()],
                 spec_changed: true,
                 version_bump_only: true,
+                tarball_changed: false,
+                truncated: false,
                 patches_changed: false,
                 new_files: Vec::new(),
                 changelog_changed: true,
@@ -4764,6 +6429,15 @@ mod tests {
         assert_eq!(review_state(&approved).state, "approved");
         let asked = obs_pr_with_reviews(vec![review_opinion("alice", OpinionState::Asked)]);
         assert_eq!(review_state(&asked).state, "asked_pending");
+        // An outstanding ask dominates a stale approval: the
+        // approval predates the current head, the ask does not.
+        let approved_and_asked = obs_pr_with_reviews(vec![
+            review_opinion("alice", OpinionState::Approved),
+            review_opinion("bob", OpinionState::Asked),
+        ]);
+        let signal = review_state(&approved_and_asked);
+        assert_eq!(signal.state, "asked_pending");
+        assert_eq!(signal.head_commit.as_deref(), Some("srcmd5"));
         let none = obs_pr_with_reviews(vec![]);
         assert_eq!(review_state(&none).state, "none");
     }
@@ -4808,6 +6482,9 @@ mod tests {
     }
 
     #[test]
+    fn cve_ids_scan_validates_and_dedups() {
+        let found = cve_ids_in("Fix CVE-2026-12345 and cve-2026-12345, not CVE-123 or CVE-2026-12.");
+
     fn parse_diff_obs_modify_format() {
         let diff = parse_diff(OBS_MODIFY_DIFF);
         assert_eq!(
@@ -4823,6 +6500,8 @@ mod tests {
         // The BuildRequires lines and the _patchinfo file make it
         // more than a bump.
         assert!(!diff.version_bump_only);
+        // The tarball change is recorded, not silently skipped.
+        assert!(diff.tarball_changed);
         assert_eq!(diff.new_version.as_deref(), Some("5.49.0"));
         assert_eq!(diff.cve_ids, vec!["CVE-2026-33186"]);
         // _patchinfo is a real package file under the second
@@ -4895,6 +6574,61 @@ mod tests {
     }
 
     #[test]
+    fn parse_diff_tarball_bump_is_not_bump_only() {
+        // A version bump whose tarball changed is not a
+        // bump-only change: the archive contents were never
+        // inspected.
+        let diff = parse_diff(TARBALL_BUMP_DIFF);
+        assert_eq!(diff.files, vec!["foo.changes", "foo.spec"]);
+        assert!(diff.spec_changed);
+        assert!(diff.tarball_changed);
+        assert!(!diff.version_bump_only);
+        assert_eq!(diff.new_version.as_deref(), Some("1.1"));
+    }
+
+    #[test]
+    fn parse_diff_version_macro_name_must_be_exact() {
+        // `%define version` is a version definition; a macro
+        // merely ending in `_version` is not.
+        let diff = parse_diff(VERSION_MACRO_DIFF);
+        assert!(diff.version_bump_only);
+        let diff = parse_diff(FOO_VERSION_MACRO_DIFF);
+        assert!(!diff.version_bump_only);
+        // A Release-only change is not a version bump.
+        let diff = parse_diff(RELEASE_ONLY_DIFF);
+        assert!(!diff.version_bump_only);
+    }
+
+    #[test]
+    fn parse_diff_scale_caps() {
+        // A diff past the line cap stops, says so, and is never
+        // called a bump.
+        let mut big =
+            String::from("diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n");
+        for _ in 0..=MAX_DIFF_LINES {
+            big.push_str(" context\n");
+        }
+        let diff = parse_diff(&big);
+        assert!(diff.truncated);
+        assert_eq!(
+            diff.reason.as_deref(),
+            Some("diff truncated at the parse cap; uninspected tail")
+        );
+        assert!(!diff.version_bump_only);
+        // A diff past the file cap stops the same way.
+        let mut many = String::new();
+        for i in 0..=MAX_DIFF_FILES {
+            many.push_str(&format!("diff --git a/f{i}.spec b/f{i}.spec\n"));
+        }
+        let diff = parse_diff(&many);
+        assert!(diff.truncated);
+        assert_eq!(
+            diff.reason.as_deref(),
+            Some("diff truncated at the parse cap; uninspected tail")
+        );
+    }
+
+    #[test]
     fn version_line_strips_trailing_comment() {
         assert_eq!(
             version_line("Version:        1.1 # comment").as_deref(),
@@ -4920,67 +6654,102 @@ mod tests {
     }
 
     #[test]
+    fn cve_ids_in_turkish_i_does_not_panic() {
+        // A Turkish dotted capital I expands to two code points
+        // under `to_lowercase`; a byte scan over the original
+        // must never slice inside a multi-byte character.
+        assert_eq!(
+            cve_ids_in("Fix CVE-2026-12345 in İstanbul and CVE-2026-99999"),
+            vec!["CVE-2026-12345", "CVE-2026-99999"]
+        );
+        assert_eq!(cve_ids_in("İCVE-2026-12345"), vec!["CVE-2026-12345"]);
+        assert!(cve_ids_in("İstanbul").is_empty());
+    }
+
+    #[test]
     fn build_classify_all_green_any_failed_building_unknown() {
-        // All green needs a green cell on Tumbleweed and on Leap 16.
+        fn cell(repository: &str, arch: &str, code: &str) -> BuildCell {
+            BuildCell {
+                repository: repository.to_string(),
+                arch: arch.to_string(),
+                code: code.to_string(),
+                dirty: false,
+                repository_code: "published".to_string(),
+            }
+        }
+        // All green needs a settled clean cell for every required
+        // combination: Tumbleweed and Leap 16, x86_64 and aarch64.
         assert_eq!(
             classify_build(&[
-                BuildCell {
-                    repository: "openSUSE_Tumbleweed".to_string(),
-                    arch: "x86_64".to_string(),
-                    code: "succeeded".to_string(),
-                },
-                BuildCell {
-                    repository: "openSUSE_Leap_16.0".to_string(),
-                    arch: "x86_64".to_string(),
-                    code: "succeeded".to_string(),
-                },
+                cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                cell("openSUSE_Leap_16.0", "aarch64", "succeeded"),
             ]),
             "all_green"
         );
+        // Three of the four combos is unknown, not all green.
+        assert_eq!(
+            classify_build(&[
+                cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            ]),
+            "unknown"
+        );
         // Tumbleweed green alone is unknown, not all green.
         assert_eq!(
-            classify_build(&[BuildCell {
-                repository: "openSUSE_Tumbleweed".to_string(),
-                arch: "x86_64".to_string(),
-                code: "succeeded".to_string(),
-            }]),
+            classify_build(&[cell("openSUSE_Tumbleweed", "x86_64", "succeeded")]),
             "unknown"
         );
         assert_eq!(
             classify_build(&[
-                BuildCell {
-                    repository: "openSUSE_Tumbleweed".to_string(),
-                    arch: "x86_64".to_string(),
-                    code: "succeeded".to_string(),
-                },
-                BuildCell {
-                    repository: "openSUSE_Leap_16.0".to_string(),
-                    arch: "x86_64".to_string(),
-                    code: "succeeded".to_string(),
-                },
-                BuildCell {
-                    repository: "openSUSE_Tumbleweed".to_string(),
-                    arch: "aarch64".to_string(),
-                    code: "failed".to_string(),
-                },
+                cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                cell("openSUSE_Tumbleweed", "aarch64", "failed"),
             ]),
             "any_failed"
         );
         assert_eq!(
-            classify_build(&[BuildCell {
-                repository: "openSUSE_Tumbleweed".to_string(),
-                arch: "x86_64".to_string(),
-                code: "building".to_string(),
-            }]),
+            classify_build(&[cell("openSUSE_Tumbleweed", "x86_64", "building")]),
             "building"
         );
         assert_eq!(classify_build(&[]), "unknown");
         assert_eq!(
-            classify_build(&[BuildCell {
-                repository: "openSUSE_Tumbleweed".to_string(),
-                arch: "x86_64".to_string(),
-                code: "disabled".to_string(),
-            }]),
+            classify_build(&[cell("openSUSE_Tumbleweed", "x86_64", "disabled")]),
+            "unknown"
+        );
+        // A dirty cell earns no green credit, even when the
+        // package built: the result it reports is stale.
+        assert_eq!(
+            classify_build(&[
+                cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                BuildCell {
+                    repository: "openSUSE_Leap_16.0".to_string(),
+                    arch: "aarch64".to_string(),
+                    code: "succeeded".to_string(),
+                    dirty: true,
+                    repository_code: "published".to_string(),
+                },
+            ]),
+            "unknown"
+        );
+        // A broken repository earns no green credit either.
+        assert_eq!(
+            classify_build(&[
+                cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                BuildCell {
+                    repository: "openSUSE_Leap_16.0".to_string(),
+                    arch: "aarch64".to_string(),
+                    code: "succeeded".to_string(),
+                    dirty: false,
+                    repository_code: "broken".to_string(),
+                },
+            ]),
             "unknown"
         );
     }
@@ -4993,6 +6762,10 @@ mod tests {
         assert!(!is_signal_repo("openSUSE_Leap_15.6"));
         assert!(!is_signal_repo("SLE_15_SP6"));
         assert!(!is_signal_repo("openSUSE_Factory"));
+        // A staging repository whose name merely starts with a
+        // signal repo's name earns no green credit.
+        assert!(!is_signal_repo("openSUSE_Tumbleweed_staging"));
+        assert!(!is_signal_repo("openSUSE_Leap_16.0_staging"));
     }
 
     #[test]
@@ -5001,6 +6774,7 @@ mod tests {
             ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
             ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
             ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
             ("openSUSE_Leap_15.6", "x86_64", "failed"),
             ("openSUSE_Tumbleweed", "ppc64le", "failed"),
         ]);
@@ -5009,7 +6783,7 @@ mod tests {
         assert_eq!(status, "all_green");
         // The Leap 15.6 failure and the ppc64le failure are outside
         // the signal's repos/arches, so they do not count.
-        assert_eq!(cells.len(), 3);
+        assert_eq!(cells.len(), 4);
     }
 
     #[test]
@@ -5018,6 +6792,7 @@ mod tests {
             ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
             ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
             ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
         ]);
         let source = FakeSource::new(vec![])
             .with_show(
@@ -5027,6 +6802,7 @@ mod tests {
                     OpinionState::Approved,
                 )])),
             )
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
             .with_build("home:alice", "foo", Ok(green))
             .with_build(
@@ -5034,12 +6810,20 @@ mod tests {
                 "foo",
                 Ok(build_matrix(vec![
                     ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
                     ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
                 ])),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[123]);
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[(OBS_FILING_URL.to_string(), 123)],
+            "test-token",
+        );
         assert!(snapshot.read_errors.is_empty());
         assert_eq!(snapshot.build.status, "all_green");
         assert_eq!(snapshot.build.target_status, "all_green");
@@ -5069,6 +6853,7 @@ mod tests {
         // The author is a maintainer of the target package.
         let maintainer = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
             .with_build(
                 "home:alice",
@@ -5090,13 +6875,14 @@ mod tests {
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&maintainer, &record, &test_config(), &[]);
+        let snapshot = read_signals(&maintainer, &record, &test_config(), &[], "test-token");
         assert_eq!(snapshot.author.is_package_maintainer, Some(true));
         // The author matches no name, but the list is non-empty:
         // a group in the list could hold them, so it is unknown,
         // not a false claim of non-maintainership.
         let not_maintainer = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
             .with_build(
                 "home:alice",
@@ -5117,11 +6903,12 @@ mod tests {
                 )])),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
-        let snapshot = read_signals(&not_maintainer, &record, &test_config(), &[]);
+        let snapshot = read_signals(&not_maintainer, &record, &test_config(), &[], "test-token");
         assert_eq!(snapshot.author.is_package_maintainer, None);
         // An empty maintainers list proves there is no maintainer.
         let nobody = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
             .with_build(
                 "home:alice",
@@ -5142,11 +6929,12 @@ mod tests {
                 )])),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![]));
-        let snapshot = read_signals(&nobody, &record, &test_config(), &[]);
+        let snapshot = read_signals(&nobody, &record, &test_config(), &[], "test-token");
         assert_eq!(snapshot.author.is_package_maintainer, Some(false));
         // A failed maintainers read is unknown, never a false claim.
         let failed = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
             .with_build(
                 "home:alice",
@@ -5167,7 +6955,7 @@ mod tests {
                 )])),
             )
             .with_maintainers("devel:foo", "foo", Err(err(ErrorKind::ServerError, "boom")));
-        let snapshot = read_signals(&failed, &record, &test_config(), &[]);
+        let snapshot = read_signals(&failed, &record, &test_config(), &[], "test-token");
         assert_eq!(snapshot.author.is_package_maintainer, None);
         assert!(snapshot
             .read_errors
@@ -5178,6 +6966,7 @@ mod tests {
     #[test]
     fn read_signals_excluded_package_and_cve() {
         let source = FakeSource::new(vec![])
+            .with_obs_request(124, Ok(obs_request_single_submit(124)))
             .with_show(
                 "obs:124",
                 Ok({
@@ -5194,7 +6983,7 @@ mod tests {
             .with_diff("obs:124", Ok(CVE_DIFF.to_string()))
             .with_maintainers("devel:gcc", "gcc", Ok(vec![]));
         let record = signal_record("obs:124", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[]);
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
         assert_eq!(snapshot.package.is_excluded, Some(true));
         assert_eq!(snapshot.package.is_security, Some(true));
         assert_eq!(snapshot.author.is_package_maintainer, Some(false));
@@ -5212,7 +7001,7 @@ mod tests {
         let source =
             FakeSource::new(vec![]).with_show("obs:125", Err(err(ErrorKind::ServerError, "boom")));
         let record = signal_record("obs:125", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[]);
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
         assert_eq!(snapshot.build.status, "unknown");
         assert_eq!(snapshot.review.state, "unknown");
         assert_eq!(snapshot.server.status, "unknown");
@@ -5245,7 +7034,7 @@ mod tests {
             )
             .with_diff("gitea:alice/foo#7", Ok(BUMP_DIFF.to_string()));
         let record = signal_record("gitea:alice/foo#7", "gitea");
-        let snapshot = read_signals(&source, &record, &test_config(), &[]);
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
         assert_eq!(snapshot.build.status, "unknown");
         assert!(snapshot.build.reason.is_some());
         assert!(snapshot.diff.version_bump_only);
@@ -5253,6 +7042,26 @@ mod tests {
         // no read error is recorded for it.
         assert!(snapshot.read_errors.is_empty());
         assert_eq!(snapshot.author.is_package_maintainer, None);
+    }
+
+    #[test]
+    fn read_signals_multi_action_obs_fails_closed() {
+        // A request with a clean first submit action and a
+        // second add_role action is unknown, never classified
+        // from the first action's endpoints.
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_multi_action(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert_eq!(snapshot.build.status, "unknown");
+        assert_eq!(snapshot.review.state, "unknown");
+        assert_eq!(snapshot.server.status, "unknown");
+        assert!(snapshot
+            .read_errors
+            .iter()
+            .any(|e| e.contains("2 action(s) (submit, add_role)")));
     }
 
     #[test]
@@ -5288,9 +7097,10 @@ mod tests {
         let report = refresh_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &test_config(),
             &[],
+            "test-token",
             &mut queue,
             &live_run,
         );
@@ -5311,13 +7121,16 @@ mod tests {
                     OpinionState::Approved,
                 )])),
             )
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
             .with_build(
                 "home:alice",
                 "foo",
                 Ok(build_matrix(vec![
                     ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
                     ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
                 ])),
             )
             .with_build(
@@ -5325,7 +7138,9 @@ mod tests {
                 "foo",
                 Ok(build_matrix(vec![
                     ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
                     ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
                 ])),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
@@ -5338,9 +7153,10 @@ mod tests {
         let report = refresh_on(
             &source,
             PullRequestBackend::Obs,
-            "default",
+            &test_instance(),
             &test_config(),
             &[],
+            "test-token",
             &mut queue,
             &live_run,
         );
@@ -5352,6 +7168,59 @@ mod tests {
         assert_eq!(snapshot.build.status, "all_green");
         assert_eq!(snapshot.review.state, "approved");
         assert!(snapshot.diff.version_bump_only);
+        assert_eq!(snapshot.freshness, "test-token");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn refresh_on_skips_retargeted_out_of_scope() {
+        // The record's snapshot targets devel:foo/foo, but the
+        // server now shows the request retargeted to
+        // home:alice/foo, which the qualified watch list does
+        // not cover: the fresh snapshot is not stored and the
+        // run counts it as skipped, not refreshed.
+        let mut config = test_config();
+        config.packages = vec!["devel:foo/foo".to_string()];
+        let retargeted = {
+            let mut pr = obs_pr_with_reviews(vec![]);
+            pr.target.repository = "home:alice/foo".to_string();
+            pr
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(retargeted))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let path = tmp_path("refresh-retarget");
+        let live_run = live();
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(base_snapshot()).unwrap(),
+        );
+        queue.save(&live_run).unwrap();
+        let report = refresh_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            "test-token",
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.refreshed, 0);
+        assert_eq!(report.skipped_out_of_scope, 1);
+        // The stored snapshot is the old one, not the
+        // retargeted read.
+        let record = queue.find("default", "obs:123").unwrap();
+        let snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        assert_eq!(snapshot.freshness, "");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
