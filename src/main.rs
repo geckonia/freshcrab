@@ -788,7 +788,7 @@ fn run_hygiene_cli(args: &[String]) -> ExitCode {
         }
         return ExitCode::from(0);
     }
-    let projects = match freshcrab::hygiene::resolve_hygiene_projects(&config, &projects) {
+    let projects = match freshcrab::hygiene::resolve_hygiene_projects_from_env(&config, &projects) {
         Ok(projects) => projects,
         Err(e) => {
             // The error can name the username (an invalid
