@@ -700,34 +700,6 @@ fn print_hygiene_usage(to_stdout: bool) {
     }
 }
 
-/// Resolve the projects a hygiene run sweeps: the `--project` flags
-/// first, then `hygiene_projects` from the config, then the home
-/// project (`home_project` from the config, else `home:{OSC_USERNAME}`).
-fn resolve_hygiene_projects(
-    config: &freshcrab::config::Config,
-    cli_projects: &[String],
-) -> Result<Vec<String>, String> {
-    if !cli_projects.is_empty() {
-        return Ok(cli_projects.to_vec());
-    }
-    if !config.hygiene_projects.is_empty() {
-        return Ok(config.hygiene_projects.clone());
-    }
-    if !config.home_project.is_empty() {
-        return Ok(vec![config.home_project.clone()]);
-    }
-    match std::env::var("OSC_USERNAME")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(username) => Ok(vec![format!("home:{}", username.trim())]),
-        None => Err(
-            "no projects to sweep: pass --project, set hygiene_projects in the config, or set OSC_USERNAME"
-                .to_string(),
-        ),
-    }
-}
-
 /// The `freshcrab hygiene` subcommand: run both project-hygiene
 /// sweeps (issue #22) report-only over the resolved projects and
 /// print the findings as JSON on stdout. The kill switch pauses the
@@ -816,7 +788,7 @@ fn run_hygiene_cli(args: &[String]) -> ExitCode {
         }
         return ExitCode::from(0);
     }
-    let projects = match resolve_hygiene_projects(&config, &projects) {
+    let projects = match freshcrab::hygiene::resolve_hygiene_projects(&config, &projects) {
         Ok(projects) => projects,
         Err(e) => {
             // The error can name the username (an invalid
@@ -831,7 +803,6 @@ fn run_hygiene_cli(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-
 
     // The OBS client carries the credentials the sweeps need (the
     // build results and the request search are authenticated reads);
