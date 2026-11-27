@@ -132,23 +132,102 @@ fn settled_failure_codes(entries: &[MatrixEntry]) -> Option<Vec<String>> {
 
 /// True when `project` is a Tumbleweed-family build target: the
 /// Factory project itself, the Tumbleweed distribution project, or a
-/// Factory port (`openSUSE:Factory:*` — zSystems, PowerPC, ARM,
-/// RISCV).
+/// Factory port (zSystems, PowerPC, ARM, RISCV). `openSUSE:Slowroll`
+/// is a distinct distribution, not a Tumbleweed build target, so it
+/// does not count here.
 pub fn is_tumbleweed_path_project(project: &str) -> bool {
-    project == "openSUSE:Factory"
-        || project == "openSUSE:Tumbleweed"
-        || project.starts_with("openSUSE:Factory:")
+    matches!(
+        project,
+        "openSUSE:Factory"
+            | "openSUSE:Tumbleweed"
+            | "openSUSE:Factory:zSystems"
+            | "openSUSE:Factory:PowerPC"
+            | "openSUSE:Factory:ARM"
+            | "openSUSE:Factory:RISCV"
+    )
 }
 
 /// True when the repository targets Tumbleweed: its primary build
 /// path (the first path) targets the Tumbleweed family. The first
 /// path is the repo's primary target; a secondary Factory path on a
 /// Leap repo does not make it Tumbleweed.
-pub fn repo_is_tumbleweed(repo: &Repository) -> bool {
+#[cfg(test)]
+fn repo_is_tumbleweed(repo: &Repository) -> bool {
     repo.paths
         .first()
         .map(|(project, _)| is_tumbleweed_path_project(project))
         .unwrap_or(false)
+}
+
+/// Whether `repo` (in `project`) targets Tumbleweed, following the
+/// first path transitively through the project's own tree. A repo
+/// whose first path points at the swept project itself or one of its
+/// subprojects builds against that target repo, so the family check
+/// applies to the referenced repo's first path instead (e.g. the
+/// `py315` repo paths to the backports `py315` repo, which paths to
+/// `openSUSE:Tumbleweed`). The walk is bounded by a visited set, so
+/// a cycle stops it. An indirection that cannot be resolved — a
+/// cycle, a target that is not found, or a referenced repo missing
+/// from the target — counts the repo as non-Tumbleweed, so it stays
+/// in the must-fail set for a devel-only package: the fail-closed
+/// direction (a package is not listed as long-broken when a repo
+/// whose target cannot be read shows no settled failure). Any other
+/// read failure fails loudly. Target metas are cached in `cache`
+/// across repos.
+fn repo_is_tumbleweed_resolved(
+    obs: &ObsClient,
+    project: &str,
+    repo: &Repository,
+    cache: &mut HashMap<String, Option<ProjectMeta>>,
+) -> Result<bool, GeectlError> {
+    let mut current_project = project.to_string();
+    let mut current_name = repo.name.clone();
+    let mut current_paths = repo.paths.clone();
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    loop {
+        let Some((path_project, path_repo)) = current_paths.first().cloned() else {
+            return Ok(false);
+        };
+        if is_tumbleweed_path_project(&path_project) {
+            return Ok(true);
+        }
+        // Only follow the indirection inside the swept project's own
+        // tree; an external target is a direct build target, not
+        // Tumbleweed.
+        if path_project != project && !path_project.starts_with(&format!("{project}:")) {
+            return Ok(false);
+        }
+        if !visited.insert((current_project.clone(), current_name.clone())) {
+            // Cycle: cannot resolve; count the repo (fail-closed).
+            return Ok(false);
+        }
+        if !cache.contains_key(&path_project) {
+            match obs.project_meta_authenticated(&path_project) {
+                Ok(target) => {
+                    cache.insert(path_project.clone(), Some(target));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    cache.insert(path_project.clone(), None);
+                }
+                Err(e) => return Err(map_credentials_error(e)),
+            }
+        }
+        let Some(target_meta) = &cache[&path_project] else {
+            // Target not found: count the repo (fail-closed).
+            return Ok(false);
+        };
+        let Some(target_repo) = target_meta
+            .repositories
+            .iter()
+            .find(|r| r.name == path_repo)
+        else {
+            // Referenced repo not in the target: count the repo (fail-closed).
+            return Ok(false);
+        };
+        current_project = path_project;
+        current_name = target_repo.name.clone();
+        current_paths = target_repo.paths.clone();
+    }
 }
 
 /// True when `source_project` is `project` itself or a branch of it.
@@ -421,9 +500,11 @@ fn ever_integrated(obs: &ObsClient, project: &str, package: &str) -> Result<bool
 /// unproven.
 /// `factory_packages` is the Factory package list, fetched once by
 /// the caller and shared across projects. A repository flagged
-/// obsolete by the other sweep still counts here: the sweeps are
-/// independent, and an obsolete path says nothing about the
-/// repository's build state.
+/// obsolete by the other sweep still counts here: the sweeps do not
+/// filter each other by construction, and the report carries both
+/// findings, so a reader can tell a platform-caused failure (the
+/// path target is gone, which is plausibly what makes the repo's
+/// builds fail) from a package-caused one.
 pub fn sweep_long_broken(
     obs: &ObsClient,
     project: &str,
@@ -482,6 +563,18 @@ fn sweep_long_broken_with_meta(
         )
         .map_err(map_credentials_error)?;
 
+    // Each repository's Tumbleweed status, resolved once: the check
+    // follows the first path transitively through the project's own
+    // tree (a repo building against a subproject repo ultimately
+    // builds against that repo's target), and may fetch subproject
+    // metas, cached.
+    let mut meta_cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
+    let mut is_tumbleweed: HashMap<String, bool> = HashMap::new();
+    for repo in &meta.repositories {
+        let tw = repo_is_tumbleweed_resolved(obs, project, repo, &mut meta_cache)?;
+        is_tumbleweed.insert(repo.name.clone(), tw);
+    }
+
     // The build matrix, keyed by (repository, base package): the
     // statuses with the architecture each came from and whether the
     // cell carrying them is settled. Cells from another project are
@@ -516,7 +609,7 @@ fn sweep_long_broken_with_meta(
         let mut failures: Vec<RepoFailure> = Vec::new();
         let mut unproven = false;
         for repo in &meta.repositories {
-            if in_factory || !repo_is_tumbleweed(repo) {
+            if in_factory || !is_tumbleweed[&repo.name] {
                 let entries = by_repo_package.get(&(repo.name.clone(), package.clone()));
                 match entries.and_then(|entries| settled_failure_codes(entries)) {
                     Some(codes) => failures.push(RepoFailure {
@@ -664,9 +757,13 @@ pub fn run_hygiene(
 /// first, then `hygiene_projects` from the config, then the home
 /// project (`home_project` from the config, else `home:{OSC_USERNAME}`).
 /// Duplicates are kept here; `run_hygiene` dedupes them.
+/// `osc_username` is the `OSC_USERNAME` value (None when unset);
+/// taking it as a parameter keeps the resolution hermetically
+/// testable instead of depending on the ambient environment.
 pub fn resolve_hygiene_projects(
     config: &crate::config::Config,
     cli_projects: &[String],
+    osc_username: Option<&str>,
 ) -> Result<Vec<String>, String> {
     if !cli_projects.is_empty() {
         return Ok(cli_projects.to_vec());
@@ -677,16 +774,38 @@ pub fn resolve_hygiene_projects(
     if !config.home_project.is_empty() {
         return Ok(vec![config.home_project.clone()]);
     }
-    match std::env::var("OSC_USERNAME")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(username) => Ok(vec![format!("home:{}", username.trim())]),
+    match osc_username.filter(|v| !v.trim().is_empty()) {
+        Some(username) => {
+            let username = username.trim();
+            // The derived home project is user input through the
+            // environment: validate the username like a configured
+            // home project, so a value that breaks the project name
+            // fails here instead of reaching a URL.
+            if username.contains(':') || !crate::collectors::valid_obs_name(username) {
+                return Err(format!(
+                    "invalid OSC_USERNAME {username:?}: expected a valid OBS username"
+                ));
+            }
+            Ok(vec![format!("home:{username}")])
+        }
         None => Err(
             "no projects to sweep: pass --project, set hygiene_projects in the config, or set OSC_USERNAME"
                 .to_string(),
         ),
     }
+}
+
+/// The same resolution with the `OSC_USERNAME` value read from the
+/// environment. Thin wrapper over `resolve_hygiene_projects`.
+pub fn resolve_hygiene_projects_from_env(
+    config: &crate::config::Config,
+    cli_projects: &[String],
+) -> Result<Vec<String>, String> {
+    resolve_hygiene_projects(
+        config,
+        cli_projects,
+        std::env::var("OSC_USERNAME").ok().as_deref(),
+    )
 }
 
 /// The current unix time, for stamping a run. A clock that cannot
@@ -937,32 +1056,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            resolve_hygiene_projects(&cfg, &["home:scarabeus_iv".to_string()]).unwrap(),
+            resolve_hygiene_projects(&cfg, &["home:bob".to_string()], None).unwrap(),
             vec!["home:bob".to_string()]
         );
         // Config hygiene_projects next.
         assert_eq!(
-            resolve_hygiene_projects(&cfg, &[]).unwrap(),
+            resolve_hygiene_projects(&cfg, &[], None).unwrap(),
             vec!["devel:languages:python".to_string()]
         );
         // Then home_project.
         let cfg = load_config_text("home_project: home:bob\n").unwrap();
         assert_eq!(
-            resolve_hygiene_projects(&cfg, &[]).unwrap(),
+            resolve_hygiene_projects(&cfg, &[], None).unwrap(),
             vec!["home:bob".to_string()]
         );
+        // Then home:{OSC_USERNAME}.
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(
+            resolve_hygiene_projects(&cfg, &[], Some("bob")).unwrap(),
+            vec!["home:bob".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolve_projects_rejects_an_invalid_derived_username() {
+        use crate::config::load_config_text;
+        let cfg = load_config_text("").unwrap();
+        let err = resolve_hygiene_projects(&cfg, &[], Some("foo/bar")).unwrap_err();
+        assert!(err.contains("foo/bar"), "invalid username was not rejected");
+        let err = resolve_hygiene_projects(&cfg, &[], Some("foo:bar")).unwrap_err();
+        assert!(err.contains("foo:bar"), "invalid username was not rejected");
     }
 
     #[test]
     fn resolve_projects_errors_with_no_source() {
         use crate::config::load_config_text;
         let cfg = load_config_text("").unwrap();
-        // No CLI, no config, no OSC_USERNAME in the test env (the
-        // suite does not set it): an error, not a guessed project.
-        // (If the ambient env carries OSC_USERNAME this errors
-        // differently; the suite runs without it.)
-        if std::env::var("OSC_USERNAME").is_err() {
-            assert!(resolve_hygiene_projects(&cfg, &[]).is_err());
-        }
+        // No CLI, no config, no OSC_USERNAME: an error, not a
+        // guessed project. Hermetic: the username is passed
+        // explicitly, so the ambient environment cannot change it.
+        assert!(resolve_hygiene_projects(&cfg, &[], None).is_err());
+        // A blank username is the same as unset.
+        assert!(resolve_hygiene_projects(&cfg, &[], Some("   ")).is_err());
     }
 }
