@@ -20,6 +20,7 @@ pub mod cve;
 pub mod dispatcher;
 pub mod dry_run;
 pub mod factory;
+pub mod hygiene;
 pub mod http;
 pub mod obs_gateway;
 pub mod queue;
