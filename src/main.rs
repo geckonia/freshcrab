@@ -36,6 +36,19 @@ use geectl::error::{ErrorKind, GeectlError};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // The hygiene subcommand predates the clap CLI: intercept it before
+    // parsing so the hygiene subcommand keeps its hand-rolled parsing.
+    // `hygiene` is the first positional argument: a preceding
+    // `--config` (either form) is forwarded to it.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((config, rest)) = split_hygiene_args(&argv) {
+        let mut args = rest.to_vec();
+        if let Some(config) = config {
+            args.insert(0, "--config".to_string());
+            args.insert(1, config);
+        }
+        return run_hygiene_cli(&args);
+    }
     let cli = Cli::parse();
     let config_path = cli.config;
     let packages = cli.packages;
@@ -166,17 +179,12 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let obs = match &credentials {
-        Some(creds) => {
-            match geectl::obs::ObsClient::with_credentials(&geectl_http, creds.clone()) {
-                Ok(obs) => obs,
-                Err(e) => {
-                    eprintln!("cannot build the OBS client: {e}");
-                    return ExitCode::from(1);
-                }
-            }
+    let obs = match obs_client(&geectl_http, &credentials) {
+        Ok(obs) => obs,
+        Err(e) => {
+            eprintln!("cannot build the OBS client: {e}");
+            return ExitCode::from(1);
         }
-        None => geectl::obs::ObsClient::new(&geectl_http),
     };
     let http = UreqClient::new();
     let factory = FactoryClient::new(&obs);
@@ -632,6 +640,247 @@ fn main() -> ExitCode {
     ExitCode::from(0)
 }
 
+/// Build the OBS client on the given HTTP client: authenticated
+/// when credentials are present, anonymous otherwise. One
+/// construction path for the pipeline and the hygiene subcommand.
+fn obs_client<'a>(
+    http: &'a geectl::http::UreqClient,
+    credentials: &Option<Credentials>,
+) -> Result<geectl::obs::ObsClient<'a>, GeectlError> {
+    match credentials {
+        Some(creds) => geectl::obs::ObsClient::with_credentials(http, creds.clone()),
+        None => Ok(geectl::obs::ObsClient::new(http)),
+    }
+}
+
+/// Split the CLI arguments into a hygiene invocation or not. Returns
+/// `(config, rest)` when the first positional argument is `hygiene`:
+/// `config` is a `--config` value given before `hygiene` (the
+/// `--config <path>` or `--config=<path>` form, last one wins), and
+/// `rest` is the arguments after `hygiene`. Any other argument before
+/// `hygiene` means this is not a hygiene invocation.
+fn split_hygiene_args(argv: &[String]) -> Option<(Option<String>, &[String])> {
+    let mut i = 0;
+    let mut config: Option<String> = None;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if arg == "hygiene" {
+            return Some((config, &argv[i + 1..]));
+        }
+        if arg == "--config" {
+            i += 1;
+            config = Some(argv.get(i)?.clone());
+        } else {
+            let path = arg.strip_prefix("--config=")?;
+            config = Some(path.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Print the hygiene usage. The `--help` success path prints to
+/// stdout; error paths print to stderr.
+fn print_hygiene_usage(to_stdout: bool) {
+    let lines = [
+        "Usage: freshcrab hygiene [--config <path>] [--project <project>...]",
+        "  --config <path>      path to config.yaml (default: config.yaml)",
+        "  --project <project>  sweep this OBS project (repeatable; overrides",
+        "                       hygiene_projects in the config)",
+        "Runs both project-hygiene sweeps (issue #22) report-only over",
+        "the projects and prints the findings as JSON. Report-only is",
+        "inherent: the sweeps read only and take no --live flag.",
+    ];
+    for line in lines {
+        if to_stdout {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// Resolve the projects a hygiene run sweeps: the `--project` flags
+/// first, then `hygiene_projects` from the config, then the home
+/// project (`home_project` from the config, else `home:{OSC_USERNAME}`).
+fn resolve_hygiene_projects(
+    config: &freshcrab::config::Config,
+    cli_projects: &[String],
+) -> Result<Vec<String>, String> {
+    if !cli_projects.is_empty() {
+        return Ok(cli_projects.to_vec());
+    }
+    if !config.hygiene_projects.is_empty() {
+        return Ok(config.hygiene_projects.clone());
+    }
+    if !config.home_project.is_empty() {
+        return Ok(vec![config.home_project.clone()]);
+    }
+    match std::env::var("OSC_USERNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(username) => Ok(vec![format!("home:{}", username.trim())]),
+        None => Err(
+            "no projects to sweep: pass --project, set hygiene_projects in the config, or set OSC_USERNAME"
+                .to_string(),
+        ),
+    }
+}
+
+/// The `freshcrab hygiene` subcommand: run both project-hygiene
+/// sweeps (issue #22) report-only over the resolved projects and
+/// print the findings as JSON on stdout. The kill switch pauses the
+/// run before anything is resolved or read, like the pipeline, and
+/// still prints an empty report so callers always get JSON.
+fn run_hygiene_cli(args: &[String]) -> ExitCode {
+    let mut config_path = "config.yaml".to_string();
+    let mut projects: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(path) => config_path = path.clone(),
+                    None => {
+                        eprintln!("--config needs a path");
+                        print_hygiene_usage(false);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--project" => {
+                i += 1;
+                match args.get(i) {
+                    Some(project) => projects.push(project.clone()),
+                    None => {
+                        eprintln!("--project needs a project name");
+                        print_hygiene_usage(false);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--config=") => {
+                config_path = arg["--config=".len()..].to_string();
+            }
+            arg if arg.starts_with("--project=") => {
+                projects.push(arg["--project=".len()..].to_string());
+            }
+            "--help" | "-h" => {
+                print_hygiene_usage(true);
+                return ExitCode::from(0);
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                print_hygiene_usage(false);
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let config = match load_config(&config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    // The clock is read once, for both the kill-switch report and
+    // the run: a clock that cannot be read fails loudly here instead
+    // of stamping a report with 0.
+    let now_unix = match freshcrab::hygiene::now_unix() {
+        Ok(now_unix) => now_unix,
+        Err(e) => {
+            eprintln!("cannot read the system clock: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    // The kill switch runs first: before project resolution and
+    // before any OBS read, so a paused run needs no projects and no
+    // credentials. It still prints an empty report on stdout, so
+    // callers always get JSON.
+    if config.kill_switch {
+        eprintln!("kill switch is on: hygiene run paused, nothing swept.");
+        let report = freshcrab::hygiene::HygieneReport {
+            generated_unix: now_unix,
+            projects: Vec::new(),
+        };
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("cannot serialize hygiene report: {e}");
+                return ExitCode::from(1);
+            }
+        }
+        return ExitCode::from(0);
+    }
+    let projects = match resolve_hygiene_projects(&config, &projects) {
+        Ok(projects) => projects,
+        Err(e) => {
+            // The error can name the username (an invalid
+            // OSC_USERNAME is named for diagnosability), so it is
+            // never printed raw: print a static message per case
+            // instead, so no username reaches the log.
+            if e.starts_with("invalid OSC_USERNAME") {
+                eprintln!("invalid OSC_USERNAME: expected a valid OBS username");
+            } else {
+                eprintln!("no projects to sweep: pass --project, set hygiene_projects in the config, or set OSC_USERNAME");
+            }
+            return ExitCode::from(1);
+        }
+    };
+
+
+    // The OBS client carries the credentials the sweeps need (the
+    // build results and the request search are authenticated reads);
+    // without them the sweeps fail closed. Built the same way as the
+    // pipeline's client.
+    let geectl_http = match geectl::http::UreqClient::new(geectl::http::Timeout::default()) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("cannot build the OBS HTTP client: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let credentials = match obs_credentials_from_env() {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            eprintln!("invalid OBS credentials (OSC_USERNAME/OSC_PASSWORD): {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let obs = match obs_client(&geectl_http, &credentials) {
+        Ok(obs) => obs,
+        Err(e) => {
+            eprintln!("cannot build the OBS client: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    eprintln!(
+        "hygiene (report-only): sweeping {} project(s): {}",
+        projects.len(),
+        projects.join(", ")
+    );
+    let report = match freshcrab::hygiene::run_hygiene(&obs, &projects, now_unix) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("hygiene run failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match serde_json::to_string_pretty(&report) {
+        Ok(json) => println!("{json}"),
+        Err(e) => {
+            eprintln!("cannot serialize hygiene report: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::from(0)
+}
+
 /// Read OBS credentials from the environment (`OSC_USERNAME` /
 /// `OSC_PASSWORD`), as geectl Basic credentials. None when either
 /// variable is unset or empty. The pair is validated with geectl's
@@ -653,5 +902,49 @@ fn obs_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
             Ok(Some(Credentials::Basic { username, password }))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_hygiene_args;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn split_hygiene_args_finds_hygiene_first() {
+        let argv = args(&["hygiene", "--project", "p"]);
+        let (config, rest) = split_hygiene_args(&argv).unwrap();
+        assert_eq!(config, None);
+        assert_eq!(rest, &args(&["--project", "p"])[..]);
+    }
+
+    #[test]
+    fn split_hygiene_args_forwards_a_preceding_config() {
+        let argv = args(&["--config", "c.yaml", "hygiene"]);
+        let (config, rest) = split_hygiene_args(&argv).unwrap();
+        assert_eq!(config, Some("c.yaml".to_string()));
+        assert!(rest.is_empty());
+        let argv = args(&["--config=c.yaml", "hygiene", "--project", "p"]);
+        let (config, rest) = split_hygiene_args(&argv).unwrap();
+        assert_eq!(config, Some("c.yaml".to_string()));
+        assert_eq!(rest, &args(&["--project", "p"])[..]);
+    }
+
+    #[test]
+    fn split_hygiene_args_last_config_wins() {
+        let argv = args(&["--config", "a.yaml", "--config=b.yaml", "hygiene"]);
+        let (config, rest) = split_hygiene_args(&argv).unwrap();
+        assert_eq!(config, Some("b.yaml".to_string()));
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn split_hygiene_args_rejects_other_first_positionals() {
+        assert!(split_hygiene_args(&args(&["--dry-run", "hygiene"])).is_none());
+        assert!(split_hygiene_args(&args(&["--config"])).is_none());
+        assert!(split_hygiene_args(&args(&[])).is_none());
     }
 }
