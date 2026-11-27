@@ -1,0 +1,935 @@
+//! Integration tests for the project-hygiene sweeps (issue #22):
+//! the obsolete-platforms sweep and the long-broken sweep, both
+//! report-only, over canned OBS responses through geectl's client.
+//!
+//! These tests pin freshcrab's side of the seam — the sweep logic
+//! over geectl's parsed types — not geectl's parsers or URL building,
+//! which geectl tests itself. The request-search URL is a literal
+//! (geectl builds it; the test only needs the key to can a response
+//! under), and the canned XML is fixture input, not a re-test of
+//! geectl's parsing.
+
+use freshcrab::http::FakeHttpClient;
+use freshcrab::hygiene::{
+    run_hygiene, sweep_long_broken, sweep_obsolete_repositories, BROKEN_DURATION_SECS,
+};
+use geectl::auth::Credentials;
+use geectl::obs::ObsClient;
+
+const PROJECT: &str = "devel:languages:python";
+const FACTORY: &str = "openSUSE:Factory";
+const NOW: u64 = 1_800_000_000;
+const CUTOFF: u64 = NOW - BROKEN_DURATION_SECS;
+
+fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
+    ObsClient::with_credentials(
+        http,
+        Credentials::Basic {
+            username: "bob".to_string(),
+            password: "secret".to_string(),
+        },
+    )
+    .unwrap()
+}
+
+fn meta_url(project: &str) -> String {
+    format!("https://api.opensuse.org/source/{project}/_meta")
+}
+
+fn list_url(project: &str) -> String {
+    format!("https://api.opensuse.org/public/source/{project}")
+}
+
+fn results_url(project: &str) -> String {
+    // The sweep expands multibuild flavors, so the results read
+    // carries `multibuild=1&locallink=1`.
+    format!("https://api.opensuse.org/build/{project}/_result?multibuild=1&locallink=1")
+}
+
+fn jobhist_url(project: &str, repo: &str, arch: &str, package: &str) -> String {
+    format!(
+        "https://api.opensuse.org/build/{project}/{repo}/{arch}/_jobhistory?package={package}&limit=200"
+    )
+}
+
+/// The OBS search URL for accepted submit requests with `package` as
+/// a source. A literal: the query is
+/// `source[@package='...'] and state[@name='accepted'] and
+/// action[@type='submit']`, and the package names used here need no
+/// percent-encoding. Geectl builds this URL; the test only needs the
+/// key to can a response under.
+fn search_url_for(package: &str) -> String {
+    format!(
+        "https://api.opensuse.org/search/request?match=source%5B%40package%3D%27{package}%27%5D%20and%20state%5B%40name%3D%27accepted%27%5D%20and%20action%5B%40type%3D%27submit%27%5D"
+    )
+}
+
+/// A repository in a project meta document: (name, architectures,
+/// paths as (project, repository) pairs).
+type RepoSpec<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
+
+/// A project meta document: (repository, architectures, paths).
+fn meta_xml(name: &str, repos: &[RepoSpec]) -> String {
+    let mut out = format!("<project name=\"{name}\">");
+    for (repo, arches, paths) in repos {
+        out.push_str(&format!("<repository name=\"{repo}\">"));
+        for (path_project, path_repo) in *paths {
+            out.push_str(&format!(
+                "<path project=\"{path_project}\" repository=\"{path_repo}\"/>"
+            ));
+        }
+        for arch in *arches {
+            out.push_str(&format!("<arch>{arch}</arch>"));
+        }
+        out.push_str("</repository>");
+    }
+    out.push_str("</project>");
+    out
+}
+
+/// A build-results cell: (repository, arch, [(package, code)]).
+type ResultCell<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// A build-results cell with cell-level attributes: (repository,
+/// arch, project, cell code, dirty, [(package, code)]).
+type FullCell<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    bool,
+    &'a [(&'a str, &'a str)],
+);
+
+/// A build-results document from full cells.
+fn results_xml_full(cells: &[FullCell]) -> String {
+    let mut out = String::from("<resultlist state=\"abc\">");
+    for (repo, arch, project, code, dirty, statuses) in cells {
+        out.push_str(&format!(
+            "<result project=\"{project}\" repository=\"{repo}\" arch=\"{arch}\" code=\"{code}\" state=\"{code}\" dirty=\"{dirty}\">"
+        ));
+        for (package, code) in *statuses {
+            out.push_str(&format!("<status package=\"{package}\" code=\"{code}\"/>"));
+        }
+        out.push_str("</result>");
+    }
+    out.push_str("</resultlist>");
+    out
+}
+
+/// A build-results document: (repository, arch, [(package, code)]).
+/// Every cell is a settled `published` cell of the swept project.
+fn results_xml(cells: &[ResultCell]) -> String {
+    results_xml_full(
+        &cells
+            .iter()
+            .map(|(repo, arch, statuses)| (*repo, *arch, PROJECT, "published", false, *statuses))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// A job-history document: (code, endtime) pairs, newest first.
+fn jobhist_xml(jobs: &[(&str, u64)]) -> String {
+    let mut out = String::from("<jobhistlist>");
+    for (code, endtime) in jobs {
+        out.push_str(&format!(
+            "<jobhist repository=\"r\" arch=\"x86_64\" package=\"p\" endtime=\"{endtime}\" code=\"{code}\"/>"
+        ));
+    }
+    out.push_str("</jobhistlist>");
+    out
+}
+
+fn jobhist_url_flavor(project: &str, repo: &str, arch: &str, package: &str) -> String {
+    jobhist_url(project, repo, arch, &package.replace(':', "%3A"))
+}
+
+fn directory_xml(packages: &[&str]) -> String {
+    let mut out = String::from("<directory>");
+    for package in packages {
+        out.push_str(&format!("<entry name=\"{package}\"/>"));
+    }
+    out.push_str("</directory>");
+    out
+}
+
+/// An accepted submit request from `source_project` for `package`.
+fn accepted_request_xml(id: u64, source_project: &str, package: &str) -> String {
+    format!(
+        "<collection matches=\"1\"><request id=\"{id}\" creator=\"bob\"><action type=\"submit\"><source project=\"{source_project}\" package=\"{package}\"/><target project=\"{PROJECT}\" package=\"{package}\"/></action><state name=\"accepted\" who=\"factory-auto\" when=\"2026-01-01T00:00:00\"/></request></collection>"
+    )
+}
+
+fn empty_collection() -> String {
+    "<collection matches=\"0\"></collection>".to_string()
+}
+
+fn project_meta() -> String {
+    meta_xml(
+        PROJECT,
+        &[
+            (
+                "openSUSE_Tumbleweed",
+                &["x86_64"],
+                &[("openSUSE:Factory", "standard")],
+            ),
+            (
+                "openSUSE_Leap_15.6",
+                &["x86_64"],
+                &[("openSUSE:Leap:15.6", "standard")],
+            ),
+        ],
+    )
+}
+
+/// A single-repo project meta: one Leap repository with two
+/// architectures. The only counting repository for a devel-only
+/// package, so the evidence tests stay small.
+fn single_leap_meta() -> String {
+    meta_xml(
+        PROJECT,
+        &[(
+            "openSUSE_Leap_15.6",
+            &["x86_64", "aarch64"],
+            &[("openSUSE:Leap:15.6", "standard")],
+        )],
+    )
+}
+
+#[test]
+fn obsolete_sweep_flags_missing_target_project_and_repository() {
+    let http = FakeHttpClient::new()
+        .with(
+            &meta_url(PROJECT),
+            &meta_xml(
+                PROJECT,
+                &[
+                    (
+                        "openSUSE_Tumbleweed",
+                        &["x86_64"],
+                        &[("openSUSE:Factory", "standard")],
+                    ),
+                    (
+                        "openSUSE_Leap_15.6",
+                        &["x86_64"],
+                        &[("openSUSE:Leap:15.6", "standard")],
+                    ),
+                    (
+                        "openSUSE_Leap_15.5",
+                        &["x86_64"],
+                        &[("openSUSE:Leap:15.5", "standard")],
+                    ),
+                    (
+                        "SLE_15_SP5",
+                        &["x86_64"],
+                        &[("SUSE:SLE-15-SP5:Update", "standard")],
+                    ),
+                ],
+            ),
+        )
+        .with(
+            &meta_url("openSUSE:Factory"),
+            &meta_xml("openSUSE:Factory", &[("standard", &["x86_64"], &[])]),
+        )
+        .with(
+            &meta_url("openSUSE:Leap:15.6"),
+            &meta_xml("openSUSE:Leap:15.6", &[("standard", &["x86_64"], &[])]),
+        )
+        .with_status(&meta_url("openSUSE:Leap:15.5"), 404, "")
+        .with(
+            &meta_url("SUSE:SLE-15-SP5:Update"),
+            &meta_xml("SUSE:SLE-15-SP5:Update", &[("update", &["x86_64"], &[])]),
+        );
+    let obs = obs_with_creds(&http);
+    let findings = sweep_obsolete_repositories(&obs, PROJECT).unwrap();
+    assert_eq!(findings.len(), 2);
+    let by_repo = |repo: &str| {
+        findings
+            .iter()
+            .find(|f| f.repository == repo)
+            .unwrap_or_else(|| panic!("no finding for repository {repo}"))
+    };
+    // The missing target project.
+    let missing_project = by_repo("openSUSE_Leap_15.5");
+    assert_eq!(missing_project.path_project, "openSUSE:Leap:15.5");
+    assert_eq!(missing_project.reason, "target project does not exist");
+    // The target project exists but carries no such repository.
+    let missing_repo = by_repo("SLE_15_SP5");
+    assert_eq!(missing_repo.path_project, "SUSE:SLE-15-SP5:Update");
+    assert_eq!(
+        missing_repo.reason,
+        "target repository does not exist in target project"
+    );
+    // Report-only: nothing was posted.
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn long_broken_lists_only_sustained_never_integrated() {
+    // foo: devel-only, fails on Leap (counts, both Leap repos) with
+    // no success in the threshold, never integrated -> listed. Its
+    // Tumbleweed failure does not count and is never history-checked:
+    // there is no canned Tumbleweed job history for foo, so a call
+    // there would fail.
+    // bar: fails on Tumbleweed but builds on Leap -> not listed.
+    // baz: fails everywhere that counts but succeeded recently ->
+    // not listed.
+    let http = FakeHttpClient::new()
+        .with(&list_url(FACTORY), &directory_xml(&["bar"]))
+        .with(&list_url(PROJECT), &directory_xml(&["foo", "bar", "baz"]))
+        .with(&meta_url(PROJECT), &project_meta())
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[
+                (
+                    "openSUSE_Tumbleweed",
+                    "x86_64",
+                    &[("foo", "failed"), ("bar", "failed"), ("baz", "failed")],
+                ),
+                (
+                    "openSUSE_Leap_15.6",
+                    "x86_64",
+                    &[("foo", "failed"), ("bar", "succeeded"), ("baz", "failed")],
+                ),
+                (
+                    "15.7",
+                    "x86_64",
+                    &[("foo", "failed"), ("bar", "failed"), ("baz", "failed")],
+                ),
+            ]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "foo"),
+            &jobhist_xml(&[("failed", CUTOFF + 1000), ("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "15.7", "x86_64", "foo"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "baz"),
+            &jobhist_xml(&[("succeeded", CUTOFF + 1000), ("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "15.7", "x86_64", "baz"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("foo"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, NOW).unwrap();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].package, "foo");
+    assert!(!broken[0].in_factory);
+    assert_eq!(broken[0].failures.len(), 2);
+    // Failures follow the project meta order: 15.7 is listed before
+    // openSUSE_Leap_15.6 in project_meta().
+    assert_eq!(broken[0].failures[0].repository, "15.7");
+    assert_eq!(broken[0].failures[0].codes, vec!["failed"]);
+    assert_eq!(broken[0].failures[0].last_success_unix, None);
+    assert_eq!(broken[0].failures[1].repository, "openSUSE_Leap_15.6");
+    assert_eq!(broken[0].failures[1].codes, vec!["failed"]);
+    assert_eq!(broken[0].failures[1].last_success_unix, None);
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn tumbleweed_counts_for_a_factory_package() {
+    // qux is in Factory, so Tumbleweed counts: failing on both
+    // repositories with no success in the threshold lists it with
+    // both repositories as evidence.
+    let http = FakeHttpClient::new()
+        .with(&list_url(FACTORY), &directory_xml(&["qux"]))
+        .with(&list_url(PROJECT), &directory_xml(&["qux"]))
+        .with(&meta_url(PROJECT), &project_meta())
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[
+                ("openSUSE_Tumbleweed", "x86_64", &[("qux", "failed")]),
+                ("openSUSE_Factory_zSystems", "s390x", &[("qux", "failed")]),
+                ("py315", "x86_64", &[("qux", "failed")]),
+                ("15.7", "x86_64", &[("qux", "failed")]),
+
+                ("openSUSE_Leap_15.6", "x86_64", &[("qux", "unresolvable")]),
+            ]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Tumbleweed", "x86_64", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF + 1000), ("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Factory_zSystems", "s390x", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "py315", "x86_64", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "15.7", "x86_64", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("qux"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, NOW).unwrap();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].package, "qux");
+    assert!(broken[0].in_factory);
+    assert_eq!(broken[0].failures.len(), 5);
+    assert_eq!(broken[0].failures[0].repository, "openSUSE_Tumbleweed");
+    assert_eq!(
+        broken[0].failures[1].repository,
+        "openSUSE_Factory_zSystems"
+    );
+    assert_eq!(broken[0].failures[2].repository, "py315");
+    assert_eq!(broken[0].failures[3].repository, "15.7");
+    assert_eq!(broken[0].failures[4].repository, "openSUSE_Leap_15.6");
+    assert_eq!(broken[0].failures[4].codes, vec!["unresolvable"]);
+
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn accepted_request_from_the_project_excludes_but_another_project_does_not() {
+    // quux: an accepted submit request from a branch of the project
+    // integrated it -> not listed. corge: the only accepted request
+    // comes from another project -> still never integrated -> listed.
+    let http = FakeHttpClient::new()
+        .with(&list_url(FACTORY), &directory_xml(&[]))
+        .with(&list_url(PROJECT), &directory_xml(&["quux", "corge"]))
+        .with(&meta_url(PROJECT), &project_meta())
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[
+                (
+                    "openSUSE_Tumbleweed",
+                    "x86_64",
+                    &[("quux", "failed"), ("corge", "failed")],
+                ),
+                (
+                    "openSUSE_Leap_15.6",
+                    "x86_64",
+                    &[("quux", "failed"), ("corge", "failed")],
+                ),
+                ("15.7", "x86_64", &[("quux", "failed"), ("corge", "failed")]),
+            ]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "quux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "15.7", "x86_64", "quux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "corge"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "15.7", "x86_64", "corge"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &search_url_for("quux"),
+            &accepted_request_xml(1400001, "home:bob:branches:devel:languages:python", "quux"),
+        )
+        .with(
+            &search_url_for("corge"),
+            &accepted_request_xml(1400002, "devel:languages:ruby", "corge"),
+        );
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, NOW).unwrap();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].package, "corge");
+    assert!(!broken[0].in_factory);
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn unresolvable_tumbleweed_indirection_counts_the_repo() {
+    // solo: devel-only, fails on Leap with no success in the
+    // threshold, never integrated. The `gone` repo paths to the
+    // backports subproject, but the referenced repo does not exist
+    // there: the indirection cannot be resolved, so the repo counts
+    // (fail-closed) and its missing failure evidence vetoes the
+    // listing. With the old fail-open reading (unresolvable means
+    // Tumbleweed), `gone` would be excluded and solo listed.
+    let http = FakeHttpClient::new()
+        .with(&list_url(FACTORY), &directory_xml(&[]))
+        .with(&list_url(PROJECT), &directory_xml(&["solo"]))
+        .with(
+            &meta_url(PROJECT),
+            &meta_xml(
+                PROJECT,
+                &[
+                    (
+                        "openSUSE_Leap_15.6",
+                        &["x86_64"],
+                        &[("openSUSE:Leap:15.6", "standard")],
+                    ),
+                    (
+                        "gone",
+                        &["x86_64"],
+                        &[("devel:languages:python:backports", "nosuchrepo")],
+                    ),
+                ],
+            ),
+        )
+        .with(
+            &meta_url("devel:languages:python:backports"),
+            &backports_meta(),
+        )
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[("openSUSE_Leap_15.6", "x86_64", &[("solo", "failed")])]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "solo"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("solo"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW).unwrap();
+    assert!(broken.is_empty());
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn cyclic_tumbleweed_indirection_counts_the_repo() {
+    // solo: devel-only, fails on Leap with no success in the
+    // threshold, never integrated. The `loop` repo paths to the
+    // backports `loop` repo, which paths back to the project's
+    // `loop` repo: the indirection cycles, so the repo counts
+    // (fail-closed) and its missing failure evidence vetoes the
+    // listing. With the old fail-open reading (a cycle means
+    // Tumbleweed), `loop` would be excluded and solo listed.
+    let http = FakeHttpClient::new()
+        .with(&list_url(FACTORY), &directory_xml(&[]))
+        .with(&list_url(PROJECT), &directory_xml(&["solo"]))
+        .with(
+            &meta_url(PROJECT),
+            &meta_xml(
+                PROJECT,
+                &[
+                    (
+                        "openSUSE_Leap_15.6",
+                        &["x86_64"],
+                        &[("openSUSE:Leap:15.6", "standard")],
+                    ),
+                    (
+                        "loop",
+                        &["x86_64"],
+                        &[("devel:languages:python:backports", "loop")],
+                    ),
+                ],
+            ),
+        )
+        .with(
+            &meta_url("devel:languages:python:backports"),
+            &meta_xml(
+                "devel:languages:python:backports",
+                &[("loop", &["x86_64"], &[("devel:languages:python", "loop")])],
+            ),
+        )
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[("openSUSE_Leap_15.6", "x86_64", &[("solo", "failed")])]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "solo"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("solo"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW).unwrap();
+    assert!(broken.is_empty());
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn missing_tumbleweed_target_project_counts_the_repo() {
+    // solo: devel-only, fails on Leap with no success in the
+    // threshold, never integrated. The `gone` repo paths to the
+    // backports subproject, but the subproject's meta is not found
+    // (404): the indirection cannot be resolved, so the repo counts
+    // (fail-closed) and its missing failure evidence vetoes the
+    // listing.
+    let http = FakeHttpClient::new()
+        .with(&list_url(FACTORY), &directory_xml(&[]))
+        .with(&list_url(PROJECT), &directory_xml(&["solo"]))
+        .with(
+            &meta_url(PROJECT),
+            &meta_xml(
+                PROJECT,
+                &[
+                    (
+                        "openSUSE_Leap_15.6",
+                        &["x86_64"],
+                        &[("openSUSE:Leap:15.6", "standard")],
+                    ),
+                    (
+                        "gone",
+                        &["x86_64"],
+                        &[("devel:languages:python:backports", "py315")],
+                    ),
+                ],
+            ),
+        )
+        .with_status(&meta_url("devel:languages:python:backports"), 404, "")
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[("openSUSE_Leap_15.6", "x86_64", &[("solo", "failed")])]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "solo"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("solo"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW).unwrap();
+    assert!(broken.is_empty());
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn sweeps_without_credentials_fail_closed() {
+    let http = FakeHttpClient::new();
+    let obs = ObsClient::new(&http);
+    let err = sweep_obsolete_repositories(&obs, PROJECT).unwrap_err();
+    assert_eq!(err.kind(), geectl::error::ErrorKind::ConfigError);
+    let err = sweep_long_broken(&obs, PROJECT, NOW).unwrap_err();
+    assert_eq!(err.kind(), geectl::error::ErrorKind::ConfigError);
+}
+
+#[test]
+fn run_hygiene_reports_both_sweeps_per_project() {
+    let http = FakeHttpClient::new()
+        .with(
+            &meta_url(PROJECT),
+            &meta_xml(
+                PROJECT,
+                &[
+                    (
+                        "openSUSE_Tumbleweed",
+                        &["x86_64"],
+                        &[("openSUSE:Factory", "standard")],
+                    ),
+                    (
+                        "openSUSE_Leap_15.5",
+                        &["x86_64"],
+                        &[("openSUSE:Leap:15.5", "standard")],
+                    ),
+                ],
+            ),
+        )
+        .with(
+            &meta_url("openSUSE:Factory"),
+            &meta_xml("openSUSE:Factory", &[("standard", &["x86_64"], &[])]),
+        )
+        .with_status(&meta_url("openSUSE:Leap:15.5"), 404, "")
+        .with(&list_url(FACTORY), &directory_xml(&[]))
+        .with(&list_url(PROJECT), &directory_xml(&["foo"]))
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[
+                ("openSUSE_Tumbleweed", "x86_64", &[("foo", "failed")]),
+                ("openSUSE_Leap_15.5", "x86_64", &[("foo", "failed")]),
+            ]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.5", "x86_64", "foo"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("foo"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let report = run_hygiene(&obs, &[PROJECT.to_string()], NOW).unwrap();
+    assert_eq!(report.projects.len(), 1);
+    assert_eq!(report.projects[0].project, PROJECT);
+    assert_eq!(report.projects[0].obsolete_repositories.len(), 1);
+    assert_eq!(report.projects[0].long_broken_packages.len(), 1);
+    assert_eq!(report.projects[0].long_broken_packages[0].package, "foo");
+    assert!(http.posted().is_empty());
+}
+
+/// Run the long-broken sweep over one package in a single Leap
+/// repository and return the listed packages. No history or request
+/// search is canned, so a test whose package reaches either fails
+/// loudly instead of passing silently.
+fn sweep_one_package(results: &str) -> Vec<String> {
+    let http = FakeHttpClient::new()
+        .with(&list_url(PROJECT), &directory_xml(&["foo"]))
+        .with(&meta_url(PROJECT), &single_leap_meta())
+        .with(&results_url(PROJECT), results);
+    let obs = obs_with_creds(&http);
+    sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW)
+        .unwrap()
+        .iter()
+        .map(|p| p.package.clone())
+        .collect()
+}
+
+#[test]
+fn missing_result_vetoes_long_broken() {
+    // foo has no status at all in its only counting repository:
+    // missing evidence is unproven, not a failure.
+    let listed = sweep_one_package(&results_xml(&[]));
+    assert!(listed.is_empty());
+}
+
+#[test]
+fn neutral_result_vetoes_long_broken() {
+    // foo is disabled in its only counting repository: a neutral
+    // status is not settled failure evidence.
+    let listed = sweep_one_package(&results_xml(&[(
+        "openSUSE_Leap_15.6",
+        "x86_64",
+        &[("foo", "disabled")],
+    )]));
+    assert!(listed.is_empty());
+}
+
+#[test]
+fn dirty_cell_vetoes_long_broken() {
+    // foo fails, but the cell carrying the failure is dirty: the
+    // result is stale, so it is not settled failure evidence.
+    let listed = sweep_one_package(&results_xml_full(&[(
+        "openSUSE_Leap_15.6",
+        "x86_64",
+        PROJECT,
+        "published",
+        true,
+        &[("foo", "failed")],
+    )]));
+    assert!(listed.is_empty());
+}
+
+#[test]
+fn waiting_cell_vetoes_long_broken() {
+    // foo fails, but the cell carrying the failure is still
+    // building: a waiting cell is not settled failure evidence.
+    let listed = sweep_one_package(&results_xml_full(&[(
+        "openSUSE_Leap_15.6",
+        "x86_64",
+        PROJECT,
+        "building",
+        false,
+        &[("foo", "failed")],
+    )]));
+    assert!(listed.is_empty());
+}
+
+#[test]
+fn foreign_project_cell_vetoes_long_broken() {
+    // foo fails in a cell from another project: a foreign cell is
+    // not evidence about this project, so the package has no
+    // settled failure evidence here.
+    let listed = sweep_one_package(&results_xml_full(&[(
+        "openSUSE_Leap_15.6",
+        "x86_64",
+        "other:project",
+        "published",
+        false,
+        &[("foo", "failed")],
+    )]));
+    assert!(listed.is_empty());
+}
+
+#[test]
+fn recent_success_on_another_architecture_vetoes() {
+    // multi fails on x86_64 with no success in the threshold, but
+    // succeeds on aarch64 inside it -> not listed. solo fails on
+    // both architectures with no success in the threshold -> listed.
+    let http = FakeHttpClient::new()
+        .with(&list_url(PROJECT), &directory_xml(&["multi", "solo"]))
+        .with(&meta_url(PROJECT), &single_leap_meta())
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[
+                (
+                    "openSUSE_Leap_15.6",
+                    "x86_64",
+                    &[("multi", "failed"), ("solo", "failed")],
+                ),
+                (
+                    "openSUSE_Leap_15.6",
+                    "aarch64",
+                    &[("multi", "failed"), ("solo", "failed")],
+                ),
+            ]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "multi"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "aarch64", "multi"),
+            &jobhist_xml(&[("succeeded", CUTOFF + 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "solo"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "aarch64", "solo"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("solo"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW).unwrap();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].package, "solo");
+    assert_eq!(broken[0].failures[0].codes, vec!["failed"]);
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn flavor_success_vetoes_and_flavor_failure_lists() {
+    // flav fails as a base package but its flavor succeeded
+    // recently -> not listed. plain fails as a base package and
+    // its flavor fails too, with no success in the threshold ->
+    // listed, with the base package's failure codes.
+    let http = FakeHttpClient::new()
+        .with(&list_url(PROJECT), &directory_xml(&["flav", "plain"]))
+        .with(&meta_url(PROJECT), &single_leap_meta())
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[(
+                "openSUSE_Leap_15.6",
+                "x86_64",
+                &[
+                    ("flav", "failed"),
+                    ("flav:flavor", "failed"),
+                    ("plain", "failed"),
+                    ("plain:flavor", "failed"),
+                ],
+            )]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "flav"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url_flavor(PROJECT, "openSUSE_Leap_15.6", "x86_64", "flav:flavor"),
+            &jobhist_xml(&[("succeeded", CUTOFF + 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "plain"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url_flavor(PROJECT, "openSUSE_Leap_15.6", "x86_64", "plain:flavor"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("plain"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW).unwrap();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].package, "plain");
+    assert_eq!(broken[0].failures[0].codes, vec!["failed"]);
+    assert_eq!(broken[0].failures[0].last_success_unix, None);
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn flavor_only_listing_evaluates_the_base() {
+    // The listing carries only the flavor (`solo:flavor`), no base
+    // entry: the sweep still evaluates the base package `solo` and
+    // lists it, with the flavor's failure as evidence.
+    let http = FakeHttpClient::new()
+        .with(&list_url(FACTORY), &directory_xml(&[]))
+        .with(&list_url(PROJECT), &directory_xml(&["solo:flavor"]))
+        .with(&meta_url(PROJECT), &single_leap_meta())
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[("openSUSE_Leap_15.6", "x86_64", &[("solo:flavor", "failed")])]),
+        )
+        .with(
+            &jobhist_url_flavor(PROJECT, "openSUSE_Leap_15.6", "x86_64", "solo:flavor"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("solo"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW).unwrap();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].package, "solo");
+    assert_eq!(broken[0].failures[0].codes, vec!["failed"]);
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn factory_flavor_only_listing_counts_as_in_factory() {
+    // qux is in Factory only as a multibuild flavor (`qux:flavor`):
+    // the Factory set is normalized to base packages, so qux still
+    // counts as in Factory and Tumbleweed counts for it. qux fails
+    // everywhere except Tumbleweed, where it builds: the Tumbleweed
+    // success vetoes the listing. Without the normalization qux
+    // would be misclassified as devel-only, Tumbleweed excluded,
+    // and qux wrongly listed.
+    let http = FakeHttpClient::new()
+        .with(&list_url(FACTORY), &directory_xml(&["qux:flavor"]))
+        .with(&list_url(PROJECT), &directory_xml(&["qux"]))
+        .with(&meta_url(PROJECT), &project_meta())
+        .with(
+            &meta_url("devel:languages:python:backports"),
+            &backports_meta(),
+        )
+        .with(
+            &results_url(PROJECT),
+            &results_xml(&[
+                ("openSUSE_Tumbleweed", "x86_64", &[("qux", "succeeded")]),
+                ("openSUSE_Factory_zSystems", "s390x", &[("qux", "failed")]),
+                ("py315", "x86_64", &[("qux", "failed")]),
+                ("15.7", "x86_64", &[("qux", "failed")]),
+                ("openSUSE_Leap_15.6", "x86_64", &[("qux", "failed")]),
+            ]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Factory_zSystems", "s390x", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "py315", "x86_64", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "15.7", "x86_64", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(
+            &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "qux"),
+            &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+        )
+        .with(&search_url_for("qux"), &empty_collection());
+    let obs = obs_with_creds(&http);
+    let broken = sweep_long_broken(&obs, PROJECT, &factory_set(&["qux:flavor"]), NOW).unwrap();
+    assert!(broken.is_empty());
+    assert!(http.posted().is_empty());
+}
+
+#[test]
+fn kill_switch_prints_an_empty_report_before_any_obs_read() {
+    // The kill switch fires before project resolution and before
+    // any OBS read, and still prints an empty JSON report on
+    // stdout. The config names no projects and the run has no
+    // credentials, so any resolution or OBS read would fail
+    // instead of exiting 0.
+    let path =
+        std::env::temp_dir().join(format!("freshcrab-kill-switch-{}.yaml", std::process::id()));
+    std::fs::write(&path, "kill_switch: true\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_freshcrab"))
+        .args(["hygiene", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["projects"], serde_json::json!([]));
+    assert!(report["generated_unix"].is_number());
+}
