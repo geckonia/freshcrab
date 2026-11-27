@@ -106,6 +106,34 @@ impl Config {
         }
         true
     }
+
+    /// True when a qualified target repository is in the review
+    /// queue's watch scope: `project/package` on OBS,
+    /// `owner/repo` on Gitea. The match is on the whole
+    /// repository, never on the bare package name: a watched
+    /// `foo` must not admit `attacker/foo` or `home:alice/foo`.
+    /// A `packages` entry matches only when it names the full
+    /// repository; the broad default (an empty `packages` list)
+    /// watches everything except the exclusions, which are still
+    /// matched on the bare package name.
+    pub fn watched_repository(&self, repository: &str) -> bool {
+        // A repository names a package only when it carries a
+        // `/`: a project-only target (openSUSE:Factory) is never
+        // in scope.
+        let Some((_, package)) = repository.rsplit_once('/') else {
+            return false;
+        };
+        if package.is_empty() {
+            return false;
+        }
+        if self.exclusions.iter().any(|e| e == package) {
+            return false;
+        }
+        if self.packages.is_empty() {
+            return true;
+        }
+        self.packages.iter().any(|p| p == repository)
+    }
 }
 
 /// Strip a trailing comment (`# ...`) that is preceded by whitespace and
@@ -521,6 +549,28 @@ mod tests {
         // Exclusion beats the package list.
         let cfg = load_config_text("packages:\n  - gcc\nexclusions:\n  - gcc\n").unwrap();
         assert!(!cfg.watched("gcc"));
+    }
+
+    #[test]
+    fn watched_repository() {
+        // An empty watch list is the broad default: any
+        // repository that names a package is in scope.
+        let cfg = load_config_text("exclusions:\n  - gcc\n").unwrap();
+        assert!(cfg.watched_repository("devel:foo/foo"));
+        assert!(cfg.watched_repository("home:alice/foo"));
+        assert!(!cfg.watched_repository("devel:gcc/gcc"));
+        // A project-only target names no package.
+        assert!(!cfg.watched_repository("openSUSE:Factory"));
+
+        // A non-empty watch list matches qualified repositories
+        // only: the same basename in another project is out.
+        let cfg = load_config_text("packages:\n  - devel:foo/foo\nexclusions:\n  - gcc\n").unwrap();
+        assert!(cfg.watched_repository("devel:foo/foo"));
+        assert!(!cfg.watched_repository("home:alice/foo"));
+        assert!(!cfg.watched_repository("devel:bar/bar"));
+        // A bare entry matches no repository.
+        let cfg = load_config_text("packages:\n  - foo\n").unwrap();
+        assert!(!cfg.watched_repository("devel:foo/foo"));
     }
 
     #[test]
