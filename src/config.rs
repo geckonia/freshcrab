@@ -48,6 +48,7 @@ const KNOWN_KEYS: &[&str] = &[
     "review_comment_stage",
     "review_request_changes_stage",
     "review_accept_stage",
+    "hygiene_projects",
 ];
 
 /// Validated configuration.
@@ -89,6 +90,11 @@ pub struct Config {
     pub review_comment_stage: bool,
     pub review_request_changes_stage: bool,
     pub review_accept_stage: bool,
+    /// The OBS projects the hygiene sweeps run over (issue #22):
+    /// own devel projects and home projects. Empty (the default)
+    /// means the sweeps run over the home project only; pass
+    /// `--project` to sweep a different project for one run.
+    pub hygiene_projects: Vec<String>,
 }
 
 impl Default for Config {
@@ -106,6 +112,7 @@ impl Default for Config {
             review_comment_stage: false,
             review_request_changes_stage: false,
             review_accept_stage: false,
+            hygiene_projects: Vec::new(),
         }
     }
 }
@@ -403,6 +410,7 @@ fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
         review_comment_stage: require_bool(&map, "review_comment_stage", false)?,
         review_request_changes_stage: require_bool(&map, "review_request_changes_stage", false)?,
         review_accept_stage: require_bool(&map, "review_accept_stage", false)?,
+        hygiene_projects: validate_hygiene_projects(require_list(&map, "hygiene_projects")?)?,
     })
 }
 
@@ -428,6 +436,21 @@ fn validate_home_project(raw: String) -> Result<String, ConfigError> {
         )));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validate the `hygiene_projects` value at config load: every
+/// entry must be a valid OBS project name (colons allowed:
+/// `devel:languages:python`). An empty list means "the home project
+/// only".
+fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    for project in &projects {
+        if !valid_obs_name(project) {
+            return Err(ConfigError(format!(
+                "invalid hygiene_projects entry {project:?}: expected a valid OBS project name"
+            )));
+        }
+    }
+    Ok(projects)
 }
 
 /// Load and validate the config file at `path`.
@@ -624,6 +647,26 @@ mod tests {
         assert_eq!(cfg.targets, vec![Target::Factory]);
         assert!(cfg.report_only);
         assert!(!cfg.kill_switch);
+    }
+
+    #[test]
+    fn hygiene_projects_parse() {
+        // Default: empty (the home project only).
+        let cfg = load_config_text("").unwrap();
+        assert!(cfg.hygiene_projects.is_empty());
+        let cfg = load_config_text(
+            "hygiene_projects:\n  - devel:languages:python\n  - home:scarabeus_iv\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.hygiene_projects,
+            vec!["devel:languages:python", "home:scarabeus_iv"]
+        );
+        // Not a list: rejected.
+        assert!(load_config_text("hygiene_projects: devel:languages:python\n").is_err());
+        // Not a valid OBS project name: rejected.
+        assert!(load_config_text("hygiene_projects:\n  - foo/bar\n").is_err());
+        assert!(load_config_text("hygiene_projects:\n  - \n").is_err());
     }
 
     #[test]
