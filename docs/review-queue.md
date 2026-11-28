@@ -43,9 +43,10 @@ system overview is in `docs/architecture.md`.
   `_meta` and the git `_maintainership.json` indexes.
 - Never accept or decline into openSUSE:Factory itself.
 - A self-authored submission always requires an independent human
-  accept bound to the exact reviewed revision. The agent never
-  accepts its own filing, and a cooldown or a hotfix priority never
-  substitutes for that accept.
+  approval (OBS review-approve; Gitea approve review) bound to the
+  exact reviewed revision. The agent never accepts its own filing,
+  and a cooldown or a hotfix priority never substitutes for that
+  approval.
 - An explicit reviewer role on the package or project means no accept
   and no direct commit: branch and submit instead. This qualifies the
   trivial-fix direct commit (see Trivial fixes).
@@ -60,10 +61,10 @@ call the matrix does not allow. It is not a convention.
 |---|---|---|---|
 | comment | yes | yes | yes, auto, per ruleset |
 | request-changes | yes | yes | yes, auto, per ruleset |
-| accept | via review-approve, which itself accepts | n/a — PRs merge, they are not accepted | no — human-only |
+| accept | via review-approve, which itself accepts | via approve review — the human approval gate; merge itself stays human-only | no — human-only |
 | decline | human-only | human-only | no — a decline match escalates to a human with a comment |
 | merge | maps to accept | merges the PR | no — human-only, never auto |
-| direct commit / push to PR branch | direct commit to the accepted package | push to the PR branch | yes, only as a trivial-fix follow-up after a human accept |
+| direct commit / push to PR branch | direct commit to the accepted package | push to the PR branch | yes, only as a trivial-fix follow-up after a human approval |
 | withdraw / reopen | yes | yes | no — human-only |
 | labels | n/a | Gitea-only library operation, not queue surface | no |
 
@@ -224,10 +225,10 @@ All signals are read through geectl:
   binding change, or a review-state change. A fix by the owner
   inside the grace period stands the agent down.
 - Only after the grace period expires does the exact fix get gated
-  (verified) before accept. A human accepts, bound to the exact
-  reviewed revision; for a self-authored submission the human is
-  independent. After the accept, the agent applies the trivial fix
-  as a follow-up.
+  (verified) before approval. A human approves — OBS review-approve,
+  Gitea approve review — bound to the exact reviewed revision; for a
+  self-authored submission the human is independent. After the
+  approval, the agent applies the trivial fix as a follow-up.
 - The follow-up write is bound to the approved snapshot: it carries
   the expected head (the approved revision) and uses
   expected-revision or compare-and-swap where the forge offers it. A
@@ -236,11 +237,11 @@ All signals are read through geectl:
 - Trivial means changelog wording and format only. Every other
   checklist finding changes what gets built or shipped and is
   non-trivial.
-- Gitea: after the human accept, the agent fixes the trivial item
+- Gitea: after the human approval, the agent fixes the trivial item
   directly — push to the PR branch where it has access, or a
   follow-up PR.
 - OBS: the agent cannot rewrite another author's request, so the
-  trivial fix lands after the human accept: the agent commits it
+  trivial fix lands after the human approval: the agent commits it
   directly to the accepted package, bound to the pinned reviewed
   revision. Write permission for the post-accept direct commit
   already exists. Where the submission is freshcrab's own, it
@@ -424,12 +425,12 @@ reviewers decline.
   cases instead of declining. Auto-reject does not go live
   unproven: it starts only after stage 2 has run with its comments
   verified against the ruleset.
-- Stage 4, trivial-fix accept: accept plus follow-up fix, only for
-  ruleset-covered trivial findings. It starts only after stage 3
-  has run with its actions verified against the ruleset. In stage
-  4, the accept is human-only, bound to the exact reviewed
+- Stage 4, trivial-fix approval: human approval plus follow-up fix,
+  only for ruleset-covered trivial findings. It starts only after
+  stage 3 has run with its actions verified against the ruleset. In
+  stage 4, the approval is human-only, bound to the exact reviewed
   revision; the stage enables the agent's trivial-fix follow-up
-  after that accept.
+  after that approval.
 - Each stage starts only on an explicit go-ahead, the same gate as
   the dry-run / live switch. The kill switch pauses every stage.
 - Each action (comment, request-changes, trivial-fix follow-up)
@@ -460,7 +461,7 @@ implementing PR requires plusky's review before landing.
 6. Request-changes action — reject. Needs the geectl
    pull-request review-level act; the OBS arm also needs the
    action-count exposure (see Discovery). Stage 3.
-7. Trivial-fix follow-up: after a human accept bound to the exact
+7. Trivial-fix follow-up: after a human approval bound to the exact
    reviewed revision, the agent applies the trivial fix (Gitea push
    to the PR branch or follow-up PR; OBS direct commit to the
    accepted package, or refile where the submission is freshcrab's

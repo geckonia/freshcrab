@@ -105,7 +105,7 @@ flowchart TD
   self-approved is a last-instance effort — unless a human
   overrides it directly with geectl. The cooldown is a timer, not
   authorization: a self-authored submission always requires an
-  independent human accept bound to the exact reviewed revision,
+  independent human approval bound to the exact reviewed revision,
   cooldown or no cooldown. The cooldown duration is
   open. See Open questions.
 - A hotfix queue carries concentrated nits that were quick-fixed:
@@ -114,7 +114,7 @@ flowchart TD
   exception to the re-discovery/cooldown rule. Priority is
   scheduling only: a hotfix never changes authorization, accept,
   or direct-commit rules — a self-authored submission still
-  requires an independent human accept bound to the exact reviewed
+  requires an independent human approval bound to the exact reviewed
   revision. The queue's exact shape, its priority ordering, and
   what counts as a concentrated nit are open. See Open questions.
 
