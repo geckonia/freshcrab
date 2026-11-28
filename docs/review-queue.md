@@ -404,7 +404,8 @@ reviewers decline.
   in-progress state by a crashed run is reset to open on the next run,
   after server reconciliation where the record is mutating.
 - Guards: `kill_switch` pauses the queue entirely; `report_only`
-  gates filing (the queue files nothing); `dry_run` is the global
+  suppresses all reviewer writes — comments, review-state changes,
+  and follow-up writes, as well as filing; `dry_run` is the global
   guard — in dry-run the queue prints what it would do and writes
   nothing.
 
