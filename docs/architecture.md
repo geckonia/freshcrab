@@ -191,9 +191,12 @@ flowchart TD
   identified by its handle, not by who filed it; one record per ref,
   keyed by instance (`obs:<instance>:<id>` /
   `gitea:<instance>:<owner>/<repo>#<number>`). The record persists
-  the instance identity with its binding, credentials, authority,
-  and history; an item never migrates between instances — work on
-  another instance is a new item. Re-discovery updates the record
+  the instance identity with its binding, credential reference,
+  authority, and history. The credential reference names the
+  credential source (instance plus environment variable or mounted
+  secret) and never carries secret material — secrets live outside
+  the repo and the store. An item never migrates between instances
+  — work on another instance is a new item. Re-discovery updates the record
   in place, never duplicates it. No cross-forge
   dedup: the same logical change on two forges is two items, one per
   forge — there might be a reason it exists in two places (an OBS
