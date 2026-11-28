@@ -607,20 +607,18 @@ by the design above.
     Decision: planner state.
 13. Kill switch scope: does the kill switch pause the planner (all
     queues) or one queue? Decision: kill-switch scope.
-14. Dry-run scope: is dry-run global, or can one queue be live while
-    another is dry-run? Decision: dry-run granularity.
-15. Config placement: where do the planner schedule and the observer
+14. Config placement: where do the planner schedule and the observer
     budgets live — `config.yaml`, the ruleset, or a separate file?
     Decision: config placement.
 
 ### Cleanups
 
-16. Cleanup trigger: what triggers a cleanup — a planner schedule, a
+15. Cleanup trigger: what triggers a cleanup — a planner schedule, a
     threshold, manual? Is
     [#22](https://github.com/scarabeusiv/freshcrab/issues/22) hygiene
     invoked by the planner, or run
     manually? Decision: cleanup trigger.
-17. Cleanup safety: what guards an acting cleanup (dry-run, kill
+16. Cleanup safety: what guards an acting cleanup (dry-run, kill
     switch, human approval), and when does
     [#22](https://github.com/scarabeusiv/freshcrab/issues/22) move from
     report-only
@@ -628,23 +626,23 @@ by the design above.
 
 ### Failure modes
 
-18. Queue death: if one queue dies, does the planner restart it, mark
+17. Queue death: if one queue dies, does the planner restart it, mark
     it, or continue with the others? Does a dead queue block the
     run? Decision: queue-failure handling.
 
 ### Scope
 
-19. Planner boundary ("whatever"): is release tooling (
+18. Planner boundary ("whatever"): is release tooling (
     [#24](https://github.com/scarabeusiv/freshcrab/issues/24) crates.io
     publish) planner-owned, or outside the architecture? Decision:
     planner boundary.
-20. GitHub and GitLab (
+19. GitHub and GitLab (
     [#26](https://github.com/scarabeusiv/freshcrab/issues/26)): are
     they forges under the observer (with
     tokens and budgets), or out of scope? Decision: forge scope.
-21. Bugwarden integration shape: how does discovery pull bugs from
+20. Bugwarden integration shape: how does discovery pull bugs from
     bugwarden (Bugzilla) into the queue — what fields, what filters,
     what maps to a queue item? Decision: bugwarden integration
     shape.
-22. Jira as a queue source: does Jira join bugwarden as a source of
+21. Jira as a queue source: does Jira join bugwarden as a source of
     queue items, and with what scope? Decision: Jira queue source.
