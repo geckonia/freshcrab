@@ -132,9 +132,10 @@ is known; until geectl exposes it, every OBS request escalates whole
   (`obs:<instance>:<id>` /
   `gitea:<instance>:<owner>/<repo>#<number>`). Re-discovery of a
   known ref updates the record in place, never duplicates it. The
-  record persists the instance identity with its binding,
-  credentials, authority, and history; an item never migrates
-  between instances. A ref that leaves
+  record persists the instance identity with its binding, credential
+  reference, authority, and history; an item never migrates between
+  instances. The credential reference names the credential source
+  and never carries secret material. A ref that leaves
   the server (deleted, superseded) is marked terminal from the server
   state, never deleted locally.
 - A multi-action OBS request reads only its first action's endpoints
