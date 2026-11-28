@@ -71,8 +71,10 @@ flowchart TD
   lock expiry alone: the queue records a durable action intent
   before acting, and a reclaimed item is reconciled against the
   server — fencing token, forge idempotency key, or deterministic
-  comment marker — before any repeat, so a comment, accept, or
-  commit is never posted twice.
+  comment marker — before any repeat. Where reconciliation ends
+  inconclusive, the item parks for manual handling and is never
+  auto-retried. Comment markers deduplicate comments only — they do
+  not make accepts or commits idempotent.
 
 ### Updater queue
 
