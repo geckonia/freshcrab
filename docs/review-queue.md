@@ -67,6 +67,10 @@ call the matrix does not allow. It is not a convention.
 | withdraw / reopen | yes | yes | no — human-only |
 | labels | n/a | Gitea-only library operation, not queue surface | no |
 
+OBS comment and request-changes are auto only once the action count
+is known; until geectl exposes it, every OBS request escalates whole
+(see Discovery).
+
 ## Safety
 
 - Never parse a contributor's spec or run its `_service` on the host:
@@ -138,7 +142,15 @@ call the matrix does not allow. It is not a convention.
   multi-action request escalates whole to the human tier; the queue
   never acts on the first-action view. A real fix needs a geectl
   surface change (all actions' endpoints), not freshcrab-side
-  parsing.
+  parsing. The action count is not exposed at all, so the queue
+  cannot tell a single-action request from a multi-action one.
+  Fail-closed rule: action count unknown means no OBS act — every
+  OBS request is treated as action-count-unknown and escalates whole
+  to the human tier for auto-act purposes. Auto-acts on OBS resume
+  only when a geectl release exposes the action count (tracked in
+  https://github.com/scarabeusiv/geectl/issues/527) and the freshcrab
+  pin is bumped. Gitea pull requests are single-action by
+  construction, so the rule does not gate Gitea acts.
 
 ## Confidence signals
 
@@ -170,8 +182,10 @@ All signals are read through geectl:
 
 ## Tiers
 
-- Auto-actionable: every signal is green and a ruleset rule covers
-  the case. The auto actions are comment and request-changes only.
+- Auto-actionable: every signal is green, a ruleset rule covers the
+  case, and the action count is known — OBS auto-acts are gated until
+  geectl exposes it (see Discovery). The auto actions are comment and
+  request-changes only.
   The queue never auto-accepts, and never auto-declines: OBS
   decline is human-only; in ruleset cases the queue comments, and
   a decline match escalates to a human with a comment, instead of
@@ -427,9 +441,11 @@ release, with the freshcrab geectl pin bumped.
    recorded on every record — report-only. Stage 1.
 4. Human handoff: escalation record and run report. Stage 1.
 5. Comment action: post triage comments. Needs the geectl
-   pull-request review-level act. Stage 2.
+   pull-request review-level act; the OBS arm also needs the
+   action-count exposure (see Discovery). Stage 2.
 6. Request-changes action — reject. Needs the geectl
-   pull-request review-level act. Stage 3.
+   pull-request review-level act; the OBS arm also needs the
+   action-count exposure (see Discovery). Stage 3.
 7. Trivial-fix follow-up: after a human accept bound to the exact
    reviewed revision, the agent applies the trivial fix (Gitea push
    to the PR branch or follow-up PR; OBS direct commit to the
