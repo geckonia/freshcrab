@@ -442,7 +442,8 @@ reviewers decline.
 ## Reviewer capabilities and geectl dependencies
 
 Each capability needs the geectl surface it uses to be in a geectl
-release, with the freshcrab geectl pin bumped.
+release, with the freshcrab geectl pin bumped. Each capability's
+implementing PR requires plusky's review before landing.
 
 1. Review-record state file and discovery: search both arms, scoped,
    dedup, one record per ref — report-only. Needs the geectl
