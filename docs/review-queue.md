@@ -373,12 +373,15 @@ reviewers decline.
   instance), not by package, and follow a different lifecycle from
   update entries.
 - Record: ref (instance-keyed), status (open, triaged, actioned,
-  escalated, terminal), tier, signal snapshot, ruleset version,
+  escalated, inconclusive, terminal), tier, signal snapshot, ruleset version,
   binding (source srcmd5 at a pinned rev, target srcmd5, or PR head
   and base — see Binding), approval evidence (approver identity,
   review-event id, approved snapshot hash — see Binding),
   last-checked, action history (each posted comment or review with
   its server-side id).
+- `inconclusive` means reconciliation could not determine whether a
+  mutating act landed; the item parks for manual handling and is
+  never auto-retried.
 - Idempotency: an action is recorded with the server-side id it
   produced (comment id, review state). A re-run compares current
   server state with the recorded state and acts only on change, never
@@ -387,6 +390,13 @@ reviewers decline.
   (fencing token, forge idempotency key, or deterministic comment
   marker) before any repeat. A mutating item is never auto-reclaimed
   on lock expiry alone — reclamation needs server reconciliation.
+  Reconciliation can end inconclusive — the server state is
+  unreadable or ambiguous — and an inconclusive item parks for manual
+  handling; it is never auto-retried. Deterministic comment markers
+  make comments deduplicable; they do not make accepts or commits
+  idempotent — those rely on a fencing token, a forge idempotency
+  key, or expected-revision compare-and-swap, and where none of
+  those exists the act stays human-only.
 - Re-check: every run re-checks every non-terminal record. A record
   with no server change is skipped without a re-post.
 - Stale reset: the update queue's convention — a record stranded in an
