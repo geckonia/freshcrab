@@ -240,7 +240,7 @@ flowchart TD
 | One queue store, dispatcher, worker (branch, bump, clean, build, validate) | Updater |
 | SR filing to devel | Submitter |
 | [#15](https://github.com/scarabeusiv/freshcrab/pull/15) Leap maintenance-request filing | Submitter |
-| [#21](https://github.com/scarabeusiv/freshcrab/issues/21) review queue | Reviewer |
+| [#21](https://github.com/scarabeusiv/freshcrab/issues/21) review queue — design in the repo docs, issue body superseded | Reviewer |
 | [#22](https://github.com/scarabeusiv/freshcrab/issues/22) hygiene sweeps | Cleanup (planner-run) |
 | [#24](https://github.com/scarabeusiv/freshcrab/issues/24) crates.io publish | — |
 | [#26](https://github.com/scarabeusiv/freshcrab/issues/26) multi-forge (GitHub/GitLab) | Observer (forge assignment) |
