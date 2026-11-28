@@ -47,3 +47,6 @@ all = { level = "warn", priority = -1 }
 # (pedantic stays allow: as warn-as-error it blocks scaffolding with style
 # nits).
 pedantic = { level = "allow", priority = -1 }
+
+[dev-dependencies]
+cssparser = "0.38.0"
