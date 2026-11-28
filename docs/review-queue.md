@@ -105,7 +105,10 @@ is known; until geectl exposes it, every OBS request escalates whole
   the old binding. Where the forge offers expected-revision or
   compare-and-swap, the act uses it. Where compare-and-act cannot
   be atomic, accept stays human-only — a re-read before acting does
-  not close the race.
+  not close the race. An approval is evidence only with the approver
+  identity, the server-side review-event id, and the snapshot hash
+  of the exact reviewed revision recorded with the binding; an
+  approval missing any of the three authorizes nothing.
 
 ## Discovery
 
@@ -225,6 +228,11 @@ All signals are read through geectl:
   reviewed revision; for a self-authored submission the human is
   independent. After the accept, the agent applies the trivial fix
   as a follow-up.
+- The follow-up write is bound to the approved snapshot: it carries
+  the expected head (the approved revision) and uses
+  expected-revision or compare-and-swap where the forge offers it. A
+  head that moved since the approval stops the write — the item
+  re-classifies and escalates, it never writes onto a newer head.
 - Trivial means changelog wording and format only. Every other
   checklist finding changes what gets built or shipped and is
   non-trivial.
@@ -366,8 +374,10 @@ reviewers decline.
 - Record: ref (instance-keyed), status (open, triaged, actioned,
   escalated, terminal), tier, signal snapshot, ruleset version,
   binding (source srcmd5 at a pinned rev, target srcmd5, or PR head
-  and base — see Binding), last-checked, action history (each posted
-  comment or review with its server-side id).
+  and base — see Binding), approval evidence (approver identity,
+  review-event id, approved snapshot hash — see Binding),
+  last-checked, action history (each posted comment or review with
+  its server-side id).
 - Idempotency: an action is recorded with the server-side id it
   produced (comment id, review state). A re-run compares current
   server state with the recorded state and acts only on change, never
@@ -398,7 +408,10 @@ reviewers decline.
   `pull-request` CLI or the web UI.
 - A human decision is recorded on the item (approved, declined,
   dismissed as not a queue item) so a re-run does not re-escalate the
-  same submission.
+  same submission. An approval records the approver identity, the
+  server-side review-event id, and the snapshot hash of the exact
+  reviewed revision; without all three it is not auditable evidence
+  and authorizes no follow-up.
 
 ## Rollout staging
 
