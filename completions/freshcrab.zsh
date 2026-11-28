@@ -18,6 +18,9 @@ _freshcrab() {
 '--config=[path to config.yaml]:path:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeated use accumulates]:pkg:_default' \
 '--queue=[path to the queue state file]:path:_default' \
+'--review-queue=[path to the review queue state file]:path:_default' \
+'--review-ruleset=[path to the review ruleset file]:path:_default' \
+'*--review-decide=[record a human decision (approved | declined | dismissed) on a review item and exit]:INSTANCE REF DECISION:_default:INSTANCE REF DECISION:_default:INSTANCE REF DECISION:_default' \
 '(--live)--dry-run[force dry-run mode (default)]' \
 '(--dry-run)--live[force live mode (writes the queue; overrides config and env)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
