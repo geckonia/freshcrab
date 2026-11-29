@@ -1926,7 +1926,7 @@ pub fn discover_on(
     // ever terminal-marked, never refreshed: its title and binding
     // are not rewritten, whether the search returned it or omitted
     // it.
-    let recheck: Vec<(String, String)> = queue
+    let recheck: Vec<String> = queue
         .entries()
         .iter()
         .filter(|r| {
@@ -1935,9 +1935,9 @@ pub fn discover_on(
                 && r.status != "terminal"
                 && (!seen.contains(&r.reference) || out_of_scope_seen.contains(&r.reference))
         })
-        .map(|r| (r.reference.clone(), r.title.clone()))
+        .map(|r| r.reference.clone())
         .collect();
-    for (reference, _title) in recheck {
+    for reference in recheck {
         let parsed: PullRequestRef = match reference.parse() {
             Ok(parsed) => parsed,
             Err(e) => {
@@ -3335,12 +3335,11 @@ fn refresh_on(
         })
         .cloned()
         .collect();
-    for record in &targets {
+    for mut record in targets {
         // A legacy record carries no instance URL: stamp the
-        // arm's URL on the clone so the own-filing check reads
-        // it, instead of misclassifying own filings as
+        // arm's URL on the owned record so the own-filing check
+        // reads it, instead of misclassifying own filings as
         // third-party until discovery re-saves the record.
-        let mut record = record.clone();
         if record.instance_url.is_empty() {
             record.instance_url = instance.url.clone();
         }
