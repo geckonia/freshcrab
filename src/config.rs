@@ -132,13 +132,14 @@ impl Config {
     /// watches everything except the exclusions, which are still
     /// matched on the bare package name.
     pub fn watched_repository(&self, repository: &str) -> bool {
-        // A repository names a package only when it carries a
-        // `/`: a project-only target (openSUSE:Factory) is never
-        // in scope.
-        let Some((_, package)) = repository.rsplit_once('/') else {
+        // A repository names a package only when it is exactly
+        // `project/package` (OBS) or `owner/repo` (Gitea): a
+        // leading slash names no project, and a second slash
+        // names no package.
+        let Some((project, package)) = repository.split_once('/') else {
             return false;
         };
-        if package.is_empty() {
+        if project.is_empty() || package.is_empty() || package.contains('/') {
             return false;
         }
         if self.exclusions.iter().any(|e| e == package) {
@@ -595,6 +596,10 @@ mod tests {
         assert!(!cfg.watched_repository("devel:gcc/gcc"));
         // A project-only target names no package.
         assert!(!cfg.watched_repository("openSUSE:Factory"));
+        // A leading slash names no project, and a second slash
+        // names no package.
+        assert!(!cfg.watched_repository("/foo"));
+        assert!(!cfg.watched_repository("a/b/c"));
 
         // A non-empty watch list matches qualified repositories
         // only: the same basename in another project is out.
