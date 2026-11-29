@@ -3449,31 +3449,39 @@ const RULESET_OPS: &[&str] = &[
 ];
 
 /// One condition in a ruleset rule's signal pattern: all of a
-/// rule's conditions must match for the rule to match.
+/// rule's conditions must match for the rule to match. The fields
+/// are private on purpose: a condition only ever reaches the
+/// evaluator through `Ruleset::load_text`, which deserializes it
+/// and validates it first, so a hand-built condition can never
+/// reach the evaluator's `unreachable!` arms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleCondition {
-    pub path: String,
-    pub op: String,
+    path: String,
+    op: String,
     /// The compared value. Absent for `is_empty` /
     /// `is_non_empty`; anything else is a load error.
     #[serde(default)]
-    pub value: Option<serde_json::Value>,
+    value: Option<serde_json::Value>,
 }
 
 /// One rule in the ruleset file: its signal pattern, its action,
 /// the finding text, and — for human-tier rules — the exact
-/// question for the human (step 4).
+/// question for the human (step 4). The fields are private on
+/// purpose: a rule only ever reaches the evaluator through
+/// `Ruleset::load_text`, which deserializes it and validates it
+/// first, so a hand-built rule can never reach the evaluator's
+/// `unreachable!` arms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesetRule {
-    pub name: String,
+    name: String,
     #[serde(default)]
-    pub when: Vec<RuleCondition>,
-    pub action: String,
-    pub message: String,
+    when: Vec<RuleCondition>,
+    action: String,
+    message: String,
     #[serde(default)]
-    pub question: Option<String>,
+    question: Option<String>,
 }
 
 /// The ruleset file shape (`review_ruleset.json`): a version
