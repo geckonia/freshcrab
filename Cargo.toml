@@ -38,6 +38,9 @@ serde_json = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 # File locking for the queue (flock): serializes concurrent writers.
 fs2 = "0.4"
+# SHA-256 for the review stamp keys and the gate tree key (sha2 0.11
+# is already in the lock via geectl; the direct dependency pins it).
+sha2 = "0.11"
 # Base64 for the HTTP Basic auth header.
 base64 = "0.23"
 # Regex for the scope predicates (src/scope.rs): the literal

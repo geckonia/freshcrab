@@ -40,7 +40,6 @@ fn main() -> ExitCode {
     let config_path = cli.config;
     let packages = cli.packages;
     let queue_path = cli.queue;
-    let review_queue_path = cli.review_queue;
     let review_ruleset_path = cli.review_ruleset;
     let cli_dry_run = if cli.dry_run {
         Some(true)
@@ -96,31 +95,36 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         };
-        match ReviewQueue::open(&review_queue_path) {
-            Ok(mut queue) => match queue.record_human_decision(instance, reference, decision) {
-                Ok(true) => {
-                    if let Err(e) = queue.save(&dry_run) {
-                        eprintln!("{e}");
-                        return ExitCode::from(1);
-                    }
-                    if dry_run.enabled() {
-                        eprintln!(
+        match Queue::open(&queue_path) {
+            Ok(mut store) => {
+                let mut queue = ReviewQueue::new(&mut store);
+                match queue.record_human_decision(instance, reference, decision) {
+                    Ok(true) => {
+                        if let Err(e) = queue.save(&dry_run) {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                        if dry_run.enabled() {
+                            eprintln!(
                             "would record human decision {decision} on {reference} ({instance})"
                         );
-                    } else {
-                        eprintln!("recorded human decision {decision} on {reference} ({instance})");
+                        } else {
+                            eprintln!(
+                                "recorded human decision {decision} on {reference} ({instance})"
+                            );
+                        }
+                        return ExitCode::from(0);
                     }
-                    return ExitCode::from(0);
+                    Ok(false) => {
+                        eprintln!("no review record for {reference} on {instance}");
+                        return ExitCode::from(1);
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
                 }
-                Ok(false) => {
-                    eprintln!("no review record for {reference} on {instance}");
-                    return ExitCode::from(1);
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(2);
-                }
-            },
+            }
             Err(e) => {
                 eprintln!("{e}");
                 return ExitCode::from(1);
@@ -310,9 +314,10 @@ fn main() -> ExitCode {
     // pull-request surface with geectl's own credentials
     // (GEECTL_*), not the update pipeline's OSC_* pair. A
     // discovery failure is logged loudly and the run continues:
-    // the review queue is sidecar state, and a corrupt review
-    // queue or a malformed geectl config must not break the update
-    // pipeline or its stdout JSON.
+    // the review records live in the same store as the update
+    // queue, so a corrupt store fails the run at open, but a
+    // discovery failure or a malformed geectl config must not
+    // break the update pipeline or its stdout JSON.
     let filing_url = effective_obs_url().unwrap_or_else(|e| {
         eprintln!(
             "review queue: cannot read the effective OBS URL ({e}); own filings will not match"
@@ -329,7 +334,7 @@ fn main() -> ExitCode {
     // request-changes stages: the per-run and per-day caps bound
     // both stages together, with pacing between posts.
     let action_budget = ActionBudget::new();
-    match discover(&config, &sr_ids, &geectl_http, &review_queue_path, &dry_run) {
+    match discover(&config, &sr_ids, &geectl_http, &mut queue, &dry_run) {
         Ok(report) => {
             let scanned = report.instances.iter().filter(|i| !i.skipped).count();
             eprintln!(
@@ -369,13 +374,13 @@ fn main() -> ExitCode {
     // reads and records, posts nothing). It runs after discovery,
     // so the records it refreshes are current. A refresh failure
     // is logged loudly and the run continues, like discovery: the
-    // review queue is sidecar state and must not break the update
-    // pipeline or its stdout JSON.
+    // review records share the update queue's store and must not
+    // break the update pipeline or its stdout JSON.
     match refresh_signals(
         &config,
         &sr_ids,
         &geectl_http,
-        &review_queue_path,
+        &mut queue,
         &dry_run,
         &freshness,
     ) {
@@ -412,14 +417,9 @@ fn main() -> ExitCode {
     // ruleset that fails to load refuses the run: the failure is
     // logged loudly and the run classifies nothing (the
     // classification is skipped, not defaulted). Like discovery
-    // and refresh, a classification failure is sidecar state and
-    // must not break the update pipeline or its stdout JSON.
-    match classify_records(
-        &review_ruleset_path,
-        &review_queue_path,
-        &dry_run,
-        Some(&freshness),
-    ) {
+    // and refresh, a classification failure must not break the
+    // update pipeline or its stdout JSON.
+    match classify_records(&review_ruleset_path, &mut queue, &dry_run, Some(&freshness)) {
         Ok(report) => {
             eprintln!(
                 "review queue: classified {} records ({} auto, {} mid, {} human; {} skipped: {} terminal, {} escalated, {} without snapshot, {} no longer open, {} not refreshed this run)",
@@ -450,7 +450,7 @@ fn main() -> ExitCode {
     // the human acts through the geectl `pull-request` CLI or the
     // web UI. A failure to read the handoff is logged loudly and
     // the run continues.
-    match human_handoff_report(&review_queue_path) {
+    match human_handoff_report(&queue) {
         Ok(items) => {
             for item in &items {
                 let snapshot = item.signal_snapshot.as_ref().map_or_else(
@@ -487,7 +487,7 @@ fn main() -> ExitCode {
         &config,
         &sr_ids,
         &geectl_http,
-        &review_queue_path,
+        &mut queue,
         &review_ruleset_path,
         &dry_run,
         &action_budget,
@@ -539,7 +539,7 @@ fn main() -> ExitCode {
         &config,
         &sr_ids,
         &geectl_http,
-        &review_queue_path,
+        &mut queue,
         &review_ruleset_path,
         &dry_run,
         &action_budget,

@@ -23,7 +23,7 @@ _freshcrab() {
 
     case "${cmd}" in
         freshcrab)
-            opts="-h -V --config --packages --queue --review-queue --review-ruleset --review-decide --dry-run --live --help --version"
+            opts="-h -V --config --packages --queue --review-ruleset --review-decide --dry-run --live --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -38,10 +38,6 @@ _freshcrab() {
                     return 0
                     ;;
                 --queue)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --review-queue)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
