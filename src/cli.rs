@@ -45,7 +45,12 @@ pub struct Cli {
     pub review_ruleset: String,
 
     /// record a human decision (approved | declined | dismissed) on a review item and exit
-    #[arg(long, value_name = "INSTANCE REF DECISION", num_args = 3)]
+    #[arg(
+        long,
+        value_names = ["INSTANCE", "REF", "DECISION"],
+        num_args = 3,
+        action = clap::ArgAction::Set
+    )]
     pub review_decide: Option<Vec<String>>,
 
     /// force dry-run mode (default)
@@ -170,6 +175,61 @@ mod tests {
     fn repeated_packages_accumulates() {
         let cli = Cli::try_parse_from(["freshcrab", "--packages", "a", "--packages", "b"]).unwrap();
         assert_eq!(cli.packages, Some(vec!["a".to_string(), "b".to_string()]));
+    }
+
+    #[test]
+    fn review_decide_happy_path() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "--review-decide",
+            "default",
+            "obs:123",
+            "approved",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.review_decide,
+            Some(vec![
+                "default".to_string(),
+                "obs:123".to_string(),
+                "approved".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn review_decide_repeated_keeps_last_triple() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "--review-decide",
+            "default",
+            "obs:123",
+            "approved",
+            "--review-decide",
+            "other",
+            "obs:124",
+            "declined",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.review_decide,
+            Some(vec![
+                "other".to_string(),
+                "obs:124".to_string(),
+                "declined".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn review_decide_wrong_arity_is_an_error() {
+        let err = Cli::try_parse_from(["freshcrab", "--review-decide", "default", "obs:123"])
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::WrongNumberOfValues,
+            "{err}"
+        );
     }
 
     #[test]

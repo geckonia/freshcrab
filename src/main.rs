@@ -84,7 +84,18 @@ fn main() -> ExitCode {
     // on local state, not a pipeline stage, so it runs before the
     // kill switch: a paused pipeline must not block recording what
     // a human decided.
-    if let Some([instance, reference, decision]) = cli.review_decide.as_deref() {
+    if let Some(values) = &cli.review_decide {
+        // A repeated flag keeps only the last triple (the clap
+        // action is Set, so an earlier triple is replaced, never
+        // accumulated); any other count is a loud error, never a
+        // silent fall-through to the full pipeline run.
+        let [instance, reference, decision] = values.as_slice() else {
+            eprintln!(
+                "--review-decide takes exactly three values (INSTANCE REF DECISION); got {}",
+                values.len()
+            );
+            return ExitCode::from(2);
+        };
         match ReviewQueue::open(&review_queue_path) {
             Ok(mut queue) => match queue.record_human_decision(instance, reference, decision) {
                 Ok(true) => {
