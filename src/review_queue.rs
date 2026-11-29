@@ -3002,10 +3002,16 @@ fn parse_diff(text: &str) -> DiffSignal {
         if path.ends_with(".patch") || path.ends_with(".diff") {
             patches_changed = true;
         }
-        if *added {
+        // Each `cve_ids_in` call caps at MAX_CVE_IDS, but the
+        // call runs per added line: without a total cap the list
+        // grows with the diff. Stop collecting at the cap instead.
+        if *added && cve_ids.len() < MAX_CVE_IDS {
             for found in cve_ids_in(content) {
                 if seen_cves.insert(found.clone()) {
                     cve_ids.push(found);
+                    if cve_ids.len() >= MAX_CVE_IDS {
+                        break;
+                    }
                 }
             }
         }
@@ -7499,6 +7505,20 @@ mod tests {
         assert!(diff.changelog_changed);
         assert_eq!(diff.cve_ids, vec!["CVE-2026-12345"]);
         assert!(!diff.version_bump_only);
+    }
+
+    #[test]
+    fn parse_diff_cve_ids_capped_at_total() {
+        let mut text = String::from(
+            "diff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n",
+        );
+        for i in 0..MAX_CVE_IDS + 1 {
+            text.push_str(&format!("+- Fix CVE-2026-{}: heap overflow\n", 10_000 + i));
+        }
+        let diff = parse_diff(&text);
+        assert_eq!(diff.cve_ids.len(), MAX_CVE_IDS);
+        assert_eq!(diff.cve_ids.first().unwrap(), "CVE-2026-10000");
+        assert_eq!(diff.cve_ids.last().unwrap(), "CVE-2026-10999");
     }
 
     #[test]
