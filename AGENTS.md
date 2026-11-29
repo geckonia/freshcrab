@@ -19,6 +19,10 @@ freshcrab is the automatic updater and validator for openSUSE Tumbleweed and Fac
 - A PR that depends on an unfixed geectl bug stays red until the geectl fix merges and releases; a green CI on such a PR is a defect, not a pass.
 - `docs/architecture.md` describes the target state (one queue, daemon planner, token budget as LLM spend). Gaps live in issues, not in the doc.
 
+## Follow-ups
+
+- Blocking findings stay on the PR. Anything else — a follow-up, a nit, a future improvement — gets filed as a GitHub issue so it is not lost. Check for duplicates first; link the existing issue instead of opening a new one.
+
 ## Merging
 
 - Rebase-only. One approving review from a human with write access, all required checks green on the head, no standing CHANGES_REQUESTED, not a draft.
