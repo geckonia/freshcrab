@@ -19,7 +19,7 @@ _freshcrab() {
 '*--packages=[check only these packages (overrides the config list). Repeated use accumulates]:pkg:_default' \
 '--queue=[path to the queue state file]:path:_default' \
 '--review-ruleset=[path to the review ruleset file]:path:_default' \
-'--review-decide=[record a human decision (approved | declined | dismissed) on a review item and exit]:INSTANCE:_default:INSTANCE:_default:INSTANCE:_default' \
+'--review-decide=[record a human decision (approved | declined | dismissed) on a review item and exit]:INSTANCE:_default:REF:_default:DECISION:_default' \
 '(--live)--dry-run[force dry-run mode (default)]' \
 '(--dry-run)--live[force live mode (writes the queue; overrides config and env)]' \
 '-h[Print help (see more with '\''--help'\'')]' \

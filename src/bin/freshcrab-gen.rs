@@ -101,6 +101,161 @@ fn reject_symlinked_dir(dir: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Correct clap_complete 4.6.12's zsh rendering of multi-value options.
+///
+/// The zsh generator takes only the first declared value name and repeats
+/// its spec `min_values` times, so `--review-decide` (names INSTANCE, REF,
+/// DECISION; three values) comes out as
+/// `:INSTANCE:_default:INSTANCE:_default:INSTANCE:_default`. Rewrite each
+/// repeat into one spec per declared value name, in declaration order:
+/// `:INSTANCE:_default:REF:_default:DECISION:_default`.
+///
+/// Fail-closed: a spec line whose value specs do not match the exact
+/// repeated shape (same name, same action, repeated `min_values` times)
+/// is left untouched, so a future clap_complete that renders the names
+/// correctly is never corrupted by this pass.
+fn fix_zsh_repeated_value_names(cmd: &clap::Command, zsh: &str) -> String {
+    let mut fixed = zsh.to_string();
+    for opt in cmd.get_opts() {
+        let Some(names) = opt.get_value_names() else {
+            continue;
+        };
+        if names.len() < 2 {
+            continue;
+        }
+        let min_values = opt.get_num_args().map(|n| n.min_values()).unwrap_or(0);
+        if min_values < 2 {
+            continue;
+        }
+        let first = names[0].as_str();
+        for marker in option_spec_markers(opt) {
+            fixed = fix_zsh_spec_lines(&fixed, &marker, names, min_values, first);
+        }
+    }
+    fixed
+}
+
+/// The zsh spec-line markers for one option: `--long=[` for each visible
+/// long, `-s+[` for each visible short.
+fn option_spec_markers(opt: &clap::Arg) -> Vec<String> {
+    let mut markers = Vec::new();
+    if let Some(longs) = opt.get_long_and_visible_aliases() {
+        for long in longs {
+            markers.push(format!("--{long}=["));
+        }
+    }
+    if let Some(shorts) = opt.get_short_and_visible_aliases() {
+        for short in shorts {
+            markers.push(format!("-{short}+["));
+        }
+    }
+    markers
+}
+
+/// Rewrite the value-spec tail of every zsh spec line containing `marker`,
+/// replacing the repeated first value name with the declared names in
+/// order. Lines whose tail does not match the repeated shape are left
+/// untouched.
+fn fix_zsh_spec_lines(
+    zsh: &str,
+    marker: &str,
+    names: &[clap::builder::Str],
+    min_values: usize,
+    first: &str,
+) -> String {
+    let mut out = String::with_capacity(zsh.len());
+    for line in zsh.split_inclusive('\n') {
+        if line.contains(marker) {
+            out.push_str(&fix_zsh_line_tail(line, marker, names, min_values, first));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Rewrite the value-spec tail of one zsh spec line. The tail follows the
+/// help bracket (`--long=[help]:NAME:action...`) and ends before the
+/// closing `' \`; the help bracket closes at the first unescaped `]` (the
+/// generator escapes `]` inside help text). Returns the line unchanged
+/// unless the tail is exactly the repeated first-name shape.
+fn fix_zsh_line_tail(
+    line: &str,
+    marker: &str,
+    names: &[clap::builder::Str],
+    min_values: usize,
+    first: &str,
+) -> String {
+    let Some(marker_at) = line.find(marker) else {
+        return line.to_string();
+    };
+    let help_start = marker_at + marker.len();
+    let bytes = line.as_bytes();
+    let mut help_end = None;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(help_start) {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b']' {
+            help_end = Some(i);
+            break;
+        }
+    }
+    let Some(help_end) = help_end else {
+        return line.to_string();
+    };
+    let suffix = &line[help_end + 1..];
+    let suffix = suffix.strip_suffix('\n').unwrap_or(suffix);
+    let Some(tail) = suffix.strip_suffix("' \\") else {
+        return line.to_string();
+    };
+    let Some(action) = repeated_tail_action(tail, min_values, first) else {
+        return line.to_string();
+    };
+    if names.len() != min_values {
+        return line.to_string();
+    }
+    let mut rebuilt = String::with_capacity(line.len());
+    rebuilt.push_str(&line[..=help_end]);
+    for name in names.iter().take(min_values) {
+        rebuilt.push_str(&format!(":{}:{action}", name.as_str()));
+    }
+    rebuilt.push_str("' \\");
+    if line.ends_with('\n') {
+        rebuilt.push('\n');
+    }
+    rebuilt
+}
+
+/// The shared completion action of a value-spec tail that is exactly the
+/// first value name repeated `min_values` times (`:NAME:action` per
+/// value), or `None` when the tail has any other shape.
+fn repeated_tail_action<'a>(tail: &'a str, min_values: usize, first: &str) -> Option<&'a str> {
+    let mut parts = tail.split(':');
+    if parts.next() != Some("") {
+        return None;
+    }
+    let parts: Vec<&str> = parts.collect();
+    if parts.len() != 2 * min_values {
+        return None;
+    }
+    let mut action = None;
+    for pair in parts.as_chunks::<2>().0 {
+        let (name, act) = (pair[0], pair[1]);
+        if name != first || act.is_empty() {
+            return None;
+        }
+        match action {
+            None => action = Some(act),
+            Some(a) if a != act => return None,
+            _ => {}
+        }
+    }
+    action
+}
+
 fn run(root: PathBuf) -> Result<(), Box<dyn Error>> {
     let cmd = cli_command();
 
@@ -129,8 +284,20 @@ fn run(root: PathBuf) -> Result<(), Box<dyn Error>> {
         (Shell::Fish, "fish"),
     ] {
         let path = completions_dir.join(format!("freshcrab.{ext}"));
-        let mut file = fs::File::create(&path)?;
-        clap_complete::generate(shell, &mut comp_cmd, "freshcrab", &mut file);
+        if shell == Shell::Zsh {
+            // clap_complete 4.6.12 repeats the first value name of a
+            // multi-value option in zsh output (see
+            // `fix_zsh_repeated_value_names`): generate into a buffer
+            // first so the repeats can be corrected before writing.
+            let mut rendered = Vec::new();
+            clap_complete::generate(shell, &mut comp_cmd, "freshcrab", &mut rendered);
+            let text = String::from_utf8(rendered)?;
+            let fixed = fix_zsh_repeated_value_names(&comp_cmd, &text);
+            fs::write(&path, fixed)?;
+        } else {
+            let mut file = fs::File::create(&path)?;
+            clap_complete::generate(shell, &mut comp_cmd, "freshcrab", &mut file);
+        }
     }
     let expected_completions: HashSet<String> =
         ["freshcrab.bash", "freshcrab.zsh", "freshcrab.fish"]
@@ -336,5 +503,92 @@ mod tests {
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
         assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 1);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn zsh_fix_renders_each_value_name_once_for_a_three_value_option() {
+        let mut cmd = clap::Command::new("freshcrab").arg(
+            clap::Arg::new("review-decide")
+                .long("review-decide")
+                .value_names(["INSTANCE", "REF", "DECISION"])
+                .num_args(3)
+                .action(clap::ArgAction::Set),
+        );
+        cmd.build();
+        let mut rendered = Vec::new();
+        clap_complete::generate(
+            clap_complete::Shell::Zsh,
+            &mut cmd,
+            "freshcrab",
+            &mut rendered,
+        );
+        let text = String::from_utf8(rendered).unwrap();
+        // Pins the clap_complete 4.6.12 shape this workaround corrects:
+        // if a clap_complete upgrade renders the names itself, this
+        // assertion fails and the workaround in `run` can be dropped.
+        assert!(
+            text.contains(":INSTANCE:_default:INSTANCE:_default:INSTANCE:_default"),
+            "generator no longer repeats the first value name: {text}"
+        );
+        let fixed = fix_zsh_repeated_value_names(&cmd, &text);
+        assert!(
+            fixed.contains(":INSTANCE:_default:REF:_default:DECISION:_default"),
+            "fixed output lacks one spec per value name: {fixed}"
+        );
+        assert!(
+            !fixed.contains(":INSTANCE:_default:INSTANCE:_default"),
+            "fixed output still repeats a value name: {fixed}"
+        );
+    }
+
+    #[test]
+    fn zsh_fix_leaves_an_already_correct_spec_untouched() {
+        let mut cmd = clap::Command::new("freshcrab").arg(
+            clap::Arg::new("review-decide")
+                .long("review-decide")
+                .value_names(["INSTANCE", "REF", "DECISION"])
+                .num_args(3)
+                .action(clap::ArgAction::Set),
+        );
+        cmd.build();
+        let already =
+            "'--review-decide=[decide]:INSTANCE:_default:REF:_default:DECISION:_default' \\\n";
+        assert_eq!(fix_zsh_repeated_value_names(&cmd, already), already);
+    }
+
+    #[test]
+    fn zsh_fix_leaves_a_short_tail_untouched() {
+        let mut cmd = clap::Command::new("freshcrab").arg(
+            clap::Arg::new("review-decide")
+                .long("review-decide")
+                .value_names(["INSTANCE", "REF", "DECISION"])
+                .num_args(3)
+                .action(clap::ArgAction::Set),
+        );
+        cmd.build();
+        let short = "'--review-decide=[decide]:INSTANCE:_default:REF:_default' \\\n";
+        assert_eq!(fix_zsh_repeated_value_names(&cmd, short), short);
+    }
+
+    #[test]
+    fn zsh_fix_leaves_a_single_value_name_option_untouched() {
+        let zsh = "'*--packages=[check only these packages]:pkg:_default' \\\n";
+        assert_eq!(fix_zsh_repeated_value_names(&cli_command(), zsh), zsh);
+    }
+
+    #[test]
+    fn run_writes_a_zsh_completion_with_one_spec_per_review_decide_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        run(root.clone()).unwrap();
+        let zsh = fs::read_to_string(root.join("completions").join("freshcrab.zsh")).unwrap();
+        assert!(
+            zsh.contains(":INSTANCE:_default:REF:_default:DECISION:_default"),
+            "zsh completion lacks one spec per --review-decide value: {zsh}"
+        );
+        assert!(
+            !zsh.contains(":INSTANCE:_default:INSTANCE:_default"),
+            "zsh completion still repeats INSTANCE: {zsh}"
+        );
     }
 }
