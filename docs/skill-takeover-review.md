@@ -283,8 +283,9 @@ unprovable RESOLVEs.
 
 What must change: the mechanism is a shell + embedded-Python cron
 one-shot with a per-user JSON baseline file — directly in conflict
-with the decided single-store shape (the same conflict already
-flagged for #33's `review_queue.json`). In the daemon the observer
+with the decided single-store shape (the same conflict #41 already
+reconciled by folding the review records into the single store).
+In the daemon the observer
 diffs queue-item states in the store on its loop; the baseline file
 and the cron entry point go away, keeping the delta vocabulary and
 the fail-closed leg rules. Reimplemented in Rust on the rule above:
@@ -439,9 +440,10 @@ Factory while devel's files still equal the stamp's source files
 (unless Factory already holds them) — a per-package ask-gate at
 forward time, not a queue.
 
-What must change: move the stamp into the single store (#33's
-separate `review_queue.json` is already flagged as conflicting;
-per-submission files under `~/.local/state` are the same violation),
+What must change: move the stamp into the single store (#41 did
+this: the stamp key, verdict, binding and hold are fields on the
+queue record; per-submission files under `~/.local/state` are the
+same violation),
 reimplement re-derivation as a daemon-side re-check (no `osc` /
 `git-obs` CLI subprocesses, no `$TMPDIR` scratch, no 60 s timeouts),
 and turn prune into store GC plus queue-item hold state. The
@@ -1077,4 +1079,5 @@ Spot-checked against the same skill head; the list holds.
 
 Mapped to existing work, no new issue: the ruleset file + evaluator
 is #21 steps 3–7 (the pr-guard rule set is its reference); the
-`review_queue.json` conflict is #41 reconciling the flag on #33.
+`review_queue.json` conflict is #41, resolved by folding the review
+records into the single store.

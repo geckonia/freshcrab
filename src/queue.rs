@@ -1,15 +1,18 @@
 //! Queue: persistent state for packages awaiting an update, with dedup.
 //!
-//! A queue entry is a package behind its upstream release. The queue is a
-//! JSON file; each entry tracks its status (pending / in_progress / done /
-//! blocked / escalated). Before an entry is added, the deduplication
-//! checks run: skip the package when the devel project already has the
-//! new version, when an open submit request already targets the package,
-//! or when a task for the package is already in flight. When the
-//! open-SR check itself fails, the package is skipped (fail-closed)
-//! rather than queued on an unchecked dedup. The OBS-backed
-//! checkers live in the geectl OBS client; the queue takes closures so
-//! the tests can inject fakes.
+//! The queue is the single store: one JSON file holds the updater
+//! entries (one per package behind its upstream release) and the
+//! review records (one per pull-request ref, see
+//! `crate::review_queue::ReviewRecord`), under one lock, saved
+//! atomically together. A queue entry tracks its status (pending /
+//! in_progress / done / blocked / escalated). Before an entry is added,
+//! the deduplication checks run: skip the package when the devel
+//! project already has the new version, when an open submit request
+//! already targets the package, or when a task for the package is
+//! already in flight. When the open-SR check itself fails, the package
+//! is skipped (fail-closed) rather than queued on an unchecked dedup.
+//! The OBS-backed checkers live in the geectl OBS client; the queue
+//! takes closures so the tests can inject fakes.
 //!
 //! In dry-run mode every mutation goes through the dry-run guard
 //! (`crate::dry_run::DryRun`): the dedup rules are still evaluated (reads
@@ -23,11 +26,16 @@
 //! human clears it.
 
 use crate::dry_run::DryRun;
+use crate::review_queue::{
+    compact_review_records, repair_review_records, ReviewRecord, TERMINAL_RETENTION_DAYS,
+};
 use crate::target::Target;
 use crate::version::is_newer;
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -93,8 +101,90 @@ pub struct QueueEntry {
     /// Queue files without an `escalated_at` field load with `None`.
     #[serde(default)]
     pub escalated_at: Option<String>,
+    /// The pre-submit stamp for this entry's tree (gate.sh): the exact
+    /// tree a GREEN run judged, with its separable review, build and
+    /// RPM-check sub-records. None until a GREEN run stamps the tree;
+    /// a red run deletes it. Queue files without a `gate_stamp` field
+    /// load with `None`.
+    #[serde(default)]
+    pub gate_stamp: Option<GateStamp>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// The pre-submit stamp (gate.sh) for one queued update: the exact
+/// tree a GREEN run judged, with the review, build and RPM-check as
+/// separable sub-records. A rerun of the same tree keeps all three; a
+/// tree that differs only in `*.changes` keeps the build and the
+/// RPM-check (marked `carried` with the old tree) but never the
+/// review; any other difference starts a fresh stamp. A red run
+/// deletes the stamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateStamp {
+    /// The tree key: sha256 over `<md5>  <name>\n` per file, names
+    /// sorted (gate.sh `key()`).
+    pub tree: String,
+    /// The file md5s the tree covers (name -> md5; no `_link`, no
+    /// `_service:*` — a missing file reads `"-"` and stays in the
+    /// map, hashed like any other line; `record_gate_green` only
+    /// refuses a map with no present file at all).
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    /// The change review recorded for this tree (gate.sh `--review`):
+    /// binary PASS, bound to the tree.
+    #[serde(default)]
+    pub review: Option<GateReview>,
+    /// The build recorded for this tree.
+    #[serde(default)]
+    pub build: Option<GateBuild>,
+    /// The shipped-binary (RPM) check recorded for this tree.
+    #[serde(default)]
+    pub rpms: Option<GateRpms>,
+    /// When the stamp was recorded (epoch seconds, like `updated_at`).
+    pub recorded_at: String,
+}
+
+/// The change review on a stamped tree (gate.sh `--review`): binary
+/// PASS, bound to the tree key it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateReview {
+    /// Always `PASS`: the own-change review is binary.
+    pub verdict: String,
+    /// sha256 of the review file as recorded.
+    pub sha256: String,
+    /// When the review was recorded (epoch seconds, like `updated_at`).
+    pub recorded_at: String,
+}
+
+/// The build recorded for a stamped tree: a local build log, or
+/// OBS's build of the committed tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateBuild {
+    /// `log` (a local build log) or `obs` (OBS's build of the
+    /// committed tree).
+    pub kind: String,
+    /// The tree the build was carried from, when a `.changes`-only
+    /// diff carried it (first 12 hex chars of the old tree key).
+    /// Empty when the build was recorded for this tree directly.
+    #[serde(default)]
+    pub carried: String,
+    /// When the build was recorded (epoch seconds, like `updated_at`).
+    pub recorded_at: String,
+}
+
+/// The shipped-binary (RPM) check recorded for a stamped tree
+/// (gate.sh `--rpms DIR`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateRpms {
+    /// The directory the shipped RPMs were checked from.
+    pub dir: String,
+    /// The tree the check was carried from, when a `.changes`-only
+    /// diff carried it (first 12 hex chars of the old tree key).
+    /// Empty when the check was recorded for this tree directly.
+    #[serde(default)]
+    pub carried: String,
+    /// When the check was recorded (epoch seconds, like `updated_at`).
+    pub recorded_at: String,
 }
 
 impl QueueEntry {
@@ -119,6 +209,7 @@ impl QueueEntry {
             cves: Vec::new(),
             escalation_reason: None,
             escalated_at: None,
+            gate_stamp: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -129,6 +220,178 @@ impl QueueEntry {
         self.cves = cves;
         self
     }
+
+    /// The tree key for a file map (gate.sh `key()`): sha256 over
+    /// `<md5>  <name>\n` per file, names sorted, over the whole map
+    /// — a missing file (`"-"`) hashes like any other line. Only
+    /// the nothing-tracked check reads the present files
+    /// (gate.sh `present()`); the key does not.
+    pub fn gate_tree_key(files: &BTreeMap<String, String>) -> String {
+        let mut hasher = Sha256::new();
+        for (name, md5) in files {
+            hasher.update(format!("{md5}  {name}\n").as_bytes());
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// Record a GREEN run's tree (gate.sh `stamp()`): the files the
+    /// run judged, with `_link` and `_service:*` dropped (they are
+    /// not part of the tree). Returns false — and stamps nothing —
+    /// when no file carries a real md5 (nothing tracked). A rerun
+    /// of the same tree keeps its review, build and RPM-check; a
+    /// tree that differs only in `*.changes` keeps the build and
+    /// the RPM-check (marked carried from the old tree) but never
+    /// the review; any other difference starts a fresh stamp.
+    pub fn record_gate_green(&mut self, files: BTreeMap<String, String>) -> bool {
+        let files: BTreeMap<String, String> = files
+            .into_iter()
+            .filter(|(name, _)| name != "_link" && !name.starts_with("_service:"))
+            .collect();
+        if !files.values().any(|md5| md5 != "-") {
+            return false;
+        }
+        let tree = Self::gate_tree_key(&files);
+        let now = now_iso();
+        match &self.gate_stamp {
+            Some(old) if old.tree == tree => {
+                let mut stamp = old.clone();
+                stamp.files = files;
+                stamp.recorded_at = now;
+                self.gate_stamp = Some(stamp);
+            }
+            Some(old) if changelog_only(&old.files, &files) => {
+                let carried: String = old.tree.chars().take(12).collect();
+                let mut build = old.build.clone();
+                if let Some(build) = &mut build {
+                    build.carried = carried.clone();
+                }
+                let mut rpms = old.rpms.clone();
+                if let Some(rpms) = &mut rpms {
+                    rpms.carried = carried;
+                }
+                self.gate_stamp = Some(GateStamp {
+                    tree,
+                    files,
+                    review: None,
+                    build,
+                    rpms,
+                    recorded_at: now,
+                });
+            }
+            _ => {
+                self.gate_stamp = Some(GateStamp {
+                    tree,
+                    files,
+                    review: None,
+                    build: None,
+                    rpms: None,
+                    recorded_at: now,
+                });
+            }
+        }
+        self.updated_at = now_iso();
+        true
+    }
+
+    /// Record the change review for the stamped tree (gate.sh
+    /// `--review`): the review file's PASS line must name this
+    /// tree (a 12-or-more hex prefix of the tree key). A review
+    /// naming another tree is refused and drops any recorded
+    /// review, like the skill's RED verdict. Returns false when
+    /// there is no stamp or the named tree is not this tree.
+    pub fn record_gate_review(&mut self, tree_prefix: &str, review_sha256: &str) -> bool {
+        let Some(stamp) = &mut self.gate_stamp else {
+            return false;
+        };
+        if tree_prefix.len() < 12
+            || !tree_prefix.chars().all(|c| c.is_ascii_hexdigit())
+            || !stamp.tree.starts_with(tree_prefix)
+        {
+            stamp.review = None;
+            return false;
+        }
+        let now = now_iso();
+        stamp.review = Some(GateReview {
+            verdict: "PASS".to_string(),
+            sha256: review_sha256.to_string(),
+            recorded_at: now.clone(),
+        });
+        self.updated_at = now;
+        true
+    }
+
+    /// Record a build for the stamped tree (a local build log, or
+    /// OBS's build of the committed tree). Returns false when
+    /// there is no stamp.
+    pub fn record_gate_build(&mut self, kind: &str) -> bool {
+        let Some(stamp) = &mut self.gate_stamp else {
+            return false;
+        };
+        let now = now_iso();
+        stamp.build = Some(GateBuild {
+            kind: kind.to_string(),
+            carried: String::new(),
+            recorded_at: now.clone(),
+        });
+        self.updated_at = now;
+        true
+    }
+
+    /// Record the shipped-binary (RPM) check for the stamped tree.
+    /// Returns false when there is no stamp.
+    pub fn record_gate_rpms(&mut self, dir: &str) -> bool {
+        let Some(stamp) = &mut self.gate_stamp else {
+            return false;
+        };
+        let now = now_iso();
+        stamp.rpms = Some(GateRpms {
+            dir: dir.to_string(),
+            carried: String::new(),
+            recorded_at: now.clone(),
+        });
+        self.updated_at = now;
+        true
+    }
+
+    /// Drop the tree's recorded build (a red build drops it).
+    /// Returns false when there is no stamp or no recorded build.
+    pub fn drop_gate_build(&mut self) -> bool {
+        let Some(stamp) = &mut self.gate_stamp else {
+            return false;
+        };
+        if stamp.build.is_none() {
+            return false;
+        }
+        stamp.build = None;
+        self.updated_at = now_iso();
+        true
+    }
+
+    /// Drop the whole stamp (a red run deletes it). Returns false
+    /// when there is no stamp.
+    pub fn drop_gate_stamp(&mut self) -> bool {
+        if self.gate_stamp.is_none() {
+            return false;
+        }
+        self.gate_stamp = None;
+        self.updated_at = now_iso();
+        true
+    }
+}
+
+/// True when two file maps differ only in `*.changes` (gate.sh
+/// `changelog_only`): the same key set, and every non-`.changes`
+/// entry equal — a changelog builds nothing.
+fn changelog_only(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> bool {
+    old.len() == new.len()
+        && old.keys().eq(new.keys())
+        && old
+            .iter()
+            .all(|(name, md5)| name.ends_with(".changes") || new.get(name) == Some(md5))
 }
 
 fn now_iso() -> String {
@@ -209,6 +472,18 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     order.iter().map(|key| entries[best[key]].clone()).collect()
 }
 
+/// The queue store file: the updater entries plus the review
+/// records, in one file, under one lock, saved atomically together.
+/// A legacy bare-array file (updater entries only, from before the
+/// review records moved in) still loads, as entries with no reviews.
+#[derive(Debug, Serialize, Deserialize)]
+struct QueueStoreFile {
+    #[serde(default)]
+    entries: Vec<QueueEntry>,
+    #[serde(default)]
+    reviews: Vec<ReviewRecord>,
+}
+
 /// The queue, backed by a JSON state file.
 ///
 /// Writers are serialized with an exclusive flock on a lock file next
@@ -224,9 +499,17 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
 /// the packages up). The lock is per file descriptor, so the same
 /// process must drop its `Queue` before opening the same path again;
 /// a second open in one process errors the same way.
+///
+/// The store holds two collections: the updater entries (one per
+/// package) and the review records (one per pull-request ref, keyed
+/// by instance — see `crate::review_queue`). Both live in the one
+/// file so a run never reads updater state and review state from
+/// different generations; the review queue (`ReviewQueue`) is a view
+/// over the records in this store, not a second file.
 pub struct Queue {
     path: String,
     entries: Vec<QueueEntry>,
+    reviews: Vec<ReviewRecord>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -263,6 +546,7 @@ impl Queue {
         let mut queue = Queue {
             path: path.to_string(),
             entries: Vec::new(),
+            reviews: Vec::new(),
             lock_file: Some(lock_file),
         };
         if Path::new(path).exists() {
@@ -271,28 +555,68 @@ impl Queue {
         Ok(queue)
     }
 
-    /// Load the queue state file.
+    /// Load the queue state file: the store object (`entries` plus
+    /// `reviews`), or a legacy bare array of updater entries.
     pub fn load(&mut self) -> Result<(), QueueError> {
         let text = fs::read_to_string(&self.path)
             .map_err(|e| QueueError(format!("cannot read queue file {}: {e}", self.path)))?;
-        let entries: Vec<QueueEntry> = serde_json::from_str(&text)
-            .map_err(|e| QueueError(format!("invalid queue file {}: {e}", self.path)))?;
+        // A legacy file is a bare array of updater entries; anything
+        // else is the store object. The shape is picked from the
+        // first non-space byte so a corrupt file reports the parse
+        // error for the shape it actually is, never the other one's.
+        let store = if text.trim_start().starts_with('[') {
+            let entries: Vec<QueueEntry> = serde_json::from_str(&text)
+                .map_err(|e| QueueError(format!("invalid queue file {}: {e}", self.path)))?;
+            QueueStoreFile {
+                entries,
+                reviews: Vec::new(),
+            }
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|e| QueueError(format!("invalid queue file {}: {e}", self.path)))?
+        };
         // Compact duplicates: a file can hold several entries for one
         // package. Keep the most recently updated entry per package
         // (latest `updated_at`, later position wins ties) and drop the
         // rest, so the file converges to one entry per package on the
         // next save.
-        self.entries = compact(entries);
+        self.entries = compact(store.entries);
+        // The same for review records: one record per (instance, ref).
+        self.reviews = repair_review_records(compact_review_records(store.reviews));
         Ok(())
     }
 
     /// Write the queue state file atomically. In dry-run, prints what it
-    /// WOULD write and writes nothing.
+    /// WOULD write and writes nothing. Terminal review records older
+    /// than `TERMINAL_RETENTION_DAYS` are pruned from the file (not
+    /// from memory) — except records whose FIXABLE verdict still holds
+    /// the Factory forward (`ReviewRecord::hold`): a hold outlives
+    /// terminal pruning, like the skill's prune keeps a FIXABLE stamp
+    /// while it may hold the forward.
     pub fn save(&self, dry_run: &DryRun) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
             return Ok(());
         }
-        let text = serde_json::to_string_pretty(&self.entries)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cutoff = now.saturating_sub(TERMINAL_RETENTION_DAYS * 86_400);
+        let reviews: Vec<ReviewRecord> = self
+            .reviews
+            .iter()
+            .filter(|r| {
+                r.status != "terminal"
+                    || r.hold
+                    || r.updated_at.parse::<u64>().map_or(true, |ts| ts > cutoff)
+            })
+            .cloned()
+            .collect();
+        let store = QueueStoreFile {
+            entries: self.entries.clone(),
+            reviews,
+        };
+        let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
         // A unique tmp name (pid + nanoseconds, created with O_EXCL)
         // so two writers get distinct tmp files, and fsync before
@@ -574,6 +898,18 @@ impl Queue {
     /// All entries, in queue order.
     pub fn entries(&self) -> &[QueueEntry] {
         &self.entries
+    }
+
+    /// The review records in the store, in file order.
+    pub fn reviews(&self) -> &[ReviewRecord] {
+        &self.reviews
+    }
+
+    /// The review records, mutably. The review queue
+    /// (`crate::review_queue::ReviewQueue`) edits the records
+    /// through this view; the store file stays the one file.
+    pub fn reviews_mut(&mut self) -> &mut Vec<ReviewRecord> {
+        &mut self.reviews
     }
 
     /// Record that an SR was filed for `package`: set the SR id and
@@ -2107,5 +2443,250 @@ mod tests {
         assert_eq!(entry.escalated_at, None);
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_bare_array_loads_as_entries_only() {
+        // A legacy bare-array queue file loads as entries with no
+        // review records; saving it writes the store object, which
+        // reloads identically.
+        let path = tmp_path();
+        let text = "[{\"package\": \"foo\", \"factory_version\": \"1.9\", \"upstream_version\": \"2.0\", \"source\": \"repology\", \"status\": \"pending\", \"target\": \"factory\", \"kind\": \"routine\", \"created_at\": \"1\", \"updated_at\": \"1\"}]";
+        fs::write(&path, text).unwrap();
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.entries().len(), 1);
+        assert!(q.reviews().is_empty());
+        q.save(&live()).unwrap();
+        drop(q);
+        assert!(fs::read_to_string(&path).unwrap().starts_with('{'));
+        let q2 = Queue::open(&path).unwrap();
+        assert_eq!(q2.entries().len(), 1);
+        assert!(q2.reviews().is_empty());
+        drop(q2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn store_object_roundtrip_keeps_entries_and_reviews() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.reviews_mut().push(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        q.save(&live()).unwrap();
+        drop(q);
+        let q2 = Queue::open(&path).unwrap();
+        assert_eq!(q2.entries().len(), 1);
+        assert_eq!(q2.reviews().len(), 1);
+        assert_eq!(q2.reviews()[0].reference, "obs:42");
+        drop(q2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn save_prunes_old_terminal_reviews_but_keeps_holds() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut old_terminal =
+            ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        old_terminal.status = "terminal".to_string();
+        old_terminal.updated_at = "1".to_string();
+        let mut held = ReviewRecord::new("obs:43", "default", "obs", "bump bar", "someone", None);
+        held.status = "terminal".to_string();
+        held.updated_at = "1".to_string();
+        held.verdict = Some("FIXABLE".to_string());
+        held.verdict_role = "contributor".to_string();
+        held.hold = true;
+        q.reviews_mut().push(old_terminal);
+        q.reviews_mut().push(held);
+        q.save(&live()).unwrap();
+        drop(q);
+        let q2 = Queue::open(&path).unwrap();
+        assert_eq!(q2.reviews().len(), 1);
+        assert_eq!(q2.reviews()[0].reference, "obs:43");
+        assert!(q2.reviews()[0].hold);
+        drop(q2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    fn gate_files() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("foo.changes".to_string(), "c".repeat(32)),
+            ("foo.spec".to_string(), "b".repeat(32)),
+        ])
+    }
+
+    #[test]
+    fn gate_tree_key_matches_skill() {
+        // The vectors are the skill's key() over the same file maps
+        // (gate.sh, openSUSE/openSUSE-packaging-skill a6b1841) —
+        // including a missing file: key() hashes the whole map, so
+        // a "-" line binds like any other.
+        assert_eq!(
+            QueueEntry::gate_tree_key(&gate_files()),
+            "b597bd5acf0a058564dbd2a5a57b2c90320e9579582aae07f41700c7be987ccd"
+        );
+        let mut with_missing = gate_files();
+        with_missing.insert("missing.txt".to_string(), "-".to_string());
+        assert_eq!(
+            QueueEntry::gate_tree_key(&with_missing),
+            "b2a5569db0c5e11ddb45a0fa3dbab6da24bddad793735373204fb121ac92af97"
+        );
+    }
+
+    #[test]
+    fn gate_green_same_tree_keeps_subrecords() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(entry.record_gate_build("log"));
+        assert!(entry.record_gate_rpms("/tmp/rpms"));
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        assert!(entry.record_gate_green(gate_files()));
+        let stamp = entry.gate_stamp.as_ref().unwrap();
+        assert_eq!(stamp.tree, tree);
+        assert!(stamp.review.is_some());
+        assert!(stamp.build.is_some());
+        assert!(stamp.rpms.is_some());
+    }
+
+    #[test]
+    fn gate_green_changes_only_keeps_build_and_rpms_never_review() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(entry.record_gate_build("log"));
+        assert!(entry.record_gate_rpms("/tmp/rpms"));
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        let mut changed = gate_files();
+        changed.insert("foo.changes".to_string(), "d".repeat(32));
+        assert!(entry.record_gate_green(changed));
+        let stamp = entry.gate_stamp.as_ref().unwrap();
+        assert_ne!(stamp.tree, tree);
+        assert!(stamp.review.is_none());
+        assert_eq!(stamp.build.as_ref().unwrap().carried, &tree[..12]);
+        assert_eq!(stamp.rpms.as_ref().unwrap().carried, &tree[..12]);
+    }
+
+    #[test]
+    fn gate_green_other_diff_starts_fresh() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(entry.record_gate_build("log"));
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        let mut changed = gate_files();
+        changed.insert("foo.spec".to_string(), "e".repeat(32));
+        assert!(entry.record_gate_green(changed));
+        let stamp = entry.gate_stamp.as_ref().unwrap();
+        assert!(stamp.review.is_none());
+        assert!(stamp.build.is_none());
+        assert!(stamp.rpms.is_none());
+    }
+
+    #[test]
+    fn gate_review_needs_matching_tree_prefix() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        // No stamp: nothing to record a review on.
+        assert!(!entry.record_gate_review(&"b".repeat(12), &"e".repeat(64)));
+        assert!(entry.record_gate_green(gate_files()));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        // A prefix of another tree is refused and drops the review.
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        assert!(!entry.record_gate_review(&"0".repeat(12), &"e".repeat(64)));
+        assert!(entry.gate_stamp.as_ref().unwrap().review.is_none());
+        // A short prefix never binds.
+        assert!(!entry.record_gate_review(&tree[..11], &"e".repeat(64)));
+    }
+
+    #[test]
+    fn gate_green_stamps_nothing_without_present_files() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(!entry.record_gate_green(BTreeMap::new()));
+        assert!(
+            !entry.record_gate_green(BTreeMap::from([("foo.spec".to_string(), "-".to_string())]))
+        );
+        assert!(entry.gate_stamp.is_none());
+        // `_link` and `_service:*` are not part of the tree.
+        let mut files = gate_files();
+        files.insert("_link".to_string(), "f".repeat(32));
+        files.insert("_service:foo".to_string(), "f".repeat(32));
+        assert!(entry.record_gate_green(files));
+        let stamp = entry.gate_stamp.as_ref().unwrap();
+        assert_eq!(stamp.files.len(), 2);
+        assert!(!stamp.files.contains_key("_link"));
+    }
+
+    #[test]
+    fn gate_red_drops_stamp_and_build() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(!entry.drop_gate_stamp());
+        assert!(!entry.drop_gate_build());
+        assert!(entry.record_gate_green(gate_files()));
+        assert!(entry.record_gate_build("obs"));
+        assert!(entry.drop_gate_build());
+        assert!(!entry.drop_gate_build());
+        assert!(entry.gate_stamp.is_some());
+        assert!(entry.drop_gate_stamp());
+        assert!(!entry.drop_gate_stamp());
+        assert!(entry.gate_stamp.is_none());
     }
 }

@@ -1,18 +1,32 @@
 //! Review queue: triage state for OBS submit requests and Gitea pull
 //! requests, read through geectl's unified pull-request surface.
 //!
-//! Step 1 (this module): the review-record state file
-//! (`review_queue.json`, one record per pull-request ref) and
-//! discovery — a pull-request search on both arms, scoped to the
-//! watch scope, deduplicated, one record per ref. The watch scope
-//! is qualified: a watch entry names the whole repository
-//! (`project/package` on OBS, `owner/repo` on Gitea), so the
-//! same basename in another project is never in scope; an empty
-//! watch list is the broad default. Report-only:
-//! discovery reads and records; it posts nothing, changes no
-//! review state, files nothing, and merges nothing. The ruleset
-//! (step 3), the human handoff (step 4) and the actions (steps 5-7)
-//! are not built here.
+//! Step 1 (this module): the review records and discovery — a
+//! pull-request search on both arms, scoped to the watch scope,
+//! deduplicated, one record per ref. The records live in the
+//! single queue store (`queue.json`, one record per
+//! pull-request ref — see `crate::queue::Queue`); the review
+//! queue (`ReviewQueue`) is a view over the records in that
+//! store, not a second state file. The watch scope is qualified:
+//! a watch entry names the whole repository (`project/package`
+//! on OBS, `owner/repo` on Gitea), so the same basename in
+//! another project is never in scope; an empty watch list is
+//! the broad default. Report-only: discovery reads and records;
+//! it posts nothing, changes no review state, files nothing,
+//! and merges nothing. The ruleset (step 3), the human handoff
+//! (step 4) and the actions (steps 5-7) are not built here.
+//!
+//! Stamp fields (issue #41): a recorded review verdict
+//! (`verdict`, bound by the sha256 `stamp_key` over the reviewed
+//! content) and its `hold` live on the queue record, with the
+//! `binding` — the same stamp semantics as the skill's
+//! `incoming-review.sh` verdict record and `gate.sh` pre-submit
+//! stamp (see `obs_stamp_key`, `gitea_stamp_key`,
+//! `record_verdict`, `fixable_holds`, and the gate stamp on
+//! `crate::queue::QueueEntry`). Two reviewer roles, two verdict
+//! shapes, never collapsed: the own-change review is binary
+//! PASS/BLOCK, the contributor-submission review is ternary
+//! PASS/FIXABLE/BLOCK (`verdict_role`).
 //!
 //! Step 2 (this module): the signal readers — build status, review
 //! state, diff scope, author trust, package risk, server state —
@@ -171,8 +185,7 @@
 
 use crate::config::Config;
 use crate::dry_run::DryRun;
-use crate::queue::QueueEntry;
-use fs2::FileExt;
+use crate::queue::{Queue, QueueEntry};
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
@@ -183,10 +196,9 @@ use geectl::pull_request::{
     PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewComment, ReviewOpinion,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 
 /// Seconds since the epoch, as a plain string. The queue files are
 /// machine-read first, so an epoch timestamp is enough for ordering
@@ -262,6 +274,16 @@ pub const REVIEW_STATUSES: &[&str] = &["open", "triaged", "actioned", "escalated
 /// (the human declined it), `dismissed` (dismissed as not a
 /// queue item).
 pub const HUMAN_DECISIONS: &[&str] = &["approved", "declined", "dismissed"];
+
+/// The recorded review verdicts (incoming-review.sh stamp
+/// semantics): `PASS` | `FIXABLE` | `BLOCK`.
+pub const VERDICTS: &[&str] = &["PASS", "FIXABLE", "BLOCK"];
+
+/// The reviewer roles a verdict is recorded under. Two roles, two
+/// verdict shapes, never collapsed: the own-change review is binary
+/// PASS/BLOCK; the contributor-submission review is ternary
+/// PASS/FIXABLE/BLOCK.
+pub const VERDICT_ROLES: &[&str] = &["own-change", "contributor"];
 
 /// One triaged submission.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -346,6 +368,32 @@ pub struct ReviewRecord {
     pub human_decision_at: Option<String>,
     #[serde(default)]
     pub binding: Option<ReviewBinding>,
+    /// The recorded review verdict (incoming-review.sh stamp
+    /// semantics): `PASS` | `FIXABLE` | `BLOCK`. None until a
+    /// verdict is recorded. The verdict is bound by `stamp_key`:
+    /// recording re-derives the key from the reviewed content and
+    /// refuses a key that moved (see `ReviewQueue::record_verdict`).
+    #[serde(default)]
+    pub verdict: Option<String>,
+    /// Which review this verdict is: `own-change` (binary
+    /// PASS/BLOCK) or `contributor` (ternary PASS/FIXABLE/BLOCK).
+    /// Empty until a verdict is recorded. The shapes are not
+    /// collapsed: an own-change record never carries FIXABLE.
+    #[serde(default)]
+    pub verdict_role: String,
+    /// The sha256 key the verdict is bound to: the canonical-JSON
+    /// digest over the reviewed content (see `obs_stamp_key` /
+    /// `gitea_stamp_key`). None until a verdict is recorded.
+    #[serde(default)]
+    pub stamp_key: Option<String>,
+    /// Whether this record's FIXABLE verdict currently holds the
+    /// Factory forward: the target still equals the reviewed
+    /// source (an OBS FIXABLE), or always (a PR FIXABLE — see
+    /// `fixable_holds`). Only set with a FIXABLE verdict; a record
+    /// that holds is exempt from terminal pruning on save, so the
+    /// hold outlives the record's terminal state.
+    #[serde(default)]
+    pub hold: bool,
     /// The audit trail for state resets on this record (a binding
     /// change resetting the classification, an alias rebind
     /// dropping the record): `"<epoch>: <what happened>"` entries,
@@ -396,6 +444,10 @@ impl ReviewRecord {
             human_decision: None,
             human_decision_at: None,
             binding,
+            verdict: None,
+            verdict_role: String::new(),
+            stamp_key: None,
+            hold: false,
             audit_log: Vec::new(),
             grace_periods: GracePeriods::default(),
             last_checked: now.clone(),
@@ -404,6 +456,160 @@ impl ReviewRecord {
             updated_at: now,
         }
     }
+}
+
+/// The canonical JSON for a stamp key: sorted keys, compact
+/// separators — the skill's `digest()` (`json.dumps(sort_keys=True,
+/// separators=(",", ":"))` in `incoming-review.sh`). `serde_json`
+/// without the `preserve_order` feature stores objects in a
+/// `BTreeMap`, so `to_string` emits sorted keys; the unit test
+/// pins that (keys inserted out of order still serialize sorted).
+fn canonical_json(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+/// One action of an OBS request, as the stamp key covers it
+/// (`incoming-review.sh` `derive_obs`): the action type, the
+/// source and target attributes (sorted by key in the JSON), and
+/// the options as `[tag, text]` pairs in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObsStampAction {
+    pub action_type: String,
+    pub source: BTreeMap<String, String>,
+    pub target: BTreeMap<String, String>,
+    pub options: Vec<(String, String)>,
+}
+
+/// The OBS stamp key (`incoming-review.sh` `derive_obs`): sha256
+/// over canonical JSON of kind, id, creator, actions, source
+/// (srcmd5, files with md5s) and target (exists, files with
+/// md5s). It does not cover build, findings, description or diff.
+///
+/// The forge reads that feed it — the source listing's srcmd5 and
+/// file md5s at the pinned rev, and the target's file md5s — come
+/// from geectl: `ObsClient::list_files` carries the file md5s but
+/// drops the listing's srcmd5, so the daemon cannot re-derive the
+/// key live until geectl exposes it (tracked as a geectl issue);
+/// until then the caller supplies the inputs it already holds.
+pub fn obs_stamp_key(
+    id: &str,
+    creator: &str,
+    actions: &[ObsStampAction],
+    source_srcmd5: &str,
+    source_files: &BTreeMap<String, String>,
+    target_exists: bool,
+    target_files: &BTreeMap<String, String>,
+) -> String {
+    let actions: Vec<serde_json::Value> = actions
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "type": a.action_type,
+                "source": a.source,
+                "target": a.target,
+                "options": a.options.iter().map(|(tag, text)| vec![tag, text]).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "kind": "obs",
+        "id": id,
+        "creator": creator,
+        "actions": actions,
+        "source": {"srcmd5": source_srcmd5, "files": source_files},
+        "target": {"exists": target_exists, "files": target_files},
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_json(&payload).as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The Gitea stamp key (`incoming-review.sh` `derive_gitea`):
+/// sha256 over canonical JSON of kind, id, creator, head, base,
+/// base ref, merge base, files (path to sha and mode, from the
+/// head tree) and base files (path to sha and mode, from the
+/// merge-base tree, not the base branch).
+///
+/// The forge reads that feed it — the head-tree and merge-base-tree
+/// file lists — have no geectl leaf in 0.2.3 (no tree listing), so
+/// the daemon cannot re-derive the key live until geectl exposes
+/// one (tracked as a geectl issue); until then the caller supplies
+/// the inputs it already holds.
+#[allow(clippy::too_many_arguments)]
+pub fn gitea_stamp_key(
+    id: &str,
+    creator: &str,
+    head: &str,
+    base: &str,
+    base_ref: &str,
+    merge_base: &str,
+    files: &BTreeMap<String, (String, String)>,
+    base_files: &BTreeMap<String, (String, String)>,
+) -> String {
+    let tree = |map: &BTreeMap<String, (String, String)>| {
+        map.iter()
+            .map(|(path, (sha, mode))| (path.clone(), serde_json::json!([sha, mode])))
+            .collect::<BTreeMap<String, serde_json::Value>>()
+    };
+    let payload = serde_json::json!({
+        "kind": "gitea",
+        "id": id,
+        "creator": creator,
+        "head": head,
+        "base": base,
+        "base_ref": base_ref,
+        "merge_base": merge_base,
+        "files": tree(files),
+        "base_files": tree(base_files),
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_json(&payload).as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Whether a FIXABLE stamp still holds the Factory forward
+/// (`incoming-review.sh` `holds()`): the target's files, minus
+/// `_link`, still equal the stamp's recorded source files. A PR
+/// FIXABLE always holds — its hold reads the commit OBS synced,
+/// which this function does not check, so it stays. A verdict
+/// other than FIXABLE never holds. A target that cannot be read
+/// (`None`) holds: the skill's fail-safe is to keep the hold when
+/// the comparison cannot be made, never to drop it on an
+/// unreadable target.
+pub fn fixable_holds(
+    backend: &str,
+    verdict: Option<&str>,
+    target_files_now: Option<&BTreeMap<String, String>>,
+    source_files: &BTreeMap<String, String>,
+) -> bool {
+    if verdict != Some("FIXABLE") {
+        return false;
+    }
+    if backend == "gitea" {
+        return true;
+    }
+    let Some(now) = target_files_now else {
+        return true;
+    };
+    let now: BTreeMap<String, String> = now
+        .iter()
+        .filter(|(name, _)| name.as_str() != "_link")
+        .map(|(name, md5)| (name.clone(), md5.clone()))
+        .collect();
+    let want: BTreeMap<String, String> = source_files
+        .iter()
+        .filter(|(name, _)| name.as_str() != "_link")
+        .map(|(name, md5)| (name.clone(), md5.clone()))
+        .collect();
+    now == want
 }
 
 /// The signal snapshot (step 2): the confidence signals read for one
@@ -747,7 +953,7 @@ impl std::error::Error for ReviewQueueError {}
 /// record for each key (latest `updated_at`, later position wins
 /// ties). Order follows first appearance, so a compacted file stays
 /// stable. Same convention as `crate::queue::compact`.
-fn compact(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
+pub(crate) fn compact_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
     use std::collections::HashMap;
     let mut best: HashMap<(String, String), usize> = HashMap::new();
     let mut order: Vec<(String, String)> = Vec::new();
@@ -774,7 +980,7 @@ fn compact(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
 /// it inferred from its reference prefix (`obs:` / `gitea:`);
 /// a record whose reference names neither backend is dropped
 /// with a warning, never carried as an orphan no arm can act on.
-fn repair_records(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
+pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
     records
         .into_iter()
         .filter_map(|mut record| {
@@ -810,65 +1016,45 @@ fn repair_records(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
 /// Terminal records older than this are pruned on save: the
 /// queue is a working set, not an archive — a terminal record
 /// nobody touched for 90 days is gone from the file on the next
-/// save (the in-memory queue keeps it until reopened).
-const TERMINAL_RETENTION_DAYS: u64 = 90;
+/// save (the in-memory queue keeps it until reopened). A record
+/// whose FIXABLE verdict still holds the Factory forward is
+/// exempt: the hold outlives terminal pruning (see
+/// `crate::queue::Queue::save`).
+pub(crate) const TERMINAL_RETENTION_DAYS: u64 = 90;
 
-/// The review queue, backed by a JSON state file (`review_queue.json`).
+/// The review queue: a view over the review records in the single
+/// queue store (`crate::queue::Queue`).
 ///
-/// Same shape and conventions as `crate::queue::Queue`: a JSON array
-/// of records, writers serialized with an exclusive flock on a lock
-/// file next to the state file (`<path>.lock`), held from `open`
-/// until the queue is dropped, atomic save through a unique tmp file
-/// (fsync, rename, fsync the parent directory). A missing file is an
-/// empty queue; a corrupt file is an error, never an empty queue.
-pub struct ReviewQueue {
-    path: String,
+/// The records live in the store file (`queue.json`) alongside the
+/// updater entries, under the store's lock, saved atomically
+/// together — there is no second state file. The view holds a
+/// working copy of the records; `save` writes it back into the
+/// store and persists the whole file. A view borrows the store
+/// mutably, so at most one view is live at a time, and the store
+/// is never read in two generations at once.
+pub struct ReviewQueue<'a> {
+    store: &'a mut Queue,
     records: Vec<ReviewRecord>,
     /// The position of each record by (instance, reference), so
     /// lookups are indexed instead of a linear scan. Rebuilt on
-    /// load and maintained on every insert/drop; `save` never
-    /// mutates `records`, so pruning there cannot stale it.
+    /// construction and maintained on every insert/drop; `save`
+    /// never mutates `records`, so pruning there cannot stale it.
     index: std::collections::HashMap<(String, String), usize>,
-    /// The lock file, held open for the queue's lifetime. It is never
-    /// read — it exists only to hold the flock — so the dead-code lint
-    /// is silenced.
-    #[allow(dead_code)]
-    lock_file: Option<std::fs::File>,
 }
 
-impl ReviewQueue {
-    /// Open the review queue at `path`. A missing file is an empty
-    /// queue. The exclusive lock is held until the returned queue is
-    /// dropped, and flock is per file descriptor: opening the same
-    /// path twice in one process fails on the second open, so drop
-    /// the first queue before reopening (the tests pin this).
-    pub fn open(path: &str) -> Result<Self, ReviewQueueError> {
-        let lock_path = format!("{path}.lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                ReviewQueueError(format!(
-                    "cannot open review queue lock file {lock_path}: {e}"
-                ))
-            })?;
-        lock_file.try_lock_exclusive().map_err(|e| {
-            ReviewQueueError(format!(
-                "cannot lock review queue file {path} (another writer holds it?): {e}"
-            ))
-        })?;
+impl<'a> ReviewQueue<'a> {
+    /// Open the review queue over the already-open store: the
+    /// records are copied out of the store, and `save` writes them
+    /// back. The store holds the lock; the view borrows it until
+    /// dropped.
+    pub fn new(store: &'a mut Queue) -> Self {
         let mut queue = ReviewQueue {
-            path: path.to_string(),
-            records: Vec::new(),
+            records: store.reviews().to_vec(),
+            store,
             index: std::collections::HashMap::new(),
-            lock_file: Some(lock_file),
         };
-        if Path::new(path).exists() {
-            queue.load()?;
-        }
-        Ok(queue)
+        queue.rebuild_index();
+        queue
     }
 
     /// Rebuild the (instance, reference) index from `records`.
@@ -889,124 +1075,14 @@ impl ReviewQueue {
             .copied()
     }
 
-    /// Load the review queue state file.
-    pub fn load(&mut self) -> Result<(), ReviewQueueError> {
-        let text = fs::read_to_string(&self.path).map_err(|e| {
-            ReviewQueueError(format!("cannot read review queue file {}: {e}", self.path))
-        })?;
-        let records: Vec<ReviewRecord> = serde_json::from_str(&text).map_err(|e| {
-            ReviewQueueError(format!("invalid review queue file {}: {e}", self.path))
-        })?;
-        // Compact duplicates: a file can hold several records for one
-        // (instance, ref). Keep the most recently updated record per
-        // key and drop the rest, so the file converges to one record
-        // per ref on the next save.
-        self.records = repair_records(compact(records));
-        self.rebuild_index();
-        Ok(())
-    }
-
-    /// Write the review queue state file atomically. In dry-run,
-    /// prints what it WOULD write and writes nothing. Terminal
-    /// records older than `TERMINAL_RETENTION_DAYS` are pruned
-    /// from the file (not from memory): the file converges to the
-    /// working set on the next save.
-    pub fn save(&self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
-        if !dry_run.allow(&format!("write review queue state file {}", self.path)) {
-            return Ok(());
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let cutoff = now.saturating_sub(TERMINAL_RETENTION_DAYS * 86_400);
-        let records: Vec<&ReviewRecord> = self
-            .records
-            .iter()
-            .filter(|r| {
-                r.status != "terminal" || r.updated_at.parse::<u64>().map_or(true, |ts| ts > cutoff)
-            })
-            .collect();
-        let text = serde_json::to_string_pretty(&records)
-            .map_err(|e| ReviewQueueError(format!("cannot serialize review queue: {e}")))?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let mut tmp = String::new();
-        let mut file = None;
-        for attempt in 0..10 {
-            tmp = format!(
-                "{path}.{pid}.{nanos}.{attempt}.tmp",
-                path = self.path,
-                pid = pid,
-                nanos = nanos,
-                attempt = attempt
-            );
-            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                Ok(f) => {
-                    file = Some(f);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(ReviewQueueError(format!(
-                        "cannot write review queue file {tmp}: {e}"
-                    )));
-                }
-            }
-        }
-        let file = match file {
-            Some(f) => f,
-            None => {
-                return Err(ReviewQueueError(format!(
-                    "cannot allocate a unique tmp review queue file for {}",
-                    self.path
-                )));
-            }
-        };
-        // Write, fsync, rename, then fsync the parent directory so
-        // the rename itself is durable. Any failure removes the tmp
-        // file instead of leaving an orphan behind.
-        if let Err(e) = Self::persist(&self.path, &text, &tmp, file) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    /// Write `text` to `tmp`, fsync it, atomically rename it over
-    /// `path`, then fsync the parent directory so the rename itself
-    /// survives a crash. Owns the tmp file handle; the caller removes
-    /// `tmp` when this returns an error.
-    fn persist(
-        path: &str,
-        text: &str,
-        tmp: &str,
-        mut file: std::fs::File,
-    ) -> Result<(), ReviewQueueError> {
-        file.write_all(format!("{text}\n").as_bytes())
-            .map_err(|e| ReviewQueueError(format!("cannot write review queue file {tmp}: {e}")))?;
-        file.sync_all()
-            .map_err(|e| ReviewQueueError(format!("cannot fsync review queue file {tmp}: {e}")))?;
-        drop(file);
-        fs::rename(tmp, path).map_err(|e| {
-            ReviewQueueError(format!("cannot replace review queue file {path}: {e}"))
-        })?;
-        let parent = Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|e| {
-                ReviewQueueError(format!(
-                    "cannot fsync review queue directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
-        Ok(())
+    /// Write the records back into the store and save the whole
+    /// store file atomically. In dry-run, prints what it WOULD
+    /// write and writes nothing. Terminal pruning (records older
+    /// than `TERMINAL_RETENTION_DAYS`, except holds) happens in
+    /// the store's save, on the written copy only.
+    pub fn save(&mut self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
+        *self.store.reviews_mut() = self.records.clone();
+        self.store.save(dry_run).map_err(|e| ReviewQueueError(e.0))
     }
 
     /// Return the record for (`instance`, `reference`), or None.
@@ -1075,6 +1151,11 @@ impl ReviewQueue {
                 // that discovery first supplies one for is a
                 // change too.
                 if existing.binding != record.binding {
+                    // A changed binding is a moved key: the stamp
+                    // was bound to the old content, so it goes with
+                    // the classification — a verdict never survives
+                    // onto content nobody reviewed.
+                    let had_stamp = existing.stamp_key.is_some();
                     existing.tier = String::new();
                     existing.action = None;
                     existing.matched_rule = None;
@@ -1084,10 +1165,19 @@ impl ReviewQueue {
                     existing.escalated_at = None;
                     existing.escalation_question = None;
                     existing.escalation_fingerprint = None;
+                    existing.verdict = None;
+                    existing.verdict_role = String::new();
+                    existing.stamp_key = None;
+                    existing.hold = false;
                     existing.status = "open".to_string();
                     existing
                         .audit_log
                         .push(format!("{now}: binding changed; classification reset"));
+                    if had_stamp {
+                        existing
+                            .audit_log
+                            .push(format!("{now}: binding changed; stamp dropped (key moved)"));
+                    }
                 }
                 // A record without a backend gets it inferred
                 // from its reference (a legacy record refreshed
@@ -1287,6 +1377,81 @@ impl ReviewQueue {
                 existing.human_decision = Some(decision.to_string());
                 existing.human_decision_at = Some(now.clone());
                 existing.status = "terminal".to_string();
+                existing.last_checked = now.clone();
+                existing.updated_at = now;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Record a review verdict on the record for (`instance`,
+    /// `reference`): the role, the verdict, and the stamp key
+    /// re-derived from the reviewed content (see `obs_stamp_key` /
+    /// `gitea_stamp_key` — the caller derives it from fresh forge
+    /// reads). The two shapes are not collapsed: an own-change
+    /// verdict is binary PASS/BLOCK, so FIXABLE is refused there;
+    /// a contributor verdict is ternary PASS/FIXABLE/BLOCK. A
+    /// FIXABLE verdict sets the hold (see `fixable_holds`); any
+    /// other verdict clears it.
+    ///
+    /// A key that moved refuses the verdict: when the record
+    /// already carries a stamp key and the re-derived key differs,
+    /// the old stamp is dropped and an error is returned — a moved
+    /// key never re-binds silently (incoming-review.sh: KEY MOVED,
+    /// exit 3, earlier stamp deleted). Recording again under the
+    /// same key replaces the verdict. Returns Ok(false) when no
+    /// such record exists.
+    pub fn record_verdict(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        role: &str,
+        verdict: &str,
+        key: &str,
+    ) -> Result<bool, ReviewQueueError> {
+        if !VERDICT_ROLES.contains(&role) {
+            return Err(ReviewQueueError(format!(
+                "invalid verdict role {role:?} (expected one of {})",
+                VERDICT_ROLES.join(", ")
+            )));
+        }
+        if !VERDICTS.contains(&verdict) {
+            return Err(ReviewQueueError(format!(
+                "invalid verdict {verdict:?} (expected one of {})",
+                VERDICTS.join(", ")
+            )));
+        }
+        if role == "own-change" && verdict == "FIXABLE" {
+            return Err(ReviewQueueError(
+                "an own-change verdict is binary PASS/BLOCK: FIXABLE is a contributor verdict"
+                    .to_string(),
+            ));
+        }
+        let now = now_iso();
+        match self.position(instance, reference) {
+            Some(i) => {
+                let existing = &mut self.records[i];
+                if let Some(stored) = &existing.stamp_key {
+                    if stored != key {
+                        existing.verdict = None;
+                        existing.verdict_role = String::new();
+                        existing.stamp_key = None;
+                        existing.hold = false;
+                        existing
+                            .audit_log
+                            .push(format!("{now}: stamp key moved; verdict dropped"));
+                        existing.last_checked = now.clone();
+                        existing.updated_at = now;
+                        return Err(ReviewQueueError(format!(
+                            "stamp key moved for {reference} ({instance}): the review named a key the content no longer has; re-review what changed"
+                        )));
+                    }
+                }
+                existing.verdict = Some(verdict.to_string());
+                existing.verdict_role = role.to_string();
+                existing.stamp_key = Some(key.to_string());
+                existing.hold = verdict == "FIXABLE";
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 Ok(true)
@@ -2023,7 +2188,7 @@ pub fn discover(
     config: &Config,
     own_sr_ids: &[(String, u64)],
     http: &dyn geectl::http::HttpClient,
-    path: &str,
+    queue: &mut Queue,
     dry_run: &DryRun,
 ) -> Result<DiscoveryReport, ReviewQueueError> {
     // A bare package name scopes nothing in the review queue:
@@ -2037,7 +2202,7 @@ pub fn discover(
             config.packages
         );
     }
-    let mut queue = ReviewQueue::open(path)?;
+    let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     discover_with_scan(config, own_sr_ids, http, &mut queue, dry_run, scan)
@@ -3258,11 +3423,11 @@ pub fn refresh_signals(
     config: &Config,
     own_sr_ids: &[(String, u64)],
     http: &dyn geectl::http::HttpClient,
-    path: &str,
+    queue: &mut Queue,
     dry_run: &DryRun,
     freshness: &str,
 ) -> Result<SignalReport, ReviewQueueError> {
-    let mut queue = ReviewQueue::open(path)?;
+    let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     refresh_with_scan(
@@ -3887,12 +4052,12 @@ pub struct ClassifyReport {
 /// stored (the standalone and test behaviour).
 pub fn classify_records(
     ruleset_path: &str,
-    queue_path: &str,
+    queue: &mut Queue,
     dry_run: &DryRun,
     freshness: Option<&str>,
 ) -> Result<ClassifyReport, ReviewQueueError> {
     let ruleset = Ruleset::load(ruleset_path)?;
-    let mut queue = ReviewQueue::open(queue_path)?;
+    let mut queue = ReviewQueue::new(queue);
     let mut report = ClassifyReport::default();
     // Stream the records one at a time by key (instance, ref):
     // the queue is never cloned whole, so a large queue costs
@@ -4071,10 +4236,9 @@ pub struct HumanHandoffItem {
 /// 4): every escalated record, with its snapshot and question.
 /// The report is the handoff; the human acts through the geectl
 /// `pull-request` CLI or the web UI.
-pub fn human_handoff_report(queue_path: &str) -> Result<Vec<HumanHandoffItem>, ReviewQueueError> {
-    let queue = ReviewQueue::open(queue_path)?;
+pub fn human_handoff_report(queue: &Queue) -> Result<Vec<HumanHandoffItem>, ReviewQueueError> {
     Ok(queue
-        .entries()
+        .reviews()
         .iter()
         .filter(|r| r.status == "escalated")
         .map(|r| HumanHandoffItem {
@@ -4523,7 +4687,7 @@ pub fn post_comments(
     config: &Config,
     own_sr_ids: &[(String, u64)],
     http: &dyn geectl::http::HttpClient,
-    path: &str,
+    queue: &mut Queue,
     ruleset_path: &str,
     dry_run: &DryRun,
     budget: &ActionBudget,
@@ -4533,7 +4697,7 @@ pub fn post_comments(
         return Ok(CommentReport::default());
     }
     let ruleset = Ruleset::load(ruleset_path)?;
-    let mut queue = ReviewQueue::open(path)?;
+    let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     post_comments_with_scan(
@@ -4955,7 +5119,7 @@ pub fn request_changes(
     config: &Config,
     own_sr_ids: &[(String, u64)],
     http: &dyn geectl::http::HttpClient,
-    path: &str,
+    queue: &mut Queue,
     ruleset_path: &str,
     dry_run: &DryRun,
     budget: &ActionBudget,
@@ -4965,7 +5129,7 @@ pub fn request_changes(
         return Ok(RequestChangesReport::default());
     }
     let ruleset = Ruleset::load(ruleset_path)?;
-    let mut queue = ReviewQueue::open(path)?;
+    let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     request_changes_with_scan(
@@ -5396,6 +5560,7 @@ mod tests {
     use geectl::obs::{parse_request, BuildResult, PackageBuildStatus};
     use geectl::pull_request::{PullRequestEndpoint, ReviewOpinion};
     use std::env;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5920,6 +6085,11 @@ mod tests {
         assert_eq!(record.grace_periods.factory_maintainer_days, 1);
         assert!(record.binding.is_none());
         assert!(record.action_history.is_empty());
+        // The stamp fields (issue #41) default too.
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.verdict_role, "");
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
     }
 
     #[test]
@@ -5935,13 +6105,15 @@ mod tests {
         let path = tmp_path("roundtrip");
         let live_run = live();
         {
-            let mut q = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut q = ReviewQueue::new(&mut store);
             q.upsert(ReviewRecord::new(
                 "obs:123", "default", "obs", "bump foo", "someone", None,
             ));
             q.save(&live_run).unwrap();
         }
-        let q = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let q = ReviewQueue::new(&mut store);
         assert_eq!(q.entries().len(), 1);
         assert_eq!(q.entries()[0].reference, "obs:123");
         assert_eq!(q.entries()[0].status, "open");
@@ -5967,9 +6139,14 @@ mod tests {
         };
         // The same ref on another instance is a different record.
         let other = ReviewRecord::new("obs:123", "staging", "obs", "other", "someone", None);
-        let text = serde_json::to_string_pretty(&vec![old, new, other]).unwrap();
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "entries": [],
+            "reviews": [old, new, other],
+        }))
+        .unwrap();
         fs::write(&path, format!("{text}\n")).unwrap();
-        let q = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let q = ReviewQueue::new(&mut store);
         assert_eq!(q.entries().len(), 2);
         let kept = q.find("default", "obs:123").unwrap();
         assert_eq!(kept.title, "new");
@@ -5992,9 +6169,14 @@ mod tests {
             backend: String::new(),
             ..ReviewRecord::new("garbage", "default", "", "no ref", "someone", None)
         };
-        let text = serde_json::to_string_pretty(&vec![legacy, orphan]).unwrap();
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "entries": [],
+            "reviews": [legacy, orphan],
+        }))
+        .unwrap();
         fs::write(&path, format!("{text}\n")).unwrap();
-        let q = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let q = ReviewQueue::new(&mut store);
         assert_eq!(q.entries().len(), 1);
         assert_eq!(q.find("default", "obs:123").unwrap().backend, "obs");
         assert!(q.find("default", "garbage").is_none());
@@ -6031,15 +6213,21 @@ mod tests {
             updated_at: "not-a-timestamp".to_string(),
             ..ReviewRecord::new("obs:125", "default", "obs", "unparsable", "someone", None)
         };
-        let text = serde_json::to_string_pretty(&vec![old, recent, unparsable]).unwrap();
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "entries": [],
+            "reviews": [old, recent, unparsable],
+        }))
+        .unwrap();
         fs::write(&path, format!("{text}\n")).unwrap();
         {
-            let queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             assert_eq!(queue.entries().len(), 3);
             queue.save(&live_run).unwrap();
             assert_eq!(queue.entries().len(), 3);
         }
-        let reloaded = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let reloaded = ReviewQueue::new(&mut store);
         assert_eq!(reloaded.entries().len(), 2);
         assert!(reloaded.find("default", "obs:123").is_none());
         assert!(reloaded.find("default", "obs:124").is_some());
@@ -6051,8 +6239,8 @@ mod tests {
     #[test]
     fn queue_second_open_fails_while_first_is_held() {
         let path = tmp_path("lock");
-        let _first = ReviewQueue::open(&path).unwrap();
-        assert!(ReviewQueue::open(&path).is_err());
+        let _first = Queue::open(&path).unwrap();
+        assert!(Queue::open(&path).is_err());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -6061,7 +6249,8 @@ mod tests {
     fn queue_save_in_dry_run_writes_nothing() {
         let path = tmp_path("dryrun");
         let dry_run = dry();
-        let mut q = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
         q.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -6072,9 +6261,268 @@ mod tests {
     }
 
     #[test]
+    fn stamp_keys_match_skill_vectors() {
+        // The vectors are the skill's digest() over the same
+        // payloads (incoming-review.sh, openSUSE-packaging-skill
+        // a6b1841): sorted keys, compact separators.
+        let obs = obs_stamp_key(
+            "123",
+            "alice",
+            &[ObsStampAction {
+                action_type: "submit".to_string(),
+                source: BTreeMap::from([
+                    ("package".to_string(), "foo".to_string()),
+                    ("project".to_string(), "home:alice/foo".to_string()),
+                    ("rev".to_string(), "5".to_string()),
+                ]),
+                target: BTreeMap::from([
+                    ("package".to_string(), "foo".to_string()),
+                    ("project".to_string(), "openSUSE:Factory".to_string()),
+                ]),
+                options: vec![("sourceupdate".to_string(), "cleanup".to_string())],
+            }],
+            &"a".repeat(32),
+            &BTreeMap::from([
+                ("foo.spec".to_string(), "b".repeat(32)),
+                ("foo.changes".to_string(), "c".repeat(32)),
+            ]),
+            true,
+            &BTreeMap::from([("foo.spec".to_string(), "d".repeat(32))]),
+        );
+        assert_eq!(
+            obs,
+            "9ab76f0133befd242655f61d532e57ce546465ddad1198585a0d5b5ff21aaf15"
+        );
+        let gitea = gitea_stamp_key(
+            "openSUSE/factory#7",
+            "bob",
+            &"1".repeat(40),
+            &"2".repeat(40),
+            "master",
+            &"3".repeat(40),
+            &BTreeMap::from([(
+                "foo.spec".to_string(),
+                ("4".repeat(40), "100644".to_string()),
+            )]),
+            &BTreeMap::from([
+                (
+                    "foo.spec".to_string(),
+                    ("5".repeat(40), "100644".to_string()),
+                ),
+                (
+                    "old.txt".to_string(),
+                    ("6".repeat(40), "100644".to_string()),
+                ),
+            ]),
+        );
+        assert_eq!(
+            gitea,
+            "7141f95456b301563c578be6586ee9b07d0259be4832ed36733ba3e21c789a7e"
+        );
+        // Canonical JSON sorts keys whatever order they were built in.
+        assert_eq!(
+            canonical_json(&serde_json::json!({"b": 1, "a": {"d": 2, "c": 3}})),
+            r#"{"a":{"c":3,"d":2},"b":1}"#
+        );
+    }
+
+    #[test]
+    fn record_verdict_records_and_holds_fixable() {
+        let path = tmp_path("verdict");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        // No such record: false, not an error.
+        assert!(!queue
+            .record_verdict("default", "obs:999", "contributor", "PASS", &"a".repeat(64))
+            .unwrap());
+        // A contributor FIXABLE sets the hold.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert_eq!(record.verdict_role, "contributor");
+        assert_eq!(record.stamp_key.as_deref(), Some("a".repeat(64).as_str()));
+        assert!(record.hold);
+        // Recording again under the same key replaces the verdict
+        // and clears the hold.
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "PASS", &"a".repeat(64))
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("PASS"));
+        assert!(!record.hold);
+        // The own-change review is binary: FIXABLE is refused.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "own-change",
+                "FIXABLE",
+                &"a".repeat(64)
+            )
+            .is_err());
+        assert!(queue
+            .record_verdict("default", "obs:42", "own-change", "BLOCK", &"a".repeat(64))
+            .unwrap());
+        assert_eq!(
+            queue.find("default", "obs:42").unwrap().verdict.as_deref(),
+            Some("BLOCK")
+        );
+        // Unknown roles and verdicts are refused, never stored.
+        assert!(queue
+            .record_verdict("default", "obs:42", "reviewer", "PASS", &"a".repeat(64))
+            .is_err());
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "MAYBE", &"a".repeat(64))
+            .is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_refuses_moved_key_and_drops_stamp() {
+        let path = tmp_path("verdict-moved");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        // The content moved: the re-derived key differs, so the
+        // verdict is refused and the old stamp is dropped.
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "PASS", &"b".repeat(64))
+            .is_err());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.verdict_role, "");
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("stamp key moved")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn fixable_holds_while_target_equals_source() {
+        let source = BTreeMap::from([
+            ("foo.spec".to_string(), "b".repeat(32)),
+            ("foo.changes".to_string(), "c".repeat(32)),
+        ]);
+        // The target still equals the reviewed source: holds.
+        assert!(fixable_holds(
+            "obs",
+            Some("FIXABLE"),
+            Some(&source),
+            &source
+        ));
+        // `_link` is not part of the comparison, on either side.
+        let mut now = source.clone();
+        now.insert("_link".to_string(), "f".repeat(32));
+        assert!(fixable_holds("obs", Some("FIXABLE"), Some(&now), &source));
+        let mut with_link = source.clone();
+        with_link.insert("_link".to_string(), "f".repeat(32));
+        assert!(fixable_holds(
+            "obs",
+            Some("FIXABLE"),
+            Some(&source),
+            &with_link
+        ));
+        // The target moved on: the hold is gone.
+        let mut moved = source.clone();
+        moved.insert("foo.spec".to_string(), "e".repeat(32));
+        assert!(!fixable_holds(
+            "obs",
+            Some("FIXABLE"),
+            Some(&moved),
+            &source
+        ));
+        // An unreadable target holds: the fail-safe keeps the hold.
+        assert!(fixable_holds("obs", Some("FIXABLE"), None, &source));
+        // A PR FIXABLE always holds.
+        assert!(fixable_holds(
+            "gitea",
+            Some("FIXABLE"),
+            Some(&moved),
+            &source
+        ));
+        // Any other verdict never holds.
+        assert!(!fixable_holds("obs", Some("PASS"), Some(&source), &source));
+        assert!(!fixable_holds("obs", None, Some(&source), &source));
+    }
+
+    #[test]
+    fn upsert_binding_change_drops_stamp() {
+        let path = tmp_path("upsert-stamp");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                source_commit: Some("srcmd5".to_string()),
+                target_repository: "devel:foo/foo".to_string(),
+                target_commit: Some("targetmd5".to_string()),
+            }),
+        ));
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "PASS", &"a".repeat(64))
+            .unwrap());
+        // A changed binding is a moved key: the stamp goes with
+        // the classification.
+        queue.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                source_commit: Some("other".to_string()),
+                target_repository: "devel:foo/foo".to_string(),
+                target_commit: Some("targetmd5".to_string()),
+            }),
+        ));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        assert_eq!(record.tier, "");
+        assert!(record.audit_log.iter().any(|e| e.contains("stamp dropped")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn upsert_keeps_triage_status_and_reopens_terminal() {
         let path = tmp_path("upsert");
-        let mut q = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
         // A record inserted already triaged keeps its status.
         let mut record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
         record.status = "triaged".to_string();
@@ -6118,7 +6566,8 @@ mod tests {
         // cleared, the status returns to open, and the reset is
         // recorded as an audit event.
         let path = tmp_path("upsert-binding");
-        let mut q = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
         let mut record = ReviewRecord::new(
             "obs:123",
             "default",
@@ -6534,14 +6983,11 @@ mod tests {
         assert!(reason.contains("no OBS credentials and no Gitea token configured"));
     }
 
-    fn open_queue(path: &str) -> ReviewQueue {
-        ReviewQueue::open(path).unwrap()
-    }
-
     #[test]
     fn discover_on_obs_filters_to_watch_scope() {
         let path = tmp_path("obs-scope");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         let source = FakeSource::new(vec![
             summary(PullRequestRef::Obs(1), "bump foo", "devel:foo/foo"),
@@ -6577,7 +7023,8 @@ mod tests {
     #[test]
     fn discover_on_obs_keeps_own_filings_by_sr_id() {
         let path = tmp_path("obs-own");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         let source = FakeSource::new(vec![summary(
             PullRequestRef::Obs(99),
@@ -6603,7 +7050,8 @@ mod tests {
     #[test]
     fn discover_on_gitea_resolves_targets_with_show() {
         let path = tmp_path("gitea-scope");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         let source = FakeSource::new(vec![
             summary(
@@ -6676,7 +7124,8 @@ mod tests {
         let mut config = test_config();
         config.packages = vec!["devel:foo/foo".to_string()];
         let path = tmp_path("qualified-scope");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let source = FakeSource::new(vec![
             summary(PullRequestRef::Obs(1), "bump foo", "devel:foo/foo"),
             summary(PullRequestRef::Obs(2), "bump foo", "home:alice/foo"),
@@ -6704,7 +7153,8 @@ mod tests {
         let mut config = test_config();
         config.packages = vec!["foo".to_string()];
         let path = tmp_path("bare-scope");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let source = FakeSource::new(vec![summary(
             PullRequestRef::Obs(1),
             "bump foo",
@@ -6730,7 +7180,8 @@ mod tests {
         // SR 99 is freshcrab's own filing on the filing
         // instance, but the same number on another OBS is not.
         let path = tmp_path("obs-own-other");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         let source = FakeSource::new(vec![summary(
             PullRequestRef::Obs(99),
@@ -6758,7 +7209,8 @@ mod tests {
     #[test]
     fn discover_on_gitea_show_failure_is_unresolved_not_queued() {
         let path = tmp_path("gitea-unresolved");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         let source = FakeSource::new(vec![summary(
             PullRequestRef::Gitea {
@@ -6792,7 +7244,8 @@ mod tests {
     #[test]
     fn discover_on_search_failure_records_the_error() {
         let path = tmp_path("search-fail");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         let mut source = FakeSource::new(vec![]);
         source.search_error = Some(err(ErrorKind::AuthFailed, "bad token"));
@@ -6971,7 +7424,8 @@ mod tests {
         let path = tmp_path("discover-skipped");
         let config = test_config();
         let http = FailingHttp;
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         // One instance whose OBS arm is misconfigured (credentials
         // unusable) and whose Gitea arm has nothing at all: the OBS
         // arm is reported skipped, the Gitea arm stays silent, and
@@ -7003,7 +7457,8 @@ mod tests {
     #[test]
     fn discover_on_recheck_marks_gone_refs_terminal() {
         let path = tmp_path("recheck");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         // Seed a record whose ref the search will not return.
         queue.upsert(ReviewRecord::new(
@@ -7042,7 +7497,8 @@ mod tests {
     #[test]
     fn discover_on_recheck_leaves_records_alone_on_show_error() {
         let path = tmp_path("recheck-error");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         queue.upsert(ReviewRecord::new(
             "obs:57", "default", "obs", "old", "someone", None,
@@ -7067,7 +7523,8 @@ mod tests {
     #[test]
     fn discover_on_recheck_refreshes_a_still_open_miss() {
         let path = tmp_path("recheck-open");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         queue.upsert(ReviewRecord::new(
             "obs:58",
@@ -7106,7 +7563,8 @@ mod tests {
     #[test]
     fn discover_on_recheck_marks_an_out_of_scope_ref_terminal_when_it_merges() {
         let path = tmp_path("recheck-out-of-scope");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         // The stored title and binding deliberately differ from the
         // shown PR's ("bump foo" / srcmd5), so the test pins that
@@ -7167,7 +7625,8 @@ mod tests {
     #[test]
     fn discover_on_leaves_a_still_open_out_of_scope_ref_untouched() {
         let path = tmp_path("recheck-out-of-scope-open");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         queue.upsert(ReviewRecord::new(
             "obs:61",
@@ -7215,7 +7674,8 @@ mod tests {
     #[test]
     fn discover_on_leaves_an_omitted_out_of_scope_ref_untouched() {
         let path = tmp_path("recheck-omitted-out-of-scope");
-        let mut queue = open_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         queue.upsert(ReviewRecord::new(
             "obs:62",
@@ -8166,7 +8626,8 @@ mod tests {
     fn set_signal_snapshot_updates_only_snapshot() {
         let path = tmp_path("snapshot");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8187,7 +8648,8 @@ mod tests {
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
         let path = tmp_path("refresh-skip");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8244,7 +8706,8 @@ mod tests {
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
         let path = tmp_path("refresh-ok");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8291,7 +8754,8 @@ mod tests {
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
         let path = tmp_path("refresh-retarget");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8593,7 +9057,8 @@ mod tests {
     fn set_classification_opens_to_triaged() {
         let path = tmp_path("classify-set");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8621,7 +9086,8 @@ mod tests {
     fn classify_records_persists_verdicts() {
         let path = tmp_path("classify-run");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8644,15 +9110,20 @@ mod tests {
         queue.mark_terminal("default", "obs:126");
         queue.save(&live_run).unwrap();
         drop(queue);
+        drop(store);
 
-        let report = classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+        };
         assert_eq!(report.classified, 2);
         assert_eq!(report.auto, 1);
         assert_eq!(report.human, 1);
         assert_eq!(report.skipped_no_snapshot, 1);
         assert_eq!(report.skipped_terminal, 1);
 
-        let queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
         let clean_record = queue.find("default", "obs:123").unwrap();
         assert_eq!(clean_record.tier, "auto");
         assert_eq!(clean_record.action.as_deref(), Some("comment"));
@@ -8673,7 +9144,8 @@ mod tests {
     fn classify_records_unparsable_snapshot_escalates_despite_freshness() {
         let path = tmp_path("classify-unparsable");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8685,7 +9157,7 @@ mod tests {
 
         let report = classify_records(
             "review_ruleset.json",
-            &path,
+            &mut store,
             &live_run,
             Some("current-token"),
         )
@@ -8694,7 +9166,9 @@ mod tests {
         assert_eq!(report.classified, 1);
         assert_eq!(report.human, 1);
 
-        let queue = ReviewQueue::open(&path).unwrap();
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.tier, "human");
         assert_eq!(record.matched_rule.as_deref(), Some("failed-read"));
@@ -8709,14 +9183,19 @@ mod tests {
         let queue_path = tmp_path("classify-refused");
         let live_run = live();
         {
-            let mut queue = ReviewQueue::open(&queue_path).unwrap();
+            let mut store = Queue::open(&queue_path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(ReviewRecord::new(
                 "obs:123", "default", "obs", "bump foo", "someone", None,
             ));
             queue.save(&live_run).unwrap();
         }
-        assert!(classify_records(&ruleset_path, &queue_path, &live_run, None).is_err());
-        let queue = ReviewQueue::open(&queue_path).unwrap();
+        assert!({
+            let mut store = Queue::open(&queue_path).unwrap();
+            classify_records(&ruleset_path, &mut store, &live_run, None).is_err()
+        });
+        let mut store = Queue::open(&queue_path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
         assert_eq!(queue.find("default", "obs:123").unwrap().tier, "");
         let _ = fs::remove_file(&ruleset_path);
         let _ = fs::remove_file(&queue_path);
@@ -8729,7 +9208,8 @@ mod tests {
     fn escalate_and_clear_escalation() {
         let path = tmp_path("escalate");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8774,7 +9254,8 @@ mod tests {
     fn record_human_decision_moves_to_terminal() {
         let path = tmp_path("decide");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8831,7 +9312,8 @@ mod tests {
     /// step-4 classify tests.
     fn handoff_queue(path: &str) {
         let live_run = live();
-        let mut queue = ReviewQueue::open(path).unwrap();
+        let mut store = Queue::open(path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -8855,11 +9337,15 @@ mod tests {
         let live_run = live();
         handoff_queue(&path);
 
-        let report = classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+        };
         assert_eq!(report.classified, 2);
         assert_eq!(report.human, 1);
         let escalated_at = {
-            let queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let queue = ReviewQueue::new(&mut store);
             let record = queue.find("default", "obs:124").unwrap();
             assert_eq!(record.status, "escalated");
             assert_eq!(record.tier, "human");
@@ -8875,11 +9361,15 @@ mod tests {
         // record: it is skipped, not re-escalated, and the
         // escalation timestamp does not move. The clean record
         // re-classifies as before.
-        let report = classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+        };
         assert_eq!(report.skipped_escalated, 1);
         assert_eq!(report.classified, 1);
         assert_eq!(report.auto, 1);
-        let queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
         assert_eq!(
             queue
                 .find("default", "obs:124")
@@ -8897,9 +9387,13 @@ mod tests {
         let path = tmp_path("handoff-reopen");
         let live_run = live();
         handoff_queue(&path);
-        classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
         {
-            let queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let queue = ReviewQueue::new(&mut store);
             assert_eq!(
                 queue.find("default", "obs:124").unwrap().status,
                 "escalated"
@@ -8908,7 +9402,8 @@ mod tests {
         // The read now succeeds: the snapshot changes, so the
         // record re-opens and re-classifies as a clean bump.
         {
-            let mut queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.set_signal_snapshot(
                 "default",
                 "obs:124",
@@ -8916,13 +9411,17 @@ mod tests {
             );
             queue.save(&live_run).unwrap();
         }
-        let report = classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+        };
         assert_eq!(report.skipped_escalated, 0);
         // Both records classify: the re-opened one and the clean
         // one, which re-classifies as before.
         assert_eq!(report.classified, 2);
         assert_eq!(report.auto, 2);
-        let queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
         let record = queue.find("default", "obs:124").unwrap();
         assert_eq!(record.status, "triaged");
         assert_eq!(record.tier, "auto");
@@ -8938,9 +9437,13 @@ mod tests {
         let path = tmp_path("handoff-v2");
         let live_run = live();
         handoff_queue(&path);
-        classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
         {
-            let queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let queue = ReviewQueue::new(&mut store);
             assert_eq!(
                 queue.find("default", "obs:124").unwrap().status,
                 "escalated"
@@ -8957,11 +9460,15 @@ mod tests {
             ruleset_v1.replacen("\"version\": \"1\"", "\"version\": \"2\"", 1),
         )
         .unwrap();
-        let report = classify_records(&ruleset_v2_path, &path, &live_run, None).unwrap();
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records(&ruleset_v2_path, &mut store, &live_run, None).unwrap()
+        };
         assert_eq!(report.skipped_escalated, 0);
         assert_eq!(report.classified, 2);
         assert_eq!(report.human, 1);
-        let queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
         let record = queue.find("default", "obs:124").unwrap();
         assert_eq!(record.status, "escalated");
         assert_eq!(record.ruleset_version.as_deref(), Some("2"));
@@ -8978,14 +9485,23 @@ mod tests {
         let path = tmp_path("classify-fresh");
         let live_run = live();
         handoff_queue(&path);
-        let report =
-            classify_records("review_ruleset.json", &path, &live_run, Some("run-token")).unwrap();
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records(
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                Some("run-token"),
+            )
+            .unwrap()
+        };
         assert_eq!(report.classified, 0);
         assert_eq!(report.skipped_not_refreshed, 2);
         // After the refresh stamps the token, the same run
         // classifies both.
         {
-            let mut queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             for reference in ["obs:123", "obs:124"] {
                 let mut snapshot = base_snapshot();
                 if reference == "obs:124" {
@@ -9000,8 +9516,16 @@ mod tests {
             }
             queue.save(&live_run).unwrap();
         }
-        let report =
-            classify_records("review_ruleset.json", &path, &live_run, Some("run-token")).unwrap();
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records(
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                Some("run-token"),
+            )
+            .unwrap()
+        };
         assert_eq!(report.classified, 2);
         assert_eq!(report.skipped_not_refreshed, 0);
         let _ = fs::remove_file(&path);
@@ -9013,9 +9537,15 @@ mod tests {
         let path = tmp_path("handoff-report");
         let live_run = live();
         handoff_queue(&path);
-        classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
+        {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
 
-        let items = human_handoff_report(&path).unwrap();
+        let items = {
+            let store = Queue::open(&path).unwrap();
+            human_handoff_report(&store).unwrap()
+        };
         assert_eq!(items.len(), 1);
         let item = &items[0];
         assert_eq!(item.reference, "obs:124");
@@ -9028,14 +9558,21 @@ mod tests {
         // A recorded decision closes the item: the report empties
         // and a re-run never re-escalates it.
         {
-            let mut queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             assert!(queue
                 .record_human_decision("default", "obs:124", "approved")
                 .unwrap());
             queue.save(&live_run).unwrap();
         }
-        assert!(human_handoff_report(&path).unwrap().is_empty());
-        let report = classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
+        assert!({
+            let store = Queue::open(&path).unwrap();
+            human_handoff_report(&store).unwrap().is_empty()
+        });
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+        };
         assert_eq!(report.skipped_terminal, 1);
         // The clean record still classifies; the decided one stays
         // terminal and is never re-escalated.
@@ -9107,7 +9644,8 @@ mod tests {
     fn record_action_marks_actioned() {
         let path = tmp_path("record-action");
         let live_run = live();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
@@ -9135,7 +9673,8 @@ mod tests {
     fn comment_queue(path: &str) {
         let live_run = live();
         {
-            let mut queue = ReviewQueue::open(path).unwrap();
+            let mut store = Queue::open(path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(ReviewRecord::new(
                 "obs:123",
                 "default",
@@ -9156,7 +9695,10 @@ mod tests {
             );
             queue.save(&live_run).unwrap();
         }
-        classify_records("review_ruleset.json", path, &live_run, None).unwrap();
+        {
+            let mut store = Queue::open(path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
     }
 
     #[test]
@@ -9166,7 +9708,8 @@ mod tests {
         comment_queue(&path);
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9225,7 +9768,8 @@ mod tests {
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![server_comment]);
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9253,7 +9797,8 @@ mod tests {
         comment_queue(&path);
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9283,7 +9828,8 @@ mod tests {
         comment_queue(&path);
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let budget = ActionBudget::for_tests();
         for _ in 0..24 {
             budget.spend();
@@ -9326,7 +9872,8 @@ mod tests {
         // the stored `comment` verdict is stale and skipped.
         let ruleset = Ruleset::load_text(r#"{"version": "2", "rules": []}"#).unwrap();
         let source = FakeSource::new(vec![]);
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9351,7 +9898,8 @@ mod tests {
         comment_queue(&path);
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9408,7 +9956,8 @@ mod tests {
             None,
         );
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(closed));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9430,7 +9979,8 @@ mod tests {
         let mut moved = obs_pr_with_reviews(vec![]);
         moved.source.commit = Some("other-rev".to_string());
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(moved));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9457,7 +10007,8 @@ mod tests {
         comment_queue(&path);
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9524,7 +10075,8 @@ mod tests {
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![foreign]);
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9556,7 +10108,8 @@ mod tests {
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![threaded]);
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9589,7 +10142,8 @@ mod tests {
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![diff_comment]);
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -9636,7 +10190,8 @@ mod tests {
     fn request_queue(path: &str) {
         let live_run = live();
         {
-            let mut queue = ReviewQueue::open(path).unwrap();
+            let mut store = Queue::open(path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(ReviewRecord::new(
                 "obs:123",
                 "default",
@@ -9677,7 +10232,8 @@ mod tests {
                 OpinionState::Asked,
             )])),
         );
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -9730,7 +10286,8 @@ mod tests {
         let mut changed = obs_pr_with_reviews(vec![]);
         changed.source.commit = Some("other-rev".to_string());
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(changed));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -9759,7 +10316,8 @@ mod tests {
             OpinionState::ChangesRequested,
         )]);
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -9785,7 +10343,8 @@ mod tests {
         // nothing to compare against, so the run fails closed
         // without even reading the server.
         {
-            let mut queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(ReviewRecord::new(
                 "obs:123", "default", "obs", "bump foo", "someone", None,
             ));
@@ -9806,7 +10365,8 @@ mod tests {
         }
         let ruleset = test_reject_ruleset();
         let source = FakeSource::new(vec![]);
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -9832,7 +10392,8 @@ mod tests {
         let ruleset = test_reject_ruleset();
         let source =
             FakeSource::new(vec![]).with_show("obs:123", Err(err(ErrorKind::NotFound, "gone")));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -9863,7 +10424,8 @@ mod tests {
         let mut pr = obs_pr_with_reviews(vec![]);
         pr.reviews_error = Some("reviews unavailable".to_string());
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -9893,7 +10455,8 @@ mod tests {
                 OpinionState::Asked,
             )])),
         );
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -9929,7 +10492,8 @@ mod tests {
                 OpinionState::Asked,
             )])),
         );
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let budget = ActionBudget::for_tests();
         for _ in 0..24 {
             budget.spend();
@@ -9972,7 +10536,8 @@ mod tests {
         // is stale and skipped.
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -10008,7 +10573,8 @@ mod tests {
         let mut binding = fake_pr_binding();
         binding.source_commit = Some(head.clone());
         {
-            let mut queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(ReviewRecord::new(
                 &reference.to_string(),
                 "default",
@@ -10045,7 +10611,8 @@ mod tests {
         pr.reviews = vec![review_opinion("freshcrab", OpinionState::Asked)];
         pr.source.commit = Some(head.clone());
         let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Gitea,
@@ -10078,7 +10645,8 @@ mod tests {
             number: 7,
         };
         {
-            let mut queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(ReviewRecord::new(
                 &reference.to_string(),
                 "default",
@@ -10113,7 +10681,8 @@ mod tests {
         let source = FakeSource::new(vec![])
             .with_show(&reference.to_string(), Ok(pr))
             .with_whoami("other");
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Gitea,
@@ -10147,7 +10716,8 @@ mod tests {
                 OpinionState::Asked,
             )])),
         );
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -10207,7 +10777,8 @@ mod tests {
                 )])),
             )
             .with_fail_show_on_call(2);
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -10242,7 +10813,8 @@ mod tests {
             number: 7,
         };
         {
-            let mut queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(ReviewRecord::new(
                 &reference.to_string(),
                 "default",
@@ -10275,7 +10847,8 @@ mod tests {
         );
         pr.reviews = vec![review_opinion("@reviewers", OpinionState::Asked)];
         let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Gitea,
@@ -10303,7 +10876,8 @@ mod tests {
         let mut binding = fake_pr_binding();
         binding.source_commit = None;
         {
-            let mut queue = ReviewQueue::open(&path).unwrap();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(ReviewRecord::new(
                 "obs:123",
                 "default",
@@ -10338,7 +10912,8 @@ mod tests {
         }]);
         pr.source.commit = None;
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -10370,7 +10945,8 @@ mod tests {
         let ruleset = test_reject_ruleset();
         let pr = obs_pr_with_reviews(vec![review_opinion("alice", OpinionState::Approved)]);
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -10399,7 +10975,8 @@ mod tests {
         let ruleset = test_reject_ruleset();
         let pr = obs_pr_with_reviews(vec![review_opinion("group reviewers", OpinionState::Asked)]);
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -10435,7 +11012,8 @@ mod tests {
             when: None,
         }]);
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -10475,7 +11053,8 @@ mod tests {
                 )])),
             )
             .with_suppressed_posted_reviews();
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -10530,7 +11109,8 @@ mod tests {
             at: (day_start - 1).to_string(),
             fingerprint: "fp-old".to_string(),
         });
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(record);
         queue.save(&live_run).unwrap();
         let budget = ActionBudget::for_tests();
@@ -10569,7 +11149,8 @@ mod tests {
             at: "not-a-timestamp".to_string(),
             fingerprint: "fp-bad".to_string(),
         });
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(record);
         queue.save(&live_run).unwrap();
         let budget = ActionBudget::for_tests();
@@ -10583,7 +11164,8 @@ mod tests {
         // The per-run cap binds after 25 spends.
         let budget = ActionBudget::for_tests();
         let path = tmp_path("budget");
-        let queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
         for _ in 0..25 {
             assert!(budget.can_spend(&queue));
             budget.spend();

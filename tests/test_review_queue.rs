@@ -3,7 +3,7 @@
 
 use freshcrab::config::Config;
 use freshcrab::dry_run::DryRun;
-use freshcrab::queue::{QueueEntry, UpdateKind};
+use freshcrab::queue::{Queue, QueueEntry, UpdateKind};
 use freshcrab::review_queue::{
     classify_records, comment_on, discover_on, own_sr_ids, request_changes_on, ActionBudget,
     Instance, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
@@ -308,7 +308,8 @@ fn discovery_persists_and_reloads() {
     let path = tmp_path("persist");
     let live_run = live();
     {
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
         let source = FakeSource::new(vec![summary(PullRequestRef::Obs(42), "devel:foo/foo")]);
         let report = discover_on(
@@ -323,7 +324,8 @@ fn discovery_persists_and_reloads() {
         assert_eq!(report.new_records, 1);
         queue.save(&live_run).unwrap();
     }
-    let queue = ReviewQueue::open(&path).unwrap();
+    let mut store = Queue::open(&path).unwrap();
+    let queue = ReviewQueue::new(&mut store);
     let record = queue.find("default", "obs:42").unwrap();
     assert_eq!(record.status, "open");
     assert_eq!(record.title, "bump foo");
@@ -338,7 +340,8 @@ fn discovery_persists_and_reloads() {
 fn discovery_in_dry_run_writes_nothing() {
     let path = tmp_path("dryrun");
     let dry_run = dry();
-    let mut queue = ReviewQueue::open(&path).unwrap();
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
     let config = test_config();
     let source = FakeSource::new(vec![summary(PullRequestRef::Obs(43), "devel:foo/foo")]);
     let report = discover_on(
@@ -362,7 +365,8 @@ fn discovery_marks_merged_records_terminal_across_runs() {
     let live_run = live();
     let config = test_config();
     {
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let source = FakeSource::new(vec![summary(PullRequestRef::Obs(44), "devel:foo/foo")]);
         discover_on(
             &source,
@@ -376,7 +380,8 @@ fn discovery_marks_merged_records_terminal_across_runs() {
         queue.save(&live_run).unwrap();
     }
     {
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         // The second run sees no open submissions; the re-check
         // shows the ref merged and marks it terminal.
         let source = FakeSource::new(vec![]).with_show(
@@ -395,7 +400,8 @@ fn discovery_marks_merged_records_terminal_across_runs() {
         assert_eq!(report.terminal_marked, 1);
         queue.save(&live_run).unwrap();
     }
-    let queue = ReviewQueue::open(&path).unwrap();
+    let mut store = Queue::open(&path).unwrap();
+    let queue = ReviewQueue::new(&mut store);
     assert_eq!(queue.find("default", "obs:44").unwrap().status, "terminal");
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
@@ -429,7 +435,8 @@ fn own_sr_ids_from_update_queue_entries() {
 #[test]
 fn records_from_two_instances_do_not_collide() {
     let path = tmp_path("instances");
-    let mut queue = ReviewQueue::open(&path).unwrap();
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
     assert!(queue.upsert(ReviewRecord::new(
         "obs:1", "default", "obs", "one", "a", None
     )));
@@ -446,7 +453,8 @@ fn comment_stage_posts_once_across_runs() {
     let path = tmp_path("comment");
     let live_run = live();
     {
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:42",
             "default",
@@ -485,14 +493,18 @@ fn comment_stage_posts_once_across_runs() {
         queue.set_signal_snapshot("default", "obs:42", snapshot);
         queue.save(&live_run).unwrap();
     }
-    classify_records("review_ruleset.json", &path, &live_run, None).unwrap();
+    {
+        let mut store = Queue::open(&path).unwrap();
+        classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+    }
     let ruleset = Ruleset::load("review_ruleset.json").unwrap();
     let source = FakeSource::new(vec![]).with_show(
         "obs:42",
         fake_pr(PullRequestRef::Obs(42), PullRequestStatus::Open),
     );
     {
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -510,7 +522,8 @@ fn comment_stage_posts_once_across_runs() {
     }
     {
         // A second run over the unchanged snapshot posts nothing.
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -545,7 +558,8 @@ fn request_changes_stage_posts_once_across_runs() {
     )
     .unwrap();
     {
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(ReviewRecord::new(
             "obs:42",
             "default",
@@ -583,7 +597,10 @@ fn request_changes_stage_posts_once_across_runs() {
         queue.set_signal_snapshot("default", "obs:42", snapshot);
         queue.save(&live_run).unwrap();
     }
-    classify_records(&ruleset_path, &path, &live_run, None).unwrap();
+    {
+        let mut store = Queue::open(&path).unwrap();
+        classify_records(&ruleset_path, &mut store, &live_run, None).unwrap();
+    }
     let ruleset = Ruleset::load(&ruleset_path).unwrap();
     let mut show = PullRequest {
         reference: PullRequestRef::Obs(42),
@@ -619,7 +636,8 @@ fn request_changes_stage_posts_once_across_runs() {
     }];
     let source = FakeSource::new(vec![]).with_show("obs:42", show);
     {
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         assert_eq!(
             queue.find("default", "obs:42").unwrap().action.as_deref(),
             Some("request-changes")
@@ -645,7 +663,8 @@ fn request_changes_stage_posts_once_across_runs() {
     {
         // A second run over the unchanged snapshot requests
         // nothing.
-        let mut queue = ReviewQueue::open(&path).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
