@@ -2374,12 +2374,17 @@ pub fn read_signals(
         }
     };
     // CVE ids named by the title and description as well as the diff.
+    // The diff list is already capped, but the title and description
+    // each add up to MAX_CVE_IDS more: cap the combined list too.
     let mut cve_ids = diff.cve_ids.clone();
     let mut seen_cves: HashSet<String> = cve_ids.iter().cloned().collect();
     for found in cve_ids_in(&pr.title)
         .into_iter()
         .chain(cve_ids_in(&pr.description))
     {
+        if cve_ids.len() >= MAX_CVE_IDS {
+            break;
+        }
         if seen_cves.insert(found.clone()) {
             cve_ids.push(found);
         }
@@ -8031,6 +8036,49 @@ mod tests {
         // No build answers: the build reads unknown, never green.
         assert_eq!(snapshot.build.status, "unknown");
         assert!(!snapshot.read_errors.is_empty());
+    }
+
+    #[test]
+    fn read_signals_merged_cve_ids_capped_at_total() {
+        // 600 distinct CVEs in each of the diff, the title, and
+        // the description: 1800 distinct ids, capped at 1000.
+        let mut diff = String::from(
+            "diff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n",
+        );
+        for i in 0..600 {
+            diff.push_str(&format!("+- Fix CVE-2026-{}: heap overflow\n", 20_000 + i));
+        }
+        let title = (0..600)
+            .map(|i| format!("CVE-2026-{}", 30_000 + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let description = (0..600)
+            .map(|i| format!("CVE-2026-{}", 40_000 + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = FakeSource::new(vec![])
+            .with_obs_request(124, Ok(obs_request_single_submit(124)))
+            .with_show(
+                "obs:124",
+                Ok({
+                    let mut pr = fake_pr(
+                        PullRequestRef::Obs(124),
+                        PullRequestStatus::Open,
+                        "devel:foo/foo",
+                        None,
+                    );
+                    pr.title = title;
+                    pr.description = description;
+                    pr
+                }),
+            )
+            .with_diff("obs:124", Ok(diff))
+            .with_maintainers("devel:foo", "foo", Ok(vec![]));
+        let record = signal_record("obs:124", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert_eq!(snapshot.package.cve_ids.len(), MAX_CVE_IDS);
+        assert_eq!(snapshot.package.cve_ids.first().unwrap(), "CVE-2026-20000");
+        assert_eq!(snapshot.package.cve_ids.last().unwrap(), "CVE-2026-30399");
     }
 
     #[test]
