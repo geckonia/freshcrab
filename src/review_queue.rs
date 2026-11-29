@@ -3942,17 +3942,23 @@ pub fn classify_records(
             report.skipped_no_snapshot += 1;
             continue;
         };
-        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                SignalSnapshot::unknown(vec![format!("cannot parse stored signal snapshot: {e}")])
-            }
+        // A snapshot that cannot be parsed is classified from an
+        // unknown snapshot, so the `failed-read` rule escalates it
+        // instead of dropping it: the unknown snapshot carries no
+        // freshness token, so the gate below must not skip it as
+        // not-refreshed.
+        let (snapshot, unparsable) = match serde_json::from_value(stored.clone()) {
+            Ok(snapshot) => (snapshot, false),
+            Err(e) => (
+                SignalSnapshot::unknown(vec![format!("cannot parse stored signal snapshot: {e}")]),
+                true,
+            ),
         };
         // A snapshot this run did not refresh is stale: skip it
         // rather than classifying an old clean state after a
         // failed refresh.
         if let Some(token) = freshness {
-            if snapshot.freshness != token {
+            if !unparsable && snapshot.freshness != token {
                 report.skipped_not_refreshed += 1;
                 continue;
             }
@@ -8652,6 +8658,39 @@ mod tests {
         let skipped = queue.find("default", "obs:125").unwrap();
         assert_eq!(skipped.tier, "");
         assert_eq!(skipped.ruleset_version, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn classify_records_unparsable_snapshot_escalates_despite_freshness() {
+        let path = tmp_path("classify-unparsable");
+        let live_run = live();
+        let mut queue = ReviewQueue::open(&path).unwrap();
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        // A stored snapshot that cannot parse: a JSON string where
+        // a snapshot object belongs.
+        queue.set_signal_snapshot("default", "obs:123", serde_json::json!("corrupt"));
+        queue.save(&live_run).unwrap();
+        drop(queue);
+
+        let report = classify_records(
+            "review_ruleset.json",
+            &path,
+            &live_run,
+            Some("current-token"),
+        )
+        .unwrap();
+        assert_eq!(report.skipped_not_refreshed, 0);
+        assert_eq!(report.classified, 1);
+        assert_eq!(report.human, 1);
+
+        let queue = ReviewQueue::open(&path).unwrap();
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.tier, "human");
+        assert_eq!(record.matched_rule.as_deref(), Some("failed-read"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
