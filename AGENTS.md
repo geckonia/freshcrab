@@ -1,0 +1,25 @@
+# AGENTS.md — freshcrab
+
+freshcrab is the automatic updater and validator for openSUSE Tumbleweed and Factory: it watches upstream releases, queues updates, and (via an agent) branches, bumps, cleans, builds, validates, and submits updates to devel projects.
+
+## Contributing
+
+- Every change goes through a pull request from a branch, reviewed by a human. No direct pushes to main.
+- Commits are atomic, one concern per commit. Never a revert commit on a PR — fold fixes into the introducing commit (`--fixup` + autosquash). Push lease-guarded.
+- Authorship: Tomáš Chvátal <tomas.chvatal@gmail.com>.
+
+## Before pushing
+
+- Run the adversarial review (OCR) over the exact final diff. Fix what it finds, then one verification re-OCR, then push.
+- Full local gate on the final tree: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --locked`. All green before pushing; CI on the pushed head is the arbiter.
+- New behaviour gets a test. geectl behaviour is tested in geectl; freshcrab tests only its own logic.
+
+## Rules that bind this repo
+
+- Skill-script takeovers are reimplemented in Rust, never carried over as bash scripts.
+- A PR that depends on an unfixed geectl bug stays red until the geectl fix merges and releases; a green CI on such a PR is a defect, not a pass.
+- `docs/architecture.md` describes the target state (one queue, daemon planner, token budget as LLM spend). Gaps live in issues, not in the doc.
+
+## Merging
+
+- Rebase-only. One approving review from a human with write access, all required checks green on the head, no standing CHANGES_REQUESTED, not a draft.
