@@ -318,9 +318,9 @@ dependencies = [
 
 [[package]]
 name = "geectl"
-version = "0.2.3"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1da8a263023b41d9f9a61dc4d3d9066522d55714b82212fe4e56264d1f58b721"
+checksum = "e91b452a094ed3c00e1b1fa89d97b574caccc5f154efcc6795e13e94ba5d22c9"
 dependencies = [
  "base64",
  "chardetng",
@@ -825,9 +825,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",

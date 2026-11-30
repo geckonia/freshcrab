@@ -24,11 +24,15 @@ fn payload() -> SrPayload {
     .unwrap()
 }
 
-/// The OBS search URL for `package`, from a throwaway geectl client.
-fn search_url_for(package: &str) -> String {
+/// The OBS search URL for open submit requests on the filed hop,
+/// from a throwaway geectl client. Geectl 0.3.0 scopes the supersede
+/// lookup to the hop (source + target project/package), so the
+/// package-scoped search URL is no longer queried at filing time.
+fn hop_search_url() -> String {
     let probe = FakeHttpClient::new();
     let obs = ObsClient::new(&probe);
-    obs.search_url(package).unwrap()
+    obs.search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+        .unwrap()
 }
 
 fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
@@ -73,10 +77,7 @@ fn dry_run_logs_payload_and_posts_nothing() {
 fn live_posts_xml_and_returns_request_id() {
     let live = DryRun::new(false);
     let http = FakeHttpClient::new()
-        .with(
-            &search_url_for("foo"),
-            "<collection matches=\"0\"></collection>",
-        )
+        .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -123,10 +124,7 @@ fn live_without_credentials_fails_closed() {
 fn create_request_rejects_unexpected_response() {
     let live = DryRun::new(false);
     let http = FakeHttpClient::new()
-        .with(
-            &search_url_for("foo"),
-            "<collection matches=\"0\"></collection>",
-        )
+        .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create",
             "<not-a-request></not-a-request>",
