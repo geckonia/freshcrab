@@ -186,6 +186,7 @@
 
 use crate::config::Config;
 use crate::dry_run::DryRun;
+use crate::notify::{Notifier, NotifyEvent};
 use crate::queue::{Queue, QueueEntry};
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
@@ -1039,6 +1040,10 @@ pub struct ReviewQueue<'a> {
     /// construction and maintained on every insert/drop; `save`
     /// never mutates `records`, so pruning there cannot stale it.
     index: std::collections::HashMap<(String, String), usize>,
+    /// The notification sink: cloned from the store on
+    /// construction, so every view over one store notifies from
+    /// the same sink (and the same dedup set).
+    notifier: Notifier,
 }
 
 impl<'a> ReviewQueue<'a> {
@@ -1047,12 +1052,23 @@ impl<'a> ReviewQueue<'a> {
     /// back. The store holds the lock; the view borrows it until
     /// dropped.
     pub fn new(store: &'a mut Queue) -> Self {
+        let notifier = store.notifier().clone();
         let mut queue = ReviewQueue {
             records: store.reviews().to_vec(),
             store,
             index: std::collections::HashMap::new(),
+            notifier,
         };
         queue.rebuild_index();
+        queue
+    }
+
+    /// Open the review queue with an explicit notification sink,
+    /// instead of the store's sink. Tests use this to attach a
+    /// recording sink without configuring the store.
+    pub fn with_notifier(store: &'a mut Queue, notifier: Notifier) -> Self {
+        let mut queue = Self::new(store);
+        queue.notifier = notifier;
         queue
     }
 
@@ -1265,7 +1281,13 @@ impl<'a> ReviewQueue<'a> {
     /// rule, and the ruleset version that produced them. An `open`
     /// record becomes `triaged`; any other status is kept (an
     /// escalated record is re-classified only after step 4
-    /// re-opens it on a server-state change).
+    /// re-opens it on a server-state change). When the tier
+    /// becomes `mid` or `human` — first classification, or a
+    /// transition from `auto` (or unclassified) into `mid`/`human`
+    /// — the record lands in the human review queue and notifies.
+    /// An `auto` verdict notifies nothing: the ruleset handles
+    /// it. A record already at `mid`/`human` stays silent on
+    /// re-classification.
     /// Returns false when no such record exists.
     pub fn set_classification(
         &mut self,
@@ -1279,16 +1301,27 @@ impl<'a> ReviewQueue<'a> {
         let now = now_iso();
         match self.position(instance, reference) {
             Some(i) => {
-                let existing = &mut self.records[i];
-                existing.tier = tier.to_string();
-                existing.action = Some(action.to_string());
-                existing.matched_rule = rule.map(str::to_string);
-                existing.ruleset_version = Some(ruleset_version.to_string());
-                if existing.status == "open" {
-                    existing.status = "triaged".to_string();
+                let event = {
+                    let existing = &mut self.records[i];
+                    let was_human_review = matches!(existing.tier.as_str(), "mid" | "human");
+                    existing.tier = tier.to_string();
+                    existing.action = Some(action.to_string());
+                    existing.matched_rule = rule.map(str::to_string);
+                    existing.ruleset_version = Some(ruleset_version.to_string());
+                    if existing.status == "open" {
+                        existing.status = "triaged".to_string();
+                    }
+                    existing.last_checked = now.clone();
+                    existing.updated_at = now;
+                    if matches!(tier, "mid" | "human") && !was_human_review {
+                        Some(NotifyEvent::review_queue_item(existing))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(event) = event {
+                    self.notifier.notify(&event);
                 }
-                existing.last_checked = now.clone();
-                existing.updated_at = now;
                 true
             }
             None => false,
@@ -1319,6 +1352,8 @@ impl<'a> ReviewQueue<'a> {
                 existing.escalation_fingerprint = Some(fingerprint.to_string());
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
+                let event = NotifyEvent::blocked_escalated(existing, reason, fingerprint);
+                self.notifier.notify(&event);
                 true
             }
             None => false,
