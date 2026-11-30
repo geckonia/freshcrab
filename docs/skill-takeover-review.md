@@ -656,7 +656,7 @@ sandbox + UNKNOWN-on-no-sandbox rule as daemon pre-submit checks.
 Flags — the issue misdescribes the gate count badly. It is not "six
 gates": the header and the check calls enumerate 18 red-able checks
 — `target`, `tracked`, `skill-scripts`, `source_validator`,
-`download_files`, `rpmspec`, `prep`, `spec-cleaner`, `changes-lint`,
+`download_files`, `rpmspec`, `prep`, `spec-cleaner`, `changelog-validate`,
 `changes-guard`, `changes-patches`, `build-summary` (only with
 `--build-log`), `spec-notices`, `spec-header`, `spec-comments`,
 `patch-tags`, `changes-entry`, `source-binaries` — plus
@@ -936,7 +936,7 @@ stay informational.").
 ```markdown
 - Pre-submit checks, one call, one verdict: target, tracked,
   skill-scripts, source_validator, download_files, rpmspec, prep,
-  spec-cleaner, changes-lint, changes-guard, changes-patches,
+  spec-cleaner, changelog-validate, changes-guard, changes-patches,
   build-summary, spec-notices, spec-header, spec-comments, patch-tags,
   changes-entry, source-binaries. A check that ends UNKNOWN (host
   limits) is "not proven on this host", never green.

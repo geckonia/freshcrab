@@ -105,7 +105,9 @@ pub struct QueueEntry {
     /// tree a GREEN run judged, with its separable review, build and
     /// RPM-check sub-records. None until a GREEN run stamps the tree;
     /// a red run deletes it. Queue files without a `gate_stamp` field
-    /// load with `None`.
+    /// load with `None`. This is the gate.sh stamp, not the pool
+    /// stamp: the pool-stamp record keyed by `pool_stamp_key` is a
+    /// separate record the daemon core owns (see `src/gates.rs`).
     #[serde(default)]
     pub gate_stamp: Option<GateStamp>,
     pub created_at: String,
