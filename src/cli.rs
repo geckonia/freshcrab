@@ -28,8 +28,8 @@ pub struct Cli {
     #[arg(long, value_name = "path", default_value = "config.yaml")]
     pub config: String,
 
-    /// check only these packages (overrides the config list). Repeated use accumulates.
-    #[arg(long, value_name = "pkg", num_args = 1..)]
+    /// check only these packages (overrides the config list). Repeatable; each use takes one package.
+    #[arg(long, value_name = "pkg", action = clap::ArgAction::Append)]
     pub packages: Option<Vec<String>>,
 
     /// path to the queue state file
@@ -56,6 +56,28 @@ pub struct Cli {
     /// force live mode (writes the queue; overrides config and env)
     #[arg(long, conflicts_with = "dry_run")]
     pub live: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+/// Subcommands.
+#[derive(Debug, clap::Subcommand)]
+pub enum Commands {
+    /// run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON
+    // Repeated here even though the root setting propagates to
+    // subcommands: a repeated hygiene --config must stay last-wins
+    // if the root ever drops it.
+    #[command(args_override_self = true)]
+    Hygiene {
+        /// path to config.yaml (default: config.yaml, or the top-level --config when given before hygiene)
+        #[arg(long, value_name = "path")]
+        config: Option<String>,
+
+        /// sweep this OBS project (repeatable; overrides hygiene_projects in the config)
+        #[arg(long, value_name = "project")]
+        project: Vec<String>,
+    },
 }
 
 /// The shared clap `Command` definition, for the generator.
@@ -87,6 +109,7 @@ mod tests {
             "mine.yaml",
             "--packages",
             "foo",
+            "--packages",
             "bar",
             "--queue",
             "q.json",
@@ -142,6 +165,48 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.config, "second.yaml");
+    }
+
+    #[test]
+    fn hygiene_repeated_config_last_wins() {
+        // `args_override_self` on the root propagates to subcommands,
+        // so a repeated hygiene --config is last-wins like the
+        // top-level one — never a duplicate error.
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "hygiene",
+            "--config",
+            "first.yaml",
+            "--config",
+            "second.yaml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Hygiene { config, .. }) => {
+                assert_eq!(config.as_deref(), Some("second.yaml"));
+            }
+            _ => panic!("expected the hygiene subcommand"),
+        }
+    }
+
+    #[test]
+    fn packages_space_form_does_not_swallow_the_subcommand() {
+        // `--packages` takes one value per use, so the `hygiene`
+        // after it parses as the subcommand: main's refusal fires
+        // instead of the pipeline running with a phantom package.
+        let cli = Cli::try_parse_from(["freshcrab", "--packages", "foo", "hygiene"]).unwrap();
+        assert_eq!(cli.packages, Some(vec!["foo".to_string()]));
+        assert!(matches!(cli.command, Some(Commands::Hygiene { .. })));
+    }
+
+    #[test]
+    fn packages_multi_value_in_one_occurrence_is_an_error() {
+        let err = Cli::try_parse_from(["freshcrab", "--packages", "foo", "bar"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::InvalidSubcommand,
+            "{err}"
+        );
     }
 
     #[test]
@@ -262,5 +327,61 @@ mod tests {
     fn empty_package_value_is_kept_verbatim() {
         let cli = Cli::try_parse_from(["freshcrab", "--packages", ""]).unwrap();
         assert_eq!(cli.packages, Some(vec!["".to_string()]));
+    }
+
+    #[test]
+    fn help_lists_the_hygiene_subcommand() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("hygiene"), "{help}");
+    }
+
+    #[test]
+    fn dry_run_before_hygiene_parses() {
+        let cli = Cli::try_parse_from(["freshcrab", "--dry-run", "hygiene"]).unwrap();
+        assert!(cli.dry_run);
+        assert!(!cli.live);
+        match cli.command {
+            Some(Commands::Hygiene { config, project }) => {
+                assert_eq!(config, None);
+                assert!(project.is_empty());
+            }
+            _ => panic!("expected the hygiene subcommand"),
+        }
+    }
+
+    #[test]
+    fn hygiene_subcommand_args_parse() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "hygiene",
+            "--config",
+            "c.yaml",
+            "--project",
+            "a",
+            "--project",
+            "b",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Hygiene { config, project }) => {
+                assert_eq!(config.as_deref(), Some("c.yaml"));
+                assert_eq!(project, ["a", "b"]);
+            }
+            _ => panic!("expected the hygiene subcommand"),
+        }
+    }
+
+    #[test]
+    fn top_level_config_before_hygiene_parses() {
+        let cli = Cli::try_parse_from(["freshcrab", "--config", "c.yaml", "hygiene"]).unwrap();
+        assert_eq!(cli.config, "c.yaml");
+        assert!(matches!(cli.command, Some(Commands::Hygiene { .. })));
+    }
+
+    #[test]
+    fn hygiene_help_is_a_display_help_error() {
+        let err = Cli::try_parse_from(["freshcrab", "hygiene", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(err.to_string().contains("hygiene"));
     }
 }

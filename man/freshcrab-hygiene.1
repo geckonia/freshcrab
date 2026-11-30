@@ -1,0 +1,19 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-hygiene 1  "freshcrab-hygiene 0.1.1" 
+.SH NAME
+freshcrab\-hygiene \- run both project\-hygiene sweeps report\-only over the resolved projects and print the findings as JSON
+.SH SYNOPSIS
+\fBfreshcrab hygiene\fR [\fB\-\-config\fR] [\fB\-\-project\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+run both project\-hygiene sweeps report\-only over the resolved projects and print the findings as JSON
+.SH OPTIONS
+.TP
+\fB\-\-config\fR \fI<path>\fR
+path to config.yaml (default: config.yaml, or the top\-level \-\-config when given before hygiene)
+.TP
+\fB\-\-project\fR \fI<project>\fR
+sweep this OBS project (repeatable; overrides hygiene_projects in the config)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

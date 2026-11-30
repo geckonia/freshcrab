@@ -16,7 +16,7 @@ package, at the collectors' rate limits). For a quick smoke test, pass
 a package list:
 
 ```sh
-podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo bar
+podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo --packages bar
 ```
 
 ## Configure the package set
@@ -101,9 +101,9 @@ All plan output goes to stderr, so stdout stays machine-readable JSON.
 To switch a run to live:
 
 ```sh
-podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --live --packages foo bar
+podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --live --packages foo --packages bar
 # or
-FRESHCRAB_DRY_RUN=false podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo bar
+FRESHCRAB_DRY_RUN=false podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo --packages bar
 ```
 
 ## The dispatcher (report_only: false)

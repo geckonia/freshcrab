@@ -1101,3 +1101,68 @@ fn kill_switch_prints_an_empty_report_before_any_obs_read() {
     assert_eq!(report["projects"], serde_json::json!([]));
     assert!(report["generated_unix"].is_number());
 }
+
+#[test]
+fn top_level_config_before_hygiene_reaches_the_run() {
+    // A `--config` before `hygiene` is the top-level one: it reaches
+    // the subcommand when the subcommand has none of its own. The
+    // kill-switch config proves it: the empty report appears only
+    // when that config is loaded by the hygiene run.
+    let path = std::env::temp_dir().join(format!(
+        "freshcrab-kill-switch-top-level-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&path, "kill_switch: true\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_freshcrab"))
+        .args(["--config"])
+        .arg(&path)
+        .arg("hygiene")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["projects"], serde_json::json!([]));
+    assert!(report["generated_unix"].is_number());
+}
+
+#[test]
+fn subcommand_config_beats_top_level_config() {
+    // Precedence is subcommand over top-level: a kill-switch config
+    // on the subcommand wins over a top-level config that fails to
+    // load, and the reverse fails to load. The two runs prove which
+    // config the hygiene run actually read.
+    let dir = std::env::temp_dir();
+    let kill = dir.join(format!(
+        "freshcrab-kill-switch-sub-{}.yaml",
+        std::process::id()
+    ));
+    let bad = dir.join(format!(
+        "freshcrab-bad-config-sub-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&kill, "kill_switch: true\n").unwrap();
+    std::fs::write(&bad, "kill_switch: [unclosed\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_freshcrab"))
+        .args(["--config"])
+        .arg(&bad)
+        .args(["hygiene", "--config"])
+        .arg(&kill)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["projects"], serde_json::json!([]));
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_freshcrab"))
+        .args(["--config"])
+        .arg(&kill)
+        .args(["hygiene", "--config"])
+        .arg(&bad)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let _ = std::fs::remove_file(&kill);
+    let _ = std::fs::remove_file(&bad);
+}

@@ -1,9 +1,42 @@
-complete -c freshcrab -l config -d 'path to config.yaml' -r
-complete -c freshcrab -l packages -d 'check only these packages (overrides the config list). Repeated use accumulates' -r
-complete -c freshcrab -l queue -d 'path to the queue state file' -r
-complete -c freshcrab -l review-ruleset -d 'path to the review ruleset file' -r
-complete -c freshcrab -l review-decide -d 'record a human decision (approved | declined | dismissed) on a review item and exit' -r
-complete -c freshcrab -l dry-run -d 'force dry-run mode (default)'
-complete -c freshcrab -l live -d 'force live mode (writes the queue; overrides config and env)'
-complete -c freshcrab -s h -l help -d 'Print help (see more with \'--help\')'
-complete -c freshcrab -s V -l version -d 'Print version'
+# Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
+function __fish_freshcrab_global_optspecs
+    string join \n config= packages= queue= review-ruleset= review-decide= dry-run live h/help V/version
+end
+
+function __fish_freshcrab_needs_command
+    # Figure out if the current invocation already has a command.
+    set -l cmd (commandline -opc)
+    set -e cmd[1]
+    argparse -s (__fish_freshcrab_global_optspecs) -- $cmd 2>/dev/null
+    or return
+    if set -q argv[1]
+        # Also print the command, so this can be used to figure out what it is.
+        echo $argv[1]
+        return 1
+    end
+    return 0
+end
+
+function __fish_freshcrab_using_subcommand
+    set -l cmd (__fish_freshcrab_needs_command)
+    test -z "$cmd"
+    and return 1
+    contains -- $cmd[1] $argv
+end
+
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l config -d 'path to config.yaml' -r
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package' -r
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l queue -d 'path to the queue state file' -r
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-ruleset -d 'path to the review ruleset file' -r
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-decide -d 'record a human decision (approved | declined | dismissed) on a review item and exit' -r
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l dry-run -d 'force dry-run mode (default)'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l live -d 'force live mode (writes the queue; overrides config and env)'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -s h -l help -d 'Print help (see more with \'--help\')'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -s V -l version -d 'Print version'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "hygiene" -d 'run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l config -d 'path to config.yaml (default: config.yaml, or the top-level --config when given before hygiene)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l project -d 'sweep this OBS project (repeatable; overrides hygiene_projects in the config)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -s h -l help -d 'Print help'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene help" -f -a "hygiene" -d 'run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'

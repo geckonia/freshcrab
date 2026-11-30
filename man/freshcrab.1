@@ -4,7 +4,7 @@
 .SH NAME
 freshcrab \- Automatic updater and validator for openSUSE Tumbleweed/Factory
 .SH SYNOPSIS
-\fBfreshcrab\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-queue\fR] [\fB\-\-review\-ruleset\fR] [\fB\-\-review\-decide\fR] [\fB\-\-dry\-run\fR] [\fB\-\-live\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] 
+\fBfreshcrab\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-queue\fR] [\fB\-\-review\-ruleset\fR] [\fB\-\-review\-decide\fR] [\fB\-\-dry\-run\fR] [\fB\-\-live\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Report\-only by default: prints the queue (packages behind on Factory) and files nothing. Dry\-run mode (default true) is global: the watcher polls the collectors and prints what it WOULD queue, the queue evaluates the dedup rules and prints the decision for each candidate, and the dispatcher logs the would\-do plan and the exact SR payload and files nothing. All plan output goes to stderr, so stdout stays machine\-readable JSON. Report\-only mode gates only the dispatcher: the watcher still runs and produces its entries; in live mode it enqueues and the queue state file is still written.
 .SH OPTIONS
@@ -12,8 +12,8 @@ Report\-only by default: prints the queue (packages behind on Factory) and files
 \fB\-\-config\fR \fI<path>\fR [default: config.yaml]
 path to config.yaml
 .TP
-\fB\-\-packages\fR \fI<pkg>...\fR
-check only these packages (overrides the config list). Repeated use accumulates
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package
 .TP
 \fB\-\-queue\fR \fI<path>\fR [default: queue.json]
 path to the queue state file
@@ -35,5 +35,12 @@ Print help (see a summary with \*(Aq\-h\*(Aq)
 .TP
 \fB\-V\fR, \fB\-\-version\fR
 Print version
+.SH SUBCOMMANDS
+.TP
+freshcrab\-hygiene(1)
+run both project\-hygiene sweeps report\-only over the resolved projects and print the findings as JSON
+.TP
+freshcrab\-help(1)
+Print this message or the help of the given subcommand(s)
 .SH VERSION
 v0.1.1
