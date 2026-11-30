@@ -1,0 +1,25 @@
+# freshcrab daemon image: build the release binary, then a minimal
+# image with the binary. The skill's container image held an agent
+# server and its tools; this one holds only the daemon binary.
+# TLS roots are bundled with the binary (ureq rustls +
+# webpki-roots), never read from a system store, so the runtime
+# image ships no CA certificates. The daemon builds nothing
+# locally — packages build in OBS — so no build root, no compiler,
+# and no sandbox tooling ships here.
+#
+# Lives with the Quadlet units until the daemon image is published;
+# then it moves to the repo root as the Dockerfile the design
+# names, and the units point at the published image instead of a
+# local build.
+FROM docker.io/library/rust:1.99-slim-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked
+
+FROM docker.io/library/debian:bookworm-slim
+# State files default to relative paths (queue.json, budget.json,
+# review_ruleset.json), and the unit runs ReadOnly: the workdir is
+# the state volume the unit mounts writable, never the read-only /.
+WORKDIR /var/lib/freshcrab
+COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab
+ENTRYPOINT ["/usr/local/bin/freshcrab"]
