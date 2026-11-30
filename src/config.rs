@@ -679,4 +679,16 @@ mod tests {
         assert!(load_config_text("home_project: scarabeus_iv\n").is_err());
         assert!(load_config_text("home_project: home:foo bar\n").is_err());
     }
+
+    #[test]
+    fn hygiene_projects_rejects_dot_segments() {
+        // A dot segment fails at config load (see issue #60):
+        // `hygiene_projects: [".."]` used to load and fail deep in
+        // the run at the first OBS call.
+        assert!(load_config_text("hygiene_projects:\n  - ..\n").is_err());
+        assert!(load_config_text("hygiene_projects:\n  - .\n").is_err());
+        // A dotted project name is fine.
+        let cfg = load_config_text("hygiene_projects:\n  - devel:languages:python3.11\n").unwrap();
+        assert_eq!(cfg.hygiene_projects, vec!["devel:languages:python3.11"]);
+    }
 }

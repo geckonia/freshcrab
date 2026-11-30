@@ -80,9 +80,15 @@ pub(crate) fn encode_query(value: &str) -> String {
 /// True when `name` is a valid OBS package or project name
 /// (`[A-Za-z0-9_.+-:]`). Anything else is rejected rather than quoted
 /// into a URL or an XPath literal, where a `/`, `?`, or quote would
-/// rewrite the request.
+/// rewrite the request. The dot segments `.` and `..` are rejected
+/// too, matching geectl's `valid_obs_name`: a front end normalizes a
+/// dot segment away even when it is percent-encoded, so a name that
+/// is only a dot segment would resolve to a different resource than
+/// the one requested.
 pub(crate) fn valid_obs_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':'))
@@ -205,7 +211,13 @@ mod tests {
         assert!(valid_obs_name("python3-requests"));
         assert!(valid_obs_name("foo:bar"));
         assert!(valid_obs_name("gcc-c++"));
+        // A dotted name is fine; only a name that IS a dot segment
+        // is rejected (a front end normalizes it away).
+        assert!(valid_obs_name("python3.11"));
+        assert!(valid_obs_name("foo.bar"));
         assert!(!valid_obs_name(""));
+        assert!(!valid_obs_name("."));
+        assert!(!valid_obs_name(".."));
         assert!(!valid_obs_name("foo/bar"));
         assert!(!valid_obs_name("foo?x=1"));
         assert!(!valid_obs_name("foo' or '1'='1"));

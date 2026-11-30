@@ -797,6 +797,8 @@ fn run_hygiene_cli(args: &[String]) -> ExitCode {
             // instead, so no username reaches the log.
             if e.starts_with("invalid OSC_USERNAME") {
                 eprintln!("invalid OSC_USERNAME: expected a valid OBS username");
+            } else if e.starts_with("invalid --project") {
+                eprintln!("invalid --project: expected a valid OBS project name");
             } else {
                 eprintln!("no projects to sweep: pass --project, set hygiene_projects in the config, or set OSC_USERNAME");
             }
