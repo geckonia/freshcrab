@@ -75,10 +75,12 @@ pub fn is_success_code(code: &str) -> bool {
 /// Build states that are still in flight: a cell or a package in one
 /// of these states — or a cell marked dirty — means the build has not
 /// settled yet. The set mirrors geectl's waiting set, the states the
-/// reference client's `--watch` loop polls on.
-const WAITING_BUILD_CODES: [&str; 6] = [
+/// reference client's `--watch` loop polls on. A `scheduling` cell still
+/// carries the previous build's statuses, so it counts as waiting.
+const WAITING_BUILD_CODES: [&str; 7] = [
     "blocked",
     "scheduled",
+    "scheduling",
     "dispatching",
     "building",
     "signing",
@@ -968,6 +970,12 @@ mod tests {
         assert!(cell_is_settled(&cell(project, "published", false), project));
         assert!(!cell_is_settled(&cell(project, "published", true), project));
         assert!(!cell_is_settled(&cell(project, "building", false), project));
+        // A scheduling cell still carries the previous build's
+        // statuses, so it is not settled evidence either.
+        assert!(!cell_is_settled(
+            &cell(project, "scheduling", false),
+            project
+        ));
         assert!(!cell_is_settled(
             &cell("other:project", "published", false),
             project
