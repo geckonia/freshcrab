@@ -240,6 +240,11 @@ impl<'a> Dispatcher<'a> {
                     // and any earlier in-memory mutations (escalations,
                     // skips, the stale-reset) are unsaved — all are
                     // re-derived on the next run, so nothing is lost.
+                    // The batch stops here with the queue unsaved:
+                    // drop the notifications recorded so far, so
+                    // the next stage's flush cannot send them for
+                    // state that never landed.
+                    queue.notifier().discard_pending();
                     return Err(QueueError(format!(
                         "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
                     )));
@@ -250,7 +255,20 @@ impl<'a> Dispatcher<'a> {
                     // immediate, not only at the end of the batch: a
                     // crash after the POST must not lose the filed id.
                     queue.mark_filed(&entry.package, &sr_id, self.dry_run)?;
-                    queue.save(self.dry_run)?;
+                    if let Err(e) = queue.save(self.dry_run) {
+                        // The save failed: drop the notifications
+                        // recorded so far, so the next stage's
+                        // flush cannot send them for state that
+                        // never landed (the pending set is shared
+                        // across views of the store).
+                        queue.notifier().discard_pending();
+                        return Err(e);
+                    }
+                    // The save succeeded: send the notifications
+                    // recorded so far (a failed save means nothing
+                    // was sent, so no notification goes out for
+                    // state that did not land).
+                    queue.notifier().flush(self.dry_run);
                     remaining_cap = remaining_cap.saturating_sub(1);
                     report.filed += 1;
                     let reason = if plan.target.is_leap() {
@@ -270,7 +288,19 @@ impl<'a> Dispatcher<'a> {
         report.cap_remaining = remaining_cap;
         // Save the queue (a no-op in dry-run); a failed save is an
         // error (see the doc comment above).
-        queue.save(self.dry_run)?;
+        if let Err(e) = queue.save(self.dry_run) {
+            // The save failed: drop the notifications the run
+            // recorded, so the next stage's flush cannot send
+            // them for state that never landed (see the flush
+            // above: the pending set is shared across views of
+            // the store).
+            queue.notifier().discard_pending();
+            return Err(e);
+        }
+        // The save succeeded: send the notifications the run
+        // recorded (see the flush above: a failed save means
+        // nothing was sent).
+        queue.notifier().flush(self.dry_run);
         Ok(report)
     }
 }
