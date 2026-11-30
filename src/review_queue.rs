@@ -2653,13 +2653,13 @@ pub fn read_signals(
 /// requests changes dominates: one `changes_requested` is the state
 /// even beside approvals. An outstanding ask dominates an approval
 /// too: an old approval does not answer a new ask. Note the state
-/// is NOT head-aware: geectl 0.3.0 exposes no commit on a review,
+/// is NOT head-aware: no commit is carried on a review,
 /// and both Gitea approvals and OBS reviews persist across pushes,
 /// so an approval recorded on an old head still reads `approved`
 /// at the new head. `head_commit` records the head the reviews
 /// were read at for future use, but nothing re-checks it here.
-/// A reviews fetch that fails fails the `show` read in geectl
-/// 0.3.0, so a pull request in hand always carries its reviews;
+/// A reviews fetch that fails fails the `show` read, so a pull
+/// request in hand always carries its reviews;
 /// the unknown-on-unreadable case lives at the call site, never
 /// here.
 fn review_state(pr: &PullRequest) -> ReviewSignal {
@@ -7266,7 +7266,7 @@ mod tests {
     /// The Gitea arm of discovery searches the instance globally
     /// and must return every open pull request, past geectl's
     /// 500-entry bound (10 pages of 50). The unbounded read
-    /// (geectl #492, in 0.3.0) returns them all; it reads each
+    /// (geectl #492) returns them all; it reads each
     /// item back for its endpoints, so the transport cans those
     /// reads too. The search runs through the real geectl client
     /// over a canned HTTP transport — the transport is the fake,
@@ -7276,7 +7276,7 @@ mod tests {
     fn gitea_search_returns_more_than_500_open_pull_requests() {
         // 501 open pull requests: 10 full pages of 50, plus 1 on
         // page 11. The extra item exercises the multi-page read
-        // past 10 full pages; geectl 0.3.0 caps the read at 100
+        // past 10 full pages; geectl caps the read at 100
         // full pages and 1000 read-backs.
         let mut http = crate::http::FakeHttpClient::new();
         for page in 1..=11 {
@@ -10425,7 +10425,7 @@ mod tests {
         request_queue(&path);
         let ruleset = test_reject_ruleset();
         // The re-read fails: its reviews sub-read failed, and
-        // geectl 0.3.0 fails the read instead of returning a
+        // geectl fails the read instead of returning a
         // pull request without reviews. Fail closed instead of
         // acting without knowing whether changes were already
         // requested.
