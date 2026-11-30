@@ -53,6 +53,11 @@ const KNOWN_KEYS: &[&str] = &[
     "review_accept_stage",
     "hygiene_projects",
     "observer",
+    "forges",
+    "bugzilla_search",
+    "cleanup_interval_hours",
+    "cleanup_usage_items_threshold",
+    "cleanup_usage_bytes_threshold",
 ];
 
 /// Micro-dollars per 1,000,000 tokens: the unit observer prices
@@ -136,6 +141,35 @@ pub struct Config {
     /// section): the per-lab token and money caps and the per-model
     /// pricing. Default: unlimited.
     pub observer: ObserverSettings,
+    /// The forges the daemon polls each cycle (`src/sources/`):
+    /// any of `obs`, `gitea`, `bugwarden`, `github`, `gitlab`,
+    /// `jira`. Empty (the default) polls no forge; a newly listed
+    /// forge is picked up on the next poll cycle, no restart. An
+    /// entry may carry the instance label after a colon —
+    /// `obs:api.opensuse.org` — and the queue handle keys on it
+    /// (`obs:api.opensuse.org:<id>`); a bare entry keys on the
+    /// forge name. Only `obs` and `gitea` entries take an instance
+    /// (they are the multi-instance forges); the others poll one
+    /// fixed host or are inert, so an instance there is a config
+    /// error. Duplicate entries (same forge, same instance) are
+    /// dropped at load, so a doubled entry never double-polls.
+    pub forges: Vec<ForgeEntry>,
+    /// The Bugzilla search the bugwarden source polls
+    /// (`quicksearch` text, e.g. a product/component query).
+    /// Empty (the default) leaves the bugwarden source
+    /// unconfigured: it reports NotConfigured and polls nothing.
+    pub bugzilla_search: String,
+    /// The cleanup timer interval in hours (`src/cleanup.rs`): the
+    /// planner runs a cleanup when this long has passed since the
+    /// last run. 0 (the default) disables the timer trigger; the
+    /// threshold and manual triggers still work.
+    pub cleanup_interval_hours: u32,
+    /// The queue-store item count that trips the cleanup threshold
+    /// trigger. 0 (the default) disables the item-count leg.
+    pub cleanup_usage_items_threshold: u32,
+    /// The queue-store file size in bytes that trips the cleanup
+    /// threshold trigger. 0 (the default) disables the size leg.
+    pub cleanup_usage_bytes_threshold: u64,
 }
 
 impl Default for Config {
@@ -155,6 +189,11 @@ impl Default for Config {
             review_accept_stage: false,
             hygiene_projects: Vec::new(),
             observer: ObserverSettings::default(),
+            forges: Vec::new(),
+            bugzilla_search: String::new(),
+            cleanup_interval_hours: 0,
+            cleanup_usage_items_threshold: 0,
+            cleanup_usage_bytes_threshold: 0,
         }
     }
 }
@@ -521,6 +560,13 @@ fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
         review_accept_stage: require_bool(&map, "review_accept_stage", false)?,
         hygiene_projects: validate_hygiene_projects(require_list(&map, "hygiene_projects")?)?,
         observer: require_observer(&map)?,
+        forges: validate_forges(require_list(&map, "forges")?)?,
+        bugzilla_search: require_string(&map, "bugzilla_search")?,
+        cleanup_interval_hours: require_int(&map, "cleanup_interval_hours", 0)? as u32,
+        cleanup_usage_items_threshold: require_int(&map, "cleanup_usage_items_threshold", 0)?
+            as u32,
+        cleanup_usage_bytes_threshold: require_int(&map, "cleanup_usage_bytes_threshold", 0)?
+            as u64,
     })
 }
 
@@ -734,6 +780,68 @@ fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, Co
     })
 }
 
+/// One configured forge: the forge name and the instance label
+/// the queue handle keys on. The label is the part after `:` in
+/// the config entry (`obs:api.opensuse.org`), or the forge name
+/// when the entry names no instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeEntry {
+    /// The forge name, e.g. `obs`.
+    pub forge: String,
+    /// The instance label, e.g. `api.opensuse.org`.
+    pub instance: String,
+}
+
+/// Validate the `forges` value at config load: every entry must
+/// name a forge the source registry knows (`src/sources/`):
+/// `obs`, `gitea`, `bugwarden`, `github`, `gitlab`, `jira`, with
+/// an optional `:instance` label after the name. Only `obs` and
+/// `gitea` take an instance; the label must be non-empty with no
+/// colon or whitespace. Duplicate entries (same forge, same
+/// instance) are dropped, first-seen order kept. An unknown name
+/// fails here, not at the first poll cycle.
+fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> {
+    let mut entries = Vec::new();
+    for forge in &forges {
+        let (name, instance) = match forge.split_once(':') {
+            Some((name, instance)) => (name, Some(instance)),
+            None => (forge.as_str(), None),
+        };
+        if !matches!(
+            name,
+            "obs" | "gitea" | "bugwarden" | "github" | "gitlab" | "jira"
+        ) {
+            return Err(ConfigError(format!(
+                "invalid forges entry {forge:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira"
+            )));
+        }
+        let instance = match instance {
+            Some(label) => {
+                if label.is_empty() || label.contains(':') || label.contains(char::is_whitespace) {
+                    return Err(ConfigError(format!(
+                        "invalid forges entry {forge:?}: the instance after ':' must be non-empty with no colon or whitespace"
+                    )));
+                }
+                if !matches!(name, "obs" | "gitea") {
+                    return Err(ConfigError(format!(
+                        "invalid forges entry {forge:?}: only obs and gitea entries take an instance label"
+                    )));
+                }
+                label.to_string()
+            }
+            None => name.to_string(),
+        };
+        let entry = ForgeEntry {
+            forge: name.to_string(),
+            instance,
+        };
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
 /// Load and validate the config file at `path`.
 pub fn load_config(path: &str) -> Result<Config, ConfigError> {
     let text = fs::read_to_string(path)
@@ -944,6 +1052,107 @@ mod tests {
         assert_eq!(cfg.targets, vec![Target::Factory]);
         assert!(cfg.report_only);
         assert!(!cfg.kill_switch);
+    }
+
+    #[test]
+    fn forge_keys_default_off() {
+        let cfg = load_config_text("").unwrap();
+        assert!(cfg.forges.is_empty());
+        assert_eq!(cfg.bugzilla_search, "");
+        assert_eq!(cfg.cleanup_interval_hours, 0);
+        assert_eq!(cfg.cleanup_usage_items_threshold, 0);
+        assert_eq!(cfg.cleanup_usage_bytes_threshold, 0);
+    }
+
+    #[test]
+    fn forge_keys_parse() {
+        let cfg = load_config_text(
+            "forges:\n  - obs\n  - gitea\n  - bugwarden\n  - github\n  - gitlab\n  - jira\nbugzilla_search: product:openSUSE Tumbleweed\ncleanup_interval_hours: 168\ncleanup_usage_items_threshold: 5000\ncleanup_usage_bytes_threshold: 104857600\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.forges,
+            vec![
+                ForgeEntry {
+                    forge: "obs".to_string(),
+                    instance: "obs".to_string(),
+                },
+                ForgeEntry {
+                    forge: "gitea".to_string(),
+                    instance: "gitea".to_string(),
+                },
+                ForgeEntry {
+                    forge: "bugwarden".to_string(),
+                    instance: "bugwarden".to_string(),
+                },
+                ForgeEntry {
+                    forge: "github".to_string(),
+                    instance: "github".to_string(),
+                },
+                ForgeEntry {
+                    forge: "gitlab".to_string(),
+                    instance: "gitlab".to_string(),
+                },
+                ForgeEntry {
+                    forge: "jira".to_string(),
+                    instance: "jira".to_string(),
+                },
+            ]
+        );
+        assert_eq!(cfg.bugzilla_search, "product:openSUSE Tumbleweed");
+        assert_eq!(cfg.cleanup_interval_hours, 168);
+        assert_eq!(cfg.cleanup_usage_items_threshold, 5000);
+        assert_eq!(cfg.cleanup_usage_bytes_threshold, 104857600);
+    }
+
+    #[test]
+    fn forge_keys_rejected() {
+        assert!(load_config_text("forges:\n  - bitbucket\n").is_err());
+        assert!(load_config_text("forges: obs\n").is_err());
+        assert!(load_config_text("bugzilla_search: 42\n").is_err());
+        assert!(load_config_text("cleanup_interval_hours: -1\n").is_err());
+        assert!(load_config_text("cleanup_usage_items_threshold: -1\n").is_err());
+        assert!(load_config_text("cleanup_usage_bytes_threshold: -1\n").is_err());
+        assert!(load_config_text("cleanup_interval_hours: three\n").is_err());
+    }
+
+    #[test]
+    fn forge_instances_parse_and_duplicates_drop() {
+        // An entry may carry the instance after a colon, and the
+        // queue handle keys on it.
+        let cfg =
+            load_config_text("forges:\n  - obs:api.opensuse.org\n  - gitea:src.opensuse.org\n")
+                .unwrap();
+        assert_eq!(
+            cfg.forges,
+            vec![
+                ForgeEntry {
+                    forge: "obs".to_string(),
+                    instance: "api.opensuse.org".to_string(),
+                },
+                ForgeEntry {
+                    forge: "gitea".to_string(),
+                    instance: "src.opensuse.org".to_string(),
+                },
+            ]
+        );
+        // A doubled entry polls once: duplicates drop at load.
+        let cfg = load_config_text("forges:\n  - obs\n  - obs\n").unwrap();
+        assert_eq!(cfg.forges.len(), 1);
+        let cfg = load_config_text("forges:\n  - obs:api.opensuse.org\n  - obs:api.opensuse.org\n")
+            .unwrap();
+        assert_eq!(cfg.forges.len(), 1);
+        // Two instances of one forge are two entries, not a duplicate.
+        let cfg =
+            load_config_text("forges:\n  - obs:api.opensuse.org\n  - obs:staging.opensuse.org\n")
+                .unwrap();
+        assert_eq!(cfg.forges.len(), 2);
+        // A bad instance fails at load: empty, a second colon, or
+        // whitespace; an instance on a forge that takes none does too.
+        assert!(load_config_text("forges:\n  - obs:\n").is_err());
+        assert!(load_config_text("forges:\n  - obs:a:b\n").is_err());
+        assert!(load_config_text("forges:\n  - obs:a b\n").is_err());
+        assert!(load_config_text("forges:\n  - bugwarden:x\n").is_err());
     }
 
     #[test]
