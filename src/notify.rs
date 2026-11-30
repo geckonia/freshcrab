@@ -250,7 +250,7 @@ impl NotifyEvent {
     /// fingerprint). A re-escalation on a changed snapshot carries
     /// a new fingerprint, so it notifies again; a repeat of the
     /// same escalation does not.
-    fn dedup_key(&self) -> (String, String, String, String, String) {
+    fn dedup_key(&self) -> NotifyKey {
         let (reason, fingerprint) = match self {
             NotifyEvent::BlockedEscalated {
                 reason,
@@ -260,13 +260,13 @@ impl NotifyEvent {
             _ => (String::new(), String::new()),
         };
         let item = self.item();
-        (
-            self.kind().to_string(),
-            item.instance.clone(),
-            item.reference.clone(),
+        NotifyKey {
+            event: self.kind().to_string(),
+            instance: item.instance.clone(),
+            reference: item.reference.clone(),
             reason,
             fingerprint,
-        )
+        }
     }
 }
 
@@ -355,6 +355,17 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     head
 }
 
+/// The dedup key: one notified (event, item). A named struct,
+/// not a tuple, so the sent set stays readable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NotifyKey {
+    event: String,
+    instance: String,
+    reference: String,
+    reason: String,
+    fingerprint: String,
+}
+
 /// The notification sink: the configured webhook URLs, the HTTP
 /// client, and the sent set (dedup by event+item, shared across
 /// clones so every view over one store dedups together). A sink
@@ -365,7 +376,7 @@ pub struct Notifier {
     slack_url: Option<String>,
     dry_run: bool,
     client: Arc<dyn HttpClient + Send + Sync>,
-    sent: Arc<Mutex<HashSet<(String, String, String, String, String)>>>,
+    sent: Arc<Mutex<HashSet<NotifyKey>>>,
 }
 
 impl Notifier {

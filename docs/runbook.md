@@ -293,6 +293,14 @@ Logging excludes the values. Without them the dedup check fails
 closed as above, and any live filing attempt fails loudly instead of
 filing anonymously.
 
+Notification webhooks are credentials too: pass the Discord and
+Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
+`FRESHCRAB_SLACK_WEBHOOK_URL`). One URL per channel per
+deployment. The review-queue landing and the escalation notify;
+the cooldown-expiry and hotfix-arrival events are defined but not
+yet emitted (the daemon will emit them). Without either URL the
+run sends no notifications.
+
 ## Run the tests
 
 ```sh

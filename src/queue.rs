@@ -1053,7 +1053,9 @@ fn today_day() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::FakeHttpClient;
     use std::env;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn live() -> DryRun {
@@ -2299,6 +2301,88 @@ mod tests {
         assert!(entry.escalated_at.is_some());
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalate_notifies_the_configured_webhooks() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            false,
+            client.clone(),
+        ));
+        q.escalate("foo", "no devel project for this package", &live())
+            .unwrap();
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted[0].1.contains("foo escalated"));
+        assert!(posted[0].1.contains("no devel project for this package"));
+        assert!(posted[0]
+            .1
+            .contains("https://build.opensuse.org/package/show/openSUSE:Factory/foo"));
+        // A second escalation of the same entry with the same reason
+        // notifies nothing new (dedup by event+item).
+        q.escalate("foo", "no devel project for this package", &live())
+            .unwrap();
+        assert_eq!(client.posted().len(), 2);
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn escalate_in_dry_run_notifies_nothing() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let client = Arc::new(FakeHttpClient::new());
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            false,
+            client.clone(),
+        ));
+        // The dry-run guard refuses the escalation, so there is
+        // nothing to notify about.
+        q.escalate("foo", "no devel project for this package", &dry())
+            .unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "pending");
+        assert!(client.posted().is_empty());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]

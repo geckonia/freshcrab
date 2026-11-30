@@ -426,6 +426,38 @@ reviewers decline.
   reviewed revision; without all three it is not auditable evidence
   and authorizes no follow-up.
 
+## Notifications
+
+- Discord and Slack webhooks notify a human when an item needs
+  attention. The message carries the item handle, its state, and a
+  link to the submission on the forge. Informational only: approval
+  stays on the forge, and a notification never carries an approve
+  action.
+- Four events are defined: an item lands in the human review
+  queue, a self-owned submission's cooldown expires (24 hours), a
+  hotfix-priority item arrives, an item becomes blocked or
+  escalated. Two notify now; the cooldown-expiry and
+  hotfix-arrival events are defined but not yet emitted — the
+  daemon will emit them (the cooldown and the hotfix queue live
+  there).
+- The review-queue landing and the escalation are wired to the
+  queue itself: a record notifies when classification lands it in
+  the `mid` or `human` tier (first classification, or a tier
+  transition from `auto` — or unclassified — into `mid`/`human`);
+  an escalation notifies on the escalation. Discovery notifies
+  nothing: every in-scope open submission is upserted before
+  classification runs, so notifying on discovery would post for
+  items the ruleset handles as `auto`.
+- One Discord URL and one Slack URL per deployment, in the
+  environment (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
+  `FRESHCRAB_SLACK_WEBHOOK_URL`); all events are on by default.
+  No URL configured means no notifications on that channel.
+- Rate limiting is dedup by (event, item): each event notifies at
+  most once per item per process, with a re-escalation on a changed
+  snapshot notifying again. A failed send never fails the run; a
+  later state change re-notifies.
+- In dry-run, nothing is sent: the would-send is printed instead.
+
 ## Rollout staging
 
 - Stage 1, report-only: discover and classify; no posts, no
