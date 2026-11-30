@@ -1,0 +1,718 @@
+//! Submitter forward rules (issue #43): the packaging skill's
+//! `forward-check.py` verdicts and `autoforward-gate.sh` eligibility,
+//! reimplemented as pure functions over the single store's inputs.
+//!
+//! This module computes; it does not persist. The daemon core wires
+//! the verdicts into the single queue store later (the queue area
+//! owns all record fields); the submitter queue acts on them. The
+//! decision logic runs over the store (with re-discovery and
+//! cooldown) and geectl-library reads, not over shell + `osc` CLI +
+//! batch files + exit-code signalling: the gate's exits are a
+//! verdict enum here, not exit codes.
+//!
+//! Two rules the skill's summary gets wrong, kept right here:
+//!
+//! - The gate checks no request ownership at all; the own-request
+//!   rule is the caller's (its routing sends a request you filed
+//!   to the eligible-accept path and someone else's to the
+//!   foreign-accept path). The gate decides unattended accept +
+//!   forward of an own request; it neither accepts nor forwards
+//!   anything.
+//! - A forward is filed only on DUE, or on MINE-DECLINED once the
+//!   decline is fixed. A FOREIGN-DECLINED older forward means ask,
+//!   never supersede.
+
+/// The forward verdict for one package, by the skill's spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ForwardVerdict {
+    /// Already forwarded.
+    Forwarded,
+    /// One of your forwards is open.
+    MineOpen,
+    /// The package is in Factory (current files): nothing to do.
+    InFactory,
+    /// Your forward was declined and the decline is not fixed.
+    MineDeclined,
+    /// A forward by someone else was declined and it carries the
+    /// current revision: ask, never supersede — the skill returns
+    /// FOREIGN-DECLINED only for an *older* declined forward.
+    Declined,
+    /// An older forward by someone else was declined: ask, never
+    /// supersede.
+    ForeignDeclined,
+    /// Submitted but not landed.
+    NotLanded,
+    /// The devel project declined the request.
+    DevelDeclined,
+    /// The package is gone.
+    Gone,
+    /// The project is not Factory's devel project for the package.
+    WrongDevel,
+    /// New to Factory, and the first revision was not created by
+    /// an accepted request of yours: ask before submitting.
+    NewInFactory,
+    /// Due: file the forward.
+    Due,
+    /// A maintainer must decide (a reviewer role blocks the gate,
+    /// or the caller holds no maintainership the gate accepts).
+    Maintainers,
+    /// Cannot decide from the inputs (unreadable, or the
+    /// first-revision check is unknown). Fail-closed: nothing is
+    /// filed on UNKNOWN.
+    Unknown,
+}
+
+impl ForwardVerdict {
+    /// The skill's spelling of the verdict.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ForwardVerdict::Forwarded => "FORWARDED",
+            ForwardVerdict::MineOpen => "MINE-OPEN",
+            ForwardVerdict::InFactory => "IN-FACTORY",
+            ForwardVerdict::MineDeclined => "MINE-DECLINED",
+            ForwardVerdict::Declined => "DECLINED",
+            ForwardVerdict::ForeignDeclined => "FOREIGN-DECLINED",
+            ForwardVerdict::NotLanded => "NOT-LANDED",
+            ForwardVerdict::DevelDeclined => "DEVEL-DECLINED",
+            ForwardVerdict::Gone => "GONE",
+            ForwardVerdict::WrongDevel => "WRONG-DEVEL",
+            ForwardVerdict::NewInFactory => "NEW-IN-FACTORY",
+            ForwardVerdict::Due => "DUE",
+            ForwardVerdict::Maintainers => "MAINTAINERS",
+            ForwardVerdict::Unknown => "UNKNOWN",
+        }
+    }
+
+    /// True when the verdict is a blocking forward state: DUE is
+    /// not reachable while one holds.
+    pub fn blocks_due(&self) -> bool {
+        matches!(
+            self,
+            ForwardVerdict::Forwarded
+                | ForwardVerdict::MineOpen
+                | ForwardVerdict::MineDeclined
+                | ForwardVerdict::Declined
+                | ForwardVerdict::ForeignDeclined
+                | ForwardVerdict::DevelDeclined
+        )
+    }
+}
+
+/// The existing forward state for a package, as the store knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardState {
+    /// No forward exists.
+    None,
+    /// One of your forwards is open.
+    OpenOwn,
+    /// Your forward was declined. `fixed` is true once the decline
+    /// is fixed (the second filing case).
+    DeclinedOwn { fixed: bool },
+    /// An older forward by someone else was declined.
+    DeclinedForeign,
+    /// A forward by someone else was declined and it carries the
+    /// current revision: DECLINED, not FOREIGN-DECLINED — the skill
+    /// returns FOREIGN-DECLINED only for an *older* declined
+    /// forward, after the gate is ELIGIBLE.
+    DeclinedForeignCurrent,
+    /// Already forwarded.
+    Forwarded,
+}
+
+/// Where an explicit reviewer role is set, when one is. A reviewer
+/// role blocks the autoforward gate at any of these levels, and for
+/// scmsync projects the `workflow.config` reviewers count too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewerRole {
+    /// No reviewer role is set.
+    None,
+    /// A reviewer role on the package.
+    Package,
+    /// A reviewer role on the project.
+    Project,
+    /// A reviewer role on a group.
+    Group,
+    /// Reviewers named in a scmsync project's `workflow.config`.
+    ScmsyncWorkflow,
+}
+
+/// The autoforward gate's verdict, as an enum — not exit codes.
+/// The skill's exits map: 0 ELIGIBLE, 3 BLOCKED, 4 NOT_YOURS, 5
+/// UNREADABLE, 6 WRONG-DEVEL, 2 usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoforwardVerdict {
+    /// Unattended accept + forward of an own request may proceed.
+    Eligible,
+    /// An explicit reviewer role is set (package, project, group,
+    /// or scmsync `workflow.config`).
+    Blocked,
+    /// The caller holds no maintainership the gate accepts.
+    NotYours,
+    /// The project or package cannot be read.
+    Unreadable,
+    /// The project is not Factory's devel project for the package
+    /// (with the `_link` exception).
+    WrongDevel,
+    /// The gate was called wrong (an empty project or package).
+    UsageError,
+}
+
+impl AutoforwardVerdict {
+    /// The skill's spelling of the verdict.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AutoforwardVerdict::Eligible => "ELIGIBLE",
+            AutoforwardVerdict::Blocked => "BLOCKED",
+            AutoforwardVerdict::NotYours => "NOT_YOURS",
+            AutoforwardVerdict::Unreadable => "UNREADABLE",
+            AutoforwardVerdict::WrongDevel => "WRONG-DEVEL",
+            AutoforwardVerdict::UsageError => "USAGE",
+        }
+    }
+}
+
+/// Whether the project is Factory's devel project for the
+/// package, as the devel-of lookup left it. A bool cannot express
+/// the script's third state: `devel-of.sh` exits 3 (not in
+/// Factory) and 4 (in Factory, no devel named) are both "nothing
+/// to contradict", and the gate proceeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevelRelation {
+    /// The project is Factory's devel project for the package.
+    FactoryDevel,
+    /// The project is not Factory's devel project (Factory
+    /// develops it elsewhere, or under another spelling).
+    NotFactoryDevel,
+    /// No contradiction: the package is not in Factory, or Factory
+    /// names no devel project for it (`devel-of.sh` exits 3/4) —
+    /// the gate proceeds as if the project were the devel project.
+    NoContradiction,
+}
+
+/// The input to the autoforward gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoforwardInput {
+    /// The project the request would be accepted in.
+    pub project: String,
+    /// The package the request is about.
+    pub package: String,
+    /// True when the project and package read.
+    pub readable: bool,
+    /// Whether the project is Factory's devel project for the
+    /// package (with a spelling check by the caller).
+    pub devel: DevelRelation,
+    /// True when the package is a `_link` (the WRONG-DEVEL
+    /// exception).
+    pub link_exception: bool,
+    /// The explicit reviewer role set, if any.
+    pub reviewer_role: ReviewerRole,
+    /// True when the caller holds maintainer on the package.
+    pub caller_package_maintainer: bool,
+    /// True when the caller holds maintainer on the project.
+    pub caller_project_maintainer: bool,
+    /// True when the package has any maintainer at all.
+    pub package_has_any_maintainer: bool,
+}
+
+/// The autoforward gate: decides unattended accept + forward of an
+/// own request. It checks no request ownership — the own-request
+/// rule is the caller's routing, not the gate's. It neither accepts
+/// nor forwards anything.
+///
+/// Order: usage, unreadable, wrong-devel, reviewer role, then the
+/// two eligibility legs — the caller holds maintainer on the
+/// package, or the package has no maintainer at all and the caller
+/// holds maintainer on the project. Anything else is NOT_YOURS. A
+/// devel-of answer of "nothing to contradict" (`NoContradiction`)
+/// is not wrong-devel: the gate proceeds.
+pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
+    if input.project.trim().is_empty() || input.package.trim().is_empty() {
+        return AutoforwardVerdict::UsageError;
+    }
+    if !input.readable {
+        return AutoforwardVerdict::Unreadable;
+    }
+    if input.devel == DevelRelation::NotFactoryDevel && !input.link_exception {
+        return AutoforwardVerdict::WrongDevel;
+    }
+    if input.reviewer_role != ReviewerRole::None {
+        return AutoforwardVerdict::Blocked;
+    }
+    if input.caller_package_maintainer {
+        return AutoforwardVerdict::Eligible;
+    }
+    if !input.package_has_any_maintainer && input.caller_project_maintainer {
+        return AutoforwardVerdict::Eligible;
+    }
+    AutoforwardVerdict::NotYours
+}
+
+/// The input to the forward decision, as the store knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardInput {
+    /// True when the package still exists.
+    pub package_exists: bool,
+    /// True when Factory already holds the package.
+    pub in_factory: bool,
+    /// True when the Factory files are older than the forward
+    /// (so DUE is reachable on gate-ELIGIBLE alone).
+    pub factory_files_older: bool,
+    /// The first-revision check for a new-to-Factory package:
+    /// Some(true) when the first revision was created by an
+    /// accepted request of yours, Some(false) when it was not,
+    /// None when the check could not be read.
+    pub first_revision_by_own_accepted: Option<bool>,
+    /// Whether openSUSE:Factory ever held the package: Some(false)
+    /// when it never did, Some(true) when it held it before (the
+    /// package was deleted from Factory: ask before submitting it
+    /// again), None when the check could not be read. None fails
+    /// the new-to-Factory DUE path closed to UNKNOWN, like the
+    /// skill's `yours_new()`, which raises Lookup whenever it
+    /// cannot tell whether Factory ever held the package.
+    pub factory_ever_held: Option<bool>,
+    /// The existing forward state for the package.
+    pub forward: ForwardState,
+    /// True when the devel project declined the request.
+    pub devel_declined: bool,
+    /// True when the request was submitted but has not landed.
+    pub submitted_not_landed: bool,
+    /// True when a maintainer decision is needed.
+    pub maintainer_decision_needed: bool,
+    /// The autoforward gate's verdict for the package.
+    pub gate: AutoforwardVerdict,
+}
+
+/// Decide the forward verdict for one package. Pure: the same
+/// input always gives the same verdict.
+///
+/// Precedence, the skill's `decide()` then `role()`: not-landed,
+/// devel-declined, wrong-devel, gone, the open forwards, in-Factory
+/// with current files, the current declined forwards
+/// (MINE-DECLINED for your own, DECLINED for someone else's),
+/// maintainer decision, then the gate (BLOCKED / NOT_YOURS is
+/// MAINTAINERS, unreadable fails closed to UNKNOWN), then the
+/// new-to-Factory guard (a new-to-Factory package is DUE only when
+/// its first revision came from an accepted request of yours and
+/// Factory never held it — otherwise NEW-IN-FACTORY ("ask before
+/// submitting"), or UNKNOWN when the first-revision or ever-held
+/// check could not be read), then the fixed-decline fold (a fixed
+/// decline files only when the package is otherwise DUE), then DUE:
+/// with an ELIGIBLE gate, a Factory package with older files is DUE
+/// on the gate alone.
+/// An older foreign declined forward means FOREIGN-DECLINED, but
+/// only once the package is otherwise DUE — a BLOCKED gate yields
+/// MAINTAINERS first, and a new-to-Factory package whose first
+/// revision was not yours is NEW-IN-FACTORY, not FOREIGN-DECLINED.
+pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
+    if input.submitted_not_landed {
+        return ForwardVerdict::NotLanded;
+    }
+    if input.devel_declined {
+        return ForwardVerdict::DevelDeclined;
+    }
+    if input.gate == AutoforwardVerdict::WrongDevel {
+        return ForwardVerdict::WrongDevel;
+    }
+    if !input.package_exists {
+        return ForwardVerdict::Gone;
+    }
+    match input.forward {
+        ForwardState::Forwarded => return ForwardVerdict::Forwarded,
+        ForwardState::OpenOwn => return ForwardVerdict::MineOpen,
+        ForwardState::DeclinedForeignCurrent
+        | ForwardState::DeclinedOwn { fixed: false }
+        | ForwardState::DeclinedOwn { fixed: true }
+        | ForwardState::DeclinedForeign
+        | ForwardState::None => {}
+    }
+    // IN-FACTORY precedes the current-declined verdicts, as in
+    // the skill's `decide()`: a declined forward on a package
+    // Factory already holds with current files is IN-FACTORY.
+    if input.in_factory && !input.factory_files_older {
+        return ForwardVerdict::InFactory;
+    }
+    match input.forward {
+        ForwardState::DeclinedForeignCurrent => return ForwardVerdict::Declined,
+        ForwardState::DeclinedOwn { fixed: false } => return ForwardVerdict::MineDeclined,
+        _ => {}
+    }
+    if input.maintainer_decision_needed {
+        return ForwardVerdict::Maintainers;
+    }
+    // The gate is not ELIGIBLE and nothing above decided: a human
+    // with the role must act (BLOCKED: a reviewer role is set;
+    // NOT_YOURS: the caller holds no maintainership). An unreadable
+    // gate fails closed to UNKNOWN.
+    match input.gate {
+        AutoforwardVerdict::Blocked | AutoforwardVerdict::NotYours => {
+            return ForwardVerdict::Maintainers;
+        }
+        AutoforwardVerdict::Unreadable | AutoforwardVerdict::UsageError => {
+            return ForwardVerdict::Unknown;
+        }
+        AutoforwardVerdict::WrongDevel | AutoforwardVerdict::Eligible => {}
+    }
+    // DUE is reachable from here: Factory with older files on the
+    // gate alone, or a new-to-Factory package whose first revision
+    // came from an accepted request of yours and Factory never
+    // held. Anything else is NEW-IN-FACTORY or UNKNOWN.
+    if !input.in_factory {
+        match input.first_revision_by_own_accepted {
+            Some(true) => match input.factory_ever_held {
+                Some(false) => {}
+                Some(true) => return ForwardVerdict::NewInFactory,
+                None => return ForwardVerdict::Unknown,
+            },
+            Some(false) => return ForwardVerdict::NewInFactory,
+            None => return ForwardVerdict::Unknown,
+        }
+    }
+    // The fixed-decline fold, after the new-to-Factory guard: a
+    // fixed decline files only when the package is otherwise DUE —
+    // the skill reaches DUE for an older own declined forward only
+    // after `yours_new()` succeeds.
+    if matches!(input.forward, ForwardState::DeclinedOwn { fixed: true }) {
+        return ForwardVerdict::Due;
+    }
+    // An older foreign declined forward: ask, never supersede —
+    // only after the gate is ELIGIBLE and the package is otherwise
+    // DUE.
+    if matches!(input.forward, ForwardState::DeclinedForeign) {
+        return ForwardVerdict::ForeignDeclined;
+    }
+    ForwardVerdict::Due
+}
+
+/// True when the verdict files a forward: only DUE. The second
+/// filing case (MINE-DECLINED once the decline is fixed) is folded
+/// into DUE by [`decide_forward`], so it files here too.
+pub fn may_file(verdict: ForwardVerdict) -> bool {
+    verdict == ForwardVerdict::Due
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate_input() -> AutoforwardInput {
+        AutoforwardInput {
+            project: "devel:languages:python".to_string(),
+            package: "foo".to_string(),
+            readable: true,
+            devel: DevelRelation::FactoryDevel,
+            link_exception: false,
+            reviewer_role: ReviewerRole::None,
+            caller_package_maintainer: true,
+            caller_project_maintainer: false,
+            package_has_any_maintainer: true,
+        }
+    }
+
+    fn forward_input() -> ForwardInput {
+        ForwardInput {
+            package_exists: true,
+            in_factory: false,
+            factory_files_older: false,
+            first_revision_by_own_accepted: Some(true),
+            factory_ever_held: Some(false),
+            forward: ForwardState::None,
+            devel_declined: false,
+            submitted_not_landed: false,
+            maintainer_decision_needed: false,
+            gate: AutoforwardVerdict::Eligible,
+        }
+    }
+
+    #[test]
+    fn gate_eligible_on_package_maintainership() {
+        assert_eq!(
+            autoforward_gate(&gate_input()),
+            AutoforwardVerdict::Eligible
+        );
+    }
+
+    #[test]
+    fn gate_eligible_on_project_maintainership_without_any_package_maintainer() {
+        let mut input = gate_input();
+        input.caller_package_maintainer = false;
+        input.package_has_any_maintainer = false;
+        input.caller_project_maintainer = true;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+    }
+
+    #[test]
+    fn gate_not_yours_without_maintainership() {
+        let mut input = gate_input();
+        input.caller_package_maintainer = false;
+        input.caller_project_maintainer = false;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
+        // A package maintainer on the project is not enough when
+        // the package has a maintainer of its own.
+        let mut input = gate_input();
+        input.caller_package_maintainer = false;
+        input.caller_project_maintainer = true;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
+    }
+
+    #[test]
+    fn gate_blocked_by_a_reviewer_role_at_any_level() {
+        for role in [
+            ReviewerRole::Package,
+            ReviewerRole::Project,
+            ReviewerRole::Group,
+            ReviewerRole::ScmsyncWorkflow,
+        ] {
+            let mut input = gate_input();
+            input.reviewer_role = role;
+            assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Blocked);
+        }
+    }
+
+    #[test]
+    fn gate_wrong_devel_unless_link() {
+        let mut input = gate_input();
+        input.devel = DevelRelation::NotFactoryDevel;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::WrongDevel);
+        input.link_exception = true;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+    }
+
+    #[test]
+    fn gate_proceeds_when_devel_of_has_nothing_to_contradict() {
+        // devel-of.sh exits 3 (not in Factory) and 4 (in Factory,
+        // no devel named) are both "nothing to contradict": the
+        // gate proceeds as if the project were the devel project.
+        let mut input = gate_input();
+        input.devel = DevelRelation::NoContradiction;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+    }
+
+    #[test]
+    fn gate_unreadable_and_usage() {
+        let mut input = gate_input();
+        input.readable = false;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Unreadable);
+        let mut input = gate_input();
+        input.package = String::new();
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::UsageError);
+        let mut input = gate_input();
+        input.project = "   ".to_string();
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::UsageError);
+    }
+
+    #[test]
+    fn due_on_new_to_factory_with_own_first_revision() {
+        assert_eq!(decide_forward(&forward_input()), ForwardVerdict::Due);
+        assert!(may_file(ForwardVerdict::Due));
+    }
+
+    #[test]
+    fn due_on_factory_older_files_with_gate_alone() {
+        let mut input = forward_input();
+        input.in_factory = true;
+        input.factory_files_older = true;
+        input.first_revision_by_own_accepted = None;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Due);
+    }
+
+    #[test]
+    fn new_in_factory_without_own_first_revision() {
+        let mut input = forward_input();
+        input.first_revision_by_own_accepted = Some(false);
+        assert_eq!(decide_forward(&input), ForwardVerdict::NewInFactory);
+        assert!(!may_file(ForwardVerdict::NewInFactory));
+    }
+
+    #[test]
+    fn unknown_when_the_first_revision_check_is_unreadable() {
+        let mut input = forward_input();
+        input.first_revision_by_own_accepted = None;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Unknown);
+        assert!(!may_file(ForwardVerdict::Unknown));
+    }
+
+    #[test]
+    fn mine_declined_files_once_the_decline_is_fixed() {
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        assert_eq!(decide_forward(&input), ForwardVerdict::Due);
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: false };
+        assert_eq!(decide_forward(&input), ForwardVerdict::MineDeclined);
+        // A fixed decline with a blocked gate does not file: a
+        // BLOCKED gate yields MAINTAINERS first.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.gate = AutoforwardVerdict::Blocked;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Maintainers);
+    }
+
+    #[test]
+    fn fixed_decline_files_only_when_nothing_else_decided() {
+        // The fold sits after the other checks: a fixed decline
+        // with a devel decline, a not-landed submission, current
+        // Factory files, or a maintainer decision does not file.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.devel_declined = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::DevelDeclined);
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.submitted_not_landed = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::NotLanded);
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.in_factory = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::InFactory);
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.maintainer_decision_needed = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Maintainers);
+    }
+
+    #[test]
+    fn fixed_decline_does_not_bypass_the_new_to_factory_guard() {
+        // The fold sits after the new-to-Factory guard: a fixed
+        // decline files on a package Factory does not hold only
+        // when its first revision came from an accepted request of
+        // yours and Factory never held it — the skill reaches DUE
+        // for an older own declined forward only after
+        // `yours_new()` succeeds.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.first_revision_by_own_accepted = Some(false);
+        assert_eq!(decide_forward(&input), ForwardVerdict::NewInFactory);
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.factory_ever_held = Some(true);
+        assert_eq!(decide_forward(&input), ForwardVerdict::NewInFactory);
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.first_revision_by_own_accepted = None;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Unknown);
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.factory_ever_held = None;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Unknown);
+    }
+
+    #[test]
+    fn foreign_declined_means_ask_never_supersede() {
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedForeign;
+        assert_eq!(decide_forward(&input), ForwardVerdict::ForeignDeclined);
+        assert!(ForwardVerdict::ForeignDeclined.blocks_due());
+        assert!(!may_file(ForwardVerdict::ForeignDeclined));
+    }
+
+    #[test]
+    fn current_foreign_declined_is_declined_not_foreign_declined() {
+        // A foreign declined forward that carries the current
+        // revision is DECLINED; FOREIGN-DECLINED is only for an
+        // older one.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedForeignCurrent;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Declined);
+        assert!(ForwardVerdict::Declined.blocks_due());
+        assert!(!may_file(ForwardVerdict::Declined));
+        // An unfixed MINE-DECLINED blocks DUE just as a
+        // FOREIGN-DECLINED does.
+        assert!(ForwardVerdict::MineDeclined.blocks_due());
+        assert!(!may_file(ForwardVerdict::MineDeclined));
+    }
+
+    #[test]
+    fn in_factory_precedes_the_current_declined_verdicts() {
+        // The skill's `decide()` returns IN-FACTORY before it
+        // looks at the declined forwards: a current-declined
+        // forward on a package Factory already holds with current
+        // files is IN-FACTORY, not DECLINED or MINE-DECLINED.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedForeignCurrent;
+        input.in_factory = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::InFactory);
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: false };
+        input.in_factory = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::InFactory);
+    }
+
+    #[test]
+    fn older_foreign_declined_needs_an_eligible_gate() {
+        // FOREIGN-DECLINED is returned only after the gate is
+        // ELIGIBLE: a BLOCKED gate yields MAINTAINERS first.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedForeign;
+        input.gate = AutoforwardVerdict::Blocked;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Maintainers);
+        // And a new-to-Factory package whose first revision was
+        // not yours is NEW-IN-FACTORY, not FOREIGN-DECLINED.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedForeign;
+        input.first_revision_by_own_accepted = Some(false);
+        assert_eq!(decide_forward(&input), ForwardVerdict::NewInFactory);
+    }
+
+    #[test]
+    fn new_to_factory_due_needs_factory_never_having_held_it() {
+        // The DUE path for a new-to-Factory package needs both the
+        // first revision by your own accepted request and proof
+        // Factory never held it.
+        let mut input = forward_input();
+        input.first_revision_by_own_accepted = Some(true);
+        input.factory_ever_held = None;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Unknown);
+        // Factory held it before: it was deleted, so ask before
+        // submitting it again.
+        let mut input = forward_input();
+        input.first_revision_by_own_accepted = Some(true);
+        input.factory_ever_held = Some(true);
+        assert_eq!(decide_forward(&input), ForwardVerdict::NewInFactory);
+    }
+
+    #[test]
+    fn blocking_states_and_precedence() {
+        let mut input = forward_input();
+        input.forward = ForwardState::Forwarded;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Forwarded);
+        let mut input = forward_input();
+        input.forward = ForwardState::OpenOwn;
+        assert_eq!(decide_forward(&input), ForwardVerdict::MineOpen);
+        let mut input = forward_input();
+        input.devel_declined = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::DevelDeclined);
+        let mut input = forward_input();
+        input.submitted_not_landed = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::NotLanded);
+        let mut input = forward_input();
+        input.package_exists = false;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Gone);
+        // GONE comes after NOT-LANDED and DEVEL-DECLINED, not
+        // before them.
+        let mut input = forward_input();
+        input.package_exists = false;
+        input.devel_declined = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::DevelDeclined);
+        let mut input = forward_input();
+        input.package_exists = false;
+        input.submitted_not_landed = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::NotLanded);
+        let mut input = forward_input();
+        input.gate = AutoforwardVerdict::WrongDevel;
+        assert_eq!(decide_forward(&input), ForwardVerdict::WrongDevel);
+        let mut input = forward_input();
+        input.gate = AutoforwardVerdict::Unreadable;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Unknown);
+        // In Factory with current files: nothing to do.
+        let mut input = forward_input();
+        input.in_factory = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::InFactory);
+        // A blocked gate with nothing else decided: a maintainer acts.
+        let mut input = forward_input();
+        input.gate = AutoforwardVerdict::Blocked;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Maintainers);
+        let mut input = forward_input();
+        input.gate = AutoforwardVerdict::NotYours;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Maintainers);
+    }
+}
