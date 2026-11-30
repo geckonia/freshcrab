@@ -52,9 +52,8 @@ fn bare_packages_fails_on_stderr_with_exit_two_and_empty_stdout() {
 }
 #[test]
 fn hygiene_config_equals_form_reaches_usage() {
-    // The `=` form is parsed by the hygiene subcommand, not clap:
-    // `--help` prints the usage to stdout and exits 0 without
-    // reading any config or OBS.
+    // The `=` form is parsed by clap: `--help` prints the usage
+    // to stdout and exits 0 without reading any config or OBS.
     let out = freshcrab()
         .args(["hygiene", "--config=missing.yaml", "--help"])
         .stdout(Stdio::piped())
@@ -69,8 +68,8 @@ fn hygiene_config_equals_form_reaches_usage() {
 
 #[test]
 fn hygiene_config_before_subcommand_reaches_usage() {
-    // A `--config` before `hygiene` is forwarded to the subcommand:
-    // `--help` still prints the usage to stdout and exits 0.
+    // A `--config` before `hygiene` is the top-level one: `--help`
+    // still prints the usage to stdout and exits 0.
     let out = freshcrab()
         .args(["--config=missing.yaml", "hygiene", "--help"])
         .stdout(Stdio::piped())
@@ -85,8 +84,8 @@ fn hygiene_config_before_subcommand_reaches_usage() {
 
 #[test]
 fn hygiene_unknown_argument_usage_goes_to_stderr() {
-    // An unknown argument prints the usage to stderr (not stdout)
-    // and exits 2 without reading any config or OBS.
+    // An unknown argument prints clap's error and usage to stderr
+    // (not stdout) and exits 2 without reading any config or OBS.
     let out = freshcrab()
         .args(["hygiene", "--bogus"])
         .stdout(Stdio::piped())
@@ -96,14 +95,14 @@ fn hygiene_unknown_argument_usage_goes_to_stderr() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("unknown argument: --bogus"));
+    assert!(stderr.contains("unexpected argument '--bogus'"), "{stderr}");
     assert!(stderr.contains("Usage: freshcrab hygiene"));
 }
 
 #[test]
 fn hygiene_project_equals_form_reaches_usage() {
-    // The `--project=` form is parsed by the hygiene subcommand,
-    // not clap: `--help` prints the usage to stdout and exits 0.
+    // The `--project=` form is parsed by clap: `--help` prints
+    // the usage to stdout and exits 0.
     let out = freshcrab()
         .args(["hygiene", "--project=devel:languages:python", "--help"])
         .stdout(Stdio::piped())
@@ -114,4 +113,193 @@ fn hygiene_project_equals_form_reaches_usage() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("Usage: freshcrab hygiene"));
     assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn help_lists_the_hygiene_subcommand() {
+    // `freshcrab --help` lists hygiene: the subcommand is visible
+    // without knowing it exists first.
+    let out = freshcrab()
+        .arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("hygiene"), "{stdout}");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn dry_run_before_hygiene_reaches_usage() {
+    // A global flag before `hygiene` parses: `--help` prints the
+    // usage to stdout and exits 0.
+    let out = freshcrab()
+        .args(["--dry-run", "hygiene", "--help"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Usage: freshcrab hygiene"), "{stdout}");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn live_before_hygiene_is_rejected() {
+    // `--live` before `hygiene` is refused: the sweeps are
+    // report-only and take no --live flag, so a live run must not
+    // silently proceed. No config is read.
+    let out = freshcrab()
+        .args(["--live", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--live has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn queue_before_hygiene_is_rejected() {
+    // `--queue` before `hygiene` is refused like `--live`: hygiene
+    // keeps no queue state, so a queue path must not silently drop.
+    let out = freshcrab()
+        .args(["--queue", "somewhere-else.json", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--queue has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn review_ruleset_before_hygiene_is_rejected() {
+    // `--review-ruleset` before `hygiene` is refused like `--live`:
+    // hygiene takes no review ruleset.
+    let out = freshcrab()
+        .args(["--review-ruleset", "somewhere-else.json", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--review-ruleset has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn review_decide_before_hygiene_is_rejected() {
+    // `--review-decide` before `hygiene` is refused like `--live`:
+    // silently dropping it would lose a human decision the user
+    // thought was recorded.
+    let out = freshcrab()
+        .args(["--review-decide", "instance", "ref", "approved", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--review-decide has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn packages_before_hygiene_is_rejected() {
+    // `--packages` before `hygiene` is refused like `--live`: the
+    // sweeps read their projects from the config. `--packages` takes
+    // one value per use, so `hygiene` parses as the subcommand and
+    // the refusal fires.
+    let out = freshcrab()
+        .args(["--packages", "foo", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--packages has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn queue_explicit_default_before_hygiene_is_rejected() {
+    // An explicitly-passed `--queue` is refused even when its value
+    // equals the default: the check is presence-based, so the flag
+    // cannot silently drop.
+    let out = freshcrab()
+        .args(["--queue", "queue.json", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--queue has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn review_ruleset_explicit_default_before_hygiene_is_rejected() {
+    // Same presence rule as `--queue`: the default value does not
+    // excuse an explicitly-passed flag.
+    let out = freshcrab()
+        .args(["--review-ruleset", "review_ruleset.json", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--review-ruleset has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn hygiene_config_missing_value_is_an_error() {
+    // A `--config` with no value is a clap error: exit 2, nothing
+    // on stdout, and no config is read.
+    let out = freshcrab()
+        .args(["hygiene", "--config"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("a value is required for '--config <path>' but none was supplied"),
+        "{stderr}"
+    );
 }

@@ -6,10 +6,11 @@
 //! and is checked in; CI fails if a clap change leaves the committed assets
 //! stale (the assets-drift job).
 //!
-//! Layout: one man page (`freshcrab.1`) — the CLI is a single command with
-//! no subcommands, so there is nothing to walk. When subcommands land,
-//! this grows a leaf walk like geectl's. Completions cover bash, zsh,
-//! and fish only. Regeneration prunes stale pages: a `freshcrab*.1` file
+//! Layout: one man page per command in the tree (`freshcrab.1` plus one
+//! page per subcommand, `freshcrab-<subcommand>.1`, recursing into
+//! nested subcommands) — the root page plus a tree walk like geectl's.
+//! Completions are generated for bash, zsh and fish only. Regeneration
+//! prunes stale pages: a `freshcrab*.1` file
 //! under `man/` with no corresponding page is removed, so a renamed
 //! command leaves no orphan page behind, while man pages outside the
 //! `freshcrab` namespace are left alone. Stale completions are pruned the
@@ -38,15 +39,51 @@ use clap_complete::Shell;
 use freshcrab::cli::cli_command;
 
 /// Render one man page. The file name is derived from the title here, so
-/// the call site never re-derives it: the page is `freshcrab.1`.
+/// the call site never re-derives it: the file is `{title}.1`. The
+/// source line is set from the title and the crate version, so a leaf
+/// page reads `freshcrab-hygiene 0.1.1` instead of the default
+/// `hygiene ` (a subcommand carries no version of its own).
 fn render_man(man_dir: &Path, cmd: clap::Command, title: &str) -> Result<(), Box<dyn Error>> {
     let mut rendered = Vec::new();
     clap_mangen::Man::new(cmd)
         .title(title)
         .section("1")
+        .source(format!("{title} {}", env!("CARGO_PKG_VERSION")))
         .render(&mut rendered)?;
     let page = String::from_utf8(rendered)?;
     fs::write(man_dir.join(format!("{title}.1")), page)?;
+    Ok(())
+}
+
+/// Render a man page for `cmd` and one page per subcommand below it,
+/// recursing into nested subcommands. The file name is derived from the
+/// title: `freshcrab.1` at the root, `freshcrab-<subcommand>.1` below.
+/// Every rendered page is recorded in `expected`, so the prune step
+/// keeps exactly the generated set. The walk terminates: it recurses
+/// over clap's finite owned tree, and each `help` expansion copies
+/// strictly shallower subtrees, so no cycle is possible.
+fn render_man_tree(
+    man_dir: &Path,
+    cmd: &clap::Command,
+    title: &str,
+    expected: &mut HashSet<String>,
+    page_count: &mut usize,
+) -> Result<(), Box<dyn Error>> {
+    // Two commands must never render to the same page: a hyphenated
+    // subcommand name and a nested path collide (`a-b` vs `a` -> `b`).
+    // Check before rendering, so the colliding page never overwrites
+    // the first one — and fail with a hard error, not a debug
+    // assertion, so a release build fails loudly instead of silently
+    // overwriting the page and miscounting.
+    if !expected.insert(format!("{title}.1")) {
+        return Err(format!("two commands render to the same page {title}.1").into());
+    }
+    render_man(man_dir, cmd.clone(), title)?;
+    *page_count += 1;
+    for sub in cmd.get_subcommands() {
+        let sub_title = format!("{title}-{}", sub.get_name());
+        render_man_tree(man_dir, sub, &sub_title, expected, page_count)?;
+    }
     Ok(())
 }
 
@@ -102,7 +139,11 @@ fn reject_symlinked_dir(dir: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn run(root: PathBuf) -> Result<(), Box<dyn Error>> {
-    let cmd = cli_command();
+    // Built before the tree walk so the walk also sees the automatic
+    // `help` subcommand: its page resolves the root page's
+    // SUBCOMMANDS cross-reference to `freshcrab-help(1)`.
+    let mut cmd = cli_command();
+    cmd.build();
 
     let man_dir = root.join("man");
     let completions_dir = root.join("completions");
@@ -115,10 +156,13 @@ fn run(root: PathBuf) -> Result<(), Box<dyn Error>> {
     // The root command is cloned once here: the same tree feeds the
     // completions below, so it cannot be moved into the render. The
     // derive version flows into the `.TH` header and VERSION section.
-    render_man(&man_dir, cmd.clone(), "freshcrab")?;
-    let page_count = 1;
-    let mut expected: HashSet<String> = HashSet::with_capacity(page_count);
-    expected.insert("freshcrab.1".to_string());
+    let mut expected: HashSet<String> = HashSet::new();
+    let mut page_count = 0;
+    // One page per command in the tree, recursing into nested
+    // subcommands: the automatic `help` subcommand's own `hygiene` and
+    // `help` children get pages too, so the `freshcrab-help.1`
+    // SUBCOMMANDS cross-references resolve.
+    render_man_tree(&man_dir, &cmd, "freshcrab", &mut expected, &mut page_count)?;
     prune_stale_man_pages(&man_dir, &expected)?;
 
     fs::create_dir_all(&completions_dir)?;
@@ -140,7 +184,7 @@ fn run(root: PathBuf) -> Result<(), Box<dyn Error>> {
     prune_stale_completions(&completions_dir, &expected_completions)?;
 
     println!(
-        "wrote {page_count} man page and 3 completions under {}",
+        "wrote {page_count} man pages and 3 completions under {}",
         root.display()
     );
     Ok(())
@@ -263,6 +307,30 @@ mod tests {
     }
 
     #[test]
+    fn render_man_tree_rejects_a_title_collision_with_a_hard_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let man_dir = tmp.path().join("man");
+        fs::create_dir_all(&man_dir).unwrap();
+        // `a-b` and `a` -> `b` both render to `freshcrab-a-b.1`.
+        let cmd = clap::Command::new("freshcrab")
+            .subcommand(clap::Command::new("a-b"))
+            .subcommand(clap::Command::new("a").subcommand(clap::Command::new("b")));
+        let mut expected = HashSet::new();
+        let mut page_count = 0;
+        let err = render_man_tree(&man_dir, &cmd, "freshcrab", &mut expected, &mut page_count)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("two commands render to the same page freshcrab-a-b.1"),
+            "{err}"
+        );
+        // The first page survives: the colliding render never ran.
+        assert!(man_dir.join("freshcrab-a-b.1").exists());
+        // Root, `a-b`, `a` rendered; the collision aborted the walk.
+        assert_eq!(page_count, 3);
+    }
+
+    #[test]
     fn render_man_writes_a_page_named_after_the_title() {
         let tmp = tempfile::tempdir().unwrap();
         let man_dir = tmp.path().join("man");
@@ -322,19 +390,84 @@ mod tests {
         assert!(err.contains("must not be empty"));
     }
 
+    /// Every `freshcrab-…(1)` cross-reference in the generated pages names
+    /// a page the walk generated, so no `man` lookup lands on a missing
+    /// page. References are roff-escaped (`freshcrab\-help\-hygiene(1)`)
+    /// and sit on their own line in the SUBCOMMANDS section.
+    fn assert_man_cross_references_resolve(man_dir: &Path, expected: &HashSet<String>) {
+        // Non-files are skipped, as the prune step does: a directory
+        // named `*.1` must not panic the check or mask a reference.
+        let pages: HashSet<String> = fs::read_dir(man_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_file())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".1"))
+            .collect();
+        // The generated set is exactly the expected one: a stale
+        // orphan page left behind could otherwise resolve a reference
+        // the walk never generated.
+        assert_eq!(
+            &pages, expected,
+            "generated man pages differ from the expected set"
+        );
+        for name in &pages {
+            let page = fs::read_to_string(man_dir.join(name)).unwrap();
+            for line in page.lines() {
+                let line = line.trim();
+                if let Some(target) = line.strip_suffix("(1)") {
+                    if let Some(rest) = target.strip_prefix("freshcrab") {
+                        let target = format!("freshcrab{}.1", rest.replace("\\-", "-"));
+                        assert!(
+                            pages.contains(&target),
+                            "page {name} references {target}, which was not generated"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
-    fn run_writes_one_page_and_three_completions_and_prunes_orphans_on_a_second_run() {
+    fn run_writes_a_page_per_command_and_three_completions_and_prunes_orphans_on_a_second_run() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         run(root.clone()).unwrap();
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 1);
+        // The walk recurses into the automatic `help` subcommand, so
+        // its `hygiene` and `help` children get pages too: five in all.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 5);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
+        let hygiene_page =
+            fs::read_to_string(root.join("man").join("freshcrab-hygiene.1")).unwrap();
+        assert!(hygiene_page.contains("hygiene"));
+        let help_page = fs::read_to_string(root.join("man").join("freshcrab-help.1")).unwrap();
+        assert!(help_page.contains("freshcrab-help"));
+        // The help page's SUBCOMMANDS references resolve: the nested
+        // pages exist and name their own command.
+        for (name, needle) in [
+            ("freshcrab-help-hygiene.1", "freshcrab-help-hygiene"),
+            ("freshcrab-help-help.1", "freshcrab-help-help"),
+        ] {
+            let page = fs::read_to_string(root.join("man").join(name)).unwrap();
+            assert!(page.contains(needle), "page {name} misses {needle}");
+        }
+        let expected: HashSet<String> = [
+            "freshcrab.1",
+            "freshcrab-hygiene.1",
+            "freshcrab-help.1",
+            "freshcrab-help-hygiene.1",
+            "freshcrab-help-help.1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_man_cross_references_resolve(&root.join("man"), &expected);
         write_file(&root.join("man"), "freshcrab-old.1");
         write_file(&root.join("completions"), "freshcrab.old.bash");
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 5);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
     }
 }

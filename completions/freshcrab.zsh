@@ -16,7 +16,7 @@ _freshcrab() {
     local context curcontext="$curcontext" state line
     _arguments "${_arguments_options[@]}" : \
 '--config=[path to config.yaml]:path:_default' \
-'*--packages=[check only these packages (overrides the config list). Repeated use accumulates]:pkg:_default' \
+'*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package]:pkg:_default' \
 '--queue=[path to the queue state file]:path:_default' \
 '--review-ruleset=[path to the review ruleset file]:path:_default' \
 '--review-decide=[record a human decision (approved | declined | dismissed) on a review item and exit]:INSTANCE:_default:INSTANCE:_default:INSTANCE:_default' \
@@ -26,13 +26,82 @@ _freshcrab() {
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
+":: :_freshcrab_commands" \
+"*::: :->freshcrab" \
 && ret=0
+    case $state in
+    (freshcrab)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:freshcrab-command-$line[1]:"
+        case $line[1] in
+            (hygiene)
+_arguments "${_arguments_options[@]}" : \
+'--config=[path to config.yaml (default\: config.yaml, or the top-level --config when given before hygiene)]:path:_default' \
+'*--project=[sweep this OBS project (repeatable; overrides hygiene_projects in the config)]:project:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_freshcrab__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:freshcrab-help-command-$line[1]:"
+        case $line[1] in
+            (hygiene)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
 }
 
 (( $+functions[_freshcrab_commands] )) ||
 _freshcrab_commands() {
-    local commands; commands=()
+    local commands; commands=(
+'hygiene:run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
     _describe -t commands 'freshcrab commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__help_commands] )) ||
+_freshcrab__subcmd__help_commands() {
+    local commands; commands=(
+'hygiene:run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'freshcrab help commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__help__subcmd__help_commands] )) ||
+_freshcrab__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help help commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__help__subcmd__hygiene_commands] )) ||
+_freshcrab__subcmd__help__subcmd__hygiene_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help hygiene commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__hygiene_commands] )) ||
+_freshcrab__subcmd__hygiene_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab hygiene commands' commands "$@"
 }
 
 if [ "$funcstack[1]" = "_freshcrab" ]; then

@@ -17,7 +17,8 @@
 //! loudly at startup. All plan output goes to stderr, so stdout stays
 //! machine-readable JSON.
 
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches};
 use freshcrab::cli::Cli;
 use freshcrab::config::load_config;
 use freshcrab::dispatcher::Dispatcher;
@@ -36,20 +37,58 @@ use geectl::error::{ErrorKind, GeectlError};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // The hygiene subcommand predates the clap CLI: intercept it before
-    // parsing so the hygiene subcommand keeps its hand-rolled parsing.
-    // `hygiene` is the first positional argument: a preceding
-    // `--config` (either form) is forwarded to it.
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    if let Some((config, rest)) = split_hygiene_args(&argv) {
-        let mut args = rest.to_vec();
-        if let Some(config) = config {
-            args.insert(0, "--config".to_string());
-            args.insert(1, config);
+    // Parse once through the `Command` definition so both the typed
+    // `Cli` and the raw matches are available: the hygiene branch
+    // refuses top-level flags by presence (`value_source`), not by
+    // value, so an explicitly-passed flag is refused even when its
+    // value equals the default.
+    let mut cmd = Cli::command();
+    let matches = match cmd.try_get_matches_from_mut(std::env::args_os()) {
+        Ok(matches) => matches,
+        Err(err) => err.exit(),
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
+    if let Some(freshcrab::cli::Commands::Hygiene { config, project }) = cli.command {
+        // A `--config` before `hygiene` is the top-level one: it
+        // reaches the subcommand when the subcommand has none of its
+        // own. The top-level dry-run flag parses before the
+        // subcommand and is ignored here: hygiene is report-only by
+        // nature, so `--dry-run` changes nothing. Every other
+        // top-level flag hygiene does not consume is refused, same
+        // as `--live` below: silently dropping one would mislead —
+        // a `--review-decide` the user thought was recorded, or a
+        // `--queue` pointing at state hygiene never reads. The check
+        // is presence-based, so a default change cannot drift it.
+        if cli.live {
+            eprintln!("--live has no effect on hygiene: the sweeps are report-only");
+            return ExitCode::from(2);
         }
-        return run_hygiene_cli(&args);
+        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
+            eprintln!("--packages has no effect on hygiene: the sweeps read their projects from the config");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("queue") == Some(ValueSource::CommandLine) {
+            eprintln!("--queue has no effect on hygiene: the sweeps keep no queue state");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-ruleset has no effect on hygiene: the sweeps take no review ruleset"
+            );
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-decide has no effect on hygiene: the sweeps record no human decision"
+            );
+            return ExitCode::from(2);
+        }
+        let config_path = config.unwrap_or(cli.config);
+        return run_hygiene_cli(config_path, project);
     }
-    let cli = Cli::parse();
     let config_path = cli.config;
     let packages = cli.packages;
     let queue_path = cli.queue;
@@ -653,105 +692,12 @@ fn obs_client<'a>(
     }
 }
 
-/// Split the CLI arguments into a hygiene invocation or not. Returns
-/// `(config, rest)` when the first positional argument is `hygiene`:
-/// `config` is a `--config` value given before `hygiene` (the
-/// `--config <path>` or `--config=<path>` form, last one wins), and
-/// `rest` is the arguments after `hygiene`. Any other argument before
-/// `hygiene` means this is not a hygiene invocation.
-fn split_hygiene_args(argv: &[String]) -> Option<(Option<String>, &[String])> {
-    let mut i = 0;
-    let mut config: Option<String> = None;
-    while i < argv.len() {
-        let arg = &argv[i];
-        if arg == "hygiene" {
-            return Some((config, &argv[i + 1..]));
-        }
-        if arg == "--config" {
-            i += 1;
-            config = Some(argv.get(i)?.clone());
-        } else {
-            let path = arg.strip_prefix("--config=")?;
-            config = Some(path.to_string());
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Print the hygiene usage. The `--help` success path prints to
-/// stdout; error paths print to stderr.
-fn print_hygiene_usage(to_stdout: bool) {
-    let lines = [
-        "Usage: freshcrab hygiene [--config <path>] [--project <project>...]",
-        "  --config <path>      path to config.yaml (default: config.yaml)",
-        "  --project <project>  sweep this OBS project (repeatable; overrides",
-        "                       hygiene_projects in the config)",
-        "Runs both project-hygiene sweeps (issue #22) report-only over",
-        "the projects and prints the findings as JSON. Report-only is",
-        "inherent: the sweeps read only and take no --live flag.",
-    ];
-    for line in lines {
-        if to_stdout {
-            println!("{line}");
-        } else {
-            eprintln!("{line}");
-        }
-    }
-}
-
 /// The `freshcrab hygiene` subcommand: run both project-hygiene
 /// sweeps (issue #22) report-only over the resolved projects and
 /// print the findings as JSON on stdout. The kill switch pauses the
 /// run before anything is resolved or read, like the pipeline, and
 /// still prints an empty report so callers always get JSON.
-fn run_hygiene_cli(args: &[String]) -> ExitCode {
-    let mut config_path = "config.yaml".to_string();
-    let mut projects: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--config" => {
-                i += 1;
-                match args.get(i) {
-                    Some(path) => config_path = path.clone(),
-                    None => {
-                        eprintln!("--config needs a path");
-                        print_hygiene_usage(false);
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "--project" => {
-                i += 1;
-                match args.get(i) {
-                    Some(project) => projects.push(project.clone()),
-                    None => {
-                        eprintln!("--project needs a project name");
-                        print_hygiene_usage(false);
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            arg if arg.starts_with("--config=") => {
-                config_path = arg["--config=".len()..].to_string();
-            }
-            arg if arg.starts_with("--project=") => {
-                projects.push(arg["--project=".len()..].to_string());
-            }
-            "--help" | "-h" => {
-                print_hygiene_usage(true);
-                return ExitCode::from(0);
-            }
-            other => {
-                eprintln!("unknown argument: {other}");
-                print_hygiene_usage(false);
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-
+fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
     let config = match load_config(&config_path) {
         Ok(config) => config,
         Err(e) => {
@@ -873,49 +819,5 @@ fn obs_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
             Ok(Some(Credentials::Basic { username, password }))
         }
         _ => Ok(None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_hygiene_args;
-
-    fn args(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn split_hygiene_args_finds_hygiene_first() {
-        let argv = args(&["hygiene", "--project", "p"]);
-        let (config, rest) = split_hygiene_args(&argv).unwrap();
-        assert_eq!(config, None);
-        assert_eq!(rest, &args(&["--project", "p"])[..]);
-    }
-
-    #[test]
-    fn split_hygiene_args_forwards_a_preceding_config() {
-        let argv = args(&["--config", "c.yaml", "hygiene"]);
-        let (config, rest) = split_hygiene_args(&argv).unwrap();
-        assert_eq!(config, Some("c.yaml".to_string()));
-        assert!(rest.is_empty());
-        let argv = args(&["--config=c.yaml", "hygiene", "--project", "p"]);
-        let (config, rest) = split_hygiene_args(&argv).unwrap();
-        assert_eq!(config, Some("c.yaml".to_string()));
-        assert_eq!(rest, &args(&["--project", "p"])[..]);
-    }
-
-    #[test]
-    fn split_hygiene_args_last_config_wins() {
-        let argv = args(&["--config", "a.yaml", "--config=b.yaml", "hygiene"]);
-        let (config, rest) = split_hygiene_args(&argv).unwrap();
-        assert_eq!(config, Some("b.yaml".to_string()));
-        assert!(rest.is_empty());
-    }
-
-    #[test]
-    fn split_hygiene_args_rejects_other_first_positionals() {
-        assert!(split_hygiene_args(&args(&["--dry-run", "hygiene"])).is_none());
-        assert!(split_hygiene_args(&args(&["--config"])).is_none());
-        assert!(split_hygiene_args(&args(&[])).is_none());
     }
 }

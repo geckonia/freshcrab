@@ -114,11 +114,11 @@ logged loudly at startup, so it is always obvious which mode is running.
 
 ```sh
 # Dry-run (default): prints the would-do plan, writes nothing.
-podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo bar
+podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo --packages bar
 
 # Live: writes the queue state file; with a live executor the dispatcher files SRs
 # (the shipped executor refuses live, so nothing is filed).
-podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --live --packages foo bar
+podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --live --packages foo --packages bar
 ```
 
 The mode resolves as CLI flag (`--dry-run` / `--live`) > env var
