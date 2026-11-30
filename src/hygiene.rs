@@ -789,6 +789,17 @@ pub fn resolve_hygiene_projects(
     osc_username: Option<&str>,
 ) -> Result<Vec<String>, String> {
     if !cli_projects.is_empty() {
+        // CLI values are user input like the config entries: validate
+        // each one here, so `--project ..` fails fast with a clear
+        // error instead of failing deep in the run at the first OBS
+        // call (see issue #60).
+        for project in cli_projects {
+            if !crate::collectors::valid_obs_name(project) {
+                return Err(format!(
+                    "invalid --project {project:?}: expected a valid OBS project name"
+                ));
+            }
+        }
         return Ok(cli_projects.to_vec());
     }
     if !config.hygiene_projects.is_empty() {
@@ -1196,6 +1207,21 @@ mod tests {
         let cfg = load_config_text("").unwrap();
         assert_eq!(
             resolve_hygiene_projects(&cfg, &[], Some("bob")).unwrap(),
+            vec!["home:bob".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolve_projects_rejects_an_invalid_cli_project() {
+        use crate::config::load_config_text;
+        let cfg = load_config_text("").unwrap();
+        for bad in ["..", "."] {
+            let err = resolve_hygiene_projects(&cfg, &[bad.to_string()], None).unwrap_err();
+            assert!(err.contains(bad), "invalid CLI project was not rejected");
+        }
+        // A valid CLI project still resolves.
+        assert_eq!(
+            resolve_hygiene_projects(&cfg, &["home:bob".to_string()], None).unwrap(),
             vec!["home:bob".to_string()]
         );
     }
