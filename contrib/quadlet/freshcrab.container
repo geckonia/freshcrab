@@ -1,0 +1,57 @@
+# freshcrab daemon: rootless podman user unit, ported from the
+# packaging skill's contrib/container skeleton (issue #44).
+#
+# What changed from the skill shape:
+# - the opencode serve process, the socat relay service and the host
+#   workdir mount are gone: the unit runs the daemon binary as
+#   `freshcrab --daemon`;
+# - the volumes are the daemon's: state (queue store), memory,
+#   toolstate, scratch — plus a tmpfs for cache and a read-only
+#   config volume;
+# - the secrets are scoped to the daemon's executor process only
+#   (see below). The skill's human-run `secrets` provisioning flow
+#   does not transfer: the operator creates the podman secrets (see
+#   README.md), and no secret is mounted into any worker sandbox.
+#   Podman keeps secrets unencrypted under the home directory
+#   (mode 0600), the same caveat as the skill's units.
+[Unit]
+Description=freshcrab daemon — central queue planner
+# A start that cannot work, a missing secret for one, is not tried for ever.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Container]
+Image=localhost/freshcrab:latest
+ContainerName=freshcrab-daemon
+UserNS=keep-id
+User=%U
+Group=%G
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+Pull=never
+# Forge credentials for the deterministic executor only, as
+# environment of the daemon process: the OBS login freshcrab reads
+# (OSC_USERNAME / OSC_PASSWORD), the Gitea token geectl reads
+# (GEECTL_GITEA_TOKEN), and the Bugzilla API key the bugwarden
+# source reads (BUGZILLA_API_KEY). No SSH key, no agent password,
+# no tea config: those were the interactive agent's, not the
+# daemon's.
+Secret=freshcrab-osc-username,type=env,target=OSC_USERNAME
+Secret=freshcrab-osc-password,type=env,target=OSC_PASSWORD
+Secret=freshcrab-gitea-token,type=env,target=GEECTL_GITEA_TOKEN
+Secret=freshcrab-bugzilla-api-key,type=env,target=BUGZILLA_API_KEY
+Volume=freshcrab-state:/var/lib/freshcrab:U
+Volume=freshcrab-memory:/var/lib/freshcrab/memory:U
+Volume=freshcrab-toolstate:/var/lib/freshcrab/toolstate:U
+Volume=freshcrab-scratch:/var/tmp
+Tmpfs=/var/cache/freshcrab:rw,mode=0700,U
+Volume=%h/.config/freshcrab:/etc/freshcrab:ro,Z
+Exec=freshcrab --daemon
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target
