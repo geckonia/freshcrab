@@ -4,16 +4,27 @@ on:
   pull_request:
   push:
     branches: [main]
+  # A PR opened with GITHUB_TOKEN starts no workflows, so the
+  # skill-tag-bump job dispatches this workflow on the bump branch
+  # instead (see skill-tag-bump.yml). Dispatching reads this file
+  # from the bump branch, so the trigger must live here.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 # A newer run cancels the previous run of the same workflow on the
-# same ref, but only for pull requests: a push to main leaves a running
-# main build alone. Matches rpmcrab's ci.yml.
+# same ref, but only for pull requests and workflow dispatches off
+# main: a push to main leaves a running main build alone, and a manual
+# dispatch on main must not cancel one either. Dispatches share the
+# group with the branch ref, so a re-dispatch supersedes the earlier
+# dispatch run instead of piling up beside it (the skill-tag-bump job
+# retries its dispatch). Dispatch runs use the branch ref while PR runs
+# use the merge ref, so a dispatch run and a later PR run execute side
+# by side and both report checks. Matches rpmcrab's ci.yml.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') }}
 
 jobs:
   test:

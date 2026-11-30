@@ -7,8 +7,15 @@
 # latest tagged release of openSUSE/openSUSE-packaging-skill and, when
 # a new tag exists, opens a PR updating the tag (and the pinned commit
 # SHA, which the Dockerfile build verifies the clone against) in the
-# Dockerfile and the docs that name it. The PR goes through the same CI
-# + review gate as any other change.
+# Dockerfile and the docs that name it. A PR opened with GITHUB_TOKEN
+# starts no workflows, so the job dispatches the test workflow on the
+# bump branch explicitly; the dispatched run lands its checks on the
+# PR head commit. A re-run reuses the branch and PR a previous run left
+# behind and dispatches again, so a dispatch failure does not wedge the
+# next weekly run. Only the test workflow is covered: actionlint,
+# assets-drift, dependency-review, typos and CodeQL have no trigger
+# that puts their checks on a GITHUB_TOKEN-opened PR, so they wait
+# for a maintainer's approval. The PR still goes through the review gate.
 name: Bump opensuse-packaging-skill tag
 
 on:
@@ -20,6 +27,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # Dispatching the test workflow on the bump branch (see below).
+  actions: write
 
 # One bump at a time; a superseded run is cancelled.
 concurrency:
@@ -75,7 +84,11 @@ jobs:
 
       - name: Open PR for new tag
         if: steps.check.outputs.latest != steps.check.outputs.current
-        timeout-minutes: 5
+        # Worst case is ~5m45s at 5 s per gh call: 210 s of fixed
+        # sleeps (pr-list retries 2x10 s, dispatch retries 2x10 s,
+        # poll 17x10 s) plus 25 gh calls. The job timeout is 15
+        # minutes, so there is room.
+        timeout-minutes: 7
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -87,28 +100,128 @@ jobs:
           # non-commit value into the Dockerfile.
           if ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then echo "refusing to pin non-SHA value: ${sha}" >&2; exit 1; fi
           branch="skill-tag-bump/${latest}"
+          # Escape dots for the anchored Dockerfile greps below: an
+          # unescaped `.` in the tag would match any character.
+          latest_esc=$(printf '%s' "${latest}" | sed 's/[.[\*^$]/\\&/g')
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -b "${branch}"
-          # Anchor the replacements: the Dockerfile ARG lines only (not
-          # every occurrence of the tag), and the "tag <version>" mention
-          # in the docs (not arbitrary occurrences).
-          current_esc=$(printf '%s' "${current}" | sed 's/[.[\*^$]/\\&/g')
-          sed -i "s/^ARG PACKAGING_SKILL_TAG=${current_esc}$/ARG PACKAGING_SKILL_TAG=${latest}/" Dockerfile
-          sed -i "s/^ARG PACKAGING_SKILL_SHA=[0-9a-f]*$/ARG PACKAGING_SKILL_SHA=${sha}/" Dockerfile
-          # Scope the docs replacements to the two live tag mentions
-          # (the "tag <version> of openSUSE/openSUSE-packaging-skill"
-          # phrase and the "(fetched at build time, tag <version>)"
-          # phrase): a global `s/tag X/tag Y/g` would also rewrite other
-          # mentions of the current tag.
-          sed -i "s|tag ${current_esc} of openSUSE/openSUSE-packaging-skill|tag ${latest} of openSUSE/openSUSE-packaging-skill|g" README.md docs/runbook.md
-          sed -i "s|(fetched at build time, tag ${current_esc})|(fetched at build time, tag ${latest})|" docs/runbook.md
-          grep -q "^ARG PACKAGING_SKILL_TAG=${latest}$" Dockerfile || { echo "tag update failed" >&2; exit 1; }
-          grep -q "^ARG PACKAGING_SKILL_SHA=${sha}$" Dockerfile || { echo "SHA update failed" >&2; exit 1; }
-          grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" README.md || { echo "README tag update failed" >&2; exit 1; }
-          grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" docs/runbook.md || { echo "runbook tag update failed" >&2; exit 1; }
-          grep -F -q "(fetched at build time, tag ${latest})" docs/runbook.md || { echo "runbook skill-phrase update failed" >&2; exit 1; }
-          git add Dockerfile README.md docs/runbook.md
-          git commit -m "chore: bump opensuse-packaging-skill to ${latest}"
-          git push origin "${branch}"
-          gh pr create --base main --title "chore: bump opensuse-packaging-skill to ${latest}" --body "New tagged release ${latest} of openSUSE/openSUSE-packaging-skill."
+          # Idempotency: a previous run may have pushed this branch and
+          # opened the PR and then failed at dispatch or poll. Re-running
+          # must reuse that branch and PR and dispatch again, not die on
+          # checkout -b / push / pr create. The branch name carries the
+          # tag, so an existing branch of this name is this bump — but
+          # verify it pins this tag and SHA before trusting it, and leave
+          # it otherwise untouched (a maintainer's fix on the open PR is
+          # never overwritten). Mirrors release.yml's branch/PR reuse.
+          # ls-remote --exit-code: 0 = exists, 2 = absent, anything else
+          # is a real failure that must not read as "absent".
+          rc=0
+          git ls-remote --exit-code --heads origin "${branch}" >/dev/null || rc=$?
+          case "${rc}" in
+            0)
+              echo "branch ${branch} already exists; reusing it"
+              git fetch origin "${branch}"
+              git checkout "${branch}"
+              grep -q "^ARG PACKAGING_SKILL_TAG=${latest_esc}$" Dockerfile || { echo "existing branch ${branch} does not pin tag ${latest}; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -q "^ARG PACKAGING_SKILL_SHA=${sha}$" Dockerfile || { echo "existing branch ${branch} does not pin SHA ${sha}; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" README.md || { echo "existing branch ${branch} does not update the README tag; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" docs/runbook.md || { echo "existing branch ${branch} does not update the runbook tag; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -F -q "(fetched at build time, tag ${latest})" docs/runbook.md || { echo "existing branch ${branch} does not update the runbook skill phrase; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
+              ;;
+            2)
+              git checkout -b "${branch}"
+              # Anchor the replacements: the Dockerfile ARG lines only (not
+              # every occurrence of the tag), and the "tag <version>" mention
+              # in the docs (not arbitrary occurrences).
+              current_esc=$(printf '%s' "${current}" | sed 's/[.[\*^$]/\\&/g')
+              sed -i "s/^ARG PACKAGING_SKILL_TAG=${current_esc}$/ARG PACKAGING_SKILL_TAG=${latest}/" Dockerfile
+              sed -i "s/^ARG PACKAGING_SKILL_SHA=[0-9a-f]*$/ARG PACKAGING_SKILL_SHA=${sha}/" Dockerfile
+              # Scope the docs replacements to the two live tag mentions
+              # (the "tag <version> of openSUSE/openSUSE-packaging-skill"
+              # phrase and the "(fetched at build time, tag <version>)"
+              # phrase): a global `s/tag X/tag Y/g` would also rewrite other
+              # mentions of the current tag.
+              sed -i "s|tag ${current_esc} of openSUSE/openSUSE-packaging-skill|tag ${latest} of openSUSE/openSUSE-packaging-skill|g" README.md docs/runbook.md
+              sed -i "s|(fetched at build time, tag ${current_esc})|(fetched at build time, tag ${latest})|" docs/runbook.md
+              grep -q "^ARG PACKAGING_SKILL_TAG=${latest_esc}$" Dockerfile || { echo "tag update failed" >&2; exit 1; }
+              grep -q "^ARG PACKAGING_SKILL_SHA=${sha}$" Dockerfile || { echo "SHA update failed" >&2; exit 1; }
+              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" README.md || { echo "README tag update failed" >&2; exit 1; }
+              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" docs/runbook.md || { echo "runbook tag update failed" >&2; exit 1; }
+              grep -F -q "(fetched at build time, tag ${latest})" docs/runbook.md || { echo "runbook skill-phrase update failed" >&2; exit 1; }
+              git add Dockerfile README.md docs/runbook.md
+              git commit -m "chore: bump opensuse-packaging-skill to ${latest}"
+              git push origin "${branch}"
+              ;;
+            *) echo "git ls-remote failed (${rc})" >&2; exit 1 ;;
+          esac
+          # Reuse the PR for this branch if one exists, else open it.
+          # --head matches fork PRs by branch name too: only this repo's
+          # own branch may be reused.
+          # The list is a read, so retry it like the dispatch: a transient
+          # API error here must not fail the step (and a failed list must
+          # never read as "no PR exists").
+          pr=""
+          pr_list_ok=""
+          for attempt in 1 2 3; do
+            if pr=$(gh pr list --head "${branch}" --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty'); then pr_list_ok=1; break; fi
+            if [ "${attempt}" -lt 3 ]; then echo "pr-list attempt ${attempt} failed; retrying..." >&2; sleep 10; fi
+          done
+          if [ -z "${pr_list_ok}" ]; then echo "failed to list PRs for ${branch} after 3 attempts" >&2; exit 1; fi
+          if [ -z "${pr}" ]; then
+            pr_url=$(gh pr create --base main --title "chore: bump opensuse-packaging-skill to ${latest}" --body "New tagged release ${latest} of openSUSE/openSUSE-packaging-skill.")
+            echo "opened PR: ${pr_url}"
+          else
+            echo "reusing PR #${pr}"
+          fi
+          # A PR opened with GITHUB_TOKEN starts no workflows, so the
+          # test suite would wait for a maintainer's "Approve and run
+          # workflows". Dispatch it on the bump branch instead: a
+          # workflow_dispatch run lands its checks on the PR head
+          # commit. The branch is cut from this main, so it carries
+          # the test workflow's workflow_dispatch trigger. The signal is
+          # branch-head-only: the dispatched run tests the branch head,
+          # not the PR's merge commit; the PR still goes through the
+          # review gate.
+          # Bound the poll to runs created after this dispatch: without
+          # it, a re-run would match the previous invocation's run on
+          # the same branch and SHA and log a stale URL as proof. The
+          # 10 s backoff covers a run created in the same second as the
+          # timestamp and any small runner/API clock skew; a previous
+          # invocation's run is minutes older, so it still cannot match.
+          dispatch_start=$(date -u -d '10 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
+          # Retry the dispatch: a transient failure here used to fail the
+          # job and wedge the next run. A retry after an ambiguous
+          # failure can create a duplicate run; the test workflow cancels
+          # the earlier run on the same ref, and the poll below matches
+          # the newest run.
+          dispatched=""
+          for attempt in 1 2 3; do
+            if gh workflow run test.yml --ref "${branch}"; then dispatched=1; break; fi
+            if [ "${attempt}" -lt 3 ]; then echo "dispatch attempt ${attempt} failed; retrying..." >&2; sleep 10; fi
+          done
+          if [ -z "${dispatched}" ]; then echo "failed to dispatch test.yml on ${branch} after 3 attempts" >&2; exit 1; fi
+          # The dispatch only proves the request was accepted, not
+          # that a run exists: poll for a workflow_dispatch run on this
+          # branch whose head is the pushed commit, log its URL, and
+          # fail if none appears; otherwise the PR keeps the silent
+          # zero-check state this dispatch is meant to remove. The event
+          # filter matters: a pull_request run on the same branch and SHA
+          # would otherwise satisfy the poll with the wrong URL. Matches
+          # are sorted by creation time and the newest wins, so a retry
+          # that created a duplicate run still polls the fresh one.
+          head_sha=$(git rev-parse HEAD)
+          run_url=""
+          run_err=$(mktemp)
+          for attempt in $(seq 1 18); do
+            if run_url=$(gh run list --workflow test.yml --branch "${branch}" --limit 50 --json url,headSha,event,createdAt,databaseId 2>"${run_err}" | jq -r --arg sha "${head_sha}" --arg event workflow_dispatch --arg since "${dispatch_start}" 'map(select(.headSha == $sha and .event == $event and .createdAt > $since)) | sort_by([.createdAt, .databaseId]) | last | .url // empty'); then
+              if [ -s "${run_err}" ]; then cat "${run_err}" >&2; fi
+            else
+              echo "run-list attempt ${attempt} failed:" >&2
+              cat "${run_err}" >&2
+            fi
+            if [ -n "${run_url}" ]; then break; fi
+            if [ "${attempt}" -lt 18 ]; then sleep 10; fi
+          done
+          rm -f "${run_err}"
+          if [ -z "${run_url}" ]; then echo "no test.yml run appeared for ${branch} at ${head_sha}" >&2; exit 1; fi
+          echo "Dispatched test run: ${run_url}"
