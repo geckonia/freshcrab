@@ -1,0 +1,1533 @@
+//! Central observer: token budget, pacing, and the spend ledger.
+//!
+//! The token budget is LLM/agent token spend — real money — per lab
+//! per month. It carries two caps, a raw-token cap and a monetary
+//! cap, with per-model pricing (prices differ per model and token
+//! type); the values are per-lab config in the `observer:` section
+//! of `config.yaml` (see `crate::config::ObserverSettings`), default
+//! unlimited. No numbers are documented anywhere: the values live in
+//! the lab's own config file.
+//!
+//! Rules, all enforced here:
+//!
+//! - Pacing is a daily allowance: the month's budget divided into a
+//!   daily allowance, so the budget lasts the month instead of being
+//!   spent in a day or a week. The division deals its remainder to
+//!   the first days of the month, so the daily allowances sum to
+//!   the month's cap exactly — no tokens of the cap are stranded by
+//!   integer division.
+//! - The observer reserves budget to finish or roll back an action
+//!   unit before starting it (`Observer::check`); spend is recorded
+//!   against the reservation when the unit finishes
+//!   (`Observer::commit`) or the reservation is released
+//!   (`Observer::release`).
+//! - Fail-closed: if the observer cannot read budget state — a
+//!   missing or unreadable ledger, a failed save — the queues stop
+//!   new mutations, never run unbounded. A missing ledger is never
+//!   silently treated as zero spend: `Observer::load` refuses it,
+//!   and only `Observer::initialize` creates one, through the
+//!   dry-run guard, for a first run.
+//! - `unlimited` is never the live acting default: a live run that
+//!   acts on submissions carries a finite budget, and unlimited is
+//!   valid only for report-only and dry-run
+//!   (`Observer::require_finite_for_live`).
+//! - When the token budget is out, the daemon finishes: `check`
+//!   returns `BudgetDecision::BudgetExhausted` and the daemon loop
+//!   stops processing. When only the day's allowance is spent it
+//!   returns `BudgetDecision::Throttled`: report throttled until
+//!   the next day, do not busy-loop.
+//!
+//! Spend is recorded per client (`record_spend`): the forge clients
+//! (OBS and Gitea through geectl's library, GitHub and GitLab as
+//! separate forges, each with its own token and budget) and the
+//! collectors (Repology, Anitya, PyPI, Distrowatch). Credentials
+//! live outside the repo (environment variables / mounted secrets):
+//! the ledger names the credential source, never secret material.
+//!
+//! The ledger persists in `budget.json` next to the queue file
+//! (path configurable via `observer.budget_file`, default beside
+//! the queue file), written atomically. Days are UTC days; the
+//! month rolls over visibly (a stderr note, never a silent reset).
+
+use crate::config::{ModelPrice, ObserverSettings, MICROS_PER_MILLION};
+use crate::dry_run::DryRun;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The ledger file name, used when no `budget_file` is configured.
+pub const BUDGET_LEDGER_FILE: &str = "budget.json";
+
+/// The ledger format version. A ledger with another version is
+/// refused, never silently reinterpreted.
+pub const BUDGET_LEDGER_VERSION: u32 = 1;
+
+/// Error raised when the budget cannot be read, enforced, or saved.
+/// Every variant fails closed: the caller stops new mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetError(pub String);
+
+impl fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "budget error: {}", self.0)
+    }
+}
+
+impl std::error::Error for BudgetError {}
+
+/// One client the observer budgets: a forge client or a collector.
+/// Each forge client has its own token and budget; the collectors
+/// are budgeted as clients too, so a runaway poll cannot spend
+/// past the lab's budget either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetClient {
+    Obs,
+    Gitea,
+    GitHub,
+    GitLab,
+    Repology,
+    Anitya,
+    PyPI,
+    Distrowatch,
+}
+
+impl BudgetClient {
+    /// The short name, as it appears in the ledger.
+    pub fn name(self) -> &'static str {
+        match self {
+            BudgetClient::Obs => "obs",
+            BudgetClient::Gitea => "gitea",
+            BudgetClient::GitHub => "github",
+            BudgetClient::GitLab => "gitlab",
+            BudgetClient::Repology => "repology",
+            BudgetClient::Anitya => "anitya",
+            BudgetClient::PyPI => "pypi",
+            BudgetClient::Distrowatch => "distrowatch",
+        }
+    }
+
+    /// Names the credential source for this client — the instance
+    /// plus the environment variable or mounted secret — never
+    /// secret material. The collectors need no credential: they
+    /// read public APIs.
+    pub fn credential_source(self) -> &'static str {
+        match self {
+            BudgetClient::Obs => "env:OSC_USERNAME/OSC_PASSWORD",
+            BudgetClient::Gitea => "env:GEECTL_GITEA_TOKEN (or GEECTL_GITEA_TOKEN_FILE)",
+            BudgetClient::GitHub => "github token (environment variable or mounted secret)",
+            BudgetClient::GitLab => "gitlab token (environment variable or mounted secret)",
+            BudgetClient::Repology
+            | BudgetClient::Anitya
+            | BudgetClient::PyPI
+            | BudgetClient::Distrowatch => "none (public API)",
+        }
+    }
+
+    /// Every client the observer budgets.
+    pub fn all() -> &'static [BudgetClient] {
+        &[
+            BudgetClient::Obs,
+            BudgetClient::Gitea,
+            BudgetClient::GitHub,
+            BudgetClient::GitLab,
+            BudgetClient::Repology,
+            BudgetClient::Anitya,
+            BudgetClient::PyPI,
+            BudgetClient::Distrowatch,
+        ]
+    }
+}
+
+/// Token spend for one action unit, split by token type: prices
+/// differ per model and token type, so the split is what the
+/// monetary cost is computed from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+}
+
+impl TokenUsage {
+    /// The raw-token total (input + output), saturating.
+    pub fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    /// The monetary cost in micro-dollars at `price`, or `None`
+    /// when the multiplication overflows (fail-closed: an
+    /// unaccountable cost is an error, never a wrap).
+    pub fn cost_micros(self, price: &ModelPrice) -> Option<u64> {
+        self.cost_micros_with_carry(price, 0)
+            .map(|(whole, _)| whole)
+    }
+
+    /// The monetary cost in micro-dollars at `price`, with a
+    /// carried fractional remainder from an earlier record folded
+    /// in: the whole micros and the new remainder, in millionths of
+    /// a micro-dollar. A sub-micro cost reads as zero whole micros
+    /// with its remainder carried, never dropped.
+    pub fn cost_micros_with_carry(self, price: &ModelPrice, carry: u64) -> Option<(u64, u64)> {
+        let input = (self.input as u128).checked_mul(price.input_per_million_micros as u128)?;
+        let output = (self.output as u128).checked_mul(price.output_per_million_micros as u128)?;
+        let numerator = input.checked_add(output)?.checked_add(carry as u128)?;
+        let whole = numerator.checked_div(MICROS_PER_MILLION as u128)?;
+        let remainder = numerator.checked_rem(MICROS_PER_MILLION as u128)?;
+        Some((u64::try_from(whole).ok()?, u64::try_from(remainder).ok()?))
+    }
+}
+
+/// What the daemon loop does with a budget check. The
+/// `BudgetExhausted` outcome is what the loop checks to finish the
+/// daemon; `Throttled` is the day's allowance spent — report
+/// throttled until the next day, do not busy-loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BudgetDecision {
+    /// The reservation was granted: the action unit may start.
+    Proceed(Reservation),
+    /// The day's allowance is spent. Stop until tomorrow.
+    Throttled { reason: String },
+    /// The month's budget is spent. The daemon finishes.
+    BudgetExhausted { reason: String },
+}
+
+/// A granted reservation: budget held to finish or roll back one
+/// action unit. The hold is released by `commit` (which records
+/// the actual spend) or by `release`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reservation {
+    pub id: u64,
+    pub client: BudgetClient,
+    pub model: String,
+    pub estimate: TokenUsage,
+    pub estimate_micros: u64,
+}
+
+/// One client's spend, as the ledger records it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ClientSpend {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cost_micros: u64,
+}
+
+/// One UTC day's spend, per client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct DaySpend {
+    #[serde(default)]
+    clients: BTreeMap<String, ClientSpend>,
+}
+
+/// The persisted ledger: the month it covers and the per-day spend.
+/// Reservations are in-memory only and never persisted: a daemon
+/// restart drops them, and the spend they held was never spent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BudgetLedger {
+    version: u32,
+    month: String,
+    #[serde(default)]
+    days: BTreeMap<String, DaySpend>,
+    /// The unrecorded fractional cost per client, in millionths of
+    /// a micro-dollar: the remainder of the cost division, carried
+    /// forward to the next record. It lives on the ledger, not on
+    /// a day's entry, so a remainder left at midnight joins the
+    /// next day's first record instead of dropping. Absent (`0`)
+    /// on ledgers written before the carry moved here.
+    #[serde(default)]
+    carries: BTreeMap<String, u64>,
+}
+
+impl BudgetLedger {
+    fn new(month: &str) -> Self {
+        BudgetLedger {
+            version: BUDGET_LEDGER_VERSION,
+            month: month.to_string(),
+            days: BTreeMap::new(),
+            carries: BTreeMap::new(),
+        }
+    }
+
+    /// Spend on one day: (raw tokens, micro-dollars), across clients.
+    fn spent_on(&self, day: &str) -> (u64, u64) {
+        let Some(spend) = self.days.get(day) else {
+            return (0, 0);
+        };
+        spend.clients.values().fold((0, 0), |(tokens, micros), c| {
+            (
+                tokens.saturating_add(c.input_tokens.saturating_add(c.output_tokens)),
+                micros.saturating_add(c.cost_micros),
+            )
+        })
+    }
+
+    /// Spend in the ledger's month: (raw tokens, micro-dollars).
+    fn spent_in_month(&self) -> (u64, u64) {
+        self.days.keys().fold((0, 0), |(tokens, micros), day| {
+            let (t, m) = self.spent_on(day);
+            (tokens.saturating_add(t), micros.saturating_add(m))
+        })
+    }
+}
+
+/// Days in `month` of `year` (Gregorian calendar).
+pub fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// The current UTC date as (year, month, day), from the civil-from-days
+/// algorithm (Howard Hinnant's), in standard-library-only form.
+pub fn today_utc() -> (u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    civil_from_days((secs / 86_400) as i64)
+}
+
+/// Convert days since the Unix epoch to a (year, month, day) civil date.
+fn civil_from_days(z: i64) -> (u32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as u32, m, d)
+}
+
+/// One day's share of a month's cap: the cap divided by the days
+/// in the month, with the division's remainder dealt to the first
+/// `remainder` days (`+1` each). The daily allowances over the
+/// month then sum to the cap exactly: a cap of 1000 over a 30-day
+/// month reads 34 on days 1–10 and 33 after, never a stranded
+/// remainder. A month with no days (an invalid month) reads the
+/// whole cap.
+fn daily_allowance(cap: u64, year: u32, month: u32, day: u32) -> u64 {
+    let days = days_in_month(year, month);
+    if days == 0 {
+        return cap;
+    }
+    let days = u64::from(days);
+    let base = cap / days;
+    let remainder = cap % days;
+    if u64::from(day) <= remainder {
+        base + 1
+    } else {
+        base
+    }
+}
+
+/// The month key for a date: `YYYY-MM`.
+fn month_key(year: u32, month: u32) -> String {
+    format!("{year:04}-{month:02}")
+}
+
+/// The day key for a date: `YYYY-MM-DD`.
+fn day_key(year: u32, month: u32, day: u32) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The central observer: the budget settings, the persisted ledger,
+/// and the in-memory reservations.
+#[derive(Debug)]
+pub struct Observer {
+    settings: ObserverSettings,
+    ledger_path: PathBuf,
+    ledger: BudgetLedger,
+    reservations: Vec<Reservation>,
+    next_reservation: u64,
+    /// Set when a ledger save fails: the observer can no longer
+    /// prove the spend it records, so later checks fail closed.
+    degraded: Option<BudgetError>,
+}
+
+impl Observer {
+    /// The ledger path: the configured `budget_file`, or
+    /// `budget.json` beside the queue file.
+    pub fn ledger_path(settings: &ObserverSettings, queue_path: &str) -> PathBuf {
+        if !settings.budget_file.is_empty() {
+            return PathBuf::from(&settings.budget_file);
+        }
+        let queue = Path::new(queue_path);
+        match queue.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(BUDGET_LEDGER_FILE),
+            _ => PathBuf::from(BUDGET_LEDGER_FILE),
+        }
+    }
+
+    /// Load the ledger at the resolved path. A missing or unreadable
+    /// ledger fails closed — it is never silently treated as zero
+    /// spend. A ledger from a past month rolls over visibly: its
+    /// days are dropped, the month is set to the current one, the
+    /// rollover is noted on stderr, and the rolled-over ledger is
+    /// persisted at once (through the dry-run guard) — a crash
+    /// before the next save must not resurrect the stale month.
+    /// The per-client carried remainders survive the rollover:
+    /// they are ledger state, not a day's spend, so less than a
+    /// micro-dollar never vanishes at a boundary.
+    pub fn load(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry_run: &DryRun,
+    ) -> Result<Self, BudgetError> {
+        let path = Self::ledger_path(settings, queue_path);
+        let text = fs::read_to_string(&path).map_err(|e| {
+            BudgetError(format!(
+                "cannot read budget ledger {}: {e} (refusing to run unbounded)",
+                path.display()
+            ))
+        })?;
+        let mut ledger: BudgetLedger = serde_json::from_str(&text).map_err(|e| {
+            BudgetError(format!(
+                "invalid budget ledger {}: {e} (refusing to run unbounded)",
+                path.display()
+            ))
+        })?;
+        if ledger.version != BUDGET_LEDGER_VERSION {
+            return Err(BudgetError(format!(
+                "unsupported budget ledger version {} in {} (expected {BUDGET_LEDGER_VERSION})",
+                ledger.version,
+                path.display()
+            )));
+        }
+        let (year, month, _) = today_utc();
+        let current = month_key(year, month);
+        let rolled_over = ledger.month != current;
+        if rolled_over {
+            eprintln!(
+                "budget ledger: month rolled over from {} to {}; spend starts fresh",
+                ledger.month, current
+            );
+            ledger.month = current;
+            ledger.days.clear();
+        }
+        let mut observer = Observer {
+            settings: settings.clone(),
+            ledger_path: path,
+            ledger,
+            reservations: Vec::new(),
+            next_reservation: 1,
+            degraded: None,
+        };
+        if rolled_over {
+            observer.save(dry_run)?;
+        }
+        Ok(observer)
+    }
+
+    /// First-run bootstrap: create an empty ledger for the current
+    /// month when none exists, through the dry-run guard (in
+    /// dry-run nothing is written and the observer runs in-memory
+    /// only). An existing ledger is loaded, never overwritten: a
+    /// corrupt one still fails closed here.
+    pub fn initialize(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry_run: &DryRun,
+    ) -> Result<Self, BudgetError> {
+        let path = Self::ledger_path(settings, queue_path);
+        if !path.exists() {
+            let (year, month, _) = today_utc();
+            let mut observer = Observer {
+                settings: settings.clone(),
+                ledger_path: path,
+                ledger: BudgetLedger::new(&month_key(year, month)),
+                reservations: Vec::new(),
+                next_reservation: 1,
+                degraded: None,
+            };
+            observer.save(dry_run)?;
+            return Ok(observer);
+        }
+        Self::load(settings, queue_path, dry_run)
+    }
+
+    /// The ledger path this observer reads and writes.
+    pub fn path(&self) -> &Path {
+        &self.ledger_path
+    }
+
+    /// The month the ledger covers (`YYYY-MM`).
+    pub fn month(&self) -> &str {
+        &self.ledger.month
+    }
+
+    /// True when both caps are unlimited.
+    pub fn is_unlimited(&self) -> bool {
+        self.settings.token_cap.is_none() && self.settings.money_cap_micros.is_none()
+    }
+
+    /// A live run that acts on submissions carries a finite budget:
+    /// refuse to act when live and both caps are unlimited.
+    /// Unlimited stays valid for report-only and dry-run (`live`
+    /// false). The daemon loop calls this at startup, before any
+    /// queue mutates.
+    pub fn require_finite_for_live(&self, live: bool) -> Result<(), BudgetError> {
+        if live && self.is_unlimited() {
+            return Err(BudgetError(
+                "live run with an unlimited token budget: configure a finite \
+                 observer budget (token_cap and/or money_cap_micros) before acting \
+                 on submissions; unlimited is valid only for report-only and dry-run"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The daily token allowance: the month's raw-token cap divided
+    /// into a daily allowance, or `None` when uncapped. The
+    /// division's remainder is dealt to the first days of the month
+    /// (see `daily_allowance`), so the allowances sum to the cap.
+    pub fn daily_allowance_tokens(&self) -> Option<u64> {
+        let cap = self.settings.token_cap?;
+        let (year, month, day) = today_utc();
+        Some(daily_allowance(cap, year, month, day))
+    }
+
+    /// The daily monetary allowance in micro-dollars, or `None`
+    /// when uncapped. The remainder rule is the same as for tokens.
+    pub fn daily_allowance_micros(&self) -> Option<u64> {
+        let cap = self.settings.money_cap_micros?;
+        let (year, month, day) = today_utc();
+        Some(daily_allowance(cap, year, month, day))
+    }
+
+    /// Spend today: (raw tokens, micro-dollars), across clients.
+    pub fn spent_today(&self) -> (u64, u64) {
+        let (year, month, day) = today_utc();
+        self.ledger.spent_on(&day_key(year, month, day))
+    }
+
+    /// Spend in the ledger's month: (raw tokens, micro-dollars).
+    pub fn spent_this_month(&self) -> (u64, u64) {
+        self.ledger.spent_in_month()
+    }
+
+    /// Reserved but not yet spent: (raw tokens, micro-dollars).
+    pub fn reserved(&self) -> (u64, u64) {
+        self.reservations
+            .iter()
+            .fold((0, 0), |(tokens, micros), r| {
+                (
+                    tokens.saturating_add(r.estimate.total()),
+                    micros.saturating_add(r.estimate_micros),
+                )
+            })
+    }
+
+    /// The price for `model`, or `None` when the model is not
+    /// priced in the config. Unpriced spend cannot be accounted,
+    /// so it fails closed wherever a cost is needed.
+    fn price_for(&self, model: &str) -> Option<ModelPrice> {
+        self.settings.model_prices.get(model).copied()
+    }
+
+    /// The monetary cost of `tokens` at `model`'s price. Zero
+    /// tokens cost nothing and need no price (collectors record no
+    /// LLM tokens); a nonzero spend for an unpriced model, or an
+    /// empty model name, is an error.
+    fn cost_of(&self, model: &str, tokens: TokenUsage) -> Result<u64, BudgetError> {
+        self.cost_of_with_carry(model, tokens, 0)
+            .map(|(whole, _)| whole)
+    }
+
+    /// The monetary cost of `tokens` at `model`'s price, with a
+    /// carried fractional remainder folded in: the whole micros and
+    /// the new remainder. Zero-token records cost nothing and leave
+    /// the carry untouched.
+    fn cost_of_with_carry(
+        &self,
+        model: &str,
+        tokens: TokenUsage,
+        carry: u64,
+    ) -> Result<(u64, u64), BudgetError> {
+        if tokens.total() == 0 {
+            return Ok((0, carry));
+        }
+        if model.is_empty() {
+            return Err(BudgetError(
+                "cannot account token spend without a model name".to_string(),
+            ));
+        }
+        let Some(price) = self.price_for(model) else {
+            return Err(BudgetError(format!(
+                "no price configured for model {model:?}: price every model the daemon uses, or the spend cannot be accounted"
+            )));
+        };
+        tokens.cost_micros_with_carry(&price, carry).ok_or_else(|| {
+            BudgetError(format!(
+                "token cost for model {model:?} overflows: refusing to account it"
+            ))
+        })
+    }
+
+    /// Check whether an action unit estimated at `estimate` tokens
+    /// (at `model`'s price, for `client`) may start, and reserve
+    /// the budget to finish or roll it back when it may. The
+    /// month's cap is checked first (exhaustion finishes the
+    /// daemon), then the day's allowance (throttle until tomorrow).
+    /// A degraded observer — a ledger that could not be saved —
+    /// refuses every check.
+    pub fn check(
+        &mut self,
+        client: BudgetClient,
+        model: &str,
+        estimate: TokenUsage,
+    ) -> Result<BudgetDecision, BudgetError> {
+        if let Some(error) = &self.degraded {
+            return Err(error.clone());
+        }
+        let estimate_micros = self.cost_of(model, estimate)?;
+        let (spent_tokens, spent_micros) = self.spent_this_month();
+        let (reserved_tokens, reserved_micros) = self.reserved();
+        let month_tokens = spent_tokens
+            .saturating_add(reserved_tokens)
+            .saturating_add(estimate.total());
+        let month_micros = spent_micros
+            .saturating_add(reserved_micros)
+            .saturating_add(estimate_micros);
+        if let Some(cap) = self.settings.token_cap {
+            if month_tokens > cap {
+                return Ok(BudgetDecision::BudgetExhausted {
+                    reason: format!(
+                        "month token budget spent: {month_tokens} of {cap} tokens accounted for"
+                    ),
+                });
+            }
+        }
+        if let Some(cap) = self.settings.money_cap_micros {
+            if month_micros > cap {
+                return Ok(BudgetDecision::BudgetExhausted {
+                    reason: format!(
+                        "month money budget spent: {month_micros} of {cap} micro-dollars accounted for"
+                    ),
+                });
+            }
+        }
+        let (today_tokens, today_micros) = self.spent_today();
+        let day_tokens = today_tokens
+            .saturating_add(reserved_tokens)
+            .saturating_add(estimate.total());
+        let day_micros = today_micros
+            .saturating_add(reserved_micros)
+            .saturating_add(estimate_micros);
+        if let Some(allowance) = self.daily_allowance_tokens() {
+            if day_tokens > allowance {
+                return Ok(BudgetDecision::Throttled {
+                    reason: format!(
+                        "day token allowance spent: {day_tokens} of {allowance} tokens accounted for today"
+                    ),
+                });
+            }
+        }
+        if let Some(allowance) = self.daily_allowance_micros() {
+            if day_micros > allowance {
+                return Ok(BudgetDecision::Throttled {
+                    reason: format!(
+                        "day money allowance spent: {day_micros} of {allowance} micro-dollars accounted for today"
+                    ),
+                });
+            }
+        }
+        let reservation = Reservation {
+            id: self.next_reservation,
+            client,
+            model: model.to_string(),
+            estimate,
+            estimate_micros,
+        };
+        self.next_reservation += 1;
+        self.reservations.push(reservation.clone());
+        Ok(BudgetDecision::Proceed(reservation))
+    }
+
+    /// Finish a reserved action unit: release the reservation and
+    /// record the actual spend in today's ledger. The actual spend
+    /// is recorded even when it exceeds the estimate — the tokens
+    /// are already spent, and the ledger must say so. A degraded
+    /// observer refuses before touching the reservation, like
+    /// `check` and `record_spend`.
+    pub fn commit(
+        &mut self,
+        reservation_id: u64,
+        actual: TokenUsage,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
+        if let Some(error) = &self.degraded {
+            return Err(error.clone());
+        }
+        let Some(position) = self
+            .reservations
+            .iter()
+            .position(|r| r.id == reservation_id)
+        else {
+            return Err(BudgetError(format!(
+                "no such reservation: {reservation_id}"
+            )));
+        };
+        let reservation = self.reservations.remove(position);
+        let cost = self.record_spend_inner(reservation.client, &reservation.model, actual)?;
+        self.save(dry_run)?;
+        Ok(cost)
+    }
+
+    /// Release a reservation without recording spend (the action
+    /// unit never started, or rolled back without spending).
+    pub fn release(&mut self, reservation_id: u64) -> bool {
+        let Some(position) = self
+            .reservations
+            .iter()
+            .position(|r| r.id == reservation_id)
+        else {
+            return false;
+        };
+        self.reservations.remove(position);
+        true
+    }
+
+    /// Record spend for `client` at `model`'s price, in today's
+    /// ledger, and persist it. Zero-token records (the collectors'
+    /// polls) need no price. Every mutation goes through the
+    /// dry-run guard: in dry-run the spend is recorded in memory
+    /// only and nothing is written.
+    pub fn record_spend(
+        &mut self,
+        client: BudgetClient,
+        model: &str,
+        tokens: TokenUsage,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
+        if let Some(error) = &self.degraded {
+            return Err(error.clone());
+        }
+        let cost = self.record_spend_inner(client, model, tokens)?;
+        self.save(dry_run)?;
+        Ok(cost)
+    }
+
+    /// Record spend for `client` at `model`'s price in today's
+    /// ledger. Returns the whole micro-dollars recorded for this
+    /// call, with the carried remainder folded in — the value the
+    /// ledger holds, never a recomputation that could differ by a
+    /// micro. Zero-token records (the collectors' polls) need no
+    /// price and record zero.
+    fn record_spend_inner(
+        &mut self,
+        client: BudgetClient,
+        model: &str,
+        tokens: TokenUsage,
+    ) -> Result<u64, BudgetError> {
+        let (year, month, day) = today_utc();
+        let key = day_key(year, month, day);
+        // The ledger-level carried remainder joins this record's
+        // cost: sub-micro spends accumulate across records — and
+        // across days — instead of truncating to zero each time.
+        // The carry is ledger state, so it survives a restart.
+        let carry = self.ledger.carries.get(client.name()).copied().unwrap_or(0);
+        let (cost, carry) = self.cost_of_with_carry(model, tokens, carry)?;
+        let entry = self
+            .ledger
+            .days
+            .entry(key)
+            .or_default()
+            .clients
+            .entry(client.name().to_string())
+            .or_default();
+        entry.input_tokens = entry.input_tokens.saturating_add(tokens.input);
+        entry.output_tokens = entry.output_tokens.saturating_add(tokens.output);
+        entry.cost_micros = entry.cost_micros.saturating_add(cost);
+        self.ledger.carries.insert(client.name().to_string(), carry);
+        Ok(cost)
+    }
+
+    /// Persist the ledger atomically (tmp file, fsync, rename,
+    /// fsync the parent directory — the same shape as the queue
+    /// store). In dry-run the guard records the would-do and
+    /// nothing is written. A failed save degrades the observer:
+    /// later checks fail closed until the process restarts with a
+    /// readable ledger.
+    pub fn save(&mut self, dry_run: &DryRun) -> Result<(), BudgetError> {
+        if !dry_run.allow(&format!(
+            "write budget ledger {}",
+            self.ledger_path.display()
+        )) {
+            return Ok(());
+        }
+        let text = serde_json::to_string_pretty(&self.ledger)
+            .map_err(|e| BudgetError(format!("cannot serialize budget ledger: {e}")))?;
+        if let Err(error) = persist_text(&self.ledger_path, &text) {
+            let error = BudgetError(format!(
+                "cannot write budget ledger {}: {error}",
+                self.ledger_path.display()
+            ));
+            self.degraded = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// Write `text` to `path` atomically: a unique tmp file, fsync,
+/// rename over the target, fsync the parent directory. Any failure
+/// removes the tmp file instead of leaving an orphan behind.
+fn persist_text(path: &Path, text: &str) -> Result<(), String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut tmp = String::new();
+    let mut file = None;
+    for attempt in 0..10 {
+        tmp = format!(
+            "{path}.{pid}.{nanos}.{attempt}.tmp",
+            path = path.display(),
+            pid = pid,
+            nanos = nanos,
+            attempt = attempt
+        );
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("cannot write budget ledger tmp file {tmp}: {e}"));
+            }
+        }
+    }
+    let mut file = match file {
+        Some(f) => f,
+        None => {
+            return Err(format!(
+                "cannot allocate a unique tmp budget ledger file for {}",
+                path.display()
+            ));
+        }
+    };
+    // Write, fsync, rename, then fsync the parent directory so the
+    // rename itself is durable. Any failure removes the tmp file
+    // instead of leaving an orphan behind.
+    if let Err(e) = file.write_all(format!("{text}\n").as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write budget ledger tmp file {tmp}: {e}"));
+    }
+    if let Err(e) = file.sync_all() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot fsync budget ledger tmp file {tmp}: {e}"));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "cannot replace budget ledger {}: {e}",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The rename already landed: a directory-fsync failure leaves
+    // the ledger in place, so it is non-fatal — noted, not an error,
+    // and never a reason to degrade the observer.
+    if let Err(e) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        eprintln!(
+            "budget ledger: cannot fsync directory {} after replacing {}: {e} (ledger written, durability of the rename not confirmed)",
+            parent.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::load_config_text;
+    use std::collections::BTreeMap;
+
+    /// Settings with a finite token cap and a priced model, for the
+    /// budget-math tests. The numbers are test fixtures, not
+    /// documented defaults.
+    fn settings(token_cap: u64, money_cap: u64) -> ObserverSettings {
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "test-model".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        ObserverSettings {
+            token_cap: Some(token_cap),
+            money_cap_micros: Some(money_cap),
+            model_prices: prices,
+            budget_file: String::new(),
+        }
+    }
+
+    fn observer_in(dir: &Path, settings: ObserverSettings) -> Observer {
+        let queue = dir.join("queue.json");
+        let dry = DryRun::new(false);
+        Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap()
+    }
+
+    fn tmpdir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn civil_from_days_known_dates() {
+        // Unix epoch, a leap day, and the end of a 31-day month.
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_000), (2000, 2, 13));
+        // 2000-02-29 is a leap day (divisible by 400).
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(20_454), (2026, 1, 1));
+    }
+
+    #[test]
+    fn days_in_month_leap_rules() {
+        assert_eq!(days_in_month(2026, 11), 30);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2000, 2), 29);
+        assert_eq!(days_in_month(1900, 2), 28);
+        assert_eq!(days_in_month(2026, 13), 0);
+    }
+
+    #[test]
+    fn daily_allowance_deals_the_remainder_to_the_first_days() {
+        // A 30-day month: cap 1000 reads 34 on days 1-10, 33 after,
+        // and the month sums to the cap exactly — no stranded remainder.
+        let days: Vec<u64> = (1..=30)
+            .map(|day| daily_allowance(1000, 2026, 11, day))
+            .collect();
+        assert!(days[..10].iter().all(|allowance| *allowance == 34));
+        assert!(days[10..].iter().all(|allowance| *allowance == 33));
+        assert_eq!(days.iter().sum::<u64>(), 1000);
+        // A cap that divides evenly reads the same every day.
+        assert!((1..=30).all(|day| daily_allowance(300_000, 2026, 11, day) == 10_000));
+        // A 31-day month: cap 1000 reads 33 on days 1-8, 32 after.
+        let days: Vec<u64> = (1..=31)
+            .map(|day| daily_allowance(1000, 2026, 1, day))
+            .collect();
+        assert!(days[..8].iter().all(|allowance| *allowance == 33));
+        assert!(days[8..].iter().all(|allowance| *allowance == 32));
+        assert_eq!(days.iter().sum::<u64>(), 1000);
+        // The live methods agree with the rule for today.
+        let dir = tmpdir();
+        let (year, month, day) = today_utc();
+        let observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        assert_eq!(
+            observer.daily_allowance_tokens(),
+            Some(daily_allowance(300_000, year, month, day))
+        );
+        assert_eq!(
+            observer.daily_allowance_micros(),
+            Some(daily_allowance(3_000_000_000, year, month, day))
+        );
+    }
+
+    #[test]
+    fn allowance_is_none_when_uncapped() {
+        let dir = tmpdir();
+        let observer = observer_in(dir.path(), ObserverSettings::default());
+        assert_eq!(observer.daily_allowance_tokens(), None);
+        assert_eq!(observer.daily_allowance_micros(), None);
+        assert!(observer.is_unlimited());
+    }
+
+    #[test]
+    fn reserve_then_commit_records_actual_spend() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let dry = DryRun::new(false);
+        let estimate = TokenUsage {
+            input: 1_000,
+            output: 500,
+        };
+        let decision = observer
+            .check(BudgetClient::Obs, "test-model", estimate)
+            .unwrap();
+        let reservation = match decision {
+            BudgetDecision::Proceed(reservation) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        // The estimate is held while the unit runs.
+        assert_eq!(observer.reserved(), (1_500, 2_000));
+        let cost = observer.commit(reservation.id, estimate, &dry).unwrap();
+        // 1000 input at 1.00 + 500 output at 2.00 per million:
+        // 1000 + 1000 micro-dollars.
+        assert_eq!(cost, 2_000);
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today(), (1_500, 2_000));
+    }
+
+    #[test]
+    fn degraded_observer_refuses_commit_before_touching_the_reservation() {
+        let dir = tmpdir();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let settings = ObserverSettings {
+            budget_file: sub.join("budget.json").to_str().unwrap().to_string(),
+            ..settings(300_000, 3_000_000_000)
+        };
+        let queue = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &live).unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let reservation = match decision {
+            BudgetDecision::Proceed(reservation) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        // Break the ledger path: the next save fails and degrades
+        // the observer.
+        fs::remove_dir_all(&sub).unwrap();
+        assert!(observer.save(&live).is_err());
+        // Commit refuses before touching the reservation: the hold
+        // stays, and no spend is recorded.
+        assert!(observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 100,
+                    output: 0
+                },
+                &live
+            )
+            .is_err());
+        assert_eq!(observer.reserved(), (100, 100));
+        assert_eq!(observer.spent_today(), (0, 0));
+        // Checks refuse too, like the other mutating paths.
+        assert!(observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn release_frees_the_reservation_without_spend() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let decision = observer
+            .check(
+                BudgetClient::Gitea,
+                "test-model",
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let reservation = match decision {
+            BudgetDecision::Proceed(reservation) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        assert!(observer.release(reservation.id));
+        assert!(!observer.release(reservation.id));
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today(), (0, 0));
+    }
+
+    #[test]
+    fn day_allowance_spent_throttles_until_tomorrow() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let allowance = observer.daily_allowance_tokens().unwrap();
+        // Spend the whole day allowance (the money cap is large
+        // enough not to bind: 1.00/micro per token at these prices
+        // stays far under the money allowance).
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: allowance,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(decision, BudgetDecision::Throttled { .. }));
+    }
+
+    #[test]
+    fn month_cap_spent_signals_budget_exhausted() {
+        let dir = tmpdir();
+        // A token cap of 1000 in a 30-day month: the day allowance
+        // is 33 (34 on the first ten days), so spending 1000 tokens
+        // in one day must read as
+        // month exhaustion (checked first), not throttling.
+        let mut observer = observer_in(dir.path(), settings(1_000, u64::MAX / 2));
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1_000,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(decision, BudgetDecision::BudgetExhausted { .. }));
+    }
+
+    #[test]
+    fn money_cap_spent_signals_budget_exhausted() {
+        let dir = tmpdir();
+        // Money cap 1,000,000 micros: 1,000,000,000 input tokens
+        // at 1.00 per million cost exactly 1,000,000 micros.
+        let mut observer = observer_in(dir.path(), settings(u64::MAX / 2, 1_000_000));
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1_000_000_000,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(decision, BudgetDecision::BudgetExhausted { .. }));
+    }
+
+    #[test]
+    fn missing_ledger_fails_closed() {
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let dry = DryRun::new(false);
+        // No initialize: the ledger does not exist.
+        let error = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap_err();
+        assert!(error.0.contains("cannot read budget ledger"));
+    }
+
+    #[test]
+    fn unreadable_ledger_fails_closed() {
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let ledger = dir.path().join("budget.json");
+        fs::write(&ledger, "{not json").unwrap();
+        let dry = DryRun::new(false);
+        let error = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap_err();
+        assert!(error.0.contains("invalid budget ledger"));
+        // Initialize refuses to overwrite it, too: a corrupt ledger
+        // is never silently reset to zero.
+        assert!(Observer::initialize(&settings, queue.to_str().unwrap(), &dry).is_err());
+    }
+
+    #[test]
+    fn ledger_persists_across_loads() {
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let dry = DryRun::new(false);
+        let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        observer
+            .record_spend(
+                BudgetClient::Repology,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        drop(observer);
+        let reloaded = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        assert_eq!(reloaded.spent_today(), (10, 10));
+    }
+
+    #[test]
+    fn month_rollover_is_persisted_on_load() {
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let dry = DryRun::new(false);
+        // A ledger from last month, with spend in it.
+        let (year, month, _) = today_utc();
+        let (last_year, last_month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        let last = month_key(last_year, last_month);
+        let ledger = dir.path().join("budget.json");
+        fs::write(
+            &ledger,
+            format!(
+                "{{\"version\": 1, \"month\": \"{last}\", \"days\": {{\"{last}-01\": {{\"clients\": {{\"obs\": {{\"input_tokens\": 10, \"output_tokens\": 0, \"cost_micros\": 10}}}}}}}}}}"
+            ),
+        )
+        .unwrap();
+        let loaded = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        assert_eq!(loaded.month(), month_key(year, month));
+        assert_eq!(loaded.spent_this_month(), (0, 0));
+        drop(loaded);
+        // A crash before the next save must not resurrect the stale
+        // month: the rollover was persisted by the load itself.
+        let reloaded = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        assert_eq!(reloaded.month(), month_key(year, month));
+        assert_eq!(reloaded.spent_this_month(), (0, 0));
+    }
+
+    #[test]
+    fn ledger_defaults_beside_the_queue_file() {
+        let dir = tmpdir();
+        let queue = dir.path().join("somewhere").join("queue.json");
+        fs::create_dir_all(queue.parent().unwrap()).unwrap();
+        let settings = ObserverSettings::default();
+        assert_eq!(
+            Observer::ledger_path(&settings, queue.to_str().unwrap()),
+            queue.parent().unwrap().join("budget.json")
+        );
+        let configured = ObserverSettings {
+            budget_file: "/tmp/elsewhere.json".to_string(),
+            ..ObserverSettings::default()
+        };
+        assert_eq!(
+            Observer::ledger_path(&configured, queue.to_str().unwrap()),
+            PathBuf::from("/tmp/elsewhere.json")
+        );
+    }
+
+    #[test]
+    fn live_with_unlimited_budget_refuses_to_act() {
+        let dir = tmpdir();
+        let observer = observer_in(dir.path(), ObserverSettings::default());
+        assert!(observer.require_finite_for_live(true).is_err());
+        // Report-only and dry-run may run unlimited.
+        assert!(observer.require_finite_for_live(false).is_ok());
+        // One finite cap is enough: the other dimension stays uncapped.
+        let capped = ObserverSettings {
+            token_cap: Some(1_000),
+            ..ObserverSettings::default()
+        };
+        let observer = observer_in(dir.path(), capped);
+        assert!(observer.require_finite_for_live(true).is_ok());
+    }
+
+    #[test]
+    fn per_client_spend_with_per_model_pricing() {
+        let dir = tmpdir();
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "cheap".to_string(),
+            ModelPrice {
+                input_per_million_micros: 100_000,
+                output_per_million_micros: 200_000,
+            },
+        );
+        prices.insert(
+            "dear".to_string(),
+            ModelPrice {
+                input_per_million_micros: 5_000_000,
+                output_per_million_micros: 15_000_000,
+            },
+        );
+        let settings = ObserverSettings {
+            token_cap: Some(u64::MAX / 2),
+            money_cap_micros: Some(u64::MAX / 2),
+            model_prices: prices,
+            budget_file: String::new(),
+        };
+        let mut observer = observer_in(dir.path(), settings);
+        let dry = DryRun::new(false);
+        let cheap = observer
+            .record_spend(
+                BudgetClient::Obs,
+                "cheap",
+                TokenUsage {
+                    input: 1_000_000,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cheap, 100_000);
+        let dear = observer
+            .record_spend(
+                BudgetClient::GitHub,
+                "dear",
+                TokenUsage {
+                    input: 0,
+                    output: 1_000_000,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(dear, 15_000_000);
+        assert_eq!(observer.spent_today(), (2_000_000, 15_100_000));
+        // The ledger keeps the clients apart.
+        let (year, month, day) = today_utc();
+        let day_spend = observer
+            .ledger
+            .days
+            .get(&day_key(year, month, day))
+            .unwrap();
+        assert_eq!(day_spend.clients["obs"].cost_micros, 100_000);
+        assert_eq!(day_spend.clients["github"].cost_micros, 15_000_000);
+    }
+
+    #[test]
+    fn sub_micro_costs_carry_forward_instead_of_truncating() {
+        // A cheap model: 100,000 micros per million input tokens, so
+        // 5 input tokens cost half a micro-dollar — zero per record
+        // without the carry.
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "cheap".to_string(),
+            ModelPrice {
+                input_per_million_micros: 100_000,
+                output_per_million_micros: 100_000,
+            },
+        );
+        let settings = ObserverSettings {
+            token_cap: Some(u64::MAX / 2),
+            money_cap_micros: Some(u64::MAX / 2),
+            model_prices: prices,
+            budget_file: String::new(),
+        };
+        let dry = DryRun::new(false);
+        let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        let spend = TokenUsage {
+            input: 5,
+            output: 0,
+        };
+        let first = observer
+            .record_spend(BudgetClient::Obs, "cheap", spend, &dry)
+            .unwrap();
+        assert_eq!(first, 0);
+        assert_eq!(observer.spent_today(), (5, 0));
+        // The half-micro survives a reload: the carry is ledger
+        // state, not memory — the next record lands the whole micro.
+        drop(observer);
+        let mut observer = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        let second = observer
+            .record_spend(BudgetClient::Obs, "cheap", spend, &dry)
+            .unwrap();
+        // The return is the recorded cost, carry folded in: a
+        // recomputation without the carry would have read 0.
+        assert_eq!(second, 1);
+        assert_eq!(observer.spent_today(), (10, 1));
+    }
+
+    #[test]
+    fn sub_micro_carry_survives_the_day_boundary() {
+        // A remainder left at midnight joins the next day's first
+        // record: the carry lives on the ledger, not on a day's
+        // entry, so it is not dropped with the old day.
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "cheap".to_string(),
+            ModelPrice {
+                input_per_million_micros: 100_000,
+                output_per_million_micros: 100_000,
+            },
+        );
+        let settings = ObserverSettings {
+            token_cap: Some(u64::MAX / 2),
+            money_cap_micros: Some(u64::MAX / 2),
+            model_prices: prices,
+            budget_file: String::new(),
+        };
+        let dry = DryRun::new(false);
+        // A ledger whose carry predates today: half a micro-dollar
+        // left over from an earlier day's records, no entry today.
+        let (year, month, _) = today_utc();
+        let ledger = serde_json::json!({
+            "version": BUDGET_LEDGER_VERSION,
+            "month": month_key(year, month),
+            "days": {},
+            "carries": {"obs": 500_000},
+        });
+        let path = Observer::ledger_path(&settings, queue.to_str().unwrap());
+        fs::write(&path, serde_json::to_string_pretty(&ledger).unwrap()).unwrap();
+        let mut observer = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        let spend = TokenUsage {
+            input: 5,
+            output: 0,
+        };
+        let cost = observer
+            .record_spend(BudgetClient::Obs, "cheap", spend, &dry)
+            .unwrap();
+        // Half a carried micro plus half a new micro: one whole
+        // micro recorded, and the return agrees with the ledger.
+        assert_eq!(cost, 1);
+        assert_eq!(observer.spent_today(), (5, 1));
+    }
+
+    #[test]
+    fn unpriced_model_fails_closed() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let dry = DryRun::new(false);
+        let error = observer
+            .record_spend(
+                BudgetClient::Obs,
+                "no-such-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap_err();
+        assert!(error.0.contains("no price configured"));
+        // Zero tokens need no price: the collectors' polls record here.
+        assert_eq!(
+            observer
+                .record_spend(BudgetClient::Repology, "", TokenUsage::default(), &dry)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn dry_run_records_in_memory_only() {
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let live = DryRun::new(false);
+        let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &live).unwrap();
+        let dry = DryRun::new(true);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 50,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        // In memory it counts; on disk the ledger is untouched.
+        assert_eq!(observer.spent_today(), (50, 50));
+        assert!(dry
+            .plan()
+            .iter()
+            .any(|line| line.contains("would: write budget ledger")));
+        drop(observer);
+        let reloaded = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        assert_eq!(reloaded.spent_today(), (0, 0));
+    }
+
+    #[test]
+    fn credential_sources_name_no_secrets() {
+        for client in BudgetClient::all() {
+            let source = client.credential_source();
+            assert!(!source.is_empty());
+            // A name or a file reference, never a value.
+            assert!(!source.contains("password="));
+        }
+        assert_eq!(
+            BudgetClient::Obs.credential_source(),
+            "env:OSC_USERNAME/OSC_PASSWORD"
+        );
+        assert_eq!(
+            BudgetClient::Repology.credential_source(),
+            "none (public API)"
+        );
+    }
+
+    #[test]
+    fn settings_parse_from_config_text() {
+        let cfg = load_config_text(
+            "observer:\n  token_cap: 1000000\n  money_cap_micros: 5000000\n  budget_file: /tmp/budget.json\n  prices:\n    - test-model=1.00:2.00\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.observer.token_cap, Some(1_000_000));
+        assert_eq!(cfg.observer.money_cap_micros, Some(5_000_000));
+        assert_eq!(cfg.observer.budget_file, "/tmp/budget.json");
+        assert_eq!(
+            cfg.observer.model_prices["test-model"],
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            }
+        );
+    }
+}
