@@ -1773,7 +1773,10 @@ pub trait PullRequestSource {
 
 impl<'a> PullRequestSource for PullRequestClient<'a> {
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
-        PullRequestClient::search(self, query)
+        // Skipped read-back items are dropped: a pull request
+        // deleted mid-search is marked terminal by the record
+        // re-check, and a skipped arm errors inside the search.
+        PullRequestClient::search(self, query).map(|result| result.summaries)
     }
 
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
@@ -2652,17 +2655,16 @@ pub fn read_signals(
 /// requests changes dominates: one `changes_requested` is the state
 /// even beside approvals. An outstanding ask dominates an approval
 /// too: an old approval does not answer a new ask. Note the state
-/// is NOT head-aware: geectl 0.2.3 exposes no commit on a review,
+/// is NOT head-aware: geectl 0.3.0 exposes no commit on a review,
 /// and both Gitea approvals and OBS reviews persist across pushes,
 /// so an approval recorded on an old head still reads `approved`
 /// at the new head. `head_commit` records the head the reviews
 /// were read at for future use, but nothing re-checks it here.
-/// `reviews_error` (the Gitea arm's reviews failed to fetch) is
-/// `unknown`, never `none`.
+/// A reviews fetch that fails fails the `show` read in geectl
+/// 0.3.0, so a pull request in hand always carries its reviews;
+/// the unknown-on-unreadable case lives at the call site, never
+/// here.
 fn review_state(pr: &PullRequest) -> ReviewSignal {
-    if let Some(error) = &pr.reviews_error {
-        return ReviewSignal::unknown(Some(error.clone()));
-    }
     let reviews: Vec<ReviewEntry> = pr
         .reviews
         .iter()
@@ -5403,14 +5405,6 @@ pub fn request_changes_on(
             report.skipped_already_requested += 1;
             continue;
         }
-        if fresh_review.state == "unknown" {
-            eprintln!(
-                "warning: cannot read the review state of {} on {instance_alias}; skipping (never act unverified)",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
         // Authority: only act when a review is outstanding for
         // the acting identity. The token owner can act without
         // one; the aggregate state does not prove assignment.
@@ -5666,6 +5660,7 @@ mod tests {
                 repository: target_repository.to_string(),
                 ..PullRequestEndpoint::default()
             },
+            action_count: 1,
         }
     }
 
@@ -5696,7 +5691,7 @@ mod tests {
                 commit: Some("targetmd5".to_string()),
             },
             reviews: Vec::new(),
-            reviews_error: None,
+            action_count: 1,
             labels: Vec::new(),
         }
     }
@@ -6009,6 +6004,8 @@ mod tests {
             };
             let opinion = ReviewOpinion {
                 reviewer,
+                team_id: None,
+                group: None,
                 state: OpinionState::ChangesRequested,
                 comment: message.unwrap_or_default().to_string(),
                 when: None,
@@ -7269,20 +7266,19 @@ mod tests {
 
     /// The Gitea arm of discovery searches the instance globally
     /// and must return every open pull request, past geectl's
-    /// 500-entry bound (10 pages of 50). Against geectl 0.2.3 the
-    /// search fails on page 11 ("the list of pull requests on the
-    /// instance has more than 500 entries"); the unbounded read
-    /// (geectl #492) returns them all. The search runs through the
-    /// real geectl client over a canned HTTP transport — the
-    /// transport is the fake, the search code is real — and drives
-    /// it with the same query discovery builds (Gitea backend, open
-    /// states, no repo scope).
+    /// 500-entry bound (10 pages of 50). The unbounded read
+    /// (geectl #492, in 0.3.0) returns them all; it reads each
+    /// item back for its endpoints, so the transport cans those
+    /// reads too. The search runs through the real geectl client
+    /// over a canned HTTP transport — the transport is the fake,
+    /// the search code is real — and drives it with the same query
+    /// discovery builds (Gitea backend, open states, no repo scope).
     #[test]
     fn gitea_search_returns_more_than_500_open_pull_requests() {
         // 501 open pull requests: 10 full pages of 50, plus 1 on
-        // page 11. Page 11 is the probe: a list of exactly 500
-        // answers an empty page 11 and is returned, so the extra
-        // item is what makes the bound fail.
+        // page 11. The extra item exercises the multi-page read
+        // past 10 full pages; geectl 0.3.0 caps the read at 100
+        // full pages and 1000 read-backs.
         let mut http = crate::http::FakeHttpClient::new();
         for page in 1..=11 {
             let count = if page == 11 { 1 } else { 50 };
@@ -7301,6 +7297,20 @@ mod tests {
                 ),
                 &format!("[{}]", issues.join(",")),
             );
+            // The search reads each surviving item back for its
+            // endpoints, so every item needs its read-back canned
+            // too, or the first one fails the search.
+            for i in 0..count {
+                let number = start + i + 1;
+                http = http.with(
+                    &format!(
+                        "https://src.opensuse.org/api/v1/repos/openSUSE/factory/pulls/{number}"
+                    ),
+                    &format!(
+                        r#"{{"number": {number}, "title": "change {number}", "state": "open", "user": {{"login": "someone"}}, "head": {{"label": "someone:change-{number}", "ref": "change-{number}", "sha": "0000000000000000000000000000000000000001", "repo": {{"full_name": "someone/factory"}}}}, "base": {{"label": "openSUSE:main", "ref": "main", "sha": "0000000000000000000000000000000000000002", "repo": {{"full_name": "openSUSE/factory"}}}}}}"#
+                    ),
+                );
+            }
         }
         let gitea = GiteaClient::with_base(
             &http,
@@ -7322,6 +7332,11 @@ mod tests {
             summaries[500].reference.to_string(),
             "gitea:openSUSE/factory#501"
         );
+        // The read-backs populate the endpoints: the last item's
+        // source is the fork, its target the factory repo.
+        assert_eq!(summaries[500].source.repository, "someone/factory");
+        assert_eq!(summaries[500].source.branch.as_deref(), Some("change-501"));
+        assert_eq!(summaries[500].target.repository, "openSUSE/factory");
     }
 
     /// An HTTP client that fails every request. The skipped-arm
@@ -7763,6 +7778,8 @@ mod tests {
     fn review_opinion(reviewer: &str, state: OpinionState) -> ReviewOpinion {
         ReviewOpinion {
             reviewer: reviewer.to_string(),
+            team_id: None,
+            group: None,
             state,
             comment: String::new(),
             when: None,
@@ -7944,15 +7961,6 @@ mod tests {
         assert_eq!(signal.head_commit.as_deref(), Some("srcmd5"));
         let none = obs_pr_with_reviews(vec![]);
         assert_eq!(review_state(&none).state, "none");
-    }
-
-    #[test]
-    fn review_state_reviews_error_is_unknown() {
-        let mut pr = obs_pr_with_reviews(vec![]);
-        pr.reviews_error = Some("reviews unavailable".to_string());
-        let signal = review_state(&pr);
-        assert_eq!(signal.state, "unknown");
-        assert!(signal.reason.is_some());
     }
 
     #[test]
@@ -10412,18 +10420,20 @@ mod tests {
     }
 
     #[test]
-    fn request_changes_on_skips_when_review_state_unknown() {
-        let path = tmp_path("request-unknown-review");
+    fn request_changes_on_skips_when_reviews_read_fails() {
+        let path = tmp_path("request-reviewsfail");
         let live_run = live();
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        // The re-read succeeds but its reviews sub-read failed,
-        // so the review state is unknown: fail closed instead of
+        // The re-read fails: its reviews sub-read failed, and
+        // geectl 0.3.0 fails the read instead of returning a
+        // pull request without reviews. Fail closed instead of
         // acting without knowing whether changes were already
         // requested.
-        let mut pr = obs_pr_with_reviews(vec![]);
-        pr.reviews_error = Some("reviews unavailable".to_string());
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Err(err(ErrorKind::ServerError, "reviews unavailable")),
+        );
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -10845,7 +10855,9 @@ mod tests {
             "devel:foo/foo",
             None,
         );
-        pr.reviews = vec![review_opinion("@reviewers", OpinionState::Asked)];
+        let mut team_ask = review_opinion("@reviewers", OpinionState::Asked);
+        team_ask.team_id = Some(3);
+        pr.reviews = vec![team_ask];
         let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
@@ -10906,6 +10918,8 @@ mod tests {
         let body = triage_comment_body(&snapshot, &classify(&ruleset, &snapshot));
         let mut pr = obs_pr_with_reviews(vec![ReviewOpinion {
             reviewer: "user freshcrab".to_string(),
+            team_id: None,
+            group: None,
             state: OpinionState::ChangesRequested,
             comment: body,
             when: None,
@@ -10973,7 +10987,9 @@ mod tests {
         let live_run = live();
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let pr = obs_pr_with_reviews(vec![review_opinion("group reviewers", OpinionState::Asked)]);
+        let mut group_ask = review_opinion("group reviewers", OpinionState::Asked);
+        group_ask.group = Some("reviewers".to_string());
+        let pr = obs_pr_with_reviews(vec![group_ask]);
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
@@ -11007,6 +11023,8 @@ mod tests {
         let body = triage_comment_body(&snapshot, &classify(&ruleset, &snapshot));
         let pr = obs_pr_with_reviews(vec![ReviewOpinion {
             reviewer: "user freshcrab".to_string(),
+            team_id: None,
+            group: None,
             state: OpinionState::ChangesRequested,
             comment: body,
             when: None,

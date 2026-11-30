@@ -233,6 +233,8 @@ impl freshcrab::review_queue::PullRequestSource for FakeSource {
         };
         let opinion = ReviewOpinion {
             reviewer,
+            team_id: None,
+            group: None,
             state: geectl::pull_request::OpinionState::ChangesRequested,
             comment: message.unwrap_or_default().to_string(),
             when: None,
@@ -273,6 +275,7 @@ fn summary(reference: PullRequestRef, target_repository: &str) -> PullRequestSum
             repository: target_repository.to_string(),
             ..PullRequestEndpoint::default()
         },
+        action_count: 1,
     }
 }
 
@@ -298,7 +301,7 @@ fn fake_pr(reference: PullRequestRef, status: PullRequestStatus) -> PullRequest 
             ..PullRequestEndpoint::default()
         },
         reviews: Vec::new(),
-        reviews_error: None,
+        action_count: 1,
         labels: Vec::new(),
     }
 }
@@ -623,13 +626,15 @@ fn request_changes_stage_posts_once_across_runs() {
             commit: Some("targetmd5".to_string()),
         },
         reviews: Vec::new(),
-        reviews_error: None,
+        action_count: 1,
         labels: Vec::new(),
     };
     // The review is asked of freshcrab, so freshcrab has the
     // authority to request changes.
     show.reviews = vec![ReviewOpinion {
         reviewer: "user freshcrab".to_string(),
+        team_id: None,
+        group: None,
         state: geectl::pull_request::OpinionState::Asked,
         comment: String::new(),
         when: None,
