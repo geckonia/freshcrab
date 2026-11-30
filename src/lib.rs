@@ -13,6 +13,7 @@
 //! to the devel project (dry-run by default: the plan and the exact SR
 //! payload are logged, nothing is filed).
 
+pub mod cleanup;
 pub mod cli;
 pub mod collectors;
 pub mod config;
@@ -20,12 +21,15 @@ pub mod cve;
 pub mod dispatcher;
 pub mod dry_run;
 pub mod factory;
+pub mod forward;
+pub mod gates;
 pub mod http;
 pub mod hygiene;
 pub mod obs_gateway;
 pub mod queue;
 pub mod review_queue;
 pub mod scope;
+pub mod sources;
 pub mod target;
 pub mod version;
 pub mod watcher;

@@ -1,0 +1,657 @@
+//! The source registry: the configured forges, polled each cycle.
+//!
+//! Built from the config's `forges:` list, fresh each poll cycle:
+//! the daemon core rebuilds the registry from the current config
+//! before polling, so a newly configured forge is picked up on the
+//! next cycle with no restart, and existing items are re-evaluated
+//! against it (the registry only polls; re-evaluation is the queue
+//! store's job, in the daemon core).
+//!
+//! OBS and Gitea poll through geectl's unified pull-request surface
+//! (`geectl::pull_request::PullRequestClient`): the OBS arm reads
+//! open submit requests, the Gitea arm open pull requests. The
+//! daemon core owns the clients (and the instances behind them);
+//! each source takes the client and the instance label, and the
+//! queue handle keys on that label. A forge listed in the config
+//! with no client is registered inert, so the poll report names the
+//! gap instead of silently skipping the forge.
+//!
+//! `poll_all` polls every registered source in `scope` — the
+//! watch scope and limit the daemon core passes each cycle (the
+//! scoping decision is the core's job; the sources only apply
+//! them). A down forge is skipped — its outcome is recorded and
+//! polling continues on the other forges — until it returns. A
+//! malformed forge response is different: it fails the cycle loudly
+//! (`WrongResponse`, carrying the trace) instead of being read as
+//! an empty list. A transient HTTP 5xx is not malformed: it is the
+//! forge down for this cycle, skipped like any other down forge.
+
+use crate::config::Config;
+use crate::http::HttpClient;
+use crate::sources::bugwarden::BugwardenSource;
+use crate::sources::jira::JiraSource;
+use crate::sources::{
+    gitea_handle, obs_handle, ForgeDescription, ForgeKind, ForgeSource, InertSource, ItemKind,
+    PollPage, PollScope, SourceError, SourceHealth, SourceItem,
+};
+use geectl::error::{ErrorKind, GeectlError};
+use geectl::pull_request::{
+    PullRequestBackend, PullRequestClient, PullRequestRef, PullRequestSearch,
+    PullRequestSearchResult, PullRequestStatus, PullRequestSummary,
+};
+
+/// Map a geectl search error to a source error: a malformed forge
+/// response fails the cycle loudly as a wrong response (the trace
+/// is the geectl error, which carries what the forge sent); a
+/// transient failure — auth, network, timeout, config, or a
+/// transient HTTP 5xx — is the forge down for this cycle, skipped
+/// until it returns.
+fn map_search_error(e: GeectlError) -> SourceError {
+    if e.kind() == ErrorKind::ServerError && !is_transient_server_error(&e) {
+        SourceError::WrongResponse(e.to_string())
+    } else {
+        SourceError::Down(e.to_string())
+    }
+}
+
+/// True when a geectl `ServerError` is a transient HTTP failure (429
+/// or 5xx). geectl 0.3.0 exposes no HTTP status on its errors, so
+/// the signal is the context its HTTP layer writes for one:
+/// `"<url> returned <code>"` with a transient code. A `ServerError`
+/// without that shape is a malformed wire answer (an unparseable
+/// document, a body over the cap), not a failure to retry.
+fn is_transient_server_error(e: &GeectlError) -> bool {
+    let mut rest = e.context.as_str();
+    while let Some(at) = rest.find("returned ") {
+        rest = &rest[at + "returned ".len()..];
+        let mut chars = rest.chars();
+        let transient = match (chars.next(), chars.next(), chars.next()) {
+            (Some('4'), Some('2'), Some('9')) => true,
+            (Some('5'), Some(a), Some(b)) => a.is_ascii_digit() && b.is_ascii_digit(),
+            _ => false,
+        };
+        // A fourth digit would make it a longer number, not a
+        // three-digit HTTP status.
+        if transient && !chars.next().is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check a geectl search answer for the arm the search ran on: an
+/// arm geectl skipped for missing credentials is NotConfigured
+/// (the registry reports it as skipped, never as an empty poll),
+/// and an item skipped on a failed read-back skips the arm for
+/// this cycle instead of reading as a partial list — unless the
+/// read-back failed as NotFound, which is a pull request deleted
+/// between search and read-back: that item is dropped and the poll
+/// stands. (geectl 0.3.0 reports only NotFound read-backs as
+/// skipped items; any other read-back failure aborts the search,
+/// and the OBS arm never produces them.)
+fn check_search_result(
+    result: &PullRequestSearchResult,
+    backend: PullRequestBackend,
+    name: &str,
+) -> Result<(), SourceError> {
+    if result.skipped.contains(&backend) {
+        return Err(SourceError::NotConfigured(format!(
+            "{name} credentials are not configured: geectl skipped the {name} arm"
+        )));
+    }
+    let unread: Vec<_> = result
+        .skipped_items
+        .iter()
+        .filter(|item| item.kind != ErrorKind::NotFound)
+        .collect();
+    if !unread.is_empty() {
+        return Err(SourceError::Down(format!(
+            "{} pull request(s) skipped on a failed read-back: the {name} arm is skipped this cycle",
+            unread.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Map one pull-request summary to a queue item.
+fn summary_to_item(
+    summary: &PullRequestSummary,
+    forge: ForgeKind,
+    instance: &str,
+) -> Result<SourceItem, SourceError> {
+    let handle = match &summary.reference {
+        PullRequestRef::Obs(id) => obs_handle(instance, *id),
+        PullRequestRef::Gitea {
+            owner,
+            repo,
+            number,
+        } => gitea_handle(instance, owner, repo, *number),
+    };
+    Ok(SourceItem {
+        handle,
+        forge,
+        instance: instance.to_string(),
+        title: summary.title.clone(),
+        author: summary.author.clone(),
+        kind: ItemKind::Submission,
+        status: summary.status.as_str().to_string(),
+        target: summary.target.repository.clone(),
+    })
+}
+
+/// The OBS source: open submit requests via geectl's library.
+pub struct ObsSource<'a> {
+    client: &'a PullRequestClient<'a>,
+    instance: String,
+}
+
+impl<'a> ObsSource<'a> {
+    /// An OBS source polling through `client`. `instance` is the
+    /// instance label the daemon core owns (config alias or base
+    /// URL); the queue handle keys on it.
+    pub fn new(client: &'a PullRequestClient<'a>, instance: &str) -> Self {
+        ObsSource {
+            client,
+            instance: instance.to_string(),
+        }
+    }
+}
+
+impl ForgeSource for ObsSource<'_> {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Obs
+    }
+
+    fn describe(&self) -> ForgeDescription {
+        ForgeDescription {
+            kind: ForgeKind::Obs,
+            instance: self.instance.clone(),
+            label: format!("obs ({})", self.instance),
+        }
+    }
+
+    fn health(&self) -> SourceHealth {
+        SourceHealth::Up
+    }
+
+    fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            states: vec![PullRequestStatus::Open],
+            ..Default::default()
+        };
+        let result = self.client.search(&query).map_err(map_search_error)?;
+        check_search_result(&result, PullRequestBackend::Obs, "OBS")?;
+        // The geectl search itself is unscoped (no per-project
+        // filter on the OBS arm): the scope filter applies to the
+        // polled items.
+        let items: Vec<SourceItem> = result
+            .summaries
+            .iter()
+            .map(|summary| summary_to_item(summary, ForgeKind::Obs, &self.instance))
+            .collect::<Result<Vec<SourceItem>, SourceError>>()?
+            .into_iter()
+            .filter(|item| scope.admits(&item.target))
+            .collect();
+        let truncated = scope.limit.is_some_and(|limit| items.len() > limit);
+        let items = match scope.limit {
+            Some(limit) => items.into_iter().take(limit).collect(),
+            None => items,
+        };
+        Ok(PollPage { items, truncated })
+    }
+}
+
+/// The Gitea source: open pull requests via geectl's library.
+pub struct GiteaSource<'a> {
+    client: &'a PullRequestClient<'a>,
+    instance: String,
+}
+
+impl<'a> GiteaSource<'a> {
+    /// A Gitea source polling through `client`. `instance` is the
+    /// instance label the daemon core owns; the queue handle keys
+    /// on it.
+    pub fn new(client: &'a PullRequestClient<'a>, instance: &str) -> Self {
+        GiteaSource {
+            client,
+            instance: instance.to_string(),
+        }
+    }
+}
+
+impl ForgeSource for GiteaSource<'_> {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Gitea
+    }
+
+    fn describe(&self) -> ForgeDescription {
+        ForgeDescription {
+            kind: ForgeKind::Gitea,
+            instance: self.instance.clone(),
+            label: format!("gitea ({})", self.instance),
+        }
+    }
+
+    fn health(&self) -> SourceHealth {
+        SourceHealth::Up
+    }
+
+    fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            states: vec![PullRequestStatus::Open],
+            ..Default::default()
+        };
+        let result = self.client.search(&query).map_err(map_search_error)?;
+        check_search_result(&result, PullRequestBackend::Gitea, "Gitea")?;
+        // The geectl search itself is unscoped for a list of repos
+        // (its repo filter takes one repo): the scope filter applies
+        // to the polled items.
+        let items: Vec<SourceItem> = result
+            .summaries
+            .iter()
+            .map(|summary| summary_to_item(summary, ForgeKind::Gitea, &self.instance))
+            .collect::<Result<Vec<SourceItem>, SourceError>>()?
+            .into_iter()
+            .filter(|item| scope.admits(&item.target))
+            .collect();
+        let truncated = scope.limit.is_some_and(|limit| items.len() > limit);
+        let items = match scope.limit {
+            Some(limit) => items.into_iter().take(limit).collect(),
+            None => items,
+        };
+        Ok(PollPage { items, truncated })
+    }
+}
+
+/// What one poll cycle found on one forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgePoll {
+    /// The forge polled.
+    pub forge: ForgeKind,
+    /// The instance polled.
+    pub instance: String,
+    /// What the poll did: polled, skipped down, or skipped
+    /// unconfigured. A wrong response is not an outcome here — it
+    /// fails `poll_all` outright.
+    pub outcome: PollOutcome,
+}
+
+/// The outcome of polling one forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOutcome {
+    /// Polled: the count of items found, and whether the poll
+    /// truncated at the scope's limit (a truncated poll is a
+    /// prefix, never a complete list).
+    Polled { count: usize, truncated: bool },
+    /// Skipped: the forge is down. Its items wait until it returns.
+    SkippedDown { reason: String },
+    /// Skipped: the forge is not configured.
+    SkippedNotConfigured { reason: String },
+}
+
+/// The result of one poll cycle: the items found on every forge
+/// that answered, plus one outcome per registered forge, so a skip
+/// is always named, never silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollReport {
+    /// The items found, in registry order.
+    pub items: Vec<SourceItem>,
+    /// One outcome per registered forge, in registry order.
+    pub outcomes: Vec<ForgePoll>,
+}
+
+/// The registry: one boxed source per configured forge, in config
+/// order. Rebuilt from the config each poll cycle (see
+/// [`build_registry`]).
+pub struct SourceRegistry<'a> {
+    sources: Vec<Box<dyn ForgeSource + 'a>>,
+}
+
+impl<'a> SourceRegistry<'a> {
+    /// The registered forges, in config order.
+    pub fn forges(&self) -> Vec<ForgeKind> {
+        self.sources.iter().map(|s| s.kind()).collect()
+    }
+
+    /// Poll every registered source in `scope`. A down or
+    /// unconfigured forge is recorded as a skip and polling
+    /// continues on the others; a malformed forge response fails
+    /// the whole cycle with [`SourceError::WrongResponse`]. The
+    /// core must pass the scope on every cycle: the registry never
+    /// polls unscoped on its own.
+    pub fn poll_all(&self, scope: &PollScope) -> Result<PollReport, SourceError> {
+        let mut items = Vec::new();
+        let mut outcomes = Vec::new();
+        for source in &self.sources {
+            let description = source.describe();
+            match source.poll(scope) {
+                Ok(page) => {
+                    let count = page.items.len();
+                    items.extend(page.items);
+                    outcomes.push(ForgePoll {
+                        forge: description.kind,
+                        instance: description.instance,
+                        outcome: PollOutcome::Polled {
+                            count,
+                            truncated: page.truncated,
+                        },
+                    });
+                }
+                Err(SourceError::Down(reason)) => outcomes.push(ForgePoll {
+                    forge: description.kind,
+                    instance: description.instance,
+                    outcome: PollOutcome::SkippedDown { reason },
+                }),
+                Err(SourceError::NotConfigured(reason)) => outcomes.push(ForgePoll {
+                    forge: description.kind,
+                    instance: description.instance,
+                    outcome: PollOutcome::SkippedNotConfigured { reason },
+                }),
+                Err(SourceError::WrongResponse(trace)) => {
+                    return Err(SourceError::WrongResponse(trace));
+                }
+            }
+        }
+        Ok(PollReport { items, outcomes })
+    }
+}
+
+/// Build the registry from the config's `forges:` list, fresh for
+/// one poll cycle. The daemon core calls this each cycle with the
+/// current config, so a newly configured forge is picked up on the
+/// next cycle with no restart.
+///
+/// `obs` / `gitea` are the unified pull-request clients the core
+/// built, one per configured instance, keyed by the instance label
+/// the config entry carries (`obs:api.opensuse.org`); `http` is the
+/// shared HTTP client the bugwarden source reads Bugzilla through;
+/// `bugzilla_api_key` is the Bugzilla API key when one is configured
+/// (None for public reads), read by the caller from the environment
+/// or a mounted secret. The instance labels come from the config,
+/// not from geectl (geectl exposes no OBS base-URL accessor): the
+/// queue handle keys on them, so a second instance is a second
+/// entry with its own client. A forge listed with no client for its
+/// instance (or, for bugwarden, no search) is registered inert, so
+/// the poll report names it.
+pub fn build_registry<'a>(
+    config: &Config,
+    obs: &[(&str, &'a PullRequestClient<'a>)],
+    gitea: &[(&str, &'a PullRequestClient<'a>)],
+    http: &'a dyn HttpClient,
+    bugzilla_api_key: Option<String>,
+) -> SourceRegistry<'a> {
+    let mut sources: Vec<Box<dyn ForgeSource + 'a>> = Vec::new();
+    for entry in &config.forges {
+        let Ok(kind) = entry.forge.parse::<ForgeKind>() else {
+            // The config parser rejects unknown forge names at load,
+            // so this is unreachable for a loaded config; skip
+            // defensively rather than panicking the poll cycle.
+            continue;
+        };
+        match kind {
+            ForgeKind::Obs => match client_for(obs, &entry.instance) {
+                Some(client) => {
+                    sources.push(Box::new(ObsSource::new(client, &entry.instance)));
+                }
+                None => sources.push(Box::new(InertSource::with_instance(
+                    ForgeKind::Obs,
+                    &entry.instance,
+                    format!("no OBS client for instance {}", entry.instance),
+                ))),
+            },
+            ForgeKind::Gitea => match client_for(gitea, &entry.instance) {
+                Some(client) => {
+                    sources.push(Box::new(GiteaSource::new(client, &entry.instance)));
+                }
+                None => sources.push(Box::new(InertSource::with_instance(
+                    ForgeKind::Gitea,
+                    &entry.instance,
+                    format!("no Gitea client for instance {}", entry.instance),
+                ))),
+            },
+            ForgeKind::Bugwarden => {
+                sources.push(Box::new(BugwardenSource::new(
+                    http,
+                    &config.bugzilla_search,
+                    bugzilla_api_key.clone(),
+                )));
+            }
+            ForgeKind::GitHub => sources.push(Box::new(InertSource::with_instance(
+                ForgeKind::GitHub,
+                &entry.instance,
+                "no GitHub client yet",
+            ))),
+            ForgeKind::GitLab => sources.push(Box::new(InertSource::with_instance(
+                ForgeKind::GitLab,
+                &entry.instance,
+                "no GitLab client yet",
+            ))),
+            ForgeKind::Jira => sources.push(Box::new(JiraSource::with_instance(&entry.instance))),
+        }
+    }
+    SourceRegistry { sources }
+}
+
+/// The client for `instance` in a per-instance client list, or
+/// None when the core built no client for that label.
+fn client_for<'a>(
+    clients: &[(&str, &'a PullRequestClient<'a>)],
+    instance: &str,
+) -> Option<&'a PullRequestClient<'a>> {
+    clients
+        .iter()
+        .find(|(label, _)| *label == instance)
+        .map(|(_, client)| *client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::load_config_text;
+    use crate::http::FakeHttpClient;
+
+    #[test]
+    fn registry_polls_bugwarden_and_skips_inert_forges() {
+        let config = load_config_text(
+            "forges:\n  - bugwarden\n  - github\n  - gitlab\n  - jira\nbugzilla_search: foo\n",
+        )
+        .unwrap();
+        let http = FakeHttpClient::new().with(
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component,last_change_time&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            r#"{"bugs": [{"id": 1, "summary": "a bug", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "c"}]}"#,
+        );
+        let registry = build_registry(&config, &[], &[], &http, None);
+        assert_eq!(
+            registry.forges(),
+            vec![
+                ForgeKind::Bugwarden,
+                ForgeKind::GitHub,
+                ForgeKind::GitLab,
+                ForgeKind::Jira
+            ]
+        );
+        let report = registry.poll_all(&PollScope::default()).unwrap();
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].handle, "bugzilla:bugzilla.opensuse.org:1");
+        assert_eq!(report.outcomes.len(), 4);
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::Polled {
+                count: 1,
+                truncated: false
+            }
+        ));
+        for outcome in &report.outcomes[1..] {
+            assert!(matches!(
+                outcome.outcome,
+                PollOutcome::SkippedNotConfigured { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn registry_without_clients_registers_obs_and_gitea_inert() {
+        let config = load_config_text("forges:\n  - obs\n  - gitea\n").unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(&config, &[], &[], &http, None);
+        let report = registry.poll_all(&PollScope::default()).unwrap();
+        assert!(report.items.is_empty());
+        assert_eq!(report.outcomes.len(), 2);
+        for outcome in &report.outcomes {
+            assert!(matches!(
+                outcome.outcome,
+                PollOutcome::SkippedNotConfigured { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn down_forge_is_skipped_and_polling_continues() {
+        let config =
+            load_config_text("forges:\n  - bugwarden\n  - github\nbugzilla_search: foo\n").unwrap();
+        let http = FakeHttpClient::new().with_status(
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component,last_change_time&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            500,
+            "internal error",
+        );
+        let registry = build_registry(&config, &[], &[], &http, None);
+        let report = registry.poll_all(&PollScope::default()).unwrap();
+        assert!(report.items.is_empty());
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::SkippedDown { .. }
+        ));
+        assert!(matches!(
+            report.outcomes[1].outcome,
+            PollOutcome::SkippedNotConfigured { .. }
+        ));
+    }
+
+    #[test]
+    fn wrong_response_fails_the_cycle() {
+        let config = load_config_text("forges:\n  - bugwarden\nbugzilla_search: foo\n").unwrap();
+        let http = FakeHttpClient::new().with(
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component,last_change_time&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "{not json",
+        );
+        let registry = build_registry(&config, &[], &[], &http, None);
+        assert!(matches!(
+            registry.poll_all(&PollScope::default()),
+            Err(SourceError::WrongResponse(_))
+        ));
+    }
+
+    #[test]
+    fn empty_forge_list_polls_nothing() {
+        let config = load_config_text("").unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(&config, &[], &[], &http, None);
+        let report = registry.poll_all(&PollScope::default()).unwrap();
+        assert!(report.items.is_empty());
+        assert!(report.outcomes.is_empty());
+    }
+
+    #[test]
+    fn transient_5xx_is_down_malformed_is_wrong_response() {
+        // A transient HTTP 5xx skips the forge for this cycle; a
+        // malformed wire answer fails the cycle.
+        let transient = GeectlError::new(
+            ErrorKind::ServerError,
+            "https://api.opensuse.org/request returned 500",
+        );
+        assert!(matches!(map_search_error(transient), SourceError::Down(_)));
+        let rate_limited = GeectlError::new(
+            ErrorKind::ServerError,
+            "https://api.opensuse.org/request returned 429",
+        );
+        assert!(matches!(
+            map_search_error(rate_limited),
+            SourceError::Down(_)
+        ));
+        let malformed = GeectlError::new(
+            ErrorKind::ServerError,
+            "unexpected OBS XML document: unclosed tag",
+        );
+        assert!(matches!(
+            map_search_error(malformed),
+            SourceError::WrongResponse(_)
+        ));
+        let timeout = GeectlError::new(ErrorKind::Timeout, "timed out");
+        assert!(matches!(map_search_error(timeout), SourceError::Down(_)));
+    }
+
+    #[test]
+    fn skipped_arm_is_not_configured_not_an_empty_poll() {
+        use geectl::pull_request::SkippedSearchItem;
+        // The arm geectl skipped for missing credentials reads as
+        // skipped, never as a poll with zero items.
+        let result = PullRequestSearchResult {
+            summaries: vec![],
+            searched: vec![],
+            skipped: vec![PullRequestBackend::Obs],
+            skipped_items: vec![],
+        };
+        assert!(matches!(
+            check_search_result(&result, PullRequestBackend::Obs, "OBS"),
+            Err(SourceError::NotConfigured(_))
+        ));
+        // A NotFound skipped item is a pull request deleted
+        // between search and read-back: the item is dropped and
+        // the poll stands on the summaries the search did read.
+        let result = PullRequestSearchResult {
+            summaries: vec![],
+            searched: vec![PullRequestBackend::Obs],
+            skipped: vec![],
+            skipped_items: vec![SkippedSearchItem {
+                reference: PullRequestRef::Obs(140328),
+                kind: ErrorKind::NotFound,
+                error: "gone".to_string(),
+            }],
+        };
+        assert!(check_search_result(&result, PullRequestBackend::Obs, "OBS").is_ok());
+        // Any other skipped kind is a read-back the search could
+        // not complete, so the arm is skipped this cycle. (geectl
+        // 0.3.0 aborts the search on any other read-back failure
+        // instead of reporting it, so this arm is defensive.)
+        let result = PullRequestSearchResult {
+            summaries: vec![],
+            searched: vec![PullRequestBackend::Obs],
+            skipped: vec![],
+            skipped_items: vec![SkippedSearchItem {
+                reference: PullRequestRef::Obs(140328),
+                kind: ErrorKind::ServerError,
+                error: "boom".to_string(),
+            }],
+        };
+        assert!(matches!(
+            check_search_result(&result, PullRequestBackend::Obs, "OBS"),
+            Err(SourceError::Down(_))
+        ));
+        // Neither: the poll stands.
+        let result = PullRequestSearchResult {
+            summaries: vec![],
+            searched: vec![PullRequestBackend::Obs],
+            skipped: vec![],
+            skipped_items: vec![],
+        };
+        assert!(check_search_result(&result, PullRequestBackend::Obs, "OBS").is_ok());
+    }
+
+    #[test]
+    fn configured_instance_label_flows_into_the_report() {
+        // A configured instance is what the report names: the
+        // registry no longer hardcodes "obs" as the label.
+        let config = load_config_text("forges:\n  - obs:api.opensuse.org\n").unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(&config, &[], &[], &http, None);
+        let report = registry.poll_all(&PollScope::default()).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].instance, "api.opensuse.org");
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::SkippedNotConfigured { .. }
+        ));
+    }
+}
