@@ -6,8 +6,8 @@ plans and runs the work: the updater queue (watch upstream releases,
 bump, build, validate), the reviewer queue (triage submissions through a ruleset), the submitter queue (file
 submissions), a hotfix queue, and cleanups (hygiene sweeps). A
 central observer controls token budget and cost, forge assignment,
-and item locking. Sources span OBS, Gitea, GitHub, GitLab, and
-bugwarden bugs; targets span Factory updates and Leap maintenance.
+and item locking. Sources span OBS, Gitea, GitHub, GitLab, bugwarden bugs, and
+Jira; targets span Factory updates and Leap maintenance.
 Forge access goes through geectl's library for the forges it covers
 — freshcrab implements no forge logic of its own.
 
@@ -23,7 +23,7 @@ flowchart TD
         Gitea[Gitea]
         GHGL[GitHub / GitLab]
         BW[bugwarden — bugs from Bugzilla]
-        Jira[Jira — possible source]
+        Jira[Jira]
     end
 
     Queue["One coherent queue<br/>single store — one item per forge"]
@@ -53,7 +53,8 @@ flowchart TD
 ### Central queue planner
 
 - Owns running the queues and the cleanups. It spawns the
-  individual queues: updater, reviewer, submitter.
+  individual queues: updater, reviewer, submitter. The planner
+  spawns the workers; the workers self-organise once running.
 - The planner keeps no spawn or cleanup state of its own; that
   state lives in the queue store.
 - The kill switch pauses the planner: all queues stop together.
@@ -116,17 +117,18 @@ flowchart TD
   overrides it directly with geectl. The cooldown is a timer, not
   authorization: a self-authored submission always requires an
   independent human approval bound to the exact reviewed revision,
-  cooldown or no cooldown. The cooldown duration is
-  open. See Open questions.
-- A hotfix queue carries concentrated nits that were quick-fixed:
-  quick commit and forward, processed and reviewed as priority. It
+  cooldown or no cooldown. The cooldown is 24 hours.
+- A hotfix queue carries agent-found small fixes:
+  quick commit and forward, processed and reviewed as priority,
+  ordered first — ahead of the normal queue, behind security work.
+  What counts as an agent-found small fix is a follow-up, tracked in
+  [#74](https://github.com/geckonia/freshcrab/issues/74). It
   bypasses the cooldown on self-owned submissions — the priority
   exception to the re-discovery/cooldown rule. Priority is
   scheduling only: a hotfix never changes authorization, accept,
   or direct-commit rules — a self-authored submission still
   requires an independent human approval bound to the exact reviewed
-  revision. The queue's exact shape, its priority ordering, and
-  what counts as a concentrated nit are open. See Open questions.
+  revision.
 - If one queue dies, the planner marks it and continues with the
   others; a dead queue never blocks the run.
 
@@ -134,21 +136,30 @@ flowchart TD
 
 - Files submissions: the SR to the devel project (Factory updates),
   and maintenance-request filing for Leap
-  ([#15](https://github.com/scarabeusiv/freshcrab/pull/15),
-  [#7](https://github.com/scarabeusiv/freshcrab/issues/7)).
+  ([#15](https://github.com/geckonia/freshcrab/pull/15),
+  [#7](https://github.com/geckonia/freshcrab/issues/7)).
 - Filing is the submitter queue's job: the worker builds the SR
   payload and hands filing to the submitter queue, which works in
   the one queue. Filing items are inserted at the head of the
   queue, not appended at the tail: the work (branch, bump, build,
   validate) is already done when filing is queued, so a
   tail-appended filing would sit while the completed work waits.
-- [#15](https://github.com/scarabeusiv/freshcrab/pull/15) reworks Leap
+- [#15](https://github.com/geckonia/freshcrab/pull/15) reworks Leap
   maintenance-request filing to go through geectl only.
 
 ### Cleanups
 
-- The planner runs cleanups.
-  [#22](https://github.com/scarabeusiv/freshcrab/issues/22) is the
+- The planner runs cleanups. The daemon cleans itself up; the
+  guard is solid validation of what is stale: a candidate is
+  identified by the sweep criteria below, validated against them,
+  and reported — the sweep itself deletes nothing. The daemon's
+  own cleanup is lock reclaim: locks expire, a long-running item
+  returns to the queue after 1 hour, and staleness is judged by
+  progress, not wall-clock time since dispatch. #22 is report-only
+  for now; it auto-enforces after a grace period and notification
+  once detection is trusted — until then the daemon's only acting
+  cleanup is lock reclaim.
+  [#22](https://github.com/geckonia/freshcrab/issues/22) is the
   hygiene sweep:
   report-only sweeps for obsolete repositories and long-broken
   never-integrated packages (90-day threshold; broken means not
@@ -156,10 +167,11 @@ flowchart TD
   never-integrated means no accepted submit request ever; scope is
   both devel and home projects — policy decided on the issue,
   comments 7221694672 and 7221715192).
-- [#22](https://github.com/scarabeusiv/freshcrab/issues/22) is a CLI
-  sweep (`freshcrab hygiene`), report-only. Whether
-  the planner invokes it on a schedule or it stays manual is open.
-  See Open questions.
+- [#22](https://github.com/geckonia/freshcrab/issues/22) is a CLI
+  sweep (`freshcrab hygiene`), report-only. The planner invokes
+  it on a timer, on a threshold, and manually — all three triggers
+  work. Past a usage threshold the daemon explores what is using
+  it, and the user can ask about that.
 
 ### Central observer
 
@@ -172,27 +184,29 @@ flowchart TD
   a first-class concern. Cost is token spend, not API call count or
   wall time. The budget carries two caps: a raw-token cap and a
   monetary cap, with per-model pricing — prices differ per model
-  and token type. The budget values are per-lab config; the pacing
-  mechanism is open. The initial setup is 'unlimited' by default;
-  budget enforcement is open. 'Unlimited' is never the live acting
+  and token type. The budget values are per-lab config, default
+  unlimited, with no numbers in the docs. The pacing mechanism is
+  a daily allowance: the month's budget is divided into a daily
+  allowance. The initial setup is 'unlimited' by default.
+  'Unlimited' is never the live acting
   default: a queue goes live only with a finite budget configured —
   unlimited is valid only for report-only and dry-run — and a live
   run that acts on submissions carries a finite budget. The observer reserves budget to finish or roll back an
   action unit. If the observer dies or cannot read budget state,
   the queues stop new mutations (fail-closed), never run
-  unbounded. See Open questions.
+  unbounded.
 - Clients that exist: the forge clients — OBS and Gitea through
   geectl's library, GitHub and GitLab as separate forges, each with
   its own token and budget — and the collectors (Repology, Anitya,
   PyPI, Distrowatch) that the updater polls. Credentials for all of
   them live outside the repo (environment variables / mounted
-  secrets). Which of these the observer budgets is open. See Open
-  questions.
+  secrets). The observer budgets the forge clients and the
+  collectors.
 - Budgets already enforced, per component (not observer-enforced):
   the dispatcher concurrency limit, the daily SR cap
   (`daily_sr_cap`, config), Repology pacing (1 request/second),
   the queue lock (one writer at a time). The observer's budget
-  values are per-lab config and open. See Open questions.
+  values are per-lab config, default unlimited.
 - Exhaustion: when the token budget is out, the daemon finishes: it
   stops processing and exits.
 - Coherent queue: one queue across forges, in one store for the whole
@@ -212,19 +226,27 @@ flowchart TD
   submission copied to an internal SUSE instance for security
   patching). Discovery runs across ALL configured instances — every
   OBS and every Gitea instance in the config, not just the default.
-  Bugs are a source of queue items too: bugwarden integration grabs
-  bugs (from Bugzilla) into the queue. Jira is a possible source,
-  not decided. The bugwarden integration shape and the Jira
-  scope are open. See Open questions. Priorities are
+  Bugs are a source of queue items too: the daemon polls bugwarden
+  (Bugzilla) for bugs into the queue, like a forge; bugwarden pushes
+  nothing. A bugwarden item is a queue item like any other: one entry
+  per package behind in the queue store, with the same states
+  (pending / in_progress / done / blocked / escalated) and the same
+  locking; its forge is bugwarden, discovered by polling. Which
+  Bugzilla fields and filters select the bugs is a follow-up,
+  tracked in [#74](https://github.com/geckonia/freshcrab/issues/74).
+  Jira is a queue source. Priorities are
   adjustable at runtime: a human can tell the daemon to prioritise
-  CVEs, or cleanups, as they see fit. The daemon runs until the token
+  CVEs, or cleanups, as they see fit, by config file or command,
+  stored as an override in app config — the daemon picks it up
+  without a full restart. The daemon runs until the token
   budget is exhausted, so the order items are processed in — what
   goes first within the budget — is a human decision. Items are
   locked on assignment to one executor. Locks carry timestamps and
   the daemon tracks them — if an item runs long, the daemon returns
-  it to the queue. Each worker is limited on duration; the duration
-  limit and the reclaim timeout are open. How a human tells the
-  daemon is open. See Open questions.
+  it to the queue. Each worker is limited to 30 minutes; the daemon
+  reclaims a long-running item after 1 hour. Staleness is judged by
+  progress, not wall-clock time since dispatch — a long build is
+  working, not stuck.
 - Forge assignment: an item's forge is where it was discovered — an
   OBS SR is OBS, a bug is bugwarden, and so on. All forges feed the
   same one queue: OBS, Gitea, bugwarden, Jira, GitHub, GitLab, any
@@ -233,8 +255,9 @@ flowchart TD
   anything from that forge's queue until the forge returns, and keeps
   working on the other forges. Capability differences are per forge:
   OBS decline is human-only; Gitea labels are Gitea-only library
-  operations, not part of the queue surface. What happens when an
-  item's forge is unconfigured is open. See Open questions.
+  operations, not part of the queue surface. A newly configured
+  forge is picked up on the next cycle, no restart; existing items
+  are re-evaluated against it.
 - Fail-closed throughout: a failed signal read is never read as
   green; a malformed forge response bails out with a wrong-response
   error carrying the trace; a missing credential fails the dedup
@@ -248,20 +271,18 @@ flowchart TD
 | Version watching (watcher, collectors, confirmation) | Updater |
 | One queue store, dispatcher, worker (branch, bump, clean, build, validate) | Updater |
 | SR filing to devel | Submitter |
-| [#15](https://github.com/scarabeusiv/freshcrab/pull/15) Leap maintenance-request filing | Submitter |
-| [#21](https://github.com/scarabeusiv/freshcrab/issues/21) review queue — design in the repo docs, issue body superseded | Reviewer |
-| [#22](https://github.com/scarabeusiv/freshcrab/issues/22) hygiene sweeps | Cleanup (planner-run) |
-| [#24](https://github.com/scarabeusiv/freshcrab/issues/24) crates.io publish | — |
-| [#26](https://github.com/scarabeusiv/freshcrab/issues/26) multi-forge (GitHub/GitLab) | Observer (forge assignment) |
+| [#15](https://github.com/geckonia/freshcrab/pull/15) Leap maintenance-request filing | Submitter |
+| [#21](https://github.com/geckonia/freshcrab/issues/21) review queue — design in the repo docs, issue body superseded | Reviewer |
+| [#22](https://github.com/geckonia/freshcrab/issues/22) hygiene sweeps | Cleanup (planner-run) |
+| [#24](https://github.com/geckonia/freshcrab/issues/24) crates.io publish | — |
+| [#26](https://github.com/geckonia/freshcrab/issues/26) multi-forge (GitHub/GitLab) | Observer (forge assignment) |
 
 ### Misfits
 
-- [#24](https://github.com/scarabeusiv/freshcrab/issues/24) crates.io
+- [#24](https://github.com/geckonia/freshcrab/issues/24) crates.io
   publish is release tooling, not a queue item. It is
-  not owned by any queue; whether the planner owns it is not drawn.
-- [#22](https://github.com/scarabeusiv/freshcrab/issues/22) hygiene is
-  a CLI sweep. Whether the planner invokes it on a
-  schedule or it stays manual is not drawn.
+  not owned by any queue, and the planner does not run it:
+  publishing happens as release tooling outside the daemon.
 
 ## Forge access rule
 
@@ -596,69 +617,3 @@ docs/
 
 (The opensuse-packaging-skill docs live outside this repo: they are
 fetched at image build time from a tagged release, see the Dockerfile.)
-
-## Open questions
-
-Each item needs a decision or clarification. Nothing here is answered
-by the design above.
-
-### Observer — token budget and cost
-
-1. Budget values: what are the numbers per client and forge? The
-   values are per-lab config. Decision: budget values.
-2. Clients in scope: which clients does the observer budget — the
-   forges only (OBS, Gitea, GitHub, GitLab), or also the collectors
-   (Repology, Anitya, PyPI, Distrowatch)? Decision: observer scope.
-3. Pacing mechanism: how does the observer pace spending so the
-   month's budget lasts the month — what does it throttle, and on
-   what schedule? Decision: pacing mechanism.
-### Coherent queue
-
-4. Reprioritisation mechanism: how does a human tell the daemon to
-    prioritise CVEs or cleanups — a command, an API, a config file?
-    Decision: reprioritisation mechanism.
-5. Lock durations: what is the per-worker duration limit, and after
-    how long does the daemon reclaim a long-running item back into
-    the queue? Decision: lock durations.
-
-### Forge assignment
-
-6. Adding a forge mid-run: is a newly configured forge picked up on
-    the next run, or does the planner need a restart? Are existing
-    items re-evaluated against the new forge? Decision: forge
-    onboarding.
-
-### Queue interaction
-
-7. Cooldown duration: how long is the cooldown on a self-owned
-    submission before the reviewer acts on it? Decision: cooldown
-    duration.
-8. Hotfix queue shape: what is the hotfix queue's exact shape,
-    its priority ordering, and what counts as a concentrated nit?
-    Decision: hotfix queue shape.
-
-### Cleanups
-
-9. Cleanup trigger: what triggers a cleanup — a planner schedule, a
-    threshold, manual? Is
-    [#22](https://github.com/scarabeusiv/freshcrab/issues/22) hygiene
-    invoked by the planner, or run
-    manually? Decision: cleanup trigger.
-10. Cleanup safety: what guards an acting cleanup (dry-run, kill
-    switch, human approval), and when does
-    [#22](https://github.com/scarabeusiv/freshcrab/issues/22) move from
-    report-only
-    to acting? Decision: cleanup authorisation.
-
-### Scope
-
-11. Planner boundary ("whatever"): is release tooling (
-    [#24](https://github.com/scarabeusiv/freshcrab/issues/24) crates.io
-    publish) planner-owned, or outside the architecture? Decision:
-    planner boundary.
-12. Bugwarden integration shape: how does discovery pull bugs from
-    bugwarden (Bugzilla) into the queue — what fields, what filters,
-    what maps to a queue item? Decision: bugwarden integration
-    shape.
-13. Jira as a queue source: does Jira join bugwarden as a source of
-    queue items, and with what scope? Decision: Jira queue source.

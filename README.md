@@ -1,10 +1,10 @@
-<img src="https://raw.githubusercontent.com/scarabeusiv/freshcrab/main/docs/assets/logo.svg"
+<img src="https://raw.githubusercontent.com/geckonia/freshcrab/main/docs/assets/logo.svg"
      align="right" width="130" alt="freshcrab logo">
 
 # freshcrab
 
-[![Freshness](https://github.com/scarabeusiv/freshcrab/actions/workflows/freshness.yml/badge.svg)](https://github.com/scarabeusiv/freshcrab/actions/workflows/freshness.yml)
-[![CodeQL](https://github.com/scarabeusiv/freshcrab/actions/workflows/codeql.yml/badge.svg)](https://github.com/scarabeusiv/freshcrab/actions/workflows/codeql.yml)
+[![Freshness](https://github.com/geckonia/freshcrab/actions/workflows/freshness.yml/badge.svg)](https://github.com/geckonia/freshcrab/actions/workflows/freshness.yml)
+[![CodeQL](https://github.com/geckonia/freshcrab/actions/workflows/codeql.yml/badge.svg)](https://github.com/geckonia/freshcrab/actions/workflows/codeql.yml)
 
 Automatic updater and validator for openSUSE Tumbleweed/Factory — the
 updater crab, paired with rpmcrab (the linter crab).
@@ -255,7 +255,7 @@ tests/
   fixtures/            canned Repology / Anitya / PyPI / Distrowatch / spec
 docs/
   architecture.md      system design: planner, queues, observer, updater
-                       pipeline, gate rules, open questions
+                       pipeline, gate rules
   leap-and-cve.md      Leap + CVE validation design (planned, scaffolded)
   review-queue.md      reviewer queue design
   runbook.md           run the container, configure the package set, pause, read the queue

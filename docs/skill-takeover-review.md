@@ -842,8 +842,9 @@ per 4 GB of RAM — whichever is the binding constraint."
 
 ### 2. Central observer — spend pacing counts briefs
 
-Anchor: "The budget values are per-lab config; the pacing mechanism
-is open."
+Anchor: "The budget values are per-lab config, default unlimited,
+with no numbers in the docs. The pacing mechanism is a daily
+allowance: the month's budget is divided into a daily allowance."
 
 ```markdown
 - The observer's pacing counts the worker's brief and tool output as
@@ -893,9 +894,12 @@ cooldown paragraph.
   post-cooldown re-discovery: it does not run inline before filing.
 - A FIXABLE verdict holds the Factory forward while the target still
   equals the reviewed source. The hold is the hotfix queue's record:
-  a concentrated nit, quick-fixed and forwarded as priority. This
-  narrows open question 11 (hotfix queue shape); it does not close
-  it.
+  an agent-found small fix (the skill's 'concentrated nit'),
+  quick-fixed and forwarded as priority. This
+  is the hotfix queue shape: agent-found small fixes, ordered
+  first — ahead of the normal queue, behind security work.
+  Membership — what counts as an agent-found small fix — is a
+  follow-up, tracked in #74.
 ```
 
 ### 6. Reviewer queue — dispatch gate precedence
@@ -1060,11 +1064,12 @@ Spot-checked against the same skill head; the list holds.
   (edit 5, issue #41). The hotfix queue is freshcrab's to build.
 - No monetary token-budget enforcement anywhere. The skill's budget
   is context economy; the money budget, pacing and enforcement are
-  freshcrab's to build (open questions 2–5).
+  freshcrab's to build (per-lab config, default unlimited; forges
+  plus collectors; daily-allowance pacing; exits on exhaustion).
 - Bugwarden is a Rust MCP server for Bugzilla — a queue source (bugs
   in), not a planner. The bug-guard predicate feeds the bugwarden
-  integration shape (open question 21, #21); it is not a separate
-  issue.
+  integration shape (bugwarden is polled like a forge); it is
+  not a separate issue.
 
 ## Follow-up issues
 
