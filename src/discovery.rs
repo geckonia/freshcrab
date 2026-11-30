@@ -1,0 +1,2820 @@
+//! Observer discovery, coverage, and the dispatch gate (issue #40).
+//!
+//! A Rust reimplementation of the packaging skill's discovery
+//! behaviour (`incoming-requests.py`, `outdated.py`,
+//! `watch-submissions.sh`, `sr-status.py`, `preflight.sh` — see
+//! `docs/skill-takeover-review.md`): what transfers is the
+//! behaviour and the guard semantics; what is dropped is the shell
+//! harness, the per-user state files, and the `osc`/`git-obs`/`tea`
+//! calls. Every forge read goes through geectl's library —
+//! `crate::review_queue::PullRequestSource` over geectl's unified
+//! pull-request surface — and freshcrab implements no forge logic
+//! of its own.
+//!
+//! The shell/exit-code shape does NOT transfer: verdicts are
+//! daemon-side states, not exit codes. A failed forge leg reads
+//! UNKNOWN, a lost updater source degrades with a WARNING and a
+//! coverage verdict, and a dispatch gate that cannot read its
+//! inputs fails closed. A cap on listed rows is disclosed, never
+//! silent.
+//!
+//! This module computes reports and verdicts from fakes and geectl
+//! reads. It does NOT persist to the queue store itself: the daemon
+//! core wires discovery output into the store at integration time
+//! (it has the queue area's APIs). Updater coverage yields typed
+//! `SourceStateUpdate`s for `Queue::set_source_state`; reviewer
+//! discovery yields buckets the daemon core turns into queue
+//! items; the delta watch diffs stored state the core reads from
+//! the store; the status view is a read over the store; the
+//! dispatch gate takes its inputs from the store and the forge
+//! reads and returns a verdict the core applies.
+
+use crate::collectors::Collector;
+use crate::review_queue::PullRequestSource;
+use geectl::error::GeectlError;
+use geectl::obs::{NamedRole, ObsClient, RevisionSpec};
+use geectl::pull_request::{
+    OpinionState, PullRequestBackend, PullRequestRef, PullRequestSearch, PullRequestStatus,
+    PullRequestSummary,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Error raised when discovery cannot evaluate. A leg that fails is
+/// usually NOT this error: it reads UNKNOWN in the report, so the
+/// report never masquerades a partial read as complete. This error
+/// is for wrong input (no packages to discover) and for a hard
+/// failure the design says must stop the run (the OBS leg of the
+/// delta watch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryError(pub String);
+
+impl fmt::Display for DiscoveryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "discovery error: {}", self.0)
+    }
+}
+
+impl std::error::Error for DiscoveryError {}
+
+impl From<GeectlError> for DiscoveryError {
+    fn from(error: GeectlError) -> Self {
+        DiscoveryError(error.to_string())
+    }
+}
+
+/// Per-source state on a queue item: the values
+/// `Queue::set_source_state` records (defined by the queue area).
+///
+/// Defined here until the queue area lands the same type in
+/// `queue.rs`; the coordinator keeps one definition (in
+/// `queue.rs`) and this becomes a re-export. The variants and
+/// their meanings are the contract, so the two definitions must
+/// agree: `Ok` (the source answered, or a 404 / "no releases"
+/// answer, which is a fact, not a loss), `Degraded` (the source
+/// lost some packages but served others), `Lost` (the source
+/// answered nothing usable for this item).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceState {
+    Ok,
+    Degraded,
+    Lost,
+}
+
+/// One typed per-source update for a queue item, for the daemon
+/// core to apply with `Queue::set_source_state`. Never text-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceStateUpdate {
+    pub package: String,
+    pub source: String,
+    pub state: SourceState,
+}
+
+/// The outcome of one discovery leg: known, unknown (failed), or
+/// truncated at the row cap. A truncated leg reads UNKNOWN, never
+/// a complete list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LegOutcome {
+    #[default]
+    Known,
+    /// The leg's search failed: the list is UNKNOWN, never
+    /// "nothing pending".
+    Unknown(String),
+    /// The leg returned at least the row cap: more rows may exist.
+    Truncated { shown: usize },
+}
+
+/// One item whose detail could not be read: the row reads UNKNOWN
+/// with its reason, while the leg still counts as known (only the
+/// initial search failing yields an UNKNOWN leg).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownItem {
+    pub handle: String,
+    pub reason: String,
+}
+
+// ---------------------------------------------------------------------
+// Reviewer discovery
+// ---------------------------------------------------------------------
+
+/// The three reviewer-discovery buckets, from
+/// `incoming-requests.py`: A (OBS submit request `new`, no
+/// reviewer, the user an explicit person `maintainer` of the
+/// target), B (OBS `review`, a review pending of the user — by
+/// user, or by project/package the user maintains; `by_group`
+/// skipped even as a member), C (Gitea PR `open`, the user in
+/// `requested_reviewers` by exact login; team-only asks are
+/// re-verified per PR through team membership).
+#[derive(Debug, Clone, Default)]
+pub struct ReviewerDiscovery {
+    pub user: String,
+    pub bucket_a: Vec<PullRequestSummary>,
+    pub bucket_b: Vec<PullRequestSummary>,
+    pub bucket_c: Vec<PullRequestSummary>,
+    /// Items whose detail fetch failed: rows with state "?" and a
+    /// reason, while the leg still counts as known.
+    pub unknown_items: Vec<UnknownItem>,
+    pub obs_leg: LegOutcome,
+    pub gitea_leg: LegOutcome,
+    /// Loud warnings: truncations and leg failures, for the daemon
+    /// to surface, never swallow.
+    pub warnings: Vec<String>,
+}
+
+impl ReviewerDiscovery {
+    /// True when both legs are known: only then may a caller read
+    /// "nothing pending" from empty buckets.
+    pub fn is_complete(&self) -> bool {
+        matches!(self.obs_leg, LegOutcome::Known) && matches!(self.gitea_leg, LegOutcome::Known)
+    }
+
+    /// Fail closed on a partial read: an empty-buckets report from
+    /// an UNKNOWN or truncated leg is never "nothing pending".
+    pub fn check_complete(&self) -> Result<(), DiscoveryError> {
+        for (leg, outcome) in [("obs", &self.obs_leg), ("gitea", &self.gitea_leg)] {
+            match outcome {
+                LegOutcome::Known => {}
+                LegOutcome::Unknown(reason) => {
+                    return Err(DiscoveryError(format!(
+                        "reviewer discovery: {leg} leg UNKNOWN: {reason}"
+                    )));
+                }
+                LegOutcome::Truncated { shown } => {
+                    return Err(DiscoveryError(format!(
+                        "reviewer discovery: {leg} leg truncated at {shown} rows: more items may exist"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Items found across the three buckets.
+    pub fn total(&self) -> usize {
+        self.bucket_a.len() + self.bucket_b.len() + self.bucket_c.len()
+    }
+}
+
+/// Project-meta reads discovery needs beyond the pull-request
+/// surface: project maintainership (bucket B's by-project ask)
+/// and the scmsync flag (whether a devel project is git-backed).
+/// Production passes geectl's `ObsClient`; tests inject a fake.
+pub trait ProjectMetaRead {
+    /// Logins holding role `maintainer` on `project`, from the
+    /// project meta's persons. A failed read is an error: the
+    /// caller fails closed, never "not a maintainer".
+    fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError>;
+    /// Whether the project meta carries a `<scmsync>` value.
+    fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError>;
+}
+
+impl ProjectMetaRead for ObsClient<'_> {
+    fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
+        let meta = self.project_meta(project)?;
+        Ok(meta
+            .persons
+            .into_iter()
+            .filter(|person| person.role == "maintainer")
+            .map(|person| person.name)
+            .collect())
+    }
+
+    fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError> {
+        let meta = self.project_meta(project)?;
+        Ok(meta.scmsync.is_some_and(|value| !value.trim().is_empty()))
+    }
+}
+
+/// Run reviewer discovery: the OBS and Gitea legs in one list, via
+/// geectl's unified pull-request surface. Own items are dropped in
+/// both legs (`creator == user`, PR author == user).
+///
+/// `row_limit` caps each leg's kept rows (0 = uncapped): a leg
+/// reaching the cap reads `Truncated` and warns loudly, never
+/// silently drops rows. `max_detail_lookups` bounds the per-item
+/// `show` reads across both legs: past it, items read UNKNOWN with
+/// reason "detail budget reached" while the leg still counts as
+/// known.
+pub fn reviewer_discovery(
+    source: &dyn PullRequestSource,
+    meta: &dyn ProjectMetaRead,
+    user: &str,
+    row_limit: usize,
+    max_detail_lookups: usize,
+) -> ReviewerDiscovery {
+    let mut discovery = ReviewerDiscovery {
+        user: user.to_string(),
+        ..ReviewerDiscovery::default()
+    };
+    let mut lookups = 0usize;
+
+    // OBS leg: one search for the open requests; a failure reads
+    // UNKNOWN, never "nothing pending".
+    match source.search(&PullRequestSearch {
+        backend: Some(PullRequestBackend::Obs),
+        states: vec![PullRequestStatus::Open],
+        ..PullRequestSearch::default()
+    }) {
+        Err(error) => {
+            let reason = error.to_string();
+            discovery.warnings.push(format!(
+                "WARNING: OBS reviewer-discovery leg UNKNOWN: {reason}"
+            ));
+            discovery.obs_leg = LegOutcome::Unknown(reason);
+        }
+        Ok(summaries) => {
+            let (kept, truncated) = cap_leg(summaries, row_limit, "obs", &mut discovery);
+            for summary in kept {
+                if summary.author == user {
+                    continue;
+                }
+                classify_obs(
+                    source,
+                    meta,
+                    user,
+                    &summary,
+                    &mut lookups,
+                    max_detail_lookups,
+                    &mut discovery,
+                );
+            }
+            if truncated {
+                discovery.obs_leg = LegOutcome::Truncated { shown: row_limit };
+            }
+        }
+    }
+
+    // Gitea leg: the same shape; a failure reads UNKNOWN.
+    match source.search(&PullRequestSearch {
+        backend: Some(PullRequestBackend::Gitea),
+        states: vec![PullRequestStatus::Open],
+        ..PullRequestSearch::default()
+    }) {
+        Err(error) => {
+            let reason = error.to_string();
+            discovery.warnings.push(format!(
+                "WARNING: Gitea reviewer-discovery leg UNKNOWN: {reason}"
+            ));
+            discovery.gitea_leg = LegOutcome::Unknown(reason);
+        }
+        Ok(summaries) => {
+            let (kept, truncated) = cap_leg(summaries, row_limit, "gitea", &mut discovery);
+            for summary in kept {
+                if summary.author == user {
+                    continue;
+                }
+                classify_gitea(
+                    source,
+                    user,
+                    &summary,
+                    &mut lookups,
+                    max_detail_lookups,
+                    &mut discovery,
+                );
+            }
+            if truncated {
+                discovery.gitea_leg = LegOutcome::Truncated { shown: row_limit };
+            }
+        }
+    }
+
+    discovery
+}
+
+/// Cap one leg's rows at `row_limit` (0 = uncapped). A leg at or
+/// over the cap is truncated: the warning names the cap loudly.
+fn cap_leg(
+    mut summaries: Vec<PullRequestSummary>,
+    row_limit: usize,
+    leg: &str,
+    discovery: &mut ReviewerDiscovery,
+) -> (Vec<PullRequestSummary>, bool) {
+    if row_limit == 0 || summaries.len() < row_limit {
+        return (summaries, false);
+    }
+    discovery.warnings.push(format!(
+        "WARNING: {leg} reviewer-discovery leg truncated at {row_limit} rows: more items may exist"
+    ));
+    summaries.truncate(row_limit);
+    (summaries, true)
+}
+
+/// One per-item detail read, against the lookup budget. Past the
+/// budget the item reads UNKNOWN and the leg still counts as known.
+fn detail<T>(
+    lookups: &mut usize,
+    max_detail_lookups: usize,
+    handle: &str,
+    discovery: &mut ReviewerDiscovery,
+    read: impl FnOnce() -> Result<T, GeectlError>,
+) -> Option<T> {
+    if *lookups >= max_detail_lookups {
+        discovery.unknown_items.push(UnknownItem {
+            handle: handle.to_string(),
+            reason: "detail budget reached".to_string(),
+        });
+        return None;
+    }
+    *lookups += 1;
+    match read() {
+        Ok(value) => Some(value),
+        Err(error) => {
+            discovery.unknown_items.push(UnknownItem {
+                handle: handle.to_string(),
+                reason: format!("detail fetch failed: {error}"),
+            });
+            None
+        }
+    }
+}
+
+/// Split a `project/package` repository name.
+fn split_repository(repository: &str) -> Option<(&str, &str)> {
+    repository.split_once('/')
+}
+
+/// True when `user` is an explicit person `maintainer` of
+/// `project/package`, from the package maintainers. A failed read
+/// is `None` (unknown), never "not a maintainer".
+fn user_maintains_package(
+    source: &dyn PullRequestSource,
+    user: &str,
+    project: &str,
+    package: &str,
+) -> Option<bool> {
+    match source.maintainers(project, package) {
+        Ok(roles) => Some(
+            roles
+                .iter()
+                .any(|role: &NamedRole| role.name == user && role.role == "maintainer"),
+        ),
+        Err(_) => None,
+    }
+}
+
+/// Classify one OBS summary into bucket A or B.
+fn classify_obs(
+    source: &dyn PullRequestSource,
+    meta: &dyn ProjectMetaRead,
+    user: &str,
+    summary: &PullRequestSummary,
+    lookups: &mut usize,
+    max_detail_lookups: usize,
+    discovery: &mut ReviewerDiscovery,
+) {
+    let handle = summary.reference.to_string();
+    let Some(pull_request) = detail(lookups, max_detail_lookups, &handle, discovery, || {
+        source.show(&summary.reference)
+    }) else {
+        return;
+    };
+    // Bucket A: no reviewer asked, and the user maintains the target.
+    // A target repository that is not project/package reads UNKNOWN,
+    // never dropped: the item cannot be classified, so it is surfaced
+    // like the maintainer-read failure below.
+    if pull_request.reviews.is_empty() {
+        let Some((project, package)) = split_repository(&summary.target.repository) else {
+            discovery.unknown_items.push(UnknownItem {
+                handle: handle.clone(),
+                reason: "target repository is not project/package".to_string(),
+            });
+            return;
+        };
+        match user_maintains_package(source, user, project, package) {
+            Some(true) => {
+                discovery.bucket_a.push(summary.clone());
+            }
+            Some(false) => {}
+            None => {
+                discovery.unknown_items.push(UnknownItem {
+                    handle: handle.clone(),
+                    reason: "maintainer read failed".to_string(),
+                });
+            }
+        }
+        return;
+    }
+    // Bucket B: a review pending of the user. Every pending ask
+    // is evaluated: a match buckets the item, an unreadable ask
+    // reads UNKNOWN, and only a full pass with neither buckets it
+    // nowhere.
+    let mut matched = false;
+    let mut unknown: Option<String> = None;
+    for review in &pull_request.reviews {
+        if review.state != OpinionState::Asked {
+            continue;
+        }
+        match review_asked_of_user(source, meta, user, review) {
+            AskOutcome::Yes => {
+                matched = true;
+                break;
+            }
+            AskOutcome::No => {}
+            AskOutcome::Unknown(reason) => {
+                unknown = Some(reason);
+            }
+        }
+    }
+    if matched {
+        discovery.bucket_b.push(summary.clone());
+    } else if let Some(reason) = unknown {
+        discovery.unknown_items.push(UnknownItem {
+            handle: handle.clone(),
+            reason,
+        });
+    }
+}
+
+/// Whether a pending review ask names `user`.
+enum AskOutcome {
+    /// The ask names the user.
+    Yes,
+    /// The ask names someone (or something) else.
+    No,
+    /// The ask cannot be evaluated: the read failed, so the item
+    /// reads UNKNOWN, never dropped.
+    Unknown(String),
+}
+
+/// True when a pending review ask names `user`: by user (exact
+/// login), or by project/package the user maintains. `by_group`
+/// is skipped even as a member — the group read is not consulted.
+/// `reviewer` is `ReviewTarget::describe`: the parts present are
+/// joined with `", "`, so one ask can name several targets
+/// ("user carol, project devel:foo/package foo"). Every part is
+/// evaluated: a part naming the user buckets the item, a part whose
+/// maintainer read fails reads UNKNOWN, and only a full pass with
+/// neither buckets it nowhere.
+fn review_asked_of_user(
+    source: &dyn PullRequestSource,
+    meta: &dyn ProjectMetaRead,
+    user: &str,
+    review: &geectl::pull_request::ReviewOpinion,
+) -> AskOutcome {
+    let mut unknown: Option<String> = None;
+    for part in review.reviewer.split(", ") {
+        // by_user: the part names the login exactly.
+        if let Some(login) = part.strip_prefix("user ") {
+            if login == user {
+                return AskOutcome::Yes;
+            }
+            continue;
+        }
+        // by_group: skipped even as a member.
+        if part.strip_prefix("group ").is_some() {
+            continue;
+        }
+        // by_project/by_package: `project P` or `project P/package p`.
+        // Anything else is a part `describe()` never produced — a
+        // future `ReviewTarget` variant, say — and reads UNKNOWN,
+        // never silently `No`: an ask the daemon cannot evaluate
+        // must not drop.
+        let Some((project, package)) = parse_review_target(part) else {
+            unknown = Some(format!("unrecognized review target part: {part:?}"));
+            continue;
+        };
+        match package {
+            Some(package) => match user_maintains_package(source, user, project, package) {
+                Some(true) => return AskOutcome::Yes,
+                Some(false) => {}
+                None => unknown = Some("maintainer read failed".to_string()),
+            },
+            None => match meta.project_maintainers(project) {
+                Ok(maintainers) => {
+                    if maintainers.iter().any(|name| name == user) {
+                        return AskOutcome::Yes;
+                    }
+                }
+                Err(error) => {
+                    unknown = Some(format!("project maintainer read failed: {error}"));
+                }
+            },
+        }
+    }
+    match unknown {
+        Some(reason) => AskOutcome::Unknown(reason),
+        None => AskOutcome::No,
+    }
+}
+
+/// Parse one `project P` / `project P/package p` part of a review
+/// ask (one `, `-joined part of `ReviewTarget::describe`). Returns
+/// the project and the package when it names one.
+fn parse_review_target(reviewer: &str) -> Option<(&str, Option<&str>)> {
+    let rest = reviewer.strip_prefix("project ")?;
+    match rest.split_once("/package ") {
+        Some((project, package)) => Some((project, Some(package))),
+        None => Some((rest, None)),
+    }
+}
+
+/// Classify one Gitea summary into bucket C.
+fn classify_gitea(
+    source: &dyn PullRequestSource,
+    user: &str,
+    summary: &PullRequestSummary,
+    lookups: &mut usize,
+    max_detail_lookups: usize,
+    discovery: &mut ReviewerDiscovery,
+) {
+    let handle = summary.reference.to_string();
+    let Some(pull_request) = detail(lookups, max_detail_lookups, &handle, discovery, || {
+        source.show(&summary.reference)
+    }) else {
+        return;
+    };
+    for review in &pull_request.reviews {
+        if review.state != OpinionState::Asked {
+            continue;
+        }
+        // Asked of the user by exact login.
+        if review.reviewer == user {
+            discovery.bucket_c.push(summary.clone());
+            return;
+        }
+        // Asked of a team: re-verify membership per PR. A member
+        // is in; a non-member is out; a failed membership read is
+        // UNKNOWN, never silently skipped. A team ask without a
+        // team id cannot be verified at all, so it reads UNKNOWN.
+        if let Some(team_id) = review.team_id {
+            match source.is_team_member(team_id, user) {
+                Ok(true) => {
+                    discovery.bucket_c.push(summary.clone());
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    discovery.unknown_items.push(UnknownItem {
+                        handle: handle.clone(),
+                        reason: format!("team membership read failed: {error}"),
+                    });
+                    return;
+                }
+            }
+        } else if review.reviewer.starts_with('@') {
+            discovery.unknown_items.push(UnknownItem {
+                handle: handle.clone(),
+                reason: format!(
+                    "team review {} carries no team id: membership cannot be verified",
+                    review.reviewer
+                ),
+            });
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Updater discovery
+// ---------------------------------------------------------------------
+
+/// One read of one updater source for one package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceRead {
+    /// The source answered with a version (or confirmed none).
+    Ok,
+    /// A 404 / "no releases" answer: a fact, not a loss, and it
+    /// does not degrade the run.
+    NotFound,
+    /// The source answered nothing usable: lost, with its reason.
+    Lost(String),
+}
+
+/// One updater source, probed per package. Production adapts the
+/// existing collectors (`CollectorProbe`); tests inject fakes.
+pub trait SourceProbe {
+    fn source_name(&self) -> &'static str;
+    fn probe(&self, package: &str) -> SourceRead;
+}
+
+/// A `SourceProbe` over an existing version collector: an error is
+/// a lost source, `None` is a 404 fact, a candidate is `Ok`.
+pub struct CollectorProbe<C> {
+    collector: C,
+}
+
+impl<C> CollectorProbe<C> {
+    pub fn new(collector: C) -> Self {
+        CollectorProbe { collector }
+    }
+}
+
+impl<C: Collector> SourceProbe for CollectorProbe<C> {
+    fn source_name(&self) -> &'static str {
+        self.collector.name()
+    }
+
+    fn probe(&self, package: &str) -> SourceRead {
+        match self.collector.latest_version(package) {
+            Ok(Some(_)) => SourceRead::Ok,
+            Ok(None) => SourceRead::NotFound,
+            Err(error) => SourceRead::Lost(error.to_string()),
+        }
+    }
+}
+
+/// The coverage verdict for an updater sweep. The `outdated.py`
+/// failure it closes: an exit-code caller could read a partial
+/// sweep as clean, because UNDETERMINED names still ended the run
+/// with exit 0. Here a partial sweep is a `Partial` verdict in
+/// the value itself, never a clean report with a warning attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoverageVerdict {
+    /// Every source answered for every package.
+    Complete,
+    /// Complete except deliberate skips, named on the verdict.
+    CompleteExceptDeliberate(Vec<String>),
+    /// Lost sources, and packages no source determined.
+    Partial {
+        lost: Vec<String>,
+        undetermined: Vec<String>,
+    },
+}
+
+/// Per-package coverage: the per-source state for the package.
+#[derive(Debug, Clone)]
+pub struct PackageCoverage {
+    pub package: String,
+    pub sources: Vec<(String, SourceState)>,
+    /// Sources lost for this package.
+    pub lost: Vec<String>,
+}
+
+/// An updater sweep over the queue's packages: Repology + Anitya +
+/// the forge pass, evaluated per package and per source. A lost
+/// source degrades with a WARNING and the report ends in a
+/// coverage verdict — the verdict, not text, carries the partial
+/// state, and the daemon core applies the per-source states to
+/// queue items with `Queue::set_source_state`.
+#[derive(Debug, Clone)]
+pub struct UpdaterDiscovery {
+    pub packages: Vec<PackageCoverage>,
+    pub warnings: Vec<String>,
+    pub verdict: CoverageVerdict,
+}
+
+impl UpdaterDiscovery {
+    /// Evaluate the sweep. `probes` are the sources in priority
+    /// order; `deliberate_skips` names sources skipped on purpose
+    /// (the `--no-*` shape), which the verdict names instead of
+    /// treating as a loss. No packages is wrong input and errors
+    /// (the script's exit 3 for a run with no names at all).
+    pub fn evaluate(
+        packages: &[String],
+        probes: &[&dyn SourceProbe],
+        deliberate_skips: &[String],
+    ) -> Result<Self, DiscoveryError> {
+        if packages.is_empty() {
+            return Err(DiscoveryError(
+                "updater discovery: no packages to discover".to_string(),
+            ));
+        }
+        let mut warnings = Vec::new();
+        let mut warned: Vec<String> = Vec::new();
+        let mut lost_sources: Vec<String> = Vec::new();
+        let mut undetermined: Vec<String> = Vec::new();
+        let mut covered = Vec::new();
+        for package in packages {
+            let mut sources = Vec::new();
+            let mut lost = Vec::new();
+            let mut determined = false;
+            for probe in probes {
+                let name = probe.source_name().to_string();
+                match probe.probe(package) {
+                    SourceRead::Ok => {
+                        sources.push((name, SourceState::Ok));
+                        // Only a version determines the package: a
+                        // 404 is a fact about the source, not a
+                        // version for the package.
+                        determined = true;
+                    }
+                    SourceRead::NotFound => {
+                        sources.push((name, SourceState::Ok));
+                    }
+                    SourceRead::Lost(reason) => {
+                        sources.push((name.clone(), SourceState::Lost));
+                        lost.push(name.clone());
+                        if !warned.contains(&name) {
+                            warned.push(name.clone());
+                            warnings.push(format!(
+                                "WARNING: source {name} lost for {package}: {reason}"
+                            ));
+                        }
+                        if !lost_sources.contains(&name) {
+                            lost_sources.push(name);
+                        }
+                    }
+                }
+            }
+            if !determined {
+                undetermined.push(package.clone());
+            }
+            covered.push(PackageCoverage {
+                package: package.clone(),
+                sources,
+                lost,
+            });
+        }
+        let verdict = if !lost_sources.is_empty() || !undetermined.is_empty() {
+            CoverageVerdict::Partial {
+                lost: lost_sources,
+                undetermined,
+            }
+        } else if !deliberate_skips.is_empty() {
+            CoverageVerdict::CompleteExceptDeliberate(deliberate_skips.to_vec())
+        } else {
+            CoverageVerdict::Complete
+        };
+        Ok(UpdaterDiscovery {
+            packages: covered,
+            warnings,
+            verdict,
+        })
+    }
+
+    /// The run-level state per source: `Ok` when it served every
+    /// package, `Degraded` when it lost some but served others,
+    /// `Lost` when it served none.
+    pub fn source_states(&self) -> Vec<(String, SourceState)> {
+        let mut states: Vec<(String, SourceState)> = Vec::new();
+        for coverage in &self.packages {
+            for (source, state) in &coverage.sources {
+                let entry = states
+                    .iter_mut()
+                    .find(|(name, _)| name == source)
+                    .map(|(_, state)| state);
+                match entry {
+                    None => states.push((source.clone(), *state)),
+                    Some(existing) => {
+                        if *existing != *state {
+                            *existing = SourceState::Degraded;
+                        }
+                    }
+                }
+            }
+        }
+        states
+    }
+
+    /// The typed per-source updates for queue items, for the daemon
+    /// core to apply with `Queue::set_source_state`.
+    pub fn source_state_updates(&self) -> Vec<SourceStateUpdate> {
+        let mut updates = Vec::new();
+        for coverage in &self.packages {
+            for (source, state) in &coverage.sources {
+                updates.push(SourceStateUpdate {
+                    package: coverage.package.clone(),
+                    source: source.clone(),
+                    state: *state,
+                });
+            }
+        }
+        updates
+    }
+}
+
+// ---------------------------------------------------------------------
+// Delta watch
+// ---------------------------------------------------------------------
+
+/// The stored (baseline) state for one delta leg, from the queue
+/// store: handle to state (`new` / `review` / `open`, …). A
+/// maintenance request's handle carries its kind as a prefix —
+/// `maintenance_incident:<id>` / `maintenance_release:<id>` — so
+/// the watch aggregates them instead of reporting per-request
+/// review to-dos.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefSet {
+    pub items: BTreeMap<String, String>,
+}
+
+/// One delta line, in the `watch-submissions.sh` vocabulary.
+/// `NOCHANGE` stays silent: no lines, `changed` false.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeltaLine {
+    NewSr {
+        id: String,
+    },
+    SrStateChange {
+        id: String,
+        from: String,
+        to: String,
+    },
+    ResolveSr {
+        id: String,
+    },
+    NewIncomingSr {
+        id: String,
+    },
+    ResolveIncomingSr {
+        id: String,
+    },
+    NewPr {
+        reference: String,
+    },
+    PrStateChange {
+        reference: String,
+        from: String,
+        to: String,
+    },
+    ResolvePr {
+        reference: String,
+    },
+    /// Maintenance requests aggregate into one counted line,
+    /// never per-request review to-dos.
+    MaintenanceAggregate {
+        new: usize,
+        closed: usize,
+    },
+}
+
+/// The delta between the stored state and the current reads.
+#[derive(Debug, Clone, Default)]
+pub struct DeltaOutcome {
+    pub changed: bool,
+    pub lines: Vec<DeltaLine>,
+    pub warnings: Vec<String>,
+    /// Legs whose diff was skipped (failed, or a full page):
+    /// their stored sets stay untouched.
+    pub skipped_legs: Vec<String>,
+}
+
+/// The inputs to one delta diff: the stored sets and the current
+/// reads. A `None` current set means that leg's read failed.
+#[derive(Debug, Clone)]
+pub struct DeltaInput {
+    pub stored_outgoing: RefSet,
+    pub current_outgoing: Option<RefSet>,
+    pub stored_incoming: RefSet,
+    pub current_incoming: Option<RefSet>,
+    pub stored_prs: RefSet,
+    pub current_prs: Option<RefSet>,
+    /// A full incoming page (default 250) skips that leg's diff
+    /// rather than reporting unprovable RESOLVEs.
+    pub incoming_cap: usize,
+    /// A full PR page (default 50) skips that leg's diff.
+    pub pr_cap: usize,
+}
+
+impl Default for DeltaInput {
+    fn default() -> Self {
+        DeltaInput {
+            stored_outgoing: RefSet::default(),
+            current_outgoing: None,
+            stored_incoming: RefSet::default(),
+            current_incoming: None,
+            stored_prs: RefSet::default(),
+            current_prs: None,
+            incoming_cap: 250,
+            pr_cap: 50,
+        }
+    }
+}
+
+/// Diff active SRs, incoming requests and open PRs against the
+/// stored state. The OBS leg hard-fails (`Err`, baseline
+/// untouched; the caller keeps the stored state); the incoming
+/// and Gitea legs fail soft (diff skipped, stored set kept, a
+/// `! <leg> unavailable` warning — a leg failure never fabricates
+/// RESOLVE lines). A full page likewise skips that leg's diff.
+pub fn diff_delta(input: DeltaInput) -> Result<DeltaOutcome, DiscoveryError> {
+    let mut outcome = DeltaOutcome::default();
+    // The OBS leg hard-fails: an empty OBS read while the baseline
+    // holds outgoing SRs is an error too — an empty read is not proof
+    // nothing is active, and the resolve loop below would otherwise
+    // fabricate a RESOLVE for every stored SR.
+    let Some(current_outgoing) = &input.current_outgoing else {
+        return Err(DiscoveryError(
+            "delta watch: OBS leg unavailable, baseline untouched".to_string(),
+        ));
+    };
+    if current_outgoing.items.is_empty() && !input.stored_outgoing.items.is_empty() {
+        return Err(DiscoveryError(
+            "delta watch: OBS leg returned an empty outgoing set while the baseline holds outgoing SRs — an empty read is not proof nothing is active, baseline untouched".to_string(),
+        ));
+    }
+    diff_leg(
+        &input.stored_outgoing,
+        current_outgoing,
+        |id| DeltaLine::NewSr { id },
+        |id, from, to| DeltaLine::SrStateChange { id, from, to },
+        |id| DeltaLine::ResolveSr { id },
+        &mut outcome,
+    );
+    // The incoming leg fails soft.
+    match &input.current_incoming {
+        None => {
+            outcome.warnings.push("! incoming unavailable".to_string());
+            outcome.skipped_legs.push("incoming".to_string());
+        }
+        Some(current) => {
+            if input.incoming_cap > 0 && current.items.len() >= input.incoming_cap {
+                outcome.warnings.push(format!(
+                    "! incoming unavailable: full page of {} rows, diff skipped rather than reporting unprovable RESOLVEs",
+                    input.incoming_cap
+                ));
+                outcome.skipped_legs.push("incoming".to_string());
+            } else {
+                diff_incoming(&input.stored_incoming, current, &mut outcome);
+            }
+        }
+    }
+    // The Gitea leg fails soft.
+    match &input.current_prs {
+        None => {
+            outcome.warnings.push("! gitea unavailable".to_string());
+            outcome.skipped_legs.push("gitea".to_string());
+        }
+        Some(current) => {
+            if input.pr_cap > 0 && current.items.len() >= input.pr_cap {
+                outcome.warnings.push(format!(
+                    "! gitea unavailable: full page of {} rows, diff skipped rather than reporting unprovable RESOLVEs",
+                    input.pr_cap
+                ));
+                outcome.skipped_legs.push("gitea".to_string());
+            } else {
+                diff_leg(
+                    &input.stored_prs,
+                    current,
+                    |reference| DeltaLine::NewPr { reference },
+                    |reference, from, to| DeltaLine::PrStateChange {
+                        reference,
+                        from,
+                        to,
+                    },
+                    |reference| DeltaLine::ResolvePr { reference },
+                    &mut outcome,
+                );
+            }
+        }
+    }
+    outcome.changed = !outcome.lines.is_empty();
+    Ok(outcome)
+}
+
+/// Diff one leg's stored set against its current set, in the
+/// NEW / state-change / RESOLVE vocabulary. `new`, `change` and
+/// `resolve` build the leg's line shapes.
+fn diff_leg(
+    stored: &RefSet,
+    current: &RefSet,
+    new: impl Fn(String) -> DeltaLine,
+    change: impl Fn(String, String, String) -> DeltaLine,
+    resolve: impl Fn(String) -> DeltaLine,
+    outcome: &mut DeltaOutcome,
+) {
+    for (handle, state) in &current.items {
+        match stored.items.get(handle) {
+            None => outcome.lines.push(new(handle.clone())),
+            Some(previous) if previous != state => {
+                outcome
+                    .lines
+                    .push(change(handle.clone(), previous.clone(), state.clone()))
+            }
+            _ => {}
+        }
+    }
+    for handle in stored.items.keys() {
+        if !current.items.contains_key(handle) {
+            outcome.lines.push(resolve(handle.clone()));
+        }
+    }
+}
+
+/// Diff the incoming leg: maintenance requests aggregate into one
+/// counted line; the rest diff like any other leg.
+fn diff_incoming(stored: &RefSet, current: &RefSet, outcome: &mut DeltaOutcome) {
+    let mut stored_plain: BTreeMap<String, String> = BTreeMap::new();
+    let mut current_plain: BTreeMap<String, String> = BTreeMap::new();
+    let mut stored_maintenance = 0usize;
+    let mut current_maintenance = 0usize;
+    for (handle, state) in &stored.items {
+        if is_maintenance(handle) {
+            stored_maintenance += 1;
+        } else {
+            stored_plain.insert(handle.clone(), state.clone());
+        }
+    }
+    for (handle, state) in &current.items {
+        if is_maintenance(handle) {
+            current_maintenance += 1;
+        } else {
+            current_plain.insert(handle.clone(), state.clone());
+        }
+    }
+    diff_leg(
+        &RefSet {
+            items: stored_plain,
+        },
+        &RefSet {
+            items: current_plain,
+        },
+        |id| DeltaLine::NewIncomingSr { id },
+        |id, from, to| DeltaLine::SrStateChange { id, from, to },
+        |id| DeltaLine::ResolveIncomingSr { id },
+        outcome,
+    );
+    let new = current_maintenance.saturating_sub(stored_maintenance);
+    let closed = stored_maintenance.saturating_sub(current_maintenance);
+    if new > 0 || closed > 0 {
+        outcome
+            .lines
+            .push(DeltaLine::MaintenanceAggregate { new, closed });
+    }
+}
+
+fn is_maintenance(handle: &str) -> bool {
+    handle.starts_with("maintenance_incident:") || handle.starts_with("maintenance_release:")
+}
+
+/// Fetch the final state for RESOLVE lines, for outgoing OBS SRs
+/// only (the script's `--resolve` shape): `accepted by X` /
+/// `declined by X: "…"` / `superseded by #N` / `revoked by X`.
+/// A fetch failure for one id reads "final state unknown", never
+/// a fabricated outcome. PR RESOLVE lines never fetch, and NEW
+/// INCOMING lines never fetch anything.
+pub fn fetch_final_states(source: &dyn PullRequestSource, ids: &[u64]) -> Vec<(u64, String)> {
+    let mut states = Vec::new();
+    for id in ids {
+        match source.obs_request(*id) {
+            Ok(request) => {
+                let state = &request.state;
+                let rendered = match state.name {
+                    geectl::obs::RequestState::Accepted => {
+                        format!("accepted by {}", state.who)
+                    }
+                    geectl::obs::RequestState::Declined => {
+                        if state.comment.is_empty() {
+                            format!("declined by {}", state.who)
+                        } else {
+                            format!("declined by {}: {:?}", state.who, state.comment)
+                        }
+                    }
+                    geectl::obs::RequestState::Superseded => match state.superseded_by {
+                        Some(by) => format!("superseded by #{by}"),
+                        None => "superseded".to_string(),
+                    },
+                    geectl::obs::RequestState::Revoked => {
+                        format!("revoked by {}", state.who)
+                    }
+                    other => format!("state {}", other.as_str()),
+                };
+                states.push((*id, rendered));
+            }
+            Err(error) => {
+                states.push((*id, format!("final state unknown: {error}")));
+            }
+        }
+    }
+    states
+}
+
+// ---------------------------------------------------------------------
+// Status view
+// ---------------------------------------------------------------------
+
+/// The default row cap for the status view: excess non-decline
+/// rows are dropped (all declines kept), and the view announces
+/// the cut.
+pub const STATUS_ROW_LIMIT_DEFAULT: usize = 40;
+
+/// The STALE state of one status row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleState {
+    Fresh,
+    /// The source changed after the pinned revision, with a
+    /// refile hint for the row.
+    Stale {
+        reason: String,
+    },
+    /// Not checked, with the reason (no pinned revision, several
+    /// actions, a failed read, the detail budget reached).
+    NotChecked {
+        reason: String,
+    },
+}
+
+/// One row of the unified status view: an OBS SR or a Gitea PR.
+#[derive(Debug, Clone)]
+pub struct StatusRow {
+    pub reference: String,
+    pub title: String,
+    pub author: String,
+    pub status: PullRequestStatus,
+    pub stale: StaleState,
+    /// Notes for the row: decline reasons, un-fetched lookups.
+    pub note: String,
+}
+
+/// The unified status view: OBS SRs + Gitea PRs, declines first.
+#[derive(Debug, Clone, Default)]
+pub struct StatusView {
+    pub rows: Vec<StatusRow>,
+    pub shown: usize,
+    pub total: usize,
+    /// True when the row cap dropped rows: the view announces the
+    /// cut (`N of M shown`), never silently.
+    pub truncated: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Options for the status view. `row_limit` is `Some(40)` by
+/// default; `None` (or `Some(0)`) removes the cap. The deadline
+/// of the script — 80 seconds gating per-item lookups — is a
+/// daemon-side bound here: `max_detail_lookups` caps the per-item
+/// `show` and source reads per sweep. Discovery itself (the
+/// search) is not gated.
+#[derive(Debug, Clone)]
+pub struct StatusOpts {
+    pub row_limit: Option<usize>,
+    pub max_detail_lookups: usize,
+}
+
+impl Default for StatusOpts {
+    fn default() -> Self {
+        StatusOpts {
+            row_limit: Some(STATUS_ROW_LIMIT_DEFAULT),
+            max_detail_lookups: 100,
+        }
+    }
+}
+
+/// The source reads STALE detection needs, over geectl's OBS
+/// client. Production passes `ObsClient`; tests inject a fake.
+///
+/// One source listing: the listing's srcmd5 (`None` when the
+/// package carries no revision) with the files as name-to-md5.
+pub type SourceListing = (Option<String>, BTreeMap<String, Option<String>>);
+
+pub trait SourceHead {
+    /// The files of `project/package` at `rev` (`None` for the
+    /// current revision), excluding `_scmsync.obsinfo`, as
+    /// name-to-md5, with the listing's srcmd5 (`None` when the
+    /// package carries no revision). A file present without an md5
+    /// reads as `None`: it participates in the comparison as a
+    /// missing-md5 marker, never dropped — a file added without an
+    /// md5 is a change. One listing serves both the revision-guard
+    /// check and the file comparison, so the current revision is
+    /// fetched once per STALE check, never twice.
+    fn files_at(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<SourceListing, GeectlError>;
+}
+
+impl SourceHead for ObsClient<'_> {
+    fn files_at(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<SourceListing, GeectlError> {
+        let spec = rev.map(RevisionSpec::parse).transpose()?;
+        let listing = self.list_files(project, package, spec.as_ref(), false)?;
+        Ok((
+            listing.srcmd5,
+            listing
+                .entries
+                .into_iter()
+                .filter(|file| file.name != "_scmsync.obsinfo")
+                .map(|file| (file.name, file.md5))
+                .collect(),
+        ))
+    }
+}
+
+/// Build the unified status view over `summaries`: declines first
+/// (where "bad" also covers STALE rows), then the rest in server
+/// order. The row cap keeps all declines and drops excess
+/// non-decline rows, announcing the cut. Past the detail budget,
+/// rows carry "(not fetched: detail budget reached)" for the
+/// lookups and "; STALE not checked (detail budget reached)".
+pub fn status_view(
+    source: &dyn PullRequestSource,
+    heads: &dyn SourceHead,
+    summaries: Vec<PullRequestSummary>,
+    opts: StatusOpts,
+) -> StatusView {
+    let total = summaries.len();
+    let mut lookups = 0usize;
+    let mut rows: Vec<StatusRow> = Vec::new();
+    for summary in &summaries {
+        let mut stale = StaleState::NotChecked {
+            reason: "not an OBS submit request".to_string(),
+        };
+        let mut note = String::new();
+        if matches!(summary.reference, PullRequestRef::Obs(_)) {
+            let (state, row_note) = stale_for(
+                source,
+                heads,
+                summary,
+                &mut lookups,
+                opts.max_detail_lookups,
+            );
+            stale = state;
+            note = row_note;
+        }
+        rows.push(StatusRow {
+            reference: summary.reference.to_string(),
+            title: summary.title.clone(),
+            author: summary.author.clone(),
+            status: summary.status,
+            stale,
+            note,
+        });
+    }
+    // Declines first, then STALE rows, then the rest in order.
+    rows.sort_by_key(|row| {
+        (
+            row.status != PullRequestStatus::Declined,
+            !matches!(row.stale, StaleState::Stale { .. }),
+        )
+    });
+    let mut view = StatusView {
+        rows,
+        shown: 0,
+        total,
+        truncated: false,
+        warnings: Vec::new(),
+    };
+    let limit = opts.row_limit.unwrap_or(0);
+    if limit > 0 && view.rows.len() > limit {
+        let declines: Vec<StatusRow> = view
+            .rows
+            .iter()
+            .filter(|row| row.status == PullRequestStatus::Declined)
+            .cloned()
+            .collect();
+        let rest: Vec<StatusRow> = view
+            .rows
+            .iter()
+            .filter(|row| row.status != PullRequestStatus::Declined)
+            .cloned()
+            .collect();
+        let mut kept = declines;
+        let remaining = limit.saturating_sub(kept.len());
+        kept.extend(rest.into_iter().take(remaining));
+        view.rows = kept;
+        view.truncated = true;
+        view.warnings.push(format!(
+            "{} of {} shown — row limit {} (uncapped with no limit)",
+            view.rows.len(),
+            total,
+            limit
+        ));
+    }
+    view.shown = view.rows.len();
+    view
+}
+
+/// STALE detection for one OBS summary: an expanded file
+/// comparison excluding `_scmsync.obsinfo` between the SR's pinned
+/// revision and the source's current revision. The pinned revision
+/// (numeric in the common case) is never string-compared against
+/// the current expanded srcmd5 — unlike quantities — the file
+/// comparison is the check. A changed source yields STALE with a
+/// refile hint. Multi-action requests and requests pinning no
+/// revision are not checked.
+fn stale_for(
+    source: &dyn PullRequestSource,
+    heads: &dyn SourceHead,
+    summary: &PullRequestSummary,
+    lookups: &mut usize,
+    max_detail_lookups: usize,
+) -> (StaleState, String) {
+    if summary.action_count != 1 {
+        return (
+            StaleState::NotChecked {
+                reason: format!("{} actions", summary.action_count),
+            },
+            String::new(),
+        );
+    }
+    if *lookups >= max_detail_lookups {
+        return (
+            StaleState::NotChecked {
+                reason: "detail budget reached".to_string(),
+            },
+            "(not fetched: detail budget reached)".to_string(),
+        );
+    }
+    *lookups += 1;
+    let pull_request = match source.show(&summary.reference) {
+        Ok(pr) => pr,
+        Err(error) => {
+            return (
+                StaleState::NotChecked {
+                    reason: format!("detail fetch failed: {error}"),
+                },
+                "(not fetched: detail fetch failed)".to_string(),
+            );
+        }
+    };
+    let Some(pinned) = &pull_request.source.commit else {
+        return (
+            StaleState::NotChecked {
+                reason: "no pinned revision".to_string(),
+            },
+            String::new(),
+        );
+    };
+    let Some((project, package)) = split_repository(&pull_request.source.repository) else {
+        return (
+            StaleState::NotChecked {
+                reason: "source repository is not project/package".to_string(),
+            },
+            String::new(),
+        );
+    };
+    if *lookups >= max_detail_lookups {
+        return (
+            StaleState::NotChecked {
+                reason: "detail budget reached".to_string(),
+            },
+            "(not fetched: detail budget reached); STALE not checked (detail budget reached)"
+                .to_string(),
+        );
+    }
+    *lookups += 1;
+    // One listing serves both the revision guard and the file
+    // comparison: the current files arrive with their srcmd5, so
+    // the current revision is fetched once per STALE check, never
+    // twice.
+    let (current, current_files) = match heads.files_at(project, package, None) {
+        Ok((current, files)) => (current, files),
+        Err(error) => {
+            return (
+                StaleState::NotChecked {
+                    reason: format!("current file comparison failed: {error}"),
+                },
+                "(not fetched: current file comparison failed)".to_string(),
+            );
+        }
+    };
+    if current.is_none() {
+        return (
+            StaleState::NotChecked {
+                reason: "source carries no revision".to_string(),
+            },
+            String::new(),
+        );
+    }
+    // No fast path on the revision strings: the pinned revision is
+    // numeric in the common case while the current read is the
+    // expanded srcmd5, so an equality would never hold for a numeric
+    // pin. The expanded file comparison below is the check:
+    // identical files mean no content change since the pin.
+    if *lookups >= max_detail_lookups {
+        return (
+            StaleState::NotChecked {
+                reason: "detail budget reached".to_string(),
+            },
+            "(not fetched: detail budget reached); STALE not checked (detail budget reached)"
+                .to_string(),
+        );
+    }
+    *lookups += 1;
+    let pinned_files = match heads.files_at(project, package, Some(pinned)) {
+        Ok((_, files)) => files,
+        Err(error) => {
+            return (
+                StaleState::NotChecked {
+                    reason: format!("pinned file comparison failed: {error}"),
+                },
+                "(not fetched: pinned file comparison failed)".to_string(),
+            );
+        }
+    };
+    if pinned_files == current_files {
+        return (StaleState::Fresh, String::new());
+    }
+    (
+        StaleState::Stale {
+            reason: "source changed after the pinned revision".to_string(),
+        },
+        format!(
+            "STALE — source changed after the pinned revision; refile against {project}/{package}"
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------
+// Dispatch gate
+// ---------------------------------------------------------------------
+
+/// How the reviewer-role lookup read: the gate's check 5. A failed
+/// meta read is `Unknown`, never "no reviewer role".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReviewerRoleRead {
+    #[default]
+    None,
+    Present(String),
+    Unknown(String),
+}
+
+/// The dispatch-gate verdict, in precedence order: in-flight STOP,
+/// then INCOMING, then landed-STOP, then FORWARD, then PROCEED.
+/// `CheckFailed`
+/// is the fail-closed verdict when the gate cannot read its
+/// inputs. Usage errors are `Err(GateError)`, not a verdict:
+/// CHECK-FAILED covers failed reads, not bad calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateKind {
+    Stop,
+    Incoming,
+    LandedStop,
+    Forward,
+    Proceed,
+    CheckFailed,
+}
+
+/// A gate verdict with its reasons, and notices that do not change
+/// the verdict (the reviewer-role notice: branch, do not commit
+/// directly).
+#[derive(Debug, Clone)]
+pub struct GateVerdict {
+    pub kind: GateKind,
+    pub reasons: Vec<String>,
+    pub notices: Vec<String>,
+}
+
+/// A usage error for the gate: bad input, not a failed read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateError(pub String);
+
+impl fmt::Display for GateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "dispatch gate usage error: {}", self.0)
+    }
+}
+
+impl std::error::Error for GateError {}
+
+/// The dispatch gate's inputs, over queue items in the single
+/// store plus forge reads. The lists carry handles (`obs:<id>` /
+/// `gitea:<owner>/<repo>#<n>`). Submit actions only: a
+/// `set_bugowner` / `add_role` / `delete` request is not an update
+/// in flight, so the caller filters those out of the lists before
+/// calling. The Gitea PR leg runs only when the devel project has
+/// scmsync: the caller leaves `own_prs` empty for a non-scmsync
+/// devel project.
+#[derive(Debug, Clone, Default)]
+pub struct GateInput {
+    pub package: String,
+    /// Outgoing devel→Factory SRs in flight (any creator).
+    pub outgoing: Vec<String>,
+    /// The user's own items in the incoming set.
+    pub own_incoming: Vec<String>,
+    /// The user's own open Gitea PRs on a scmsync devel repo.
+    pub own_prs: Vec<String>,
+    /// The target-agnostic `/search/request` sweep's blocking hits.
+    pub sweep_blocking: Vec<String>,
+    /// Contributors' submissions in flight (reviewable by the user).
+    pub contributor_incoming: Vec<String>,
+    /// In-flight items that are not the user's to review (the
+    /// maintainership lookup said so): they still block.
+    pub foreign_in_flight: Vec<String>,
+    /// Devel and target already at the same version.
+    pub landed: bool,
+    /// A stranded devel update (a forward is due).
+    pub stranded_forward: bool,
+    /// Whether the devel project has `<scmsync>`. `None` means
+    /// the read failed: the gate fails closed.
+    pub devel_scmsync: Option<bool>,
+    /// The reviewer-role lookup for the package.
+    pub reviewer_role: ReviewerRoleRead,
+    /// Failed gate inputs (devel spec Version / `.changes`
+    /// header check, review-stamp read, …): any entry fails the
+    /// gate closed.
+    pub input_errors: Vec<String>,
+}
+
+/// Decide whether `package` takes a new worker, in precedence
+/// order: in-flight STOP > INCOMING > landed-STOP > FORWARD >
+/// PROCEED. A gate that cannot read its inputs fails closed
+/// (`CheckFailed`) instead of reporting proceed.
+pub fn dispatch_gate(input: GateInput) -> Result<GateVerdict, GateError> {
+    if input.package.is_empty() {
+        return Err(GateError("package must not be empty".to_string()));
+    }
+    if input.devel_scmsync == Some(false) && !input.own_prs.is_empty() {
+        return Err(GateError(
+            "own Gitea PRs listed for a devel project without scmsync: the PR leg runs only on a scmsync devel project".to_string(),
+        ));
+    }
+    let mut reasons = Vec::new();
+    for error in &input.input_errors {
+        reasons.push(format!("gate input unreadable: {error}"));
+    }
+    if input.devel_scmsync.is_none() {
+        reasons.push("devel scmsync state unknown".to_string());
+    }
+    if let ReviewerRoleRead::Unknown(reason) = &input.reviewer_role {
+        reasons.push(format!("reviewer-role lookup failed: {reason}"));
+    }
+    if !reasons.is_empty() {
+        return Ok(GateVerdict {
+            kind: GateKind::CheckFailed,
+            reasons,
+            notices: Vec::new(),
+        });
+    }
+    let mut notices = Vec::new();
+    if let ReviewerRoleRead::Present(detail) = &input.reviewer_role {
+        notices.push(format!(
+            "reviewer role: {detail} — branch, do not commit directly"
+        ));
+    }
+    // In-flight STOP first: your own request in flight still wins
+    // over INCOMING. Only the incoming leg narrows to your own;
+    // outgoing and sweep-blocking STOPs fire for any creator.
+    let mut stop_reasons = Vec::new();
+    if !input.outgoing.is_empty() {
+        stop_reasons.push(format!(
+            "outgoing SRs in flight: {}",
+            input.outgoing.join(", ")
+        ));
+    }
+    if !input.own_incoming.is_empty() {
+        stop_reasons.push(format!(
+            "own incoming items in flight: {}",
+            input.own_incoming.join(", ")
+        ));
+    }
+    if !input.own_prs.is_empty() {
+        stop_reasons.push(format!("own PRs in flight: {}", input.own_prs.join(", ")));
+    }
+    if !input.sweep_blocking.is_empty() {
+        stop_reasons.push(format!(
+            "sweep-blocking requests: {}",
+            input.sweep_blocking.join(", ")
+        ));
+    }
+    if !input.foreign_in_flight.is_empty() {
+        stop_reasons.push(format!(
+            "in-flight items, not yours to review: {}",
+            input.foreign_in_flight.join(", ")
+        ));
+    }
+    if !stop_reasons.is_empty() {
+        return Ok(GateVerdict {
+            kind: GateKind::Stop,
+            reasons: stop_reasons,
+            notices,
+        });
+    }
+    if !input.contributor_incoming.is_empty() {
+        return Ok(GateVerdict {
+            kind: GateKind::Incoming,
+            reasons: vec![format!(
+                "contributors' submissions in flight: {}",
+                input.contributor_incoming.join(", ")
+            )],
+            notices,
+        });
+    }
+    if input.landed {
+        return Ok(GateVerdict {
+            kind: GateKind::LandedStop,
+            reasons: vec!["devel and target already at the same version".to_string()],
+            notices,
+        });
+    }
+    if input.stranded_forward {
+        return Ok(GateVerdict {
+            kind: GateKind::Forward,
+            reasons: vec!["stranded devel update: a forward is due".to_string()],
+            notices,
+        });
+    }
+    Ok(GateVerdict {
+        kind: GateKind::Proceed,
+        reasons: Vec::new(),
+        notices,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geectl::gitea::GiteaUser;
+    use geectl::obs::{BuildResults, DryRun as GeectlDryRun, Request};
+    use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewComment, ReviewOpinion};
+
+    // -- Fakes -------------------------------------------------------
+
+    fn summary(
+        reference: PullRequestRef,
+        author: &str,
+        status: PullRequestStatus,
+    ) -> PullRequestSummary {
+        PullRequestSummary {
+            reference,
+            title: format!("title for {author}"),
+            author: author.to_string(),
+            status,
+            source: PullRequestEndpoint {
+                repository: "home:alice/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+            target: PullRequestEndpoint {
+                repository: "devel:foo/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+            action_count: 1,
+        }
+    }
+
+    fn pull_request(
+        reference: PullRequestRef,
+        author: &str,
+        reviews: Vec<ReviewOpinion>,
+        commit: Option<&str>,
+    ) -> PullRequest {
+        PullRequest {
+            reference,
+            title: "title".to_string(),
+            description: String::new(),
+            author: author.to_string(),
+            status: PullRequestStatus::Open,
+            draft: false,
+            merged: false,
+            mergeable: None,
+            merge_base: None,
+            source: PullRequestEndpoint {
+                repository: "home:alice/foo".to_string(),
+                branch: None,
+                commit: commit.map(|c| c.to_string()),
+            },
+            target: PullRequestEndpoint {
+                repository: "devel:foo/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+            action_count: 1,
+            reviews,
+            labels: Vec::new(),
+        }
+    }
+
+    fn opinion(reviewer: &str, group: Option<&str>, team_id: Option<i64>) -> ReviewOpinion {
+        ReviewOpinion {
+            reviewer: reviewer.to_string(),
+            team_id,
+            group: group.map(|g| g.to_string()),
+            state: OpinionState::Asked,
+            comment: String::new(),
+            when: None,
+        }
+    }
+
+    struct FakeSource {
+        obs: Vec<PullRequestSummary>,
+        gitea: Vec<PullRequestSummary>,
+        details: BTreeMap<String, PullRequest>,
+        maintainers: BTreeMap<String, Vec<NamedRole>>,
+        project_maintainers: BTreeMap<String, Vec<String>>,
+        team_members: BTreeMap<i64, Vec<String>>,
+        obs_error: Option<String>,
+        gitea_error: Option<String>,
+        detail_error: Option<String>,
+        requests: BTreeMap<u64, Request>,
+    }
+
+    impl FakeSource {
+        fn new() -> Self {
+            FakeSource {
+                obs: Vec::new(),
+                gitea: Vec::new(),
+                details: BTreeMap::new(),
+                maintainers: BTreeMap::new(),
+                project_maintainers: BTreeMap::new(),
+                team_members: BTreeMap::new(),
+                obs_error: None,
+                gitea_error: None,
+                detail_error: None,
+                requests: BTreeMap::new(),
+            }
+        }
+    }
+
+    fn geectl_error(message: &str) -> GeectlError {
+        GeectlError::new(geectl::error::ErrorKind::ServerError, message.to_string())
+    }
+
+    impl PullRequestSource for FakeSource {
+        fn search(
+            &self,
+            query: &PullRequestSearch,
+        ) -> Result<Vec<PullRequestSummary>, GeectlError> {
+            match query.backend {
+                Some(PullRequestBackend::Obs) => match &self.obs_error {
+                    Some(message) => Err(geectl_error(message)),
+                    None => Ok(self.obs.clone()),
+                },
+                Some(PullRequestBackend::Gitea) => match &self.gitea_error {
+                    Some(message) => Err(geectl_error(message)),
+                    None => Ok(self.gitea.clone()),
+                },
+                None => Err(geectl_error("unscoped search: pass a backend")),
+            }
+        }
+
+        fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
+            if let Some(message) = &self.detail_error {
+                return Err(geectl_error(message));
+            }
+            self.details
+                .get(&reference.to_string())
+                .cloned()
+                .ok_or_else(|| geectl_error("no such pull request"))
+        }
+
+        fn diff(&self, _reference: &PullRequestRef) -> Result<String, GeectlError> {
+            unimplemented!()
+        }
+
+        fn build_results(
+            &self,
+            _project: &str,
+            _package: &str,
+        ) -> Result<BuildResults, GeectlError> {
+            unimplemented!()
+        }
+
+        fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
+            Ok(self
+                .maintainers
+                .get(&format!("{project}/{package}"))
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        fn comment(
+            &self,
+            _reference: &PullRequestRef,
+            _body: &str,
+            _dry_run: &GeectlDryRun,
+        ) -> Result<Option<ReviewComment>, GeectlError> {
+            unimplemented!()
+        }
+
+        fn comments(&self, _reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
+            unimplemented!()
+        }
+
+        fn request_changes(
+            &self,
+            _reference: &PullRequestRef,
+            _message: Option<&str>,
+            _commit: Option<&str>,
+            _dry_run: &GeectlDryRun,
+        ) -> Result<Option<ReviewOpinion>, GeectlError> {
+            unimplemented!()
+        }
+
+        fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
+            self.requests
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| geectl_error("no such request"))
+        }
+
+        fn whoami(&self) -> Result<GiteaUser, GeectlError> {
+            unimplemented!()
+        }
+
+        fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
+            Ok(self
+                .team_members
+                .get(&team_id)
+                .map(|members| members.iter().any(|member| member == login))
+                .unwrap_or(false))
+        }
+
+        fn group_members(&self, _group: &str) -> Result<Vec<String>, GeectlError> {
+            unimplemented!()
+        }
+    }
+
+    impl ProjectMetaRead for FakeSource {
+        fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
+            Ok(self
+                .project_maintainers
+                .get(project)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        fn project_has_scmsync(&self, _project: &str) -> Result<bool, GeectlError> {
+            Ok(true)
+        }
+    }
+
+    struct FakeHeads {
+        current: BTreeMap<String, String>,
+        files: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    }
+
+    impl FakeHeads {
+        fn new() -> Self {
+            FakeHeads {
+                current: BTreeMap::new(),
+                files: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl SourceHead for FakeHeads {
+        fn files_at(
+            &self,
+            project: &str,
+            package: &str,
+            rev: Option<&str>,
+        ) -> Result<SourceListing, GeectlError> {
+            let key = match rev {
+                Some(rev) => format!("{project}/{package}@{rev}"),
+                None => format!("{project}/{package}@current"),
+            };
+            // The current revision is known only for the current
+            // listing; a pinned listing's srcmd5 is unused.
+            let srcmd5 = match rev {
+                Some(_) => None,
+                None => self.current.get(&format!("{project}/{package}")).cloned(),
+            };
+            Ok((srcmd5, self.files.get(&key).cloned().unwrap_or_default()))
+        }
+    }
+
+    struct FakeProbe {
+        name: &'static str,
+        read: SourceRead,
+    }
+
+    impl SourceProbe for FakeProbe {
+        fn source_name(&self) -> &'static str {
+            self.name
+        }
+
+        fn probe(&self, _package: &str) -> SourceRead {
+            self.read.clone()
+        }
+    }
+
+    // -- Reviewer discovery ------------------------------------------
+
+    #[test]
+    fn reviewer_buckets_and_own_drop() {
+        let mut source = FakeSource::new();
+        let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        let obs_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        let obs_own = summary(PullRequestRef::Obs(3), "carol", PullRequestStatus::Open);
+        source.obs = vec![obs_a.clone(), obs_b.clone(), obs_own.clone()];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.details.insert(
+            "obs:2".to_string(),
+            pull_request(
+                PullRequestRef::Obs(2),
+                "bob",
+                vec![opinion("user carol", None, None)],
+                None,
+            ),
+        );
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(2));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_malformed_target_repository_reads_unknown() {
+        let mut source = FakeSource::new();
+        let mut item = summary(PullRequestRef::Obs(11), "alice", PullRequestStatus::Open);
+        item.target.repository = "devel:foo".to_string();
+        source.obs = vec![item.clone()];
+        source.details.insert(
+            "obs:11".to_string(),
+            pull_request(PullRequestRef::Obs(11), "alice", vec![], None),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.bucket_a.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].handle, "obs:11");
+        assert!(discovery.unknown_items[0]
+            .reason
+            .contains("not project/package"));
+    }
+
+    #[test]
+    fn reviewer_by_group_skipped_even_as_member() {
+        let mut source = FakeSource::new();
+        let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs.clone()];
+        source.details.insert(
+            "obs:7".to_string(),
+            pull_request(
+                PullRequestRef::Obs(7),
+                "alice",
+                vec![opinion("group reviewers", Some("reviewers"), None)],
+                None,
+            ),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.bucket_b.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_unrecognized_target_part_reads_unknown() {
+        // A `describe()` part that is none of `user `/`group `/
+        // `project ` — a future `ReviewTarget` variant, say — reads
+        // UNKNOWN, never silently `No`.
+        let mut source = FakeSource::new();
+        let obs = summary(PullRequestRef::Obs(31), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs.clone()];
+        source.details.insert(
+            "obs:31".to_string(),
+            pull_request(
+                PullRequestRef::Obs(31),
+                "alice",
+                vec![opinion("team reviewers", None, None)],
+                None,
+            ),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.bucket_b.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].handle, "obs:31");
+        assert!(discovery.unknown_items[0]
+            .reason
+            .contains("unrecognized review target part"));
+    }
+
+    #[test]
+    fn reviewer_multi_target_describe_evaluates_every_part() {
+        // `ReviewTarget::describe` joins the parts present with ", ",
+        // so one ask can name several targets: each part is evaluated.
+        let maintainers = vec![NamedRole {
+            name: "carol".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        // The user named directly, by the user part.
+        let mut source = FakeSource::new();
+        let obs = summary(PullRequestRef::Obs(21), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs.clone()];
+        source.details.insert(
+            "obs:21".to_string(),
+            pull_request(
+                PullRequestRef::Obs(21),
+                "alice",
+                vec![opinion(
+                    "user carol, project devel:foo/package foo",
+                    None,
+                    None,
+                )],
+                None,
+            ),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_b.len(), 1);
+        // The user named only by the project part.
+        let mut source = FakeSource::new();
+        let obs = summary(PullRequestRef::Obs(22), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs.clone()];
+        source.details.insert(
+            "obs:22".to_string(),
+            pull_request(
+                PullRequestRef::Obs(22),
+                "alice",
+                vec![opinion(
+                    "user alice, project devel:foo/package foo",
+                    None,
+                    None,
+                )],
+                None,
+            ),
+        );
+        source
+            .maintainers
+            .insert("devel:foo/foo".to_string(), maintainers.clone());
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_b.len(), 1);
+        // A group part is skipped, the project part still matches.
+        let mut source = FakeSource::new();
+        let obs = summary(PullRequestRef::Obs(23), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs.clone()];
+        source.details.insert(
+            "obs:23".to_string(),
+            pull_request(
+                PullRequestRef::Obs(23),
+                "alice",
+                vec![opinion(
+                    "group reviewers, project devel:foo/package foo",
+                    Some("reviewers"),
+                    None,
+                )],
+                None,
+            ),
+        );
+        source
+            .maintainers
+            .insert("devel:foo/foo".to_string(), maintainers);
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_b.len(), 1);
+    }
+
+    #[test]
+    fn reviewer_gitea_team_reverified_per_pr() {
+        let mut source = FakeSource::new();
+        let pr_member = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        let pr_other = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 2,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        source.gitea = vec![pr_member.clone(), pr_other.clone()];
+        source.details.insert(
+            "gitea:openSUSE/foo#1".to_string(),
+            pull_request(
+                pr_member.reference.clone(),
+                "alice",
+                vec![opinion("@team-a", None, Some(11))],
+                None,
+            ),
+        );
+        source.details.insert(
+            "gitea:openSUSE/foo#2".to_string(),
+            pull_request(
+                pr_other.reference.clone(),
+                "alice",
+                vec![opinion("@team-b", None, Some(22))],
+                None,
+            ),
+        );
+        source.team_members.insert(11, vec!["carol".to_string()]);
+        source.team_members.insert(22, vec!["dave".to_string()]);
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_c.len(), 1);
+        assert_eq!(
+            discovery.bucket_c[0].reference,
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn reviewer_obs_leg_failure_reads_unknown() {
+        let mut source = FakeSource::new();
+        source.obs_error = Some("connection refused".to_string());
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(!discovery.is_complete());
+        assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(discovery.gitea_leg, LegOutcome::Known));
+        assert!(discovery.check_complete().is_err());
+        assert!(discovery.warnings.iter().any(|w| w.contains("UNKNOWN")));
+    }
+
+    #[test]
+    fn reviewer_truncation_warns_loudly() {
+        let mut source = FakeSource::new();
+        for id in 1..=3 {
+            let item = summary(PullRequestRef::Obs(id), "alice", PullRequestStatus::Open);
+            source.details.insert(
+                format!("obs:{id}"),
+                pull_request(PullRequestRef::Obs(id), "alice", vec![], None),
+            );
+            source.obs.push(item);
+        }
+        // No maintainer read matches, so no bucket A: the point is
+        // the truncation itself.
+        let discovery = reviewer_discovery(&source, &source, "carol", 2, 10);
+        assert!(matches!(
+            discovery.obs_leg,
+            LegOutcome::Truncated { shown: 2 }
+        ));
+        assert!(discovery.warnings.iter().any(|w| w.contains("truncated")));
+        assert!(discovery.check_complete().is_err());
+    }
+
+    #[test]
+    fn reviewer_detail_failure_is_unknown_item_leg_stays_known() {
+        let mut source = FakeSource::new();
+        source.obs = vec![summary(
+            PullRequestRef::Obs(9),
+            "alice",
+            PullRequestStatus::Open,
+        )];
+        source.detail_error = Some("timeout".to_string());
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(matches!(discovery.obs_leg, LegOutcome::Known));
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].handle, "obs:9");
+        assert!(discovery.unknown_items[0]
+            .reason
+            .contains("detail fetch failed"));
+    }
+
+    #[test]
+    fn reviewer_detail_budget_reached() {
+        let mut source = FakeSource::new();
+        for id in 1..=2 {
+            source.obs.push(summary(
+                PullRequestRef::Obs(id),
+                "alice",
+                PullRequestStatus::Open,
+            ));
+            source.details.insert(
+                format!("obs:{id}"),
+                pull_request(PullRequestRef::Obs(id), "alice", vec![], None),
+            );
+        }
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 1);
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].reason, "detail budget reached");
+    }
+
+    // -- Updater discovery -------------------------------------------
+
+    #[test]
+    fn updater_complete_and_coverage_states() {
+        let repology = FakeProbe {
+            name: "repology",
+            read: SourceRead::Ok,
+        };
+        let anitya = FakeProbe {
+            name: "anitya",
+            read: SourceRead::NotFound,
+        };
+        let discovery =
+            UpdaterDiscovery::evaluate(&["foo".to_string()], &[&repology, &anitya], &[]).unwrap();
+        assert_eq!(discovery.verdict, CoverageVerdict::Complete);
+        assert!(discovery.warnings.is_empty());
+        assert_eq!(
+            discovery.source_states(),
+            vec![
+                ("repology".to_string(), SourceState::Ok),
+                ("anitya".to_string(), SourceState::Ok),
+            ]
+        );
+        // A 404 is a fact, not a loss: the item state is Ok.
+        assert_eq!(
+            discovery.source_state_updates(),
+            vec![
+                SourceStateUpdate {
+                    package: "foo".to_string(),
+                    source: "repology".to_string(),
+                    state: SourceState::Ok,
+                },
+                SourceStateUpdate {
+                    package: "foo".to_string(),
+                    source: "anitya".to_string(),
+                    state: SourceState::Ok,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn updater_lost_source_degrades_with_warning_and_partial_verdict() {
+        let repology = FakeProbe {
+            name: "repology",
+            read: SourceRead::Ok,
+        };
+        let anitya = FakeProbe {
+            name: "anitya",
+            read: SourceRead::Lost("connection refused".to_string()),
+        };
+        let discovery = UpdaterDiscovery::evaluate(
+            &["foo".to_string(), "bar".to_string()],
+            &[&repology, &anitya],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            discovery.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["anitya".to_string()],
+                undetermined: vec![],
+            }
+        );
+        // One WARNING per lost source, deduped across packages.
+        assert_eq!(discovery.warnings.len(), 1);
+        assert!(discovery.warnings[0].contains("anitya"));
+        assert_eq!(
+            discovery.source_states(),
+            vec![
+                ("repology".to_string(), SourceState::Ok),
+                ("anitya".to_string(), SourceState::Lost),
+            ]
+        );
+        let foo = discovery
+            .packages
+            .iter()
+            .find(|p| p.package == "foo")
+            .unwrap();
+        assert_eq!(foo.lost, vec!["anitya".to_string()]);
+    }
+
+    #[test]
+    fn updater_partially_lost_source_is_degraded() {
+        // Repology answers foo but loses bar: run-level Degraded.
+        struct SplitProbe;
+        impl SourceProbe for SplitProbe {
+            fn source_name(&self) -> &'static str {
+                "repology"
+            }
+            fn probe(&self, package: &str) -> SourceRead {
+                if package == "foo" {
+                    SourceRead::Ok
+                } else {
+                    SourceRead::Lost("timeout".to_string())
+                }
+            }
+        }
+        let probe = SplitProbe;
+        let discovery =
+            UpdaterDiscovery::evaluate(&["foo".to_string(), "bar".to_string()], &[&probe], &[])
+                .unwrap();
+        assert_eq!(
+            discovery.source_states(),
+            vec![("repology".to_string(), SourceState::Degraded)]
+        );
+        assert!(matches!(discovery.verdict, CoverageVerdict::Partial { .. }));
+    }
+
+    #[test]
+    fn updater_no_source_determines_a_package() {
+        let repology = FakeProbe {
+            name: "repology",
+            read: SourceRead::NotFound,
+        };
+        let anitya = FakeProbe {
+            name: "anitya",
+            read: SourceRead::Lost("down".to_string()),
+        };
+        let discovery =
+            UpdaterDiscovery::evaluate(&["ghost".to_string()], &[&repology, &anitya], &[]).unwrap();
+        assert_eq!(
+            discovery.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["anitya".to_string()],
+                undetermined: vec!["ghost".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn updater_empty_package_list_is_wrong_input() {
+        let repology = FakeProbe {
+            name: "repology",
+            read: SourceRead::Ok,
+        };
+        assert!(UpdaterDiscovery::evaluate(&[], &[&repology], &[]).is_err());
+    }
+
+    #[test]
+    fn updater_deliberate_skips_named_on_the_verdict() {
+        let repology = FakeProbe {
+            name: "repology",
+            read: SourceRead::Ok,
+        };
+        let discovery = UpdaterDiscovery::evaluate(
+            &["foo".to_string()],
+            &[&repology],
+            &["distrowatch".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            discovery.verdict,
+            CoverageVerdict::CompleteExceptDeliberate(vec!["distrowatch".to_string()])
+        );
+    }
+
+    // -- Delta watch -------------------------------------------------
+
+    fn refset(pairs: &[(&str, &str)]) -> RefSet {
+        RefSet {
+            items: pairs
+                .iter()
+                .map(|(handle, state)| (handle.to_string(), state.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn delta_nochange_stays_silent() {
+        let stored = refset(&[("obs:1", "new"), ("obs:2", "review")]);
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: stored.clone(),
+            current_outgoing: Some(stored),
+            stored_incoming: refset(&[]),
+            current_incoming: Some(refset(&[])),
+            stored_prs: refset(&[]),
+            current_prs: Some(refset(&[])),
+            ..DeltaInput::default()
+        })
+        .unwrap();
+        assert!(!outcome.changed);
+        assert!(outcome.lines.is_empty());
+    }
+
+    #[test]
+    fn delta_new_state_change_and_resolve() {
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[("obs:1", "new"), ("obs:2", "new")]),
+            current_outgoing: Some(refset(&[("obs:1", "review"), ("obs:3", "new")])),
+            stored_incoming: refset(&[("obs:10", "new")]),
+            current_incoming: Some(refset(&[("obs:11", "new")])),
+            stored_prs: refset(&[("gitea:a/b#1", "open")]),
+            current_prs: Some(refset(&[])),
+            ..DeltaInput::default()
+        })
+        .unwrap();
+        assert!(outcome.changed);
+        assert!(outcome.lines.contains(&DeltaLine::SrStateChange {
+            id: "obs:1".to_string(),
+            from: "new".to_string(),
+            to: "review".to_string(),
+        }));
+        assert!(outcome.lines.contains(&DeltaLine::NewSr {
+            id: "obs:3".to_string()
+        }));
+        assert!(outcome.lines.contains(&DeltaLine::ResolveSr {
+            id: "obs:2".to_string()
+        }));
+        assert!(outcome.lines.contains(&DeltaLine::NewIncomingSr {
+            id: "obs:11".to_string()
+        }));
+        assert!(outcome.lines.contains(&DeltaLine::ResolveIncomingSr {
+            id: "obs:10".to_string()
+        }));
+        assert!(outcome.lines.contains(&DeltaLine::ResolvePr {
+            reference: "gitea:a/b#1".to_string()
+        }));
+    }
+
+    #[test]
+    fn delta_obs_leg_failure_hard_fails() {
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[("obs:1", "new")]),
+            current_outgoing: None,
+            ..DeltaInput::default()
+        });
+        assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn delta_leg_failure_never_fabricates_resolve() {
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[("obs:1", "new")]),
+            current_outgoing: Some(refset(&[("obs:1", "new")])),
+            stored_incoming: refset(&[("obs:10", "new")]),
+            current_incoming: None,
+            stored_prs: refset(&[("gitea:a/b#1", "open")]),
+            current_prs: None,
+            ..DeltaInput::default()
+        })
+        .unwrap();
+        assert!(!outcome.changed);
+        assert!(outcome.lines.is_empty());
+        assert_eq!(outcome.skipped_legs, vec!["incoming", "gitea"]);
+        assert!(outcome.warnings.iter().any(|w| w.contains("incoming")));
+    }
+
+    #[test]
+    fn delta_full_page_skips_the_leg() {
+        let mut current = BTreeMap::new();
+        for id in 1..=250 {
+            current.insert(format!("obs:{id}"), "new".to_string());
+        }
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[]),
+            current_outgoing: Some(refset(&[])),
+            stored_incoming: refset(&[]),
+            current_incoming: Some(RefSet { items: current }),
+            stored_prs: refset(&[]),
+            current_prs: Some(refset(&[])),
+            ..DeltaInput::default()
+        })
+        .unwrap();
+        assert!(outcome.skipped_legs.contains(&"incoming".to_string()));
+        assert!(!outcome.lines.iter().any(|line| matches!(
+            line,
+            DeltaLine::NewIncomingSr { .. } | DeltaLine::ResolveIncomingSr { .. }
+        )));
+    }
+
+    #[test]
+    fn delta_maintenance_aggregates() {
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[]),
+            current_outgoing: Some(refset(&[])),
+            stored_incoming: refset(&[("maintenance_incident:1", "new")]),
+            current_incoming: Some(refset(&[
+                ("maintenance_incident:1", "new"),
+                ("maintenance_incident:2", "new"),
+            ])),
+            stored_prs: refset(&[]),
+            current_prs: Some(refset(&[])),
+            ..DeltaInput::default()
+        })
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            vec![DeltaLine::MaintenanceAggregate { new: 1, closed: 0 }]
+        );
+    }
+
+    #[test]
+    fn delta_empty_obs_read_with_stored_outgoing_is_an_error() {
+        // An empty OBS read is not proof nothing is active: with a
+        // stored outgoing SR the resolve loop would fabricate a
+        // RESOLVE for it, so the leg hard-fails instead.
+        let error = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[("obs:1", "new")]),
+            current_outgoing: Some(refset(&[])),
+            stored_incoming: refset(&[]),
+            current_incoming: Some(refset(&[])),
+            stored_prs: refset(&[]),
+            current_prs: Some(refset(&[])),
+            ..DeltaInput::default()
+        })
+        .unwrap_err();
+        assert!(error.0.contains("empty outgoing set"));
+    }
+
+    #[test]
+    fn delta_empty_obs_read_with_empty_baseline_is_fine() {
+        // Nothing stored, nothing current: no RESOLVE is possible,
+        // so the empty read is not an error.
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[]),
+            current_outgoing: Some(refset(&[])),
+            stored_incoming: refset(&[]),
+            current_incoming: Some(refset(&[])),
+            stored_prs: refset(&[]),
+            current_prs: Some(refset(&[])),
+            ..DeltaInput::default()
+        })
+        .unwrap();
+        assert!(!outcome.changed);
+        assert!(outcome.lines.is_empty());
+    }
+
+    // -- Status view -------------------------------------------------
+
+    #[test]
+    fn status_declines_first_and_cap_disclosed() {
+        let mut summaries = Vec::new();
+        for id in 1..=45 {
+            summaries.push(summary(
+                PullRequestRef::Obs(id),
+                "alice",
+                PullRequestStatus::Open,
+            ));
+        }
+        summaries.push(summary(
+            PullRequestRef::Obs(100),
+            "alice",
+            PullRequestStatus::Declined,
+        ));
+        let source = FakeSource::new();
+        let heads = FakeHeads::new();
+        let view = status_view(&source, &heads, summaries, StatusOpts::default());
+        assert_eq!(view.total, 46);
+        assert_eq!(view.shown, 40);
+        assert!(view.truncated);
+        assert!(view.warnings.iter().any(|w| w.contains("40 of 46 shown")));
+        assert_eq!(view.rows[0].status, PullRequestStatus::Declined);
+    }
+
+    #[test]
+    fn status_stale_detection_with_file_comparison() {
+        let mut source = FakeSource::new();
+        let mut heads = FakeHeads::new();
+        let reference = PullRequestRef::Obs(5);
+        let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
+        source.details.insert("obs:5".to_string(), pr);
+        heads.current.insert(
+            "home:alice/foo".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+        );
+        // Files differ between the pinned rev and current.
+        heads.files.insert(
+            "home:alice/foo@3".to_string(),
+            [("foo.spec".to_string(), Some("md5-old".to_string()))]
+                .into_iter()
+                .collect(),
+        );
+        heads.files.insert(
+            "home:alice/foo@current".to_string(),
+            [("foo.spec".to_string(), Some("md5-new".to_string()))]
+                .into_iter()
+                .collect(),
+        );
+        let view = status_view(
+            &source,
+            &heads,
+            vec![summary(reference, "alice", PullRequestStatus::Open)],
+            StatusOpts::default(),
+        );
+        assert_eq!(view.rows.len(), 1);
+        assert!(matches!(view.rows[0].stale, StaleState::Stale { .. }));
+        assert!(view.rows[0].note.contains("refile"));
+    }
+
+    #[test]
+    fn status_stale_check_fetches_the_current_listing_once() {
+        // The current listing serves both the revision guard and
+        // the file comparison: one detail fetch (the PR), one
+        // current listing, one pinned listing — three lookups, not
+        // four. A budget of three completes the check.
+        let mut source = FakeSource::new();
+        let mut heads = FakeHeads::new();
+        let reference = PullRequestRef::Obs(5);
+        let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
+        source.details.insert("obs:5".to_string(), pr);
+        heads.current.insert(
+            "home:alice/foo".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+        );
+        heads.files.insert(
+            "home:alice/foo@3".to_string(),
+            [("foo.spec".to_string(), Some("md5-old".to_string()))]
+                .into_iter()
+                .collect(),
+        );
+        heads.files.insert(
+            "home:alice/foo@current".to_string(),
+            [("foo.spec".to_string(), Some("md5-new".to_string()))]
+                .into_iter()
+                .collect(),
+        );
+        let view = status_view(
+            &source,
+            &heads,
+            vec![summary(reference, "alice", PullRequestStatus::Open)],
+            StatusOpts {
+                row_limit: Some(40),
+                max_detail_lookups: 3,
+            },
+        );
+        assert_eq!(view.rows.len(), 1);
+        assert!(matches!(view.rows[0].stale, StaleState::Stale { .. }));
+    }
+
+    #[test]
+    fn status_same_files_are_fresh_with_numeric_pin() {
+        // The pinned revision is numeric in the common case while the
+        // current read is the expanded srcmd5: the two are never
+        // string-compared, so Fresh here comes from the file
+        // comparison alone — identical files, no content change.
+        let mut source = FakeSource::new();
+        let mut heads = FakeHeads::new();
+        let reference = PullRequestRef::Obs(6);
+        let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
+        source.details.insert("obs:6".to_string(), pr);
+        heads.current.insert(
+            "home:alice/foo".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+        );
+        heads.files.insert(
+            "home:alice/foo@3".to_string(),
+            [("foo.spec".to_string(), Some("md5-same".to_string()))]
+                .into_iter()
+                .collect(),
+        );
+        heads.files.insert(
+            "home:alice/foo@current".to_string(),
+            [("foo.spec".to_string(), Some("md5-same".to_string()))]
+                .into_iter()
+                .collect(),
+        );
+        let view = status_view(
+            &source,
+            &heads,
+            vec![summary(reference, "alice", PullRequestStatus::Open)],
+            StatusOpts::default(),
+        );
+        assert_eq!(view.rows[0].stale, StaleState::Fresh);
+    }
+
+    #[test]
+    fn status_md5_less_file_participates_in_the_comparison() {
+        // A file added without an md5 is present, not invisible: the
+        // comparison sees it and the source reads STALE.
+        let mut source = FakeSource::new();
+        let mut heads = FakeHeads::new();
+        let reference = PullRequestRef::Obs(10);
+        let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
+        source.details.insert("obs:10".to_string(), pr);
+        heads.current.insert(
+            "home:alice/foo".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+        );
+        heads.files.insert(
+            "home:alice/foo@3".to_string(),
+            [("foo.spec".to_string(), Some("md5-old".to_string()))]
+                .into_iter()
+                .collect(),
+        );
+        heads.files.insert(
+            "home:alice/foo@current".to_string(),
+            [
+                ("foo.spec".to_string(), Some("md5-old".to_string())),
+                ("newfile".to_string(), None),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let view = status_view(
+            &source,
+            &heads,
+            vec![summary(reference, "alice", PullRequestStatus::Open)],
+            StatusOpts::default(),
+        );
+        assert!(matches!(view.rows[0].stale, StaleState::Stale { .. }));
+    }
+
+    #[test]
+    fn status_no_pinned_revision_not_checked() {
+        let mut source = FakeSource::new();
+        let reference = PullRequestRef::Obs(7);
+        let pr = pull_request(reference.clone(), "alice", vec![], None);
+        source.details.insert("obs:7".to_string(), pr);
+        let heads = FakeHeads::new();
+        let view = status_view(
+            &source,
+            &heads,
+            vec![summary(reference, "alice", PullRequestStatus::Open)],
+            StatusOpts::default(),
+        );
+        assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
+    }
+
+    #[test]
+    fn status_multi_action_not_checked() {
+        let mut source = FakeSource::new();
+        let reference = PullRequestRef::Obs(8);
+        let mut item = summary(reference.clone(), "alice", PullRequestStatus::Open);
+        item.action_count = 2;
+        let pr = pull_request(reference.clone(), "alice", vec![], Some("aaa"));
+        source.details.insert("obs:8".to_string(), pr);
+        let heads = FakeHeads::new();
+        let view = status_view(&source, &heads, vec![item], StatusOpts::default());
+        assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
+    }
+
+    #[test]
+    fn status_detail_budget_reached() {
+        let mut source = FakeSource::new();
+        let reference = PullRequestRef::Obs(9);
+        let pr = pull_request(reference.clone(), "alice", vec![], Some("aaa"));
+        source.details.insert("obs:9".to_string(), pr);
+        let heads = FakeHeads::new();
+        let view = status_view(
+            &source,
+            &heads,
+            vec![summary(reference, "alice", PullRequestStatus::Open)],
+            StatusOpts {
+                row_limit: Some(40),
+                max_detail_lookups: 0,
+            },
+        );
+        assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
+        assert!(view.rows[0].note.contains("detail budget reached"));
+    }
+
+    // -- Dispatch gate -----------------------------------------------
+
+    fn gate_input() -> GateInput {
+        GateInput {
+            package: "foo".to_string(),
+            devel_scmsync: Some(true),
+            ..GateInput::default()
+        }
+    }
+
+    #[test]
+    fn gate_precedence_stop_over_incoming_over_landed_over_forward() {
+        // STOP beats INCOMING.
+        let mut input = gate_input();
+        input.outgoing = vec!["obs:1".to_string()];
+        input.contributor_incoming = vec!["obs:2".to_string()];
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Stop);
+        // INCOMING beats landed-STOP.
+        let mut input = gate_input();
+        input.contributor_incoming = vec!["obs:2".to_string()];
+        input.landed = true;
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Incoming);
+        // Landed-STOP beats FORWARD.
+        let mut input = gate_input();
+        input.landed = true;
+        input.stranded_forward = true;
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::LandedStop);
+        // FORWARD beats PROCEED.
+        let mut input = gate_input();
+        input.stranded_forward = true;
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Forward);
+        // Nothing in flight: PROCEED.
+        assert_eq!(dispatch_gate(gate_input()).unwrap().kind, GateKind::Proceed);
+    }
+
+    #[test]
+    fn gate_foreign_in_flight_stops() {
+        let mut input = gate_input();
+        input.foreign_in_flight = vec!["obs:3".to_string()];
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Stop);
+    }
+
+    #[test]
+    fn gate_cannot_read_inputs_fails_closed() {
+        let mut input = gate_input();
+        input.devel_scmsync = None;
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+        let mut input = gate_input();
+        input.reviewer_role = ReviewerRoleRead::Unknown("timeout".to_string());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+        let mut input = gate_input();
+        input.input_errors = vec!["devel spec Version check failed".to_string()];
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
+    #[test]
+    fn gate_usage_errors_are_errors() {
+        let input = GateInput::default();
+        assert!(dispatch_gate(input).is_err());
+        let mut input = gate_input();
+        input.devel_scmsync = Some(false);
+        input.own_prs = vec!["gitea:a/b#1".to_string()];
+        assert!(dispatch_gate(input).is_err());
+    }
+
+    #[test]
+    fn gate_reviewer_role_notice_does_not_change_verdict() {
+        let mut input = gate_input();
+        input.reviewer_role = ReviewerRoleRead::Present("reviewer on devel:foo/foo".to_string());
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::Proceed);
+        assert_eq!(verdict.notices.len(), 1);
+        assert!(verdict.notices[0].contains("do not commit directly"));
+    }
+}
