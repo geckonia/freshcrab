@@ -259,6 +259,20 @@ impl freshcrab::review_queue::PullRequestSource for FakeSource {
             email: String::new(),
         })
     }
+
+    fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no team member answer for team {team_id} user {login}"),
+        ))
+    }
+
+    fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no group members answer for {group}"),
+        ))
+    }
 }
 
 fn summary(reference: PullRequestRef, target_repository: &str) -> PullRequestSummary {
