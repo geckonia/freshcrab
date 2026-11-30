@@ -103,6 +103,7 @@ impl NotifyItem {
         let url = entry
             .sr_id
             .as_deref()
+            .filter(|sr_id| !sr_id.is_empty() && sr_id.chars().all(|c| c.is_ascii_digit()))
             .map(|sr_id| format!("{OBS_WEB_BASE}/request/show/{sr_id}"))
             .or_else(|| {
                 Some(format!(
@@ -247,9 +248,12 @@ impl NotifyEvent {
     }
 
     /// The dedup key: (event, instance, reference, reason,
-    /// fingerprint). A re-escalation on a changed snapshot carries
-    /// a new fingerprint, so it notifies again; a repeat of the
-    /// same escalation does not.
+    /// fingerprint, link). A re-escalation on a changed snapshot
+    /// carries a new fingerprint, so it notifies again; a repeat
+    /// of the same escalation does not. The link is part of the key
+    /// so an instance-alias rebound — same ref, new link —
+    /// notifies again instead of leaving the human with the stale
+    /// link.
     fn dedup_key(&self) -> NotifyKey {
         let (reason, fingerprint) = match self {
             NotifyEvent::BlockedEscalated {
@@ -266,6 +270,7 @@ impl NotifyEvent {
             reference: item.reference.clone(),
             reason,
             fingerprint,
+            url: item.url.clone().unwrap_or_default(),
         }
     }
 }
@@ -345,12 +350,20 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     if item.instance != "default" {
         head.push_str(&format!(" ({})", esc(&item.instance)));
     }
+    // Truncate the head first, so the link line always survives:
+    // a long title must not push the URL past the cut.
+    let url_len = item
+        .url
+        .as_ref()
+        .map(|u| u.chars().count() + 1)
+        .unwrap_or(0);
+    let head_cap = MAX_MESSAGE_CHARS.saturating_sub(url_len);
+    if head.chars().count() > head_cap {
+        let truncated: String = head.chars().take(head_cap.saturating_sub(3)).collect();
+        head = format!("{truncated}...");
+    }
     if let Some(url) = &item.url {
         head.push_str(&format!("\n{url}"));
-    }
-    if head.chars().count() > MAX_MESSAGE_CHARS {
-        let truncated: String = head.chars().take(MAX_MESSAGE_CHARS - 3).collect();
-        return format!("{truncated}...");
     }
     head
 }
@@ -364,6 +377,7 @@ struct NotifyKey {
     reference: String,
     reason: String,
     fingerprint: String,
+    url: String,
 }
 
 /// The notification sink: the configured webhook URLs, the HTTP
@@ -629,7 +643,9 @@ mod tests {
         item.title = "x".repeat(2500);
         let message = format_message(&NotifyEvent::ReviewQueueItem(item));
         assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
-        assert!(message.ends_with("..."));
+        // The head is cut, the link line survives.
+        assert!(message.contains("..."));
+        assert!(message.ends_with("https://build.opensuse.org/request/show/123"));
     }
 
     #[test]
@@ -767,6 +783,33 @@ mod tests {
     }
 
     #[test]
+    fn notify_partial_failure_retries_both_channels() {
+        // Discord accepts, Slack fails: the event stays unsent,
+        // so the next notify retries both (duplicating the
+        // accepted channel — the retry is the safe side).
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            false,
+            client.clone(),
+        );
+        let event = NotifyEvent::ReviewQueueItem(test_item());
+        notifier.notify(&event);
+        assert_eq!(client.posted().len(), 2);
+        notifier.notify(&event);
+        assert_eq!(client.posted().len(), 4);
+        assert_eq!(
+            client
+                .posted()
+                .iter()
+                .filter(|(url, _)| url.contains("discord"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn notify_dry_run_sends_nothing() {
         let client = Arc::new(FakeHttpClient::new());
         let notifier = Notifier::with_urls(
@@ -822,6 +865,13 @@ mod tests {
             Some("https://build.opensuse.org/request/show/1401757")
         );
         entry.sr_id = None;
+        let item = NotifyItem::for_package(&entry);
+        assert_eq!(
+            item.url.as_deref(),
+            Some("https://build.opensuse.org/package/show/openSUSE:Factory/foo")
+        );
+        // A non-numeric id is not a request: same fallback.
+        entry.sr_id = Some("abc".to_string());
         let item = NotifyItem::for_package(&entry);
         assert_eq!(
             item.url.as_deref(),
