@@ -300,7 +300,7 @@ fn main() -> ExitCode {
     // dispatcher notify it when an item needs human attention. The
     // webhooks come from the environment; without them the sink is a
     // no-op and the run behaves exactly as before.
-    queue.set_notifier(Notifier::from_env(dry_run.enabled()));
+    queue.set_notifier(Notifier::from_env());
     for entry in &entries {
         let package = entry.package.as_str();
         // The devel-version check is a public-API read: on error, log

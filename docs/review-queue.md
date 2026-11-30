@@ -478,7 +478,10 @@ reviewers decline.
   most once per item per process, with a re-escalation on a changed
   snapshot notifying again. A failed send never fails the run; a
   later state change re-notifies.
-- In dry-run, nothing is sent: the would-send is printed instead.
+- An event is recorded when the state change happens and sent only
+  after that change is saved: a crash or a failed save before the
+  send means no notification goes out for state that did not land.
+- In dry-run, nothing is sent: the would-send is noted instead.
 
 ## Rollout staging
 

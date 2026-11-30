@@ -1072,6 +1072,13 @@ impl<'a> ReviewQueue<'a> {
         queue
     }
 
+    /// The notification sink this view records into: the store's
+    /// sink, cloned on construction, so every view over one store
+    /// flushes the same pending set.
+    pub fn notifier(&self) -> &Notifier {
+        &self.notifier
+    }
+
     /// Rebuild the (instance, reference) index from `records`.
     fn rebuild_index(&mut self) {
         self.index.clear();
@@ -2475,7 +2482,19 @@ where
             summary.push_instance(instance_report);
         }
     }
-    queue.save(dry_run)?;
+    if let Err(e) = queue.save(dry_run) {
+        // The save failed: drop the notifications the stage
+        // recorded — the pending set is shared across views of
+        // the store, so without the drop the next stage's
+        // successful save and flush would send them for state
+        // that never landed.
+        queue.notifier().discard_pending();
+        return Err(e);
+    }
+    // The save succeeded: send the notifications the stage
+    // recorded (a failed save means nothing was sent, so no
+    // notification goes out for state that did not land).
+    queue.notifier().flush(dry_run);
     Ok(summary)
 }
 
@@ -4250,7 +4269,19 @@ pub fn classify_records(
             );
         }
     }
-    queue.save(dry_run)?;
+    if let Err(e) = queue.save(dry_run) {
+        // The save failed: drop the notifications the stage
+        // recorded (see `run_arms`: the pending set is shared
+        // across views of the store, so without the drop the
+        // next stage's flush would send them for state that
+        // never landed).
+        queue.notifier().discard_pending();
+        return Err(e);
+    }
+    // The save succeeded: send the notifications the stage
+    // recorded (see `run_arms`: a failed save means nothing was
+    // sent).
+    queue.notifier().flush(dry_run);
     Ok(report)
 }
 
@@ -6806,7 +6837,6 @@ mod tests {
         let notifier = Notifier::with_urls(
             Some("https://discord.example/hook".to_string()),
             Some("https://slack.example/hook".to_string()),
-            false,
             client.clone(),
         );
         (notifier, client)
@@ -6904,6 +6934,10 @@ mod tests {
             None
         )));
         assert!(q.set_classification("default", "obs:123", "mid", "hold", None, "1"));
+        // Recording is not sending: nothing posts until the flush
+        // after the save.
+        assert!(client.posted().is_empty());
+        q.notifier().flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
         assert!(posted[0].1.contains("obs:123 needs human review"));
@@ -6912,6 +6946,7 @@ mod tests {
             .1
             .contains("https://build.opensuse.org/request/show/123"));
         assert!(q.set_classification("default", "obs:123", "mid", "hold", None, "1"));
+        q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -6935,10 +6970,12 @@ mod tests {
             None
         )));
         assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        q.notifier().flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
         assert!(posted[0].1.contains("obs:123 needs human review"));
         assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -6959,6 +6996,7 @@ mod tests {
         assert!(q.set_classification("default", "obs:123", "auto", "comment", None, "1"));
         assert!(client.posted().is_empty());
         assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
         // A later transition out of the human review queue
         // notifies nothing; the landing already happened.
@@ -6995,6 +7033,7 @@ mod tests {
         )));
         assert!(client.posted().is_empty());
         assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
         assert!(client.posted()[0].1.contains("obs:123 needs human review"));
         let _ = fs::remove_file(&path);
@@ -7018,6 +7057,7 @@ mod tests {
             Some("What failed?"),
             "fp1"
         ));
+        q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
         assert!(client.posted()[0].1.contains("obs:123 escalated"));
         assert!(client.posted()[0].1.contains("build failed"));
@@ -7029,6 +7069,7 @@ mod tests {
             Some("What failed?"),
             "fp1"
         ));
+        q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
         // A new fingerprint (server state changed): notifies again.
         assert!(q.escalate(
@@ -7038,27 +7079,34 @@ mod tests {
             Some("What failed?"),
             "fp2"
         ));
+        q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 4);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
-    fn upsert_with_dry_run_notifier_sends_nothing() {
+    fn classification_to_mid_in_dry_run_notes_would_notify() {
+        // In dry-run the landing is recorded but nothing is sent:
+        // the flush notes the would-send through the run's DryRun
+        // instead.
         let path = tmp_path("notify-dry");
         let mut store = Queue::open(&path).unwrap();
         let client = Arc::new(FakeHttpClient::new());
         let notifier = Notifier::with_urls(
             Some("https://discord.example/hook".to_string()),
             None,
-            true,
             client.clone(),
         );
         let mut q = ReviewQueue::with_notifier(&mut store, notifier);
         assert!(q.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "t", "a", None
         )));
+        assert!(q.set_classification("default", "obs:123", "mid", "hold", None, "1"));
+        let dry_run = dry();
+        q.notifier().flush(&dry_run);
         assert!(client.posted().is_empty());
+        assert!(dry_run.plan().iter().any(|l| l.contains("would notify")));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

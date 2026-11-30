@@ -25,24 +25,38 @@
 //! all events are on by default. No URL configured means no
 //! notifications on that channel.
 //!
-//! Rate limiting is dedup by (event, item): each (event, instance,
-//! reference, link) notifies at most once per process, with the
-//! escalation fingerprint (review records) or the reason (updater
-//! entries) discriminating a re-escalation from a repeat. The link
-//! is part of the key so an instance-alias rebound — same ref, new
-//! link — notifies again instead of leaving the human with the
-//! stale link. A failed send is never marked sent, so a later
-//! notify in the same process retries it; a later state change
-//! re-notifies across runs. A notification failure never fails
-//! the run: it is a stderr warning, and the queue state change
-//! it reports still stands.
+//! An event is recorded by `notify` and sent by `flush`, which the
+//! caller runs after the state change the event reports is saved:
+//! a crash or a failed save before the flush means no notification
+//! goes out, so a human never sees a notification for state that
+//! did not land. A failed save drops the recorded events (see
+//! `Notifier::discard_pending`), so a later stage's flush cannot
+//! send them either. A notification failure never fails the run:
+//! it is a stderr warning, and the queue state change it reports
+//! still stands.
 //!
-//! In dry-run, nothing is sent: the would-send is printed to stderr
-//! instead, like every other would-do in the codebase.
+//! Rate limiting is dedup by (event, item): each (event, instance,
+//! instance URL, reference, link) notifies at most once per
+//! process, with the escalation fingerprint (review records) or the
+//! reason (updater entries) discriminating a re-escalation from a
+//! repeat. The link is part of the key so an instance-alias rebound
+//! — same ref, new link — notifies again instead of leaving the
+//! human with the stale link; the instance URL is part of the key
+//! so a rebind across two non-default instances does not suppress
+//! the second notify. A failed send is never marked sent: it is
+//! re-queued for the next save-then-flush, so a transient failure
+//! is retried in the same process without a new notify; a later
+//! state change re-notifies across runs.
+//!
+//! In dry-run, nothing is sent: the would-send is noted through
+//! the run's `DryRun` at flush time, like every other would-do in
+//! the codebase.
 
+use crate::dry_run::DryRun;
 use crate::http::{HttpClient, UreqClient};
 use crate::queue::QueueEntry;
 use crate::review_queue::ReviewRecord;
+use geectl::auth::same_api_url;
 use geectl::obs::OBS_API_BASE;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -71,6 +85,11 @@ pub struct NotifyItem {
     /// `default`); `default` for updater entries, which carry no
     /// instance.
     pub instance: String,
+    /// The instance's API base URL, as stored on the record; empty
+    /// for updater entries, which carry no instance. Part of the
+    /// dedup key, so the same reference on two different instances
+    /// notifies twice instead of the second notify being suppressed.
+    pub instance_url: String,
     /// The handle: `obs:<id>` / `gitea:<owner>/<repo>#<number>` for
     /// review records, the package name for updater entries.
     pub reference: String,
@@ -88,6 +107,7 @@ impl NotifyItem {
     pub fn from_record(record: &ReviewRecord) -> Self {
         NotifyItem {
             instance: record.instance.clone(),
+            instance_url: record.instance_url.clone(),
             reference: record.reference.clone(),
             title: record.title.clone(),
             author: record.author.clone(),
@@ -114,6 +134,7 @@ impl NotifyItem {
             });
         NotifyItem {
             instance: "default".to_string(),
+            instance_url: String::new(),
             reference: entry.package.clone(),
             title: String::new(),
             author: String::new(),
@@ -132,20 +153,23 @@ impl NotifyItem {
 /// Gitea host (geectl's `DEFAULT_GITEA_URL`). An unparsable handle
 /// links nothing. A legacy record with no instance URL is from the
 /// default instance (the queue watched only it before the URL was
-/// stored), so it links like the default.
+/// stored), so it links like the default. The default-instance
+/// comparison is by instance (`same_api_url`), so a trailing slash
+/// or a default port on the stored base still matches.
 pub fn submission_url(reference: &str, instance_url: &str) -> Option<String> {
     if let Some(id) = reference.strip_prefix("obs:") {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        if instance_url.is_empty() || instance_url == OBS_API_BASE {
+        if instance_url.is_empty() || same_api_url(instance_url, OBS_API_BASE).unwrap_or(false) {
             return Some(format!("{OBS_WEB_BASE}/request/show/{id}"));
         }
         return None;
     }
     if let Some(rest) = reference.strip_prefix("gitea:") {
         let (repo, number) = rest.rsplit_once('#')?;
-        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        let repo = repo.trim_matches('/');
+        if repo.is_empty() || number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
         if instance_url.is_empty() {
@@ -247,13 +271,14 @@ impl NotifyEvent {
         }
     }
 
-    /// The dedup key: (event, instance, reference, reason,
-    /// fingerprint, link). A re-escalation on a changed snapshot
-    /// carries a new fingerprint, so it notifies again; a repeat
-    /// of the same escalation does not. The link is part of the key
-    /// so an instance-alias rebound — same ref, new link —
+    /// The dedup key: (event, instance, instance URL, reference,
+    /// reason, fingerprint, link). A re-escalation on a changed
+    /// snapshot carries a new fingerprint, so it notifies again; a
+    /// repeat of the same escalation does not. The link is part of
+    /// the key so an instance-alias rebound — same ref, new link —
     /// notifies again instead of leaving the human with the stale
-    /// link.
+    /// link; the instance URL is part of the key so the same
+    /// reference on two different instances notifies twice.
     fn dedup_key(&self) -> NotifyKey {
         let (reason, fingerprint) = match self {
             NotifyEvent::BlockedEscalated {
@@ -267,6 +292,7 @@ impl NotifyEvent {
         NotifyKey {
             event: self.kind().to_string(),
             instance: item.instance.clone(),
+            instance_url: item.instance_url.trim_end_matches('/').to_string(),
             reference: item.reference.clone(),
             reason,
             fingerprint,
@@ -374,6 +400,7 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
 struct NotifyKey {
     event: String,
     instance: String,
+    instance_url: String,
     reference: String,
     reason: String,
     fingerprint: String,
@@ -381,35 +408,50 @@ struct NotifyKey {
 }
 
 /// The notification sink: the configured webhook URLs, the HTTP
-/// client, and the sent set (dedup by event+item, shared across
-/// clones so every view over one store dedups together). A sink
-/// with no URLs configured notifies nothing.
+/// client, the sent set (dedup by event+item, shared across
+/// clones so every view over one store dedups together), and the
+/// pending set (`notify` records, `flush` sends after the save).
+/// A sink with no URLs configured notifies nothing.
 #[derive(Clone)]
 pub struct Notifier {
     discord_url: Option<String>,
     slack_url: Option<String>,
-    dry_run: bool,
     client: Arc<dyn HttpClient + Send + Sync>,
     sent: Arc<Mutex<HashSet<NotifyKey>>>,
+    /// Events recorded by `notify`, sent by `flush` after the
+    /// state change they report is saved. Shared across clones,
+    /// like `sent`, so every view over one store flushes together.
+    pending: Arc<Mutex<Vec<NotifyEvent>>>,
+}
+
+/// A webhook URL as stored: trimmed, and empty (or whitespace-only)
+/// is unset. A stored URL with a leading or trailing space fails
+/// every send, so the trim happens here, once, instead of at every
+/// send site.
+fn clean_url(url: Option<String>) -> Option<String> {
+    url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+}
+
+/// Recover a poisoned mutex instead of aborting the run: a
+/// notification must never fail the run, and a poisoned lock (a
+/// panicking thread held it) still guards usable state.
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Notifier {
     /// The sink from the environment: the webhook URLs, one per
     /// channel per deployment. An empty value is unset, like
     /// `FRESHCRAB_DRY_RUN`.
-    pub fn from_env(dry_run: bool) -> Self {
-        let discord_url = std::env::var(DISCORD_WEBHOOK_URL_ENV)
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        let slack_url = std::env::var(SLACK_WEBHOOK_URL_ENV)
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+    pub fn from_env() -> Self {
         Notifier {
-            discord_url,
-            slack_url,
-            dry_run,
+            discord_url: clean_url(std::env::var(DISCORD_WEBHOOK_URL_ENV).ok()),
+            slack_url: clean_url(std::env::var(SLACK_WEBHOOK_URL_ENV).ok()),
             client: Arc::new(UreqClient::new()),
             sent: Arc::new(Mutex::new(HashSet::new())),
+            pending: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -419,9 +461,9 @@ impl Notifier {
         Notifier {
             discord_url: None,
             slack_url: None,
-            dry_run: false,
             client: Arc::new(UreqClient::new()),
             sent: Arc::new(Mutex::new(HashSet::new())),
+            pending: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -430,15 +472,14 @@ impl Notifier {
     pub fn with_urls(
         discord_url: Option<String>,
         slack_url: Option<String>,
-        dry_run: bool,
         client: Arc<dyn HttpClient + Send + Sync>,
     ) -> Self {
         Notifier {
-            discord_url,
-            slack_url,
-            dry_run,
+            discord_url: clean_url(discord_url),
+            slack_url: clean_url(slack_url),
             client,
             sent: Arc::new(Mutex::new(HashSet::new())),
+            pending: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -447,66 +488,125 @@ impl Notifier {
         self.discord_url.is_some() || self.slack_url.is_some()
     }
 
-    /// Send an event to every configured channel, once per
-    /// (event, item). A channel with no URL configured is
-    /// skipped; a failed send is a stderr warning, never an
-    /// error — the notification never fails the run — and the
-    /// event is not marked sent, so a later notify in the same
-    /// process retries it; a later state change re-notifies.
-    /// An event is marked sent only when every configured
-    /// channel accepted it: a partial failure retries the whole
-    /// event (and may duplicate the channel that accepted it).
-    /// In dry-run, nothing is sent: the would-send is printed
-    /// to stderr instead.
+    /// Record an event for sending. The event is sent by `flush`,
+    /// which the caller runs after the state change the event
+    /// reports is saved — recording without flushing sends nothing,
+    /// so a crash or a failed save before the flush means no
+    /// notification goes out for state that did not land. An event
+    /// already sent, or already pending, is not recorded again. A
+    /// disabled sink (no URLs configured) records nothing.
     pub fn notify(&self, event: &NotifyEvent) {
         if !self.enabled() {
             return;
         }
         let key = event.dedup_key();
-        if self.sent.lock().unwrap().contains(&key) {
+        let sent = lock_or_recover(&self.sent);
+        let mut pending = lock_or_recover(&self.pending);
+        if sent.contains(&key) || pending.iter().any(|e| e.dedup_key() == key) {
             return;
         }
-        let message = format_message(event);
-        if self.dry_run {
-            eprintln!("[dry-run] would notify: {message}");
+        pending.push(event.clone());
+    }
+
+    /// Drop the recorded events without sending them. The caller
+    /// runs this when the save the events report failed: the
+    /// pending set is shared across views of the store, so without
+    /// the drop a later stage's successful save and flush would
+    /// send notifications for state that never landed.
+    pub fn discard_pending(&self) {
+        let mut pending = lock_or_recover(&self.pending);
+        pending.clear();
+    }
+
+    /// Send every recorded event, in recording order, once per
+    /// (event, item). Call after the state change the events
+    /// report is saved: a failed save drops the recorded events
+    /// (see `discard_pending`), so no notification goes out for
+    /// state that did not land, and a later stage's flush cannot
+    /// send them either. A channel with no URL configured is skipped; a
+    /// failed send is a stderr warning, never an error — the
+    /// notification never fails the run — and the event is
+    /// re-queued for the next save-then-flush, so a transient
+    /// failure is retried without a new notify. A failed save
+    /// before that retry drops the re-queued event too (see
+    /// `discard_pending`), so the retry is lost with it. A later
+    /// state change that produces a new event re-notifies. An event is marked
+    /// sent only when every configured channel accepted it: a
+    /// partial failure retries the whole event (and may duplicate
+    /// the channel that accepted it). In dry-run, nothing is sent:
+    /// the would-send is noted through `dry_run` instead, and the
+    /// event is marked sent so it is not noted again.
+    pub fn flush(&self, dry_run: &DryRun) {
+        if !self.enabled() {
             return;
         }
-        let mut ok = true;
-        if let Some(url) = &self.discord_url {
-            // `allowed_mentions` with an empty parse list: the
-            // message carries forge-controlled text (title,
-            // author), so no `@everyone` / `@here` in it may
-            // ping the channel.
-            let body = serde_json::json!({
-                "content": message,
-                "allowed_mentions": {"parse": []},
-            })
-            .to_string();
-            if let Err(e) = self.client.post_json(url, &body) {
-                eprintln!("warning: discord notification failed: {e}");
-                ok = false;
+        let events = {
+            let mut pending = lock_or_recover(&self.pending);
+            std::mem::take(&mut *pending)
+        };
+        let mut failed = Vec::new();
+        for event in &events {
+            let key = event.dedup_key();
+            let message = format_message(event);
+            if dry_run.enabled() {
+                dry_run.note(&format!("would notify: {message}"));
+                lock_or_recover(&self.sent).insert(key);
+                continue;
+            }
+            let mut ok = true;
+            if let Some(url) = &self.discord_url {
+                // `allowed_mentions` with an empty parse list: the
+                // message carries forge-controlled text (title,
+                // author), so no `@everyone` / `@here` in it may
+                // ping the channel.
+                let body = serde_json::json!({
+                    "content": message,
+                    "allowed_mentions": {"parse": []},
+                })
+                .to_string();
+                if let Err(e) = self.client.post_json(url, &body) {
+                    eprintln!("warning: discord notification failed: {e}");
+                    ok = false;
+                }
+            }
+            if let Some(url) = &self.slack_url {
+                let body = serde_json::json!({"text": format_message_slack(event)}).to_string();
+                if let Err(e) = self.client.post_json(url, &body) {
+                    eprintln!("warning: slack notification failed: {e}");
+                    ok = false;
+                }
+            }
+            if ok {
+                lock_or_recover(&self.sent).insert(key);
+            } else {
+                failed.push(event.clone());
             }
         }
-        if let Some(url) = &self.slack_url {
-            let body = serde_json::json!({"text": format_message_slack(event)}).to_string();
-            if let Err(e) = self.client.post_json(url, &body) {
-                eprintln!("warning: slack notification failed: {e}");
-                ok = false;
-            }
-        }
-        if ok {
-            self.sent.lock().unwrap().insert(key);
+        if !failed.is_empty() {
+            // A failed send is re-queued for the next
+            // save-then-flush, not dropped: a transient failure
+            // must not silently lose the notification. The failed
+            // events keep their order and stay ahead of events
+            // recorded since, and a later notify of the same event
+            // dedups against the re-queued one instead of
+            // recording it twice.
+            let mut pending = lock_or_recover(&self.pending);
+            let rest: Vec<NotifyEvent> = pending.drain(..).collect();
+            pending.extend(failed);
+            pending.extend(rest);
         }
     }
 
-    /// The cooldown-expired emission point for the daemon: notify
-    /// that a self-owned submission's cooldown expired.
+    /// The cooldown-expired emission point for the daemon: record
+    /// that a self-owned submission's cooldown expired (sent by
+    /// `flush` after the daemon saves).
     pub fn notify_cooldown_expired(&self, item: NotifyItem) {
         self.notify(&NotifyEvent::CooldownExpired(item));
     }
 
-    /// The hotfix-arrived emission point for the daemon: notify
-    /// that a hotfix-priority item arrived.
+    /// The hotfix-arrived emission point for the daemon: record
+    /// that a hotfix-priority item arrived (sent by `flush` after
+    /// the daemon saves).
     pub fn notify_hotfix_arrived(&self, item: NotifyItem) {
         self.notify(&NotifyEvent::HotfixArrived(item));
     }
@@ -515,14 +615,24 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dry_run::DryRun;
     use crate::http::FakeHttpClient;
     use crate::queue::QueueEntry;
     use crate::review_queue::ReviewRecord;
     use crate::target::Target;
 
+    fn live() -> DryRun {
+        DryRun::new(false)
+    }
+
+    fn dry() -> DryRun {
+        DryRun::new(true)
+    }
+
     fn test_item() -> NotifyItem {
         NotifyItem {
             instance: "default".to_string(),
+            instance_url: "https://api.opensuse.org".to_string(),
             reference: "obs:123".to_string(),
             title: "Update foo".to_string(),
             author: "alice".to_string(),
@@ -533,7 +643,7 @@ mod tests {
     fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
         // Canned 200s, so the posts succeed and the event is marked
         // sent (without them the fake fails the post and the next
-        // notify retries it).
+        // flush retries it).
         let client = Arc::new(
             FakeHttpClient::new()
                 .with_post("https://discord.example/hook", "")
@@ -542,7 +652,6 @@ mod tests {
         let notifier = Notifier::with_urls(
             Some("https://discord.example/hook".to_string()),
             Some("https://slack.example/hook".to_string()),
-            false,
             client.clone(),
         );
         (notifier, client)
@@ -611,6 +720,7 @@ mod tests {
     fn format_message_omits_empty_parts() {
         let item = NotifyItem {
             instance: "default".to_string(),
+            instance_url: String::new(),
             reference: "obs:123".to_string(),
             title: String::new(),
             author: String::new(),
@@ -649,9 +759,20 @@ mod tests {
     }
 
     #[test]
+    fn format_message_truncates_overlong_messages_without_a_link() {
+        let mut item = test_item();
+        item.url = None;
+        item.title = "x".repeat(2500);
+        let message = format_message(&NotifyEvent::ReviewQueueItem(item));
+        assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
+        assert!(message.ends_with("..."));
+    }
+
+    #[test]
     fn notify_posts_to_both_channels() {
         let (notifier, client) = test_notifier();
         notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
         assert_eq!(posted[0].0, "https://discord.example/hook");
@@ -689,6 +810,7 @@ mod tests {
     fn notify_discord_body_disables_mentions() {
         let (notifier, client) = test_notifier();
         notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
         assert!(posted[0].1.contains("\"allowed_mentions\""));
@@ -730,6 +852,7 @@ mod tests {
         let mut item = test_item();
         item.title = "@everyone look <!here> & done".to_string();
         notifier.notify(&NotifyEvent::ReviewQueueItem(item));
+        notifier.flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
         assert!(posted[1].1.contains("&lt;!here&gt;"));
@@ -743,6 +866,7 @@ mod tests {
         let event = NotifyEvent::ReviewQueueItem(test_item());
         notifier.notify(&event);
         notifier.notify(&event);
+        notifier.flush(&live());
         assert_eq!(client.posted().len(), 2);
     }
 
@@ -751,6 +875,7 @@ mod tests {
         let (notifier, client) = test_notifier();
         notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
         notifier.notify(&NotifyEvent::CooldownExpired(test_item()));
+        notifier.flush(&live());
         assert_eq!(client.posted().len(), 4);
     }
 
@@ -761,43 +886,46 @@ mod tests {
         notifier.notify(&NotifyEvent::blocked_escalated(&record, "r", "fp1"));
         notifier.notify(&NotifyEvent::blocked_escalated(&record, "r", "fp1"));
         notifier.notify(&NotifyEvent::blocked_escalated(&record, "r", "fp2"));
+        notifier.flush(&live());
         assert_eq!(client.posted().len(), 4);
     }
 
     #[test]
     fn notify_failed_send_is_not_marked_sent() {
         // No canned response: the fake's post fails, so the event
-        // stays unsent and the next notify retries it.
+        // is re-queued and the next flush retries it — no second
+        // notify needed.
         let client = Arc::new(FakeHttpClient::new());
         let notifier = Notifier::with_urls(
             Some("https://discord.example/hook".to_string()),
             Some("https://slack.example/hook".to_string()),
-            false,
             client.clone(),
         );
         let event = NotifyEvent::ReviewQueueItem(test_item());
         notifier.notify(&event);
-        notifier.notify(&event);
-        // Two attempts per channel (one per notify call), all failed.
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        notifier.flush(&live());
+        // Two attempts per channel (one per flush), all failed.
         assert_eq!(client.posted().len(), 4);
     }
 
     #[test]
     fn notify_partial_failure_retries_both_channels() {
-        // Discord accepts, Slack fails: the event stays unsent,
-        // so the next notify retries both (duplicating the
+        // Discord accepts, Slack fails: the event is re-queued,
+        // so the next flush retries both (duplicating the
         // accepted channel — the retry is the safe side).
         let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
         let notifier = Notifier::with_urls(
             Some("https://discord.example/hook".to_string()),
             Some("https://slack.example/hook".to_string()),
-            false,
             client.clone(),
         );
         let event = NotifyEvent::ReviewQueueItem(test_item());
         notifier.notify(&event);
+        notifier.flush(&live());
         assert_eq!(client.posted().len(), 2);
-        notifier.notify(&event);
+        notifier.flush(&live());
         assert_eq!(client.posted().len(), 4);
         assert_eq!(
             client
@@ -815,18 +943,141 @@ mod tests {
         let notifier = Notifier::with_urls(
             Some("https://discord.example/hook".to_string()),
             None,
-            true,
+            client.clone(),
+        );
+        let dry_run = dry();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.flush(&dry_run);
+        assert!(client.posted().is_empty());
+        assert!(dry_run.plan().iter().any(|l| l.contains("would notify")));
+    }
+
+    #[test]
+    fn submission_url_obs_trailing_slash_base_links() {
+        // The stored base is compared by instance, not by string:
+        // a trailing slash (or a default port) still matches.
+        assert_eq!(
+            submission_url("obs:1401757", "https://api.opensuse.org/"),
+            Some("https://build.opensuse.org/request/show/1401757".to_string())
+        );
+        assert_eq!(
+            submission_url("obs:1401757", "https://api.opensuse.org:443"),
+            Some("https://build.opensuse.org/request/show/1401757".to_string())
+        );
+    }
+
+    #[test]
+    fn submission_url_gitea_empty_repo_links_nothing() {
+        // An empty repo would build `host//pulls/42`: link nothing.
+        assert_eq!(submission_url("gitea:#42", "https://gitea.example"), None);
+        assert_eq!(
+            submission_url("gitea:/owner/repo#42", "https://gitea.example"),
+            Some("https://gitea.example/owner/repo/pulls/42".to_string())
+        );
+    }
+
+    #[test]
+    fn notify_trims_webhook_urls_on_store() {
+        // A stored URL with a leading or trailing space fails every
+        // send: the trim happens on store, not at the send site.
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        let notifier = Notifier::with_urls(
+            Some(" https://discord.example/hook ".to_string()),
+            None,
             client.clone(),
         );
         notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].0, "https://discord.example/hook");
+    }
+
+    #[test]
+    fn notify_records_before_flush_sends_nothing() {
+        // Recording is not sending: nothing posts until the caller
+        // flushes after the save.
+        let (notifier, client) = test_notifier();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
         assert!(client.posted().is_empty());
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+    }
+
+    #[test]
+    fn notify_discard_pending_drops_recorded_events() {
+        // A failed save drops the recorded events: the next
+        // flush sends nothing for state that never landed.
+        let (notifier, client) = test_notifier();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.discard_pending();
+        notifier.flush(&live());
+        assert!(client.posted().is_empty());
+    }
+
+    #[test]
+    fn notify_dry_run_flush_marks_sent() {
+        // A dry-run flush notes the would-send once: a second
+        // notify + flush does not note it again.
+        let (notifier, client) = test_notifier();
+        let dry_run = dry();
+        let event = NotifyEvent::ReviewQueueItem(test_item());
+        notifier.notify(&event);
+        notifier.flush(&dry_run);
+        assert!(client.posted().is_empty());
+        assert_eq!(dry_run.plan().len(), 1);
+        notifier.notify(&event);
+        notifier.flush(&dry_run);
+        assert_eq!(dry_run.plan().len(), 1);
+    }
+
+    #[test]
+    fn notify_same_item_different_instance_url_posts_again() {
+        // The dedup key carries the instance URL: the same
+        // reference on two different instances notifies twice.
+        let (notifier, client) = test_notifier();
+        let mut first = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        first.instance_url = "https://api.opensuse.org".to_string();
+        let mut second = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        second.instance_url = "https://api.example.org".to_string();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(NotifyItem::from_record(
+            &first,
+        )));
+        notifier.notify(&NotifyEvent::ReviewQueueItem(NotifyItem::from_record(
+            &second,
+        )));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 4);
+    }
+
+    #[test]
+    fn notify_lock_poison_recovery() {
+        // Poisoned dedup locks recover instead of aborting the
+        // run: the notification still posts.
+        let (notifier, client) = test_notifier();
+        let poisoned = notifier.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.sent.lock().unwrap();
+            panic!("poison the notifier lock");
+        })
+        .join();
+        let poisoned = notifier.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.pending.lock().unwrap();
+            panic!("poison the notifier lock");
+        })
+        .join();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
     }
 
     #[test]
     fn notify_disabled_sends_nothing() {
         let client = Arc::new(FakeHttpClient::new());
-        let notifier = Notifier::with_urls(None, None, false, client.clone());
+        let notifier = Notifier::with_urls(None, None, client.clone());
         notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.flush(&live());
         assert!(client.posted().is_empty());
     }
 
@@ -836,6 +1087,7 @@ mod tests {
         let record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
         notifier.notify_cooldown_expired(NotifyItem::from_record(&record));
         notifier.notify_hotfix_arrived(NotifyItem::from_record(&record));
+        notifier.flush(&live());
         assert_eq!(client.posted().len(), 4);
         assert!(client.posted()[0].1.contains("cooldown expired"));
         assert!(client.posted()[2].1.contains("hotfix-priority"));

@@ -960,21 +960,33 @@ impl Queue {
     /// reason is stored on the entry, not only in the run's stdout, so
     /// triage reads the reason from the entry — and the entry stays parked
     /// (see `add`) until a newer upstream version arrives. In dry-run,
-    /// logs the would-do and changes nothing.
+    /// logs the would-do and changes nothing on the entry — but the
+    /// notification the escalation would have sent is still recorded,
+    /// so the flush notes the would-notify, like the review stages do.
+    /// An unknown package notifies nothing and stays `Ok` in dry-run;
+    /// the live path errors for it.
     pub fn escalate(
         &mut self,
         package: &str,
         reason: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        let at = self.entries.iter().position(|e| e.package == package);
         if !dry_run.allow(&format!("escalate {package}: {reason}")) {
+            // Dry-run: the entry is unchanged, but the notification
+            // the escalation would have sent is still previewed —
+            // record it so the flush notes the would-notify, like
+            // the review stages do. An unknown package notifies
+            // nothing and stays Ok, as before (the live path below
+            // still errors for it).
+            if let Some(at) = at {
+                let event = NotifyEvent::blocked_package(&self.entries[at], reason);
+                self.notifier.notify(&event);
+            }
             return Ok(());
         }
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        let at = at.ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        let entry = &mut self.entries[at];
         entry.status = "escalated".to_string();
         entry.escalation_reason = Some(reason.to_string());
         entry.escalated_at = Some(now_iso());
@@ -2328,11 +2340,14 @@ mod tests {
         q.set_notifier(Notifier::with_urls(
             Some("https://discord.example/hook".to_string()),
             Some("https://slack.example/hook".to_string()),
-            false,
             client.clone(),
         ));
         q.escalate("foo", "no devel project for this package", &live())
             .unwrap();
+        // Recording is not sending: nothing posts until the flush
+        // after the save.
+        assert!(client.posted().is_empty());
+        q.notifier().flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
         assert!(posted[0].1.contains("foo escalated"));
@@ -2344,6 +2359,7 @@ mod tests {
         // notifies nothing new (dedup by event+item).
         q.escalate("foo", "no devel project for this package", &live())
             .unwrap();
+        q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
         drop(q);
         let _ = fs::remove_file(&path);
@@ -2351,7 +2367,7 @@ mod tests {
     }
 
     #[test]
-    fn escalate_in_dry_run_notifies_nothing() {
+    fn escalate_in_dry_run_notes_would_notify() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         q.add(
@@ -2371,15 +2387,39 @@ mod tests {
         q.set_notifier(Notifier::with_urls(
             Some("https://discord.example/hook".to_string()),
             None,
-            false,
             client.clone(),
         ));
-        // The dry-run guard refuses the escalation, so there is
-        // nothing to notify about.
-        q.escalate("foo", "no devel project for this package", &dry())
+        // The dry-run guard refuses the escalation, so the entry
+        // is unchanged — but the notification the escalation
+        // would have sent is still previewed: the flush notes
+        // the would-notify, like the review stages do.
+        let dry_run = dry();
+        q.escalate("foo", "no devel project for this package", &dry_run)
             .unwrap();
         assert_eq!(q.find("foo").unwrap().status, "pending");
         assert!(client.posted().is_empty());
+        q.notifier().flush(&dry_run);
+        assert!(client.posted().is_empty());
+        assert!(dry_run.plan().iter().any(|l| l.contains("would notify")));
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn escalate_unknown_package_is_ok_in_dry_run_and_errors_live() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        // Dry-run: the guard refuses before the lookup, so an
+        // unknown package stays Ok (and notifies nothing).
+        let dry_run = dry();
+        q.escalate("nope", "no devel project", &dry_run).unwrap();
+        assert!(dry_run
+            .plan()
+            .iter()
+            .any(|l| l.contains("would: escalate nope")));
+        // Live: the same call errors, as before.
+        assert!(q.escalate("nope", "no devel project", &live()).is_err());
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
