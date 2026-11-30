@@ -132,11 +132,13 @@ impl<'a> Dispatcher<'a> {
         if recovered > 0 && self.dry_run.live() {
             eprintln!("recovered {recovered} stranded in_progress queue entries");
         }
-        // Security-first order comes from Queue::pending(). Clone the
-        // batch up front: pending() borrows the queue, and the outcomes
-        // below mutate it.
+        // Dispatch order comes from Queue::pending_prioritized():
+        // security first, then hotfixes, then routine, with the
+        // config's priority overrides applied. Clone the batch up
+        // front: pending_prioritized() borrows the queue, and the
+        // outcomes below mutate it.
         let batch: Vec<_> = queue
-            .pending()
+            .pending_prioritized(self.config)
             .into_iter()
             .take(self.config.concurrency as usize)
             .cloned()

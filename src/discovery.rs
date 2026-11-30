@@ -37,7 +37,6 @@ use geectl::pull_request::{
     OpinionState, PullRequestBackend, PullRequestRef, PullRequestSearch, PullRequestStatus,
     PullRequestSummary,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -65,23 +64,10 @@ impl From<GeectlError> for DiscoveryError {
 }
 
 /// Per-source state on a queue item: the values
-/// `Queue::set_source_state` records (defined by the queue area).
-///
-/// Defined here until the queue area lands the same type in
-/// `queue.rs`; the coordinator keeps one definition (in
-/// `queue.rs`) and this becomes a re-export. The variants and
-/// their meanings are the contract, so the two definitions must
-/// agree: `Ok` (the source answered, or a 404 / "no releases"
-/// answer, which is a fact, not a loss), `Degraded` (the source
-/// lost some packages but served others), `Lost` (the source
-/// answered nothing usable for this item).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SourceState {
-    Ok,
-    Degraded,
-    Lost,
-}
+/// `Queue::set_source_state` records. The single definition lives
+/// in `crate::queue`; this is a re-export so discovery's
+/// `SourceStateUpdate` keeps its spelling.
+pub use crate::queue::SourceState;
 
 /// One typed per-source update for a queue item, for the daemon
 /// core to apply with `Queue::set_source_state`. Never text-only.

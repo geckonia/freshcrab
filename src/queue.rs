@@ -25,6 +25,7 @@
 //! escalated until a newer upstream version arrives (a new update) or a
 //! human clears it.
 
+use crate::config::Priority;
 use crate::dry_run::DryRun;
 use crate::notify::{Notifier, NotifyEvent};
 use crate::review_queue::{
@@ -44,26 +45,161 @@ use std::path::Path;
 pub const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked", "escalated"];
 
 /// What kind of update a queue entry is. Security (CVE-driven) updates
-/// rank above routine version bumps: the dispatcher drains security
-/// entries first (see `docs/leap-and-cve.md`). The Factory path is
-/// routine-only; the kind is carried so the ordering rule is
-/// in place when CVE-driven entries arrive.
+/// rank above hotfixes, which rank above routine version bumps: the
+/// dispatcher drains security entries first, then hotfixes (agent-found
+/// small fixes, ordered ahead of the normal queue), then routine bumps
+/// (see `docs/leap-and-cve.md`). The Factory path is routine-only; the
+/// kind is carried so the ordering rule is in place when CVE-driven
+/// entries arrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateKind {
     #[default]
     Routine,
     Security,
+    Hotfix,
 }
 
 impl UpdateKind {
-    /// Ordering rank: security (0) before routine (1).
+    /// Ordering rank: security (0) before hotfix (1) before routine
+    /// (2) — a hotfix is ordered ahead of the normal queue, behind
+    /// security (see `docs/architecture.md`).
     fn rank(self) -> u8 {
         match self {
             UpdateKind::Security => 0,
-            UpdateKind::Routine => 1,
+            UpdateKind::Hotfix => 1,
+            UpdateKind::Routine => 2,
         }
     }
+
+    /// The priority class this kind dispatches as, before any
+    /// config override (see `Config::effective_priority`).
+    pub fn default_priority(self) -> Priority {
+        match self {
+            UpdateKind::Security => Priority::Security,
+            UpdateKind::Hotfix => Priority::Hotfix,
+            UpdateKind::Routine => Priority::Routine,
+        }
+    }
+}
+
+/// The per-worker duration limit for an assignment lock (30
+/// minutes): a worker that made no progress for this long is over
+/// its limit — the lock is stale, however long it has been held.
+pub const WORKER_LIMIT_SECS: u64 = 30 * 60;
+
+/// The lock age at which the daemon reclaims an assignment (1
+/// hour): a lock is reclaimable only when it is this old AND stale
+/// (see `ItemLock::reclaimable`) — progress alone keeps a
+/// long-held lock alive.
+pub const RECLAIM_AFTER_SECS: u64 = 60 * 60;
+
+/// One assignment lock on a queue item (updater entry or review
+/// record): the daemon's item locking. A lock is taken when the
+/// item is assigned to one executor and released when the item
+/// leaves `in_progress` (see `Queue::set_status` and
+/// `Queue::escalate` / `Queue::mark_filed`). Locks carry
+/// timestamps: the per-worker duration limit is 30 minutes and the
+/// daemon reclaims a lock after 1 hour — but staleness is judged by
+/// progress, not wall-clock: an item whose worker reported progress
+/// recently is working, not stuck, however long it has held the
+/// lock (a long OBS build is working, not stuck). A lock whose
+/// worker recorded a mutating action intent is never auto-reclaimed
+/// into the queue: reclaim parks it for manual handling instead
+/// (see `Queue::reclaim_stale`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemLock {
+    /// The executor holding the lock (worker id).
+    pub locked_by: String,
+    /// When the lock was taken (epoch seconds, like `updated_at`).
+    pub locked_at: String,
+    /// When the holder last reported progress (epoch seconds).
+    /// Updated by heartbeat; a lock with no progress for the
+    /// worker limit is stale.
+    pub last_progress_at: String,
+    /// The mutating action the holder is about to take, recorded
+    /// durably before acting (e.g. `file SR 1401757 for foo`).
+    /// None for read-only work. A reclaimed lock with an intent
+    /// parks for manual handling, never auto-retries.
+    #[serde(default)]
+    pub action_intent: Option<String>,
+}
+
+impl ItemLock {
+    /// Take a lock for `executor` at `now` (epoch seconds).
+    pub fn new(executor: &str, now: u64) -> Self {
+        let at = now.to_string();
+        ItemLock {
+            locked_by: executor.to_string(),
+            locked_at: at.clone(),
+            last_progress_at: at,
+            action_intent: None,
+        }
+    }
+
+    /// True when the holder made no progress for the worker limit
+    /// (30 minutes): stale, however long the lock has been held.
+    /// An unreadable progress timestamp counts as no progress
+    /// (fail-closed: it never blocks reclaim).
+    pub fn is_stale(&self, now: u64) -> bool {
+        let last = self.last_progress_at.parse::<u64>().unwrap_or(0);
+        now.saturating_sub(last) >= WORKER_LIMIT_SECS
+    }
+
+    /// True when the lock is old enough to reclaim (held over 1
+    /// hour) and stale (no progress for the worker limit).
+    /// Progress alone keeps a long-held lock alive.
+    pub fn reclaimable(&self, now: u64) -> bool {
+        let taken = self.locked_at.parse::<u64>().unwrap_or(0);
+        now.saturating_sub(taken) >= RECLAIM_AFTER_SECS && self.is_stale(now)
+    }
+
+    /// Report progress: refresh the progress timestamp, so a
+    /// long-running worker is never reclaimed while it reports.
+    pub fn heartbeat(&mut self, now: u64) {
+        self.last_progress_at = now.to_string();
+    }
+}
+
+/// Per-source state on a queue item: the values
+/// `Queue::set_source_state` records. `Ok` (the source answered,
+/// or a 404 / "no releases" answer, which is a fact, not a loss),
+/// `Degraded` (the source lost some packages but served others),
+/// `Lost` (the source answered nothing usable for this item).
+/// The single definition lives here; `crate::discovery` re-exports
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceState {
+    Ok,
+    Degraded,
+    Lost,
+}
+
+/// One pool-stamp record: the daemon core's proof that a pool tree
+/// is proven, keyed by `gates::pool_stamp_key(tree, base)`. The pool
+/// route trusts no stamp this store does not hold: `build_green`
+/// and `review_pass` are verdicts read from this record, and a
+/// `true` not read from it is caller misuse (see
+/// `crate::gates::PoolGateInput`). One record per key; recording
+/// again replaces the verdicts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolStamp {
+    pub key: String,
+    pub build_green: bool,
+    pub review_pass: bool,
+    /// When the stamp was recorded (epoch seconds, like `updated_at`).
+    pub recorded_at: String,
+}
+
+/// What `Queue::reclaim_stale` did: items with no mutating intent
+/// went back to `pending` (`requeued`); items whose lock carried an
+/// action intent were escalated for manual handling (`parked`) and
+/// are never auto-retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReclaimReport {
+    pub requeued: usize,
+    pub parked: usize,
 }
 
 /// One queued update.
@@ -82,6 +218,24 @@ pub struct QueueEntry {
     /// Routine version bump or security (CVE-driven) update.
     #[serde(default)]
     pub kind: UpdateKind,
+    /// The assignment lock for this entry (the daemon's item
+    /// locking): who holds it, since when, and when it last made
+    /// progress. None when unassigned. Queue files without a `lock`
+    /// field load with `None`.
+    #[serde(default)]
+    pub lock: Option<ItemLock>,
+    /// How many times this entry was assigned to a worker. Survives
+    /// reclaim: an already-attempted entry is prioritised in the
+    /// processing schedule (it has partial work/state). Reset only
+    /// when the entry is refreshed with a new update.
+    #[serde(default)]
+    pub attempts: u32,
+    /// The per-source state for this entry (discovery): the last
+    /// state each source reported for the package (`Ok` / `Degraded`
+    /// / `Lost`). Queue files without a `source_states` field load
+    /// with an empty map.
+    #[serde(default)]
+    pub source_states: BTreeMap<String, SourceState>,
     /// The OBS submit-request id filed for this entry, if any. Set by
     /// the dispatcher when the SR is filed; used to count SRs filed
     /// today for the daily cap. Queue files without an `sr_id` field load with `None`.
@@ -208,6 +362,9 @@ impl QueueEntry {
             status: "pending".to_string(),
             target: target.clone(),
             kind,
+            lock: None,
+            attempts: 0,
+            source_states: BTreeMap::new(),
             sr_id: None,
             cves: Vec::new(),
             escalation_reason: None,
@@ -400,11 +557,16 @@ fn changelog_only(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>
 fn now_iso() -> String {
     // Seconds since the epoch. The queue is machine-read first, so a
     // plain epoch timestamp is enough for ordering.
-    let secs = std::time::SystemTime::now()
+    format!("{}", now_epoch())
+}
+
+/// Epoch seconds now, for lock/cooldown arithmetic (timestamps in
+/// the store are epoch seconds as strings; see `now_iso`).
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
+        .unwrap_or(0)
 }
 
 /// Maps a package to the devel project's version of it (or None when the
@@ -485,9 +647,15 @@ struct QueueStoreFile {
     entries: Vec<QueueEntry>,
     #[serde(default)]
     reviews: Vec<ReviewRecord>,
+    /// The pool-stamp records (see `PoolStamp`): one per pool key.
+    /// Queue files without a `pool_stamps` field load with none.
+    #[serde(default)]
+    pool_stamps: Vec<PoolStamp>,
 }
 
-/// The queue, backed by a JSON state file.
+/// The queue, backed by a JSON state file. Besides the updater
+/// entries and the review records, the store holds the pool-stamp
+/// records (see `PoolStamp`) — one file, one lock, one generation.
 ///
 /// Writers are serialized with an exclusive flock on a lock file next
 /// to the queue (`<path>.lock`), held from `open` until the Queue is
@@ -513,6 +681,7 @@ pub struct Queue {
     path: String,
     entries: Vec<QueueEntry>,
     reviews: Vec<ReviewRecord>,
+    pool_stamps: Vec<PoolStamp>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -557,6 +726,7 @@ impl Queue {
             path: path.to_string(),
             entries: Vec::new(),
             reviews: Vec::new(),
+            pool_stamps: Vec::new(),
             lock_file: Some(lock_file),
             notifier: Notifier::disabled(),
         };
@@ -592,6 +762,7 @@ impl Queue {
             QueueStoreFile {
                 entries,
                 reviews: Vec::new(),
+                pool_stamps: Vec::new(),
             }
         } else {
             serde_json::from_str(&text)
@@ -605,6 +776,7 @@ impl Queue {
         self.entries = compact(store.entries);
         // The same for review records: one record per (instance, ref).
         self.reviews = repair_review_records(compact_review_records(store.reviews));
+        self.pool_stamps = store.pool_stamps;
         Ok(())
     }
 
@@ -637,6 +809,7 @@ impl Queue {
         let store = QueueStoreFile {
             entries: self.entries.clone(),
             reviews,
+            pool_stamps: self.pool_stamps.clone(),
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -761,6 +934,12 @@ impl Queue {
             .find(|e| e.package == package)
             .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
         entry.status = status.to_string();
+        // Leaving `in_progress` releases the assignment: a done,
+        // blocked, escalated, or re-pending entry holds no lock, so a
+        // stale lock can never pin an entry that is not running.
+        if status != "in_progress" {
+            entry.lock = None;
+        }
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -862,6 +1041,7 @@ impl Queue {
         }
         let kind_suffix = match entry.kind {
             UpdateKind::Security => " (security)",
+            UpdateKind::Hotfix => " (hotfix)",
             UpdateKind::Routine => "",
         };
         // One entry per package: when an entry already exists (done,
@@ -881,6 +1061,11 @@ impl Queue {
             existing.source = entry.source;
             existing.target = entry.target;
             existing.kind = entry.kind;
+            // A refresh is a new update: the old assignment, attempt
+            // count, and per-source states belong to the old version.
+            existing.lock = None;
+            existing.attempts = 0;
+            existing.source_states = BTreeMap::new();
             // A refresh is a new update, not the old one: the old filed
             // SR id must not survive (it would count toward the daily
             // cap and feed a stale changelog), and the CVEs are the new
@@ -904,16 +1089,40 @@ impl Queue {
     }
 
     /// Entries awaiting dispatch, in queue order — security (CVE-driven)
-    /// entries first, then routine version bumps (see
-    /// `docs/leap-and-cve.md`). Within a kind, insertion order is kept
-    /// (the sort is stable).
+    /// entries first, then hotfixes, then routine version bumps (see
+    /// `docs/leap-and-cve.md`). Within a rank, already-attempted
+    /// entries come first (they have partial work/state from the
+    /// earlier attempt); within that, insertion order is kept (the
+    /// sort is stable).
     pub fn pending(&self) -> Vec<&QueueEntry> {
         let mut pending: Vec<&QueueEntry> = self
             .entries
             .iter()
             .filter(|e| e.status == "pending")
             .collect();
-        pending.sort_by_key(|e| e.kind.rank());
+        pending.sort_by_key(|e| (e.kind.rank(), e.attempts == 0));
+        pending
+    }
+
+    /// Pending entries in dispatch order, with the config's priority
+    /// overrides applied: an override for a package wins over its
+    /// kind rank (see `Config::effective_priority`). Otherwise the
+    /// order is `pending()`'s: kind rank, already-attempted first,
+    /// insertion order.
+    pub fn pending_prioritized(&self, config: &crate::config::Config) -> Vec<&QueueEntry> {
+        let mut pending: Vec<&QueueEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.status == "pending")
+            .collect();
+        pending.sort_by_key(|e| {
+            (
+                config
+                    .effective_priority(&e.package, e.kind.default_priority())
+                    .rank(),
+                e.attempts == 0,
+            )
+        });
         pending
     }
 
@@ -953,6 +1162,7 @@ impl Queue {
             .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
         entry.sr_id = Some(sr_id.to_string());
         entry.status = "done".to_string();
+        entry.lock = None;
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -992,6 +1202,7 @@ impl Queue {
         entry.status = "escalated".to_string();
         entry.escalation_reason = Some(reason.to_string());
         entry.escalated_at = Some(now_iso());
+        entry.lock = None;
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
         self.notifier.notify(&event);
@@ -1016,6 +1227,262 @@ impl Queue {
             self.set_status(package, "pending", dry_run)?;
         }
         Ok(count)
+    }
+
+    /// Take the assignment lock on the entry for `package`: the
+    /// daemon assigns the item to one executor. The same executor
+    /// re-locking its own lock refreshes progress (a re-acquire after
+    /// a restart); a different executor gets an error naming the
+    /// holder. Locking bumps the entry's attempt count: a reclaimed
+    /// entry keeps its attempts, so the schedule prioritises
+    /// already-attempted items. Locking a done, blocked, or
+    /// escalated entry is refused: reclaim only looks at
+    /// `in_progress` and `pending` entries, so the lock would pin
+    /// until the prune. In dry-run, logs the would-do and changes
+    /// nothing.
+    pub fn lock_entry(
+        &mut self,
+        package: &str,
+        executor: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("lock {package} for {executor}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        if entry.status == "done" || entry.status == "blocked" || entry.status == "escalated" {
+            return Err(QueueError(format!(
+                "cannot lock {package}: entry is {}",
+                entry.status
+            )));
+        }
+        match &mut entry.lock {
+            Some(lock) if lock.locked_by == executor => {
+                lock.heartbeat(now);
+            }
+            Some(lock) => {
+                return Err(QueueError(format!(
+                    "{package} is already locked by {}",
+                    lock.locked_by
+                )));
+            }
+            None => {
+                entry.lock = Some(ItemLock::new(executor, now));
+                entry.attempts += 1;
+            }
+        }
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Report progress on the locked entry for `package`: refreshes
+    /// the lock's progress timestamp, so a long-running worker is
+    /// never reclaimed while it reports. Errors when the entry has
+    /// no lock (nothing to report progress on) or no such entry.
+    pub fn heartbeat_entry(
+        &mut self,
+        package: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("heartbeat {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        match &mut entry.lock {
+            Some(lock) => lock.heartbeat(now),
+            None => {
+                return Err(QueueError(format!(
+                    "cannot heartbeat {package}: entry is not locked"
+                )));
+            }
+        }
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Release the assignment lock on the entry for `package`.
+    /// Idempotent: an unlocked entry stays unlocked. Errors when
+    /// there is no such entry.
+    pub fn unlock_entry(&mut self, package: &str, dry_run: &DryRun) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("unlock {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        entry.lock = None;
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Record the mutating action the lock holder is about to take
+    /// (e.g. `file SR 1401757 for foo`): the durable action intent
+    /// reclaim checks before auto-retrying (see `reclaim_stale`).
+    /// Errors when the entry has no lock (no assignment to attach
+    /// the intent to) or no such entry.
+    pub fn record_action_intent(
+        &mut self,
+        package: &str,
+        intent: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record action intent for {package}: {intent}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        match &mut entry.lock {
+            Some(lock) => lock.action_intent = Some(intent.to_string()),
+            None => {
+                return Err(QueueError(format!(
+                    "cannot record action intent for {package}: entry is not locked"
+                )));
+            }
+        }
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Reclaim locks that are old and stale (see
+    /// `ItemLock::reclaimable`): an item with no mutating intent
+    /// goes back to `pending` for the next dispatch; an item whose
+    /// lock carries an action intent is escalated for manual
+    /// handling instead — it is never auto-retried, because the
+    /// action may already have happened on the server and only
+    /// reconciliation can tell. Only `in_progress` and `pending`
+    /// entries are considered: a lock may be taken while the entry
+    /// is still `pending` (the worker transitions it to
+    /// `in_progress` after locking), so a worker that dies
+    /// between the lock and the transition strands a reclaimable
+    /// lock on a `pending` entry. Each reclaim goes through the
+    /// dry-run guard. Returns what happened (in dry-run the report
+    /// is all zeros: nothing was requeued or parked, only planned).
+    pub fn reclaim_stale(
+        &mut self,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<ReclaimReport, QueueError> {
+        let reclaimable: Vec<(String, Option<String>)> = self
+            .entries
+            .iter()
+            .filter(|e| e.status == "in_progress" || e.status == "pending")
+            .filter_map(|e| {
+                e.lock
+                    .as_ref()
+                    .filter(|lock| lock.reclaimable(now))
+                    .map(|lock| (e.package.clone(), lock.action_intent.clone()))
+            })
+            .collect();
+        let mut report = ReclaimReport::default();
+        for (package, intent) in reclaimable {
+            match intent {
+                Some(intent) => {
+                    self.escalate(
+                        &package,
+                        &format!("reclaimed with unreconciled action intent: {intent}"),
+                        dry_run,
+                    )?;
+                    if dry_run.live() {
+                        report.parked += 1;
+                    }
+                }
+                None => {
+                    self.set_status(&package, "pending", dry_run)?;
+                    if dry_run.live() {
+                        report.requeued += 1;
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Apply one per-source state update (see
+    /// `crate::discovery::SourceStateUpdate`): record what the
+    /// source last reported for the package. Errors when there is
+    /// no entry for the package. In dry-run, logs the would-do and
+    /// changes nothing.
+    pub fn set_source_state(
+        &mut self,
+        package: &str,
+        source: &str,
+        state: SourceState,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!(
+            "record source {source} state {state:?} for {package}"
+        )) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        entry.source_states.insert(source.to_string(), state);
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// The last state `source` reported for `package`, or None when
+    /// the package has no entry or the source never reported.
+    pub fn source_state(&self, package: &str, source: &str) -> Option<SourceState> {
+        self.find(package)
+            .and_then(|e| e.source_states.get(source).copied())
+    }
+
+    /// Record a pool-stamp verdict (see `PoolStamp`): the daemon
+    /// core's proof for one pool tree. Recording again for the same
+    /// key replaces the verdicts. In dry-run, logs the would-do and
+    /// changes nothing.
+    pub fn record_pool_stamp(
+        &mut self,
+        key: &str,
+        build_green: bool,
+        review_pass: bool,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!(
+            "record pool stamp {key}: build_green={build_green} review_pass={review_pass}"
+        )) {
+            return Ok(());
+        }
+        let now = now_iso();
+        match self.pool_stamps.iter_mut().find(|s| s.key == key) {
+            Some(stamp) => {
+                stamp.build_green = build_green;
+                stamp.review_pass = review_pass;
+                stamp.recorded_at = now;
+            }
+            None => self.pool_stamps.push(PoolStamp {
+                key: key.to_string(),
+                build_green,
+                review_pass,
+                recorded_at: now,
+            }),
+        }
+        Ok(())
+    }
+
+    /// The pool-stamp record for `key`, or None when the core never
+    /// recorded one. A missing stamp is unproven, never green.
+    pub fn pool_stamp(&self, key: &str) -> Option<&PoolStamp> {
+        self.pool_stamps.iter().find(|s| s.key == key)
     }
 
     /// Count entries whose SR was filed on the given UTC day (the day
@@ -2836,5 +3303,359 @@ mod tests {
         assert!(entry.drop_gate_stamp());
         assert!(!entry.drop_gate_stamp());
         assert!(entry.gate_stamp.is_none());
+    }
+
+    fn add_entry(q: &mut Queue, package: &str, kind: UpdateKind) {
+        q.add(
+            QueueEntry::new(package, "1.9", "2.0", "repology", &Target::Factory, kind),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn lock_stale_and_reclaimable_boundaries() {
+        // No progress for 30 minutes is stale; a lock is
+        // reclaimable only when it is also over 1 hour old.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        assert!(!lock.is_stale(1000 + 1799));
+        assert!(lock.is_stale(1000 + 1800));
+        assert!(!lock.reclaimable(1000 + 3599));
+        assert!(lock.reclaimable(1000 + 3600));
+        // Progress keeps a long-held lock alive: heartbeating at
+        // 4500 means the lock is not stale at 6200 (1700s of
+        // silence), even though it is 5200s old.
+        lock.heartbeat(4500);
+        assert!(!lock.is_stale(6200));
+        assert!(!lock.reclaimable(6200));
+        // An unreadable timestamp counts as no progress.
+        lock.last_progress_at = "garbage".to_string();
+        assert!(lock.is_stale(6200));
+    }
+
+    #[test]
+    fn lock_entry_conflict_and_relock() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().attempts, 1);
+        // Another executor may not take a held lock.
+        assert!(q.lock_entry("foo", "worker-2", 1001, &live()).is_err());
+        // The same executor re-locking refreshes progress without
+        // a second attempt.
+        q.lock_entry("foo", "worker-1", 2000, &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().attempts, 1);
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .lock
+                .as_ref()
+                .unwrap()
+                .last_progress_at,
+            "2000"
+        );
+        q.heartbeat_entry("foo", 2500, &live()).unwrap();
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .lock
+                .as_ref()
+                .unwrap()
+                .last_progress_at,
+            "2500"
+        );
+        q.unlock_entry("foo", &live()).unwrap();
+        assert!(q.find("foo").unwrap().lock.is_none());
+        // Heartbeat and intent on an unlocked entry fail; unlock is
+        // idempotent.
+        assert!(q.heartbeat_entry("foo", 2600, &live()).is_err());
+        assert!(q
+            .record_action_intent("foo", "file SR 1 for foo", &live())
+            .is_err());
+        q.unlock_entry("foo", &live()).unwrap();
+        assert!(q.lock_entry("missing", "worker-1", 1000, &live()).is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn lock_entry_refuses_terminal_statuses() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        for status in ["done", "blocked", "escalated"] {
+            q.set_status("foo", status, &live()).unwrap();
+            assert!(q.lock_entry("foo", "worker-1", 1000, &live()).is_err());
+        }
+        q.set_status("foo", "pending", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_reports_nothing_in_dry_run() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let report = q.reclaim_stale(1000 + 3600, &dry()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 0,
+                parked: 0
+            }
+        );
+        // Nothing moved: the entry is still in progress and locked.
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_clears_stale_lock_on_pending_entry() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        // Locked while still pending: the worker died before
+        // transitioning to in_progress. The stale lock is
+        // reclaimed like an in_progress one.
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "pending");
+        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 1,
+                parked: 0
+            }
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_none());
+        // The attempt survives reclaim: the requeued entry is an
+        // already-attempted item.
+        assert_eq!(entry.attempts, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_requeues_without_intent() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 1,
+                parked: 0
+            }
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_none());
+        // The attempt survives reclaim: the requeued entry is an
+        // already-attempted item.
+        assert_eq!(entry.attempts, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_parks_with_intent() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_action_intent("foo", "file SR 1401757 for foo", &live())
+            .unwrap();
+        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 0,
+                parked: 1
+            }
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("file SR 1401757 for foo"));
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_skips_fresh_and_progressing_locks() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "fresh", UpdateKind::Routine);
+        add_entry(&mut q, "busy", UpdateKind::Routine);
+        q.set_status("fresh", "in_progress", &live()).unwrap();
+        q.set_status("busy", "in_progress", &live()).unwrap();
+        q.lock_entry("fresh", "worker-1", 4900, &live()).unwrap();
+        q.lock_entry("busy", "worker-2", 1000, &live()).unwrap();
+        // The busy worker reported progress at 4000: 1000s of
+        // silence at 5000, so its lock is not stale.
+        q.heartbeat_entry("busy", 4000, &live()).unwrap();
+        let report = q.reclaim_stale(5000, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 0,
+                parked: 0
+            }
+        );
+        assert!(q.find("fresh").unwrap().lock.is_some());
+        assert!(q.find("busy").unwrap().lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_orders_security_hotfix_routine() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "routine-pkg", UpdateKind::Routine);
+        add_entry(&mut q, "security-pkg", UpdateKind::Security);
+        add_entry(&mut q, "hotfix-pkg", UpdateKind::Hotfix);
+        let order: Vec<&str> = q.pending().iter().map(|e| e.package.as_str()).collect();
+        assert_eq!(order, vec!["security-pkg", "hotfix-pkg", "routine-pkg"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_attempted_first_within_rank() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "fresh", UpdateKind::Routine);
+        add_entry(&mut q, "attempted", UpdateKind::Routine);
+        // One assignment (then released) marks the entry attempted.
+        q.lock_entry("attempted", "worker-1", 1000, &live())
+            .unwrap();
+        q.unlock_entry("attempted", &live()).unwrap();
+        let order: Vec<&str> = q.pending().iter().map(|e| e.package.as_str()).collect();
+        assert_eq!(order, vec!["attempted", "fresh"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_prioritized_applies_override() {
+        use crate::config::load_config_text;
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        add_entry(&mut q, "kernel", UpdateKind::Security);
+        add_entry(&mut q, "vim", UpdateKind::Routine);
+        let config = load_config_text("priority_overrides:\n  - vim:security\n").unwrap();
+        let order: Vec<&str> = q
+            .pending_prioritized(&config)
+            .iter()
+            .map(|e| e.package.as_str())
+            .collect();
+        // vim's override promotes it to security; within the rank,
+        // insertion order is kept (kernel before vim).
+        assert_eq!(order, vec!["kernel", "vim", "foo"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn set_source_state_roundtrip() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_source_state("foo", "repology", SourceState::Ok, &live())
+            .unwrap();
+        q.set_source_state("foo", "anitya", SourceState::Lost, &live())
+            .unwrap();
+        assert_eq!(q.source_state("foo", "repology"), Some(SourceState::Ok));
+        assert_eq!(q.source_state("foo", "anitya"), Some(SourceState::Lost));
+        assert_eq!(q.source_state("foo", "pypi"), None);
+        assert!(q
+            .set_source_state("missing", "repology", SourceState::Ok, &live())
+            .is_err());
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.source_state("foo", "repology"), Some(SourceState::Ok));
+        assert_eq!(q.source_state("foo", "anitya"), Some(SourceState::Lost));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pool_stamp_record_read_replace_and_persist() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert!(q.pool_stamp("abc-leap-16.0").is_none());
+        q.record_pool_stamp("abc-leap-16.0", true, false, &live())
+            .unwrap();
+        let stamp = q.pool_stamp("abc-leap-16.0").unwrap();
+        assert!(stamp.build_green);
+        assert!(!stamp.review_pass);
+        // Recording again for the same key replaces the verdicts.
+        q.record_pool_stamp("abc-leap-16.0", false, true, &live())
+            .unwrap();
+        let stamp = q.pool_stamp("abc-leap-16.0").unwrap();
+        assert!(!stamp.build_green);
+        assert!(stamp.review_pass);
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        let stamp = q.pool_stamp("abc-leap-16.0").unwrap();
+        assert!(!stamp.build_green);
+        assert!(stamp.review_pass);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn legacy_store_file_loads_with_new_defaults() {
+        // A store file written before locks, attempts, source
+        // states, and pool stamps existed loads with the defaults.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.save(&live()).unwrap();
+        drop(q);
+        let text = fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["entries"][0].as_object_mut().unwrap().remove("lock");
+        value["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("attempts");
+        value["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_states");
+        value.as_object_mut().unwrap().remove("pool_stamps");
+        fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let q = Queue::open(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.lock.is_none());
+        assert_eq!(entry.attempts, 0);
+        assert!(entry.source_states.is_empty());
+        assert!(q.pool_stamp("any").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 }

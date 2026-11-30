@@ -39,6 +39,19 @@ use geectl::error::{ErrorKind, GeectlError};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // The prioritize subcommand predates the clap CLI: intercept it
+    // before parsing so it keeps its hand-rolled parsing. It is the
+    // first positional argument: a preceding --config (either form)
+    // is forwarded to it.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((config, rest)) = split_prioritize_args(&argv) {
+        let mut args = rest.to_vec();
+        if let Some(config) = config {
+            args.insert(0, "--config".to_string());
+            args.insert(1, config);
+        }
+        return run_prioritize_cli(&args);
+    }
     // Parse once through the `Command` definition so both the typed
     // `Cli` and the raw matches are available: the hygiene branch
     // refuses top-level flags by presence (`value_source`), not by
@@ -707,6 +720,207 @@ fn obs_client<'a>(
     }
 }
 
+/// Split the CLI arguments into a prioritize invocation or not.
+/// Returns `(config, rest)` when the first positional argument is
+/// `prioritize`: `config` is a `--config` value given before
+/// `prioritize` (the `--config <path>` or `--config=<path>` form,
+/// last one wins), and `rest` is the arguments after `prioritize`.
+/// Any other argument before `prioritize` means this is not a
+/// prioritize invocation.
+fn split_prioritize_args(argv: &[String]) -> Option<(Option<String>, &[String])> {
+    let mut i = 0;
+    let mut config: Option<String> = None;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if arg == "prioritize" {
+            return Some((config, &argv[i + 1..]));
+        }
+        if arg == "--config" {
+            i += 1;
+            config = Some(argv.get(i)?.clone());
+        } else {
+            let path = arg.strip_prefix("--config=")?;
+            config = Some(path.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Print the prioritize usage. The `--help` success path prints to
+/// stdout; error paths print to stderr.
+fn print_prioritize_usage(to_stdout: bool) {
+    let lines = [
+        "Usage: freshcrab prioritize [--config <path>] <handle> <priority>",
+        "  --config <path>      path to config.yaml (default: config.yaml)",
+        "  <handle>             package name or review ref (obs:<id> or",
+        "                       gitea:<owner>/<repo>#<number>)",
+        "  <priority>           security | hotfix | routine",
+        "Stores a priority override in the config file: the item",
+        "dispatches as <priority> instead of its kind's class, from",
+        "the next dispatch, with no restart. Priority is scheduling",
+        "only — it never changes authorization, accept, or",
+        "direct-commit rules.",
+    ];
+    for line in lines {
+        if to_stdout {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// Write `text` to `path` atomically: a unique tmp file in the same
+/// directory (pid + nanoseconds, created with O_EXCL), fsync, rename
+/// over the target, fsync the parent directory — the same shape as
+/// the queue and budget saves. A plain write can leave the daemon's
+/// per-cycle reload reading half a config, or lose a concurrent
+/// prioritize update; the rename makes the replacement one atomic
+/// step. Any failure removes the tmp file instead of leaving an
+/// orphan behind.
+fn write_file_atomic(path: &str, text: &str) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut tmp = String::new();
+    let mut file = None;
+    for attempt in 0..10 {
+        tmp = format!("{path}.{pid}.{nanos}.{attempt}.tmp");
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot write config file {tmp}: {e}")),
+        }
+    }
+    let mut file = match file {
+        Some(f) => f,
+        None => {
+            return Err(format!(
+                "cannot allocate a unique tmp config file for {path}"
+            ));
+        }
+    };
+    if let Err(e) = file.write_all(text.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write config file {tmp}: {e}"));
+    }
+    if let Err(e) = file.sync_all() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot fsync config file {tmp}: {e}"));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace config file {path}: {e}"));
+    }
+    // The rename already landed: a directory-fsync failure leaves
+    // the config written but the rename's durability unconfirmed.
+    let parent = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| {
+            format!(
+                "cannot fsync config directory {} after replacing {}: {e} (config written, durability of the rename not confirmed)",
+                parent.display(),
+                path
+            )
+        })?;
+    Ok(())
+}
+
+/// The `freshcrab prioritize` subcommand: store a priority override
+/// in the config file (see `upsert_priority_override`) and validate
+/// the result, so a malformed edit fails here instead of at the
+/// next run. Prints the stored override. Writes only the config
+/// file; the queue is untouched.
+fn run_prioritize_cli(args: &[String]) -> ExitCode {
+    let mut config_path = "config.yaml".to_string();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(path) => config_path = path.clone(),
+                    None => {
+                        eprintln!("--config needs a path");
+                        print_prioritize_usage(false);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--config=") => {
+                config_path = arg["--config=".len()..].to_string();
+            }
+            "--help" | "-h" => {
+                print_prioritize_usage(true);
+                return ExitCode::from(0);
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if positional.len() != 2 {
+        eprintln!("prioritize needs exactly a handle and a priority");
+        print_prioritize_usage(false);
+        return ExitCode::from(2);
+    }
+    let handle = positional[0].clone();
+    let priority = match freshcrab::config::Priority::parse(&positional[1]) {
+        Some(priority) => priority,
+        None => {
+            eprintln!(
+                "invalid priority {:?} (expected security, hotfix, or routine)",
+                positional[1]
+            );
+            print_prioritize_usage(false);
+            return ExitCode::from(2);
+        }
+    };
+    if handle.is_empty() || handle.contains(char::is_whitespace) {
+        eprintln!("invalid handle {handle:?}: must be non-empty with no whitespace");
+        print_prioritize_usage(false);
+        return ExitCode::from(2);
+    }
+    let text = match std::fs::read_to_string(&config_path) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("cannot read config file {config_path}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let updated = freshcrab::config::upsert_priority_override(&text, &handle, priority);
+    match freshcrab::config::load_config_text(&updated) {
+        Ok(config) => {
+            if config.priority_override(&handle) != Some(priority) {
+                eprintln!("prioritize would leave {handle} at another priority: refusing to write");
+                return ExitCode::from(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("prioritize would leave the config invalid: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Err(e) = write_file_atomic(&config_path, &updated) {
+        eprintln!("cannot write config file {config_path}: {e}");
+        return ExitCode::from(1);
+    }
+    println!("{handle}: {}", priority.as_str());
+    ExitCode::from(0)
+}
 /// The `freshcrab hygiene` subcommand: run both project-hygiene
 /// sweeps (issue #22) report-only over the resolved projects and
 /// print the findings as JSON on stdout. The kill switch pauses the
@@ -836,5 +1050,50 @@ fn obs_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
             Ok(Some(Credentials::Basic { username, password }))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_file_atomic_roundtrip_and_replace() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        let path = path.to_str().unwrap();
+        write_file_atomic(path, "kill_switch: true\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "kill_switch: true\n"
+        );
+        write_file_atomic(path, "kill_switch: false\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "kill_switch: false\n"
+        );
+        // No orphan tmp files left behind.
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn write_file_atomic_failure_leaves_no_tmp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // The target is a directory: the rename fails, and the tmp
+        // file is removed instead of orphaned.
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let path = subdir.to_str().unwrap();
+        assert!(write_file_atomic(path, "kill_switch: true\n").is_err());
+        assert!(tmp_files(dir.path()).is_empty());
     }
 }
