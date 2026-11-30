@@ -1,0 +1,14 @@
+[Unit]
+Description=Nightly update of the freshcrab daemon image
+
+[Timer]
+OnCalendar=*-*-* 03:17
+Persistent=true
+RandomizedDelaySec=1200
+Unit=freshcrab-update.service
+
+[Install]
+# Unlike the skill's timer, which exists but is not enabled by
+# install ("enable it after one watched run"), this timer is
+# enabled deliberately: the daemon is meant to run unattended.
+WantedBy=timers.target
