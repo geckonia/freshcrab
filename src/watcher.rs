@@ -223,6 +223,7 @@ impl<'a> Watcher<'a> {
             entry.target = self.target.clone();
             let kind_suffix = match entry.kind {
                 UpdateKind::Security => " (security)",
+                UpdateKind::Hotfix => " (hotfix)",
                 UpdateKind::Routine => "",
             };
             self.dry_run.note(&format!(

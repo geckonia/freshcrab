@@ -184,10 +184,10 @@
 //! re-checked with `show` before it is marked terminal, and a
 //! failed re-check leaves the record as it is.
 
-use crate::config::Config;
+use crate::config::{Config, Priority};
 use crate::dry_run::DryRun;
 use crate::notify::{Notifier, NotifyEvent};
-use crate::queue::{Queue, QueueEntry};
+use crate::queue::{ItemLock, Queue, QueueEntry, ReclaimReport};
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
@@ -286,6 +286,13 @@ pub const VERDICTS: &[&str] = &["PASS", "FIXABLE", "BLOCK"];
 /// PASS/BLOCK; the contributor-submission review is ternary
 /// PASS/FIXABLE/BLOCK.
 pub const VERDICT_ROLES: &[&str] = &["own-change", "contributor"];
+
+/// The cooldown on a self-owned submission (24 hours): a
+/// self-filed submission is re-discovered, not handed off, and the
+/// reviewer acts on it only after this long. A hotfix record
+/// bypasses the cooldown; the cooldown is a timer, not
+/// authorization.
+pub const COOLDOWN_SECS: u64 = 24 * 60 * 60;
 
 /// One triaged submission.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -410,6 +417,40 @@ pub struct ReviewRecord {
     /// seconds, like `updated_at`). Empty when never checked.
     #[serde(default)]
     pub last_checked: String,
+    /// The assignment lock for this record (the daemon's item
+    /// locking, see `crate::queue::ItemLock`): who holds it, since
+    /// when, and when it last made progress. None when unassigned.
+    /// Records without a `lock` field load with `None`.
+    #[serde(default)]
+    pub lock: Option<ItemLock>,
+    /// How many times this record was assigned to a worker.
+    /// Survives reclaim: an already-attempted record is
+    /// prioritised in the processing schedule. Records without an
+    /// `attempts` field load with 0.
+    #[serde(default)]
+    pub attempts: u32,
+    /// True when this submission was filed by freshcrab itself. A
+    /// self-filed submission gets a cooldown before the reviewer
+    /// acts on it (see `cooldown_until`); re-discovery never
+    /// clears it.
+    #[serde(default)]
+    pub self_filed: bool,
+    /// The reviewer must not act on this record before this time
+    /// (epoch seconds, like `updated_at`): 24 hours after a
+    /// self-filed submission. None when the record was never
+    /// self-filed. A hotfix record bypasses the cooldown
+    /// (`cooldown_active` is false for hotfix records), but the
+    /// time is still recorded.
+    #[serde(default)]
+    pub cooldown_until: Option<String>,
+    /// True when this record is a hotfix (an agent-found small fix,
+    /// quick commit and forward): it is processed first, ahead of
+    /// the normal queue and behind security, and it bypasses the
+    /// cooldown on self-owned submissions. Priority is scheduling
+    /// only — it never changes authorization, accept, or
+    /// direct-commit rules.
+    #[serde(default)]
+    pub hotfix: bool,
     #[serde(default)]
     pub action_history: Vec<ReviewAction>,
     pub created_at: String,
@@ -453,6 +494,11 @@ impl ReviewRecord {
             audit_log: Vec::new(),
             grace_periods: GracePeriods::default(),
             last_checked: now.clone(),
+            lock: None,
+            attempts: 0,
+            self_filed: false,
+            cooldown_until: None,
+            hotfix: false,
             action_history: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
@@ -1125,10 +1171,13 @@ impl<'a> ReviewQueue<'a> {
     /// every sighting. Two exceptions: a human decision is final
     /// (a human-decided record is never reopened or refreshed),
     /// and a changed binding resets the classification explicitly
-    /// (tier, action, rule, ruleset version, snapshot, and
-    /// escalation are cleared, with an audit event). An alias
+    /// (tier, action, rule, ruleset version, snapshot, escalation,
+    /// the lock, and the attempt count are cleared, with an audit
+    /// event). An alias
     /// rebound to another URL is another instance: the stored
-    /// record is dropped and the fresh one inserted instead.
+    /// record is dropped and the fresh one inserted instead. The
+    /// self-filed cooldown carries across the rebind, so a rebound
+    /// alias never skips it.
     pub fn upsert(&mut self, record: ReviewRecord) -> bool {
         let now = now_iso();
         if let Some(i) = self.position(&record.instance, &record.reference) {
@@ -1141,12 +1190,21 @@ impl<'a> ReviewQueue<'a> {
                 && !record.instance_url.is_empty()
                 && matches!(same_api_url(&stored_url, &record.instance_url), Ok(false))
             {
+                let self_filed = self.records[i].self_filed;
+                let cooldown_until = self.records[i].cooldown_until.clone();
                 self.records.remove(i);
                 let mut record = record;
+                record.self_filed = self_filed;
+                record.cooldown_until = cooldown_until;
                 record.audit_log.push(format!(
                     "{now}: instance alias rebound from {stored_url} to {}; record reset",
                     record.instance_url
                 ));
+                if self_filed {
+                    record.audit_log.push(format!(
+                        "{now}: self-filed cooldown carried across the rebind"
+                    ));
+                }
                 self.records.push(record);
                 self.rebuild_index();
                 return true;
@@ -1168,10 +1226,12 @@ impl<'a> ReviewQueue<'a> {
                 // classification: reset the tier, the decided
                 // action, the matching rule, the ruleset version,
                 // the snapshot (it describes the old binding),
-                // and the escalation, and record the reset as an
-                // audit event. A legacy record with no binding
-                // that discovery first supplies one for is a
-                // change too.
+                // the escalation, the lock (it belongs to the
+                // old content's worker, not the new binding), and
+                // the attempt count (it was earned on the old
+                // content), and record the reset as an audit
+                // event. A legacy record with no binding that
+                // discovery first supplies one for is a change too.
                 if existing.binding != record.binding {
                     // A changed binding is a moved key: the stamp
                     // was bound to the old content, so it goes with
@@ -1192,9 +1252,17 @@ impl<'a> ReviewQueue<'a> {
                     existing.stamp_key = None;
                     existing.hold = false;
                     existing.status = "open".to_string();
+                    let had_lock = existing.lock.is_some();
+                    existing.lock = None;
+                    existing.attempts = 0;
                     existing
                         .audit_log
                         .push(format!("{now}: binding changed; classification reset"));
+                    if had_lock {
+                        existing
+                            .audit_log
+                            .push(format!("{now}: binding changed; lock dropped"));
+                    }
                     if had_stamp {
                         existing
                             .audit_log
@@ -1219,10 +1287,23 @@ impl<'a> ReviewQueue<'a> {
                 }
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
+                // A hotfix sighting sticks: once an item is a
+                // hotfix, later sightings that do not say so never
+                // un-hotfix it. (The cooldown and the self-filed
+                // flag are never refreshed here — they are
+                // queue-side state, not server-derived.)
+                if record.hotfix {
+                    existing.hotfix = true;
+                }
+                // Going terminal or re-opening releases the lock:
+                // a dead worker's lock never survives onto the
+                // record's next life.
                 if record.status == "terminal" {
                     existing.status = "terminal".to_string();
+                    existing.lock = None;
                 } else if existing.status == "terminal" {
                     existing.status = "open".to_string();
+                    existing.lock = None;
                 }
                 false
             }
@@ -1252,6 +1333,7 @@ impl<'a> ReviewQueue<'a> {
             Some(i) => {
                 let existing = &mut self.records[i];
                 existing.status = "terminal".to_string();
+                existing.lock = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -1357,6 +1439,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.escalated_at = Some(now.clone());
                 existing.escalation_question = question.map(str::to_string);
                 existing.escalation_fingerprint = Some(fingerprint.to_string());
+                existing.lock = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 let event = NotifyEvent::blocked_escalated(existing, reason, fingerprint);
@@ -1392,6 +1475,315 @@ impl<'a> ReviewQueue<'a> {
         }
     }
 
+    /// Mark the record for (`instance`, `reference`) as filed by
+    /// freshcrab itself, and start its 24-hour cooldown: the
+    /// reviewer acts on it only after `cooldown_until`. A hotfix
+    /// record still gets the cooldown recorded, but
+    /// `cooldown_active` is false for it (hotfixes bypass the
+    /// cooldown). Returns false when no such record exists. In
+    /// dry-run, logs the would-do and changes nothing.
+    pub fn record_self_filed(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> bool {
+        if !dry_run.allow(&format!("record {reference} as self-filed")) {
+            return false;
+        }
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        let record = &mut self.records[i];
+        record.self_filed = true;
+        record.cooldown_until = Some((now + COOLDOWN_SECS).to_string());
+        record.updated_at = now_iso();
+        true
+    }
+
+    /// True when the reviewer must not act on `record` yet: the
+    /// record is self-filed and its cooldown has not expired. A
+    /// hotfix record never has an active cooldown (it bypasses it),
+    /// and a record that was never self-filed has none either. The
+    /// cooldown is a timer, not authorization: a self-authored
+    /// submission still requires an independent human approval bound
+    /// to the exact reviewed revision, cooldown or no cooldown. An
+    /// unreadable cooldown time counts as still active (fail-closed:
+    /// the reviewer waits).
+    pub fn cooldown_active(record: &ReviewRecord, now: u64) -> bool {
+        if record.hotfix || !record.self_filed {
+            return false;
+        }
+        match &record.cooldown_until {
+            Some(until) => until.parse::<u64>().map_or(true, |t| now < t),
+            None => false,
+        }
+    }
+
+    /// True when the record's cooldown has run out: it was
+    /// self-filed, a cooldown was recorded, and `now` is at or past
+    /// it. This is the state the cooldown-expired notification
+    /// event reads. A hotfix record never counts as expired (its
+    /// cooldown never held it back).
+    pub fn cooldown_expired(&self, instance: &str, reference: &str, now: u64) -> bool {
+        let Some(record) = self.find(instance, reference) else {
+            return false;
+        };
+        if record.hotfix || !record.self_filed {
+            return false;
+        }
+        match &record.cooldown_until {
+            Some(until) => until.parse::<u64>().is_ok_and(|t| now >= t),
+            None => false,
+        }
+    }
+
+    /// Take the assignment lock on the record for (`instance`,
+    /// `reference`): the daemon assigns the item to one executor.
+    /// Same rules as `Queue::lock_entry` (the same executor
+    /// re-locking its own lock refreshes progress; a different
+    /// executor errors naming the holder; locking bumps the attempt
+    /// count). Locking a terminal record is refused: reclaim
+    /// never looks at terminal records, so the lock would pin
+    /// until the prune. Returns Ok(false) when no such record
+    /// exists. In dry-run, logs the would-do and changes nothing
+    /// (returns Ok(false): nothing was locked).
+    pub fn lock_record(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        executor: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<bool, ReviewQueueError> {
+        if !dry_run.allow(&format!("lock {reference} for {executor}")) {
+            return Ok(false);
+        }
+        let Some(i) = self.position(instance, reference) else {
+            return Ok(false);
+        };
+        if self.records[i].status == "terminal" {
+            return Err(ReviewQueueError(format!(
+                "cannot lock {reference}: record is terminal"
+            )));
+        }
+        let record = &mut self.records[i];
+        match &mut record.lock {
+            Some(lock) if lock.locked_by == executor => {
+                lock.heartbeat(now);
+            }
+            Some(lock) => {
+                return Err(ReviewQueueError(format!(
+                    "{reference} is already locked by {}",
+                    lock.locked_by
+                )));
+            }
+            None => {
+                record.lock = Some(ItemLock::new(executor, now));
+                record.attempts += 1;
+            }
+        }
+        record.updated_at = now_iso();
+        Ok(true)
+    }
+
+    /// Report progress on the locked record for (`instance`,
+    /// `reference`): refreshes the lock's progress timestamp, so a
+    /// long-running worker is never reclaimed while it reports.
+    /// Returns false when no such record exists or it holds no lock.
+    /// In dry-run, logs the would-do and changes nothing.
+    pub fn heartbeat_record(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> bool {
+        if !dry_run.allow(&format!("heartbeat {reference}")) {
+            return false;
+        }
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        match &mut self.records[i].lock {
+            Some(lock) => {
+                lock.heartbeat(now);
+                self.records[i].updated_at = now_iso();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Release the assignment lock on the record for (`instance`,
+    /// `reference`). Idempotent: an unlocked record stays unlocked.
+    /// Returns false when no such record exists. In dry-run, logs
+    /// the would-do and changes nothing.
+    pub fn unlock_record(&mut self, instance: &str, reference: &str, dry_run: &DryRun) -> bool {
+        if !dry_run.allow(&format!("unlock {reference}")) {
+            return false;
+        }
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        self.records[i].lock = None;
+        self.records[i].updated_at = now_iso();
+        true
+    }
+
+    /// Record the mutating action the lock holder is about to take:
+    /// the durable action intent reclaim checks before
+    /// auto-retrying. Returns false when no such record exists or
+    /// it holds no lock. In dry-run, logs the would-do and changes
+    /// nothing.
+    pub fn record_action_intent(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        intent: &str,
+        dry_run: &DryRun,
+    ) -> bool {
+        if !dry_run.allow(&format!("record action intent for {reference}: {intent}")) {
+            return false;
+        }
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        match &mut self.records[i].lock {
+            Some(lock) => {
+                lock.action_intent = Some(intent.to_string());
+                self.records[i].updated_at = now_iso();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Reclaim locks that are old and stale (see
+    /// `ItemLock::reclaimable`) on records, mirroring
+    /// `Queue::reclaim_stale`: a record with no mutating intent
+    /// has its lock cleared (its stage is kept — the next sweep
+    /// re-reads signals and re-classifies); a record whose lock
+    /// carries an action intent is escalated for manual handling
+    /// instead — never auto-retried. An intent-carrying record is
+    /// parked under the fingerprint of its stored snapshot and
+    /// stored ruleset version (see `reclaim_fingerprint`), so the
+    /// next classify run sees it as unchanged and keeps it parked;
+    /// a changed snapshot or ruleset re-opens it. Terminal records
+    /// are never reclaimed. The records are mutated in memory; the
+    /// caller saves. Returns what happened (in dry-run the report
+    /// is all zeros: nothing was reclaimed, only planned).
+    pub fn reclaim_stale_records(&mut self, now: u64, dry_run: &DryRun) -> ReclaimReport {
+        let reclaimable: Vec<(String, String, Option<String>, String)> = self
+            .records
+            .iter()
+            .filter(|r| r.status != "terminal")
+            .filter_map(|r| {
+                r.lock
+                    .as_ref()
+                    .filter(|lock| lock.reclaimable(now))
+                    .map(|lock| {
+                        (
+                            r.instance.clone(),
+                            r.reference.clone(),
+                            lock.action_intent.clone(),
+                            Self::reclaim_fingerprint(r),
+                        )
+                    })
+            })
+            .collect();
+        let mut report = ReclaimReport::default();
+        for (instance, reference, intent, fingerprint) in reclaimable {
+            match intent {
+                Some(intent) => {
+                    if dry_run.allow(&format!(
+                        "reclaim {reference}: escalate with unreconciled action intent"
+                    )) {
+                        self.escalate(
+                            &instance,
+                            &reference,
+                            &format!("reclaimed with unreconciled action intent: {intent}"),
+                            None,
+                            &fingerprint,
+                        );
+                        report.parked += 1;
+                    }
+                }
+                None => {
+                    if dry_run.allow(&format!("reclaim {reference}: requeue")) {
+                        if let Some(i) = self.position(&instance, &reference) {
+                            self.records[i].lock = None;
+                            self.records[i].updated_at = now_iso();
+                        }
+                        report.requeued += 1;
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    /// The fingerprint a reclaimed record is parked under: the
+    /// fingerprint `classify_records` would compute over the stored
+    /// snapshot and the stored ruleset version, so the next
+    /// classify run sees the parked record as unchanged and keeps
+    /// it parked. A record with no stored snapshot is parked under
+    /// an empty fingerprint (classify parks snapshot-less records
+    /// regardless of it); a record with an unparsable snapshot, or
+    /// no stored ruleset version, cannot prove its park, so the
+    /// next classify run re-opens it instead.
+    fn reclaim_fingerprint(record: &ReviewRecord) -> String {
+        match &record.signal_snapshot {
+            Some(stored) => match serde_json::from_value::<SignalSnapshot>(stored.clone()) {
+                Ok(snapshot) => classification_fingerprint(
+                    record.ruleset_version.as_deref().unwrap_or(""),
+                    &snapshot,
+                    &record.binding,
+                ),
+                Err(_) => String::new(),
+            },
+            None => String::new(),
+        }
+    }
+
+    /// Records the reviewer may act on now, with no overrides
+    /// configured (see `actionable_prioritized`).
+    pub fn actionable(&self, now: u64) -> Vec<&ReviewRecord> {
+        self.actionable_prioritized(&Config::default(), now)
+    }
+
+    /// Records the reviewer may act on now: status `open`, no
+    /// active cooldown (see `cooldown_active`), ordered by
+    /// effective priority, already-attempted records first within
+    /// each rank (they are prioritised in the processing
+    /// schedule), then file order. The effective priority is the
+    /// override for the record's reference, if one is configured,
+    /// else the record's own class: a hotfix record is Hotfix, any
+    /// other record is Routine — with no overrides configured this
+    /// is exactly the hotfix-first order `actionable` gives. An
+    /// override can promote or demote a record, like on the queue
+    /// side. The daemon core dispatches from this list.
+    pub fn actionable_prioritized(&self, config: &Config, now: u64) -> Vec<&ReviewRecord> {
+        let mut records: Vec<&ReviewRecord> = self
+            .records
+            .iter()
+            .filter(|r| r.status == "open" && !Self::cooldown_active(r, now))
+            .collect();
+        records.sort_by_key(|r| {
+            let default = if r.hotfix {
+                Priority::Hotfix
+            } else {
+                Priority::Routine
+            };
+            (
+                config.effective_priority(&r.reference, default).rank(),
+                r.attempts == 0,
+            )
+        });
+        records
+    }
+
     /// Record a human decision on the record for (`instance`,
     /// `reference`) (step 4): `approved` | `declined` |
     /// `dismissed` (dismissed as not a queue item). A decision
@@ -1418,6 +1810,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.human_decision = Some(decision.to_string());
                 existing.human_decision_at = Some(now.clone());
                 existing.status = "terminal".to_string();
+                existing.lock = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 Ok(true)
@@ -1505,8 +1898,10 @@ impl<'a> ReviewQueue<'a> {
     /// `reference`) (step 5): the action name (`comment`,
     /// `request-changes`), the server-side id it produced, and
     /// the fingerprint of the snapshot it was raised on. The
-    /// record becomes `actioned`. Returns false when no such
-    /// record exists.
+    /// record becomes `actioned` and the lock is released: the
+    /// action is recorded, so a later reclaim must not park it as
+    /// unreconciled intent. Returns false when no such record
+    /// exists.
     pub fn record_action(
         &mut self,
         instance: &str,
@@ -1526,6 +1921,7 @@ impl<'a> ReviewQueue<'a> {
                     fingerprint: fingerprint.to_string(),
                 });
                 existing.status = "actioned".to_string();
+                existing.lock = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -12121,5 +12517,478 @@ mod tests {
         // A body past the cap is refused.
         assert!(check_body_size(&"x".repeat(8_000)).is_ok());
         assert!(check_body_size(&"x".repeat(8_001)).is_err());
+    }
+
+    fn review_record(reference: &str) -> ReviewRecord {
+        ReviewRecord::new(reference, "default", "obs", "bump foo", "someone", None)
+    }
+
+    #[test]
+    fn cooldown_blocks_then_expires() {
+        let path = tmp_path("cooldown");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(q.record_self_filed("default", "obs:123", 1000, &live()));
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.self_filed);
+        assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        assert!(ReviewQueue::cooldown_active(record, 1000));
+        assert!(ReviewQueue::cooldown_active(record, 1000 + 86_399));
+        assert!(!ReviewQueue::cooldown_active(record, 1000 + 86_400));
+        assert!(!q.cooldown_expired("default", "obs:123", 1000 + 86_399));
+        assert!(q.cooldown_expired("default", "obs:123", 1000 + 86_400));
+        assert!(!q.record_self_filed("default", "obs:999", 1000, &live()));
+        assert!(!q.cooldown_expired("default", "obs:999", 1000 + 86_400));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn hotfix_bypasses_cooldown() {
+        let path = tmp_path("hotfix-cooldown");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = review_record("obs:123");
+        record.hotfix = true;
+        q.upsert(record);
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        let record = q.find("default", "obs:123").unwrap();
+        // The cooldown is recorded, but never active for a hotfix.
+        assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        assert!(!ReviewQueue::cooldown_active(record, 1000));
+        assert!(!q.cooldown_expired("default", "obs:123", 1000 + 86_400));
+        assert_eq!(q.actionable(1000).len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn actionable_orders_hotfix_first_and_skips_cooldown() {
+        let path = tmp_path("actionable");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:1"));
+        let mut hotfix = review_record("obs:2");
+        hotfix.hotfix = true;
+        q.upsert(hotfix);
+        q.upsert(review_record("obs:3"));
+        q.record_self_filed("default", "obs:3", 1000, &live());
+        let order: Vec<&str> = q
+            .actionable(1000)
+            .iter()
+            .map(|r| r.reference.as_str())
+            .collect();
+        assert_eq!(order, vec!["obs:2", "obs:1"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn actionable_orders_attempted_first_within_rank() {
+        let path = tmp_path("actionable-attempted");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:1"));
+        q.upsert(review_record("obs:2"));
+        q.lock_record("default", "obs:2", "worker-1", 1000, &live())
+            .unwrap();
+        q.unlock_record("default", "obs:2", &live());
+        let mut hotfix = review_record("obs:3");
+        hotfix.hotfix = true;
+        q.upsert(hotfix);
+        let mut hotfix_attempted = review_record("obs:4");
+        hotfix_attempted.hotfix = true;
+        q.upsert(hotfix_attempted);
+        q.lock_record("default", "obs:4", "worker-1", 1000, &live())
+            .unwrap();
+        q.unlock_record("default", "obs:4", &live());
+        let order: Vec<&str> = q
+            .actionable(1000)
+            .iter()
+            .map(|r| r.reference.as_str())
+            .collect();
+        assert_eq!(order, vec!["obs:4", "obs:3", "obs:2", "obs:1"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn actionable_prioritized_applies_review_ref_overrides() {
+        use crate::config::load_config_text;
+
+        // A review-ref override moves the record: a routine
+        // record promoted to security outranks a hotfix, and a
+        // hotfix demoted to routine falls behind a promoted
+        // routine record. With no overrides the order is the
+        // plain hotfix-first order.
+        let path = tmp_path("actionable-prioritized");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:1"));
+        let mut hotfix = review_record("obs:2");
+        hotfix.hotfix = true;
+        q.upsert(hotfix);
+        q.upsert(review_record("obs:3"));
+        let plain: Vec<&str> = q
+            .actionable(1000)
+            .iter()
+            .map(|r| r.reference.as_str())
+            .collect();
+        assert_eq!(plain, vec!["obs:2", "obs:1", "obs:3"]);
+        let promoted = load_config_text("priority_overrides:\n  - obs:3:security\n").unwrap();
+        let order: Vec<&str> = q
+            .actionable_prioritized(&promoted, 1000)
+            .iter()
+            .map(|r| r.reference.as_str())
+            .collect();
+        assert_eq!(order, vec!["obs:3", "obs:2", "obs:1"]);
+        let demoted =
+            load_config_text("priority_overrides:\n  - obs:2:routine\n  - obs:3:security\n")
+                .unwrap();
+        let order: Vec<&str> = q
+            .actionable_prioritized(&demoted, 1000)
+            .iter()
+            .map(|r| r.reference.as_str())
+            .collect();
+        assert_eq!(order, vec!["obs:3", "obs:1", "obs:2"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_terminal_clears_lock_and_reopen_starts_unlocked() {
+        let path = tmp_path("upsert-terminal-lock");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        // Discovery reports the ref gone: the record goes terminal
+        // and the dead worker's lock goes with it.
+        let mut gone = review_record("obs:123");
+        gone.status = "terminal".to_string();
+        q.upsert(gone);
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "terminal");
+        assert!(record.lock.is_none());
+        // The ref is open again: it re-opens without the old lock.
+        q.upsert(review_record("obs:123"));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "open");
+        assert!(record.lock.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_binding_change_drops_lock() {
+        let path = tmp_path("upsert-binding-lock");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(fake_pr_binding()),
+        );
+        q.upsert(record.clone());
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        q.record_action_intent("default", "obs:123", "comment on obs:123", &live());
+        let mut moved = fake_pr_binding();
+        moved.source_commit = Some("other-rev".to_string());
+        record.binding = Some(moved);
+        q.upsert(record);
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.lock.is_none());
+        // The attempt was earned on the old content: the new
+        // binding starts un-attempted.
+        assert_eq!(record.attempts, 0);
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|l| l.contains("binding changed; lock dropped")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_action_releases_lock() {
+        let path = tmp_path("record-action-lock");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        q.record_action_intent("default", "obs:123", "comment on obs:123", &live());
+        assert!(q.record_action("default", "obs:123", "comment", "42", "fp"));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        assert!(record.lock.is_none());
+        // A later reclaim never parks the actioned record.
+        let report = q.reclaim_stale_records(1000 + 3600, &live());
+        assert_eq!(report.parked, 0);
+        assert_eq!(q.find("default", "obs:123").unwrap().status, "actioned");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn lock_record_refuses_terminal() {
+        let path = tmp_path("lock-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(q.mark_terminal("default", "obs:123"));
+        assert!(q
+            .lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_rebind_carries_cooldown() {
+        let path = tmp_path("upsert-rebind-cooldown");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = review_record("obs:123");
+        record.instance_url = "https://api.opensuse.org".to_string();
+        q.upsert(record);
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        // The alias now points at another instance: the record is
+        // reset, but the self-filed cooldown carries across.
+        let mut rebound = review_record("obs:123");
+        rebound.instance_url = "https://gitea.opensuse.org".to_string();
+        assert!(q.upsert(rebound));
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.self_filed);
+        assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        assert!(ReviewQueue::cooldown_active(record, 1000));
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|l| l.contains("cooldown carried across the rebind")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn legacy_review_record_loads_with_new_defaults() {
+        // A store file written before locks, attempts, self-filed
+        // state, cooldowns, and hotfix existed loads with the defaults.
+        let path = tmp_path("legacy-review-record");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = review_record("obs:123");
+        record.hotfix = true;
+        q.upsert(record);
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.save(&live()).unwrap();
+        drop(q);
+        drop(store);
+        let text = fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let stored = value["reviews"][0].as_object_mut().unwrap();
+        stored.remove("lock");
+        stored.remove("attempts");
+        stored.remove("self_filed");
+        stored.remove("cooldown_until");
+        stored.remove("hotfix");
+        fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let q = ReviewQueue::new(&mut store);
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.lock.is_none());
+        assert_eq!(record.attempts, 0);
+        assert!(!record.self_filed);
+        assert!(record.cooldown_until.is_none());
+        assert!(!record.hotfix);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_park_survives_classify() {
+        // A record reclaimed with an action intent stays parked
+        // on the next classify run over the unchanged snapshot:
+        // the park carries the fingerprint of the stored snapshot
+        // and stored ruleset version, so classify sees it as
+        // unchanged. (With an empty fingerprint it would re-open
+        // and the unreconciled action could be attempted again.)
+        let path = tmp_path("reclaim-park-classify");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        {
+            let mut q = ReviewQueue::new(&mut store);
+            q.upsert(review_record("obs:123"));
+            q.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            q.save(&live_run).unwrap();
+        }
+        let report = classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        assert_eq!(report.classified, 1);
+        {
+            let mut q = ReviewQueue::new(&mut store);
+            assert_eq!(
+                q.find("default", "obs:123")
+                    .unwrap()
+                    .ruleset_version
+                    .as_deref(),
+                Some("1")
+            );
+            q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
+                .unwrap();
+            q.record_action_intent("default", "obs:123", "file SR 1 for obs:123", &live_run);
+            let report = q.reclaim_stale_records(1000 + 3600, &live_run);
+            assert_eq!(report.parked, 1);
+            assert_eq!(q.find("default", "obs:123").unwrap().status, "escalated");
+            q.save(&live_run).unwrap();
+        }
+        let report = classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        assert_eq!(report.skipped_escalated, 1);
+        assert_eq!(report.classified, 0);
+        let q = ReviewQueue::new(&mut store);
+        assert_eq!(q.find("default", "obs:123").unwrap().status, "escalated");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn review_lock_reclaim_and_cooldown_do_nothing_in_dry_run() {
+        let path = tmp_path("review-dry-run");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.upsert(review_record("obs:124"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        q.record_action_intent("default", "obs:123", "file SR 1 for obs:123", &live());
+        let dry_run = dry();
+        assert!(!q
+            .lock_record("default", "obs:124", "worker-2", 1000, &dry_run)
+            .unwrap());
+        assert!(!q.heartbeat_record("default", "obs:123", 2000, &dry_run));
+        assert!(!q.unlock_record("default", "obs:123", &dry_run));
+        assert!(!q.record_action_intent("default", "obs:123", "comment", &dry_run));
+        assert!(!q.record_self_filed("default", "obs:124", 1000, &dry_run));
+        let report = q.reclaim_stale_records(1000 + 3600, &dry_run);
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 0,
+                parked: 0
+            }
+        );
+        // Nothing moved: the locked record keeps its lock and
+        // intent, the other record keeps no lock and no cooldown.
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.lock.is_some());
+        assert_eq!(
+            record.lock.as_ref().unwrap().action_intent.as_deref(),
+            Some("file SR 1 for obs:123")
+        );
+        assert!(q.find("default", "obs:124").unwrap().lock.is_none());
+        assert!(!q.find("default", "obs:124").unwrap().self_filed);
+        assert!(!dry_run.plan().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_preserves_cooldown_hotfix_and_lock() {
+        let path = tmp_path("upsert-preserve");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        // Re-discovery refreshes the title in place; the cooldown,
+        // the hotfix flag, and the lock survive the refresh.
+        let mut fresh = review_record("obs:123");
+        fresh.title = "bump foo to 2.0".to_string();
+        fresh.hotfix = true;
+        q.upsert(fresh);
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.title, "bump foo to 2.0");
+        assert!(record.self_filed);
+        assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        assert!(record.hotfix);
+        assert!(record.lock.is_some());
+        assert_eq!(record.attempts, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_lock_conflict_and_relock() {
+        let path = tmp_path("record-lock");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(q
+            .lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap());
+        assert!(q
+            .lock_record("default", "obs:123", "worker-2", 1001, &live())
+            .is_err());
+        assert!(q
+            .lock_record("default", "obs:123", "worker-1", 2000, &live())
+            .unwrap());
+        assert_eq!(q.find("default", "obs:123").unwrap().attempts, 1);
+        assert!(q.heartbeat_record("default", "obs:123", 2500, &live()));
+        assert!(q.unlock_record("default", "obs:123", &live()));
+        assert!(!q.heartbeat_record("default", "obs:123", 2600, &live()));
+        assert!(!q.record_action_intent("default", "obs:123", "comment", &live()));
+        assert!(!q
+            .lock_record("default", "obs:999", "worker-1", 1000, &live())
+            .unwrap());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_reclaim_parks_with_intent_and_requeues_without() {
+        let path = tmp_path("record-reclaim");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:1"));
+        q.upsert(review_record("obs:2"));
+        q.lock_record("default", "obs:1", "worker-1", 1000, &live())
+            .unwrap();
+        q.record_action_intent("default", "obs:1", "request changes on obs:1", &live());
+        q.lock_record("default", "obs:2", "worker-2", 1000, &live())
+            .unwrap();
+        let report = q.reclaim_stale_records(1000 + 3600, &live());
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 1,
+                parked: 1
+            }
+        );
+        let parked = q.find("default", "obs:1").unwrap();
+        assert_eq!(parked.status, "escalated");
+        assert!(parked
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("request changes on obs:1"));
+        assert!(parked.lock.is_none());
+        let requeued = q.find("default", "obs:2").unwrap();
+        assert_eq!(requeued.status, "open");
+        assert!(requeued.lock.is_none());
+        assert_eq!(requeued.attempts, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 }

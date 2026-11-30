@@ -813,6 +813,7 @@ mod tests {
     use crate::queue::QueueEntry;
     use crate::review_queue::ReviewRecord;
     use crate::target::Target;
+    use std::collections::BTreeMap;
 
     fn live() -> DryRun {
         DryRun::new(false)
@@ -1302,6 +1303,9 @@ mod tests {
             status: "escalated".to_string(),
             target: Target::Factory,
             kind: crate::queue::UpdateKind::Routine,
+            lock: None,
+            attempts: 0,
+            source_states: BTreeMap::new(),
             sr_id: Some("1401757".to_string()),
             cves: Vec::new(),
             escalation_reason: Some("no devel project".to_string()),

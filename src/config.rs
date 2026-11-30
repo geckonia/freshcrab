@@ -58,6 +58,7 @@ const KNOWN_KEYS: &[&str] = &[
     "cleanup_interval_hours",
     "cleanup_usage_items_threshold",
     "cleanup_usage_bytes_threshold",
+    "priority_overrides",
 ];
 
 /// Micro-dollars per 1,000,000 tokens: the unit observer prices
@@ -72,6 +73,63 @@ pub const MICROS_PER_MILLION: u64 = 1_000_000;
 pub struct ModelPrice {
     pub input_per_million_micros: u64,
     pub output_per_million_micros: u64,
+}
+
+/// The priority class an item dispatches as: security first,
+/// hotfix second, routine last. A priority override (see
+/// `PriorityOverride`) promotes or demotes one item's class; the
+/// class is scheduling only — it never changes authorization,
+/// accept, or direct-commit rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Priority {
+    Security,
+    Hotfix,
+    Routine,
+}
+
+impl Priority {
+    /// Ordering rank: security (0) before hotfix (1) before routine
+    /// (2).
+    pub fn rank(self) -> u8 {
+        match self {
+            Priority::Security => 0,
+            Priority::Hotfix => 1,
+            Priority::Routine => 2,
+        }
+    }
+
+    /// Parse the config word for a class: `security` | `hotfix` |
+    /// `routine`. Anything else is not a class.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "security" => Some(Priority::Security),
+            "hotfix" => Some(Priority::Hotfix),
+            "routine" => Some(Priority::Routine),
+            _ => None,
+        }
+    }
+
+    /// The config word for a class.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Security => "security",
+            Priority::Hotfix => "hotfix",
+            Priority::Routine => "routine",
+        }
+    }
+}
+
+/// One runtime priority override (the `priority_overrides:` list in
+/// config.yaml): the item named by `handle` dispatches as
+/// `priority` instead of its kind's class. A handle is a package
+/// name or a review ref (`obs:<id>` /
+/// `gitea:<owner>/<repo>#<number>`). Overrides are read on every
+/// dispatch, so a human changes the order by editing the config
+/// (or with `freshcrab prioritize`) with no restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorityOverride {
+    pub handle: String,
+    pub priority: Priority,
 }
 
 /// The central observer's budget settings (the `observer:`
@@ -170,6 +228,10 @@ pub struct Config {
     /// The queue-store file size in bytes that trips the cleanup
     /// threshold trigger. 0 (the default) disables the size leg.
     pub cleanup_usage_bytes_threshold: u64,
+    /// The runtime priority overrides (the `priority_overrides:`
+    /// list): one entry per overridden item, in file order. Empty
+    /// (the default) means no item is overridden.
+    pub priority_overrides: Vec<PriorityOverride>,
 }
 
 impl Default for Config {
@@ -194,11 +256,28 @@ impl Default for Config {
             cleanup_interval_hours: 0,
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
+            priority_overrides: Vec::new(),
         }
     }
 }
 
 impl Config {
+    /// The priority override for `handle`, if one is configured.
+    pub fn priority_override(&self, handle: &str) -> Option<Priority> {
+        self.priority_overrides
+            .iter()
+            .find(|e| e.handle == handle)
+            .map(|e| e.priority)
+    }
+
+    /// The priority class `handle` dispatches as: its override when
+    /// one is configured, else `default` (the item's kind class).
+    /// Overrides are read on every dispatch, so editing the config
+    /// reorders the queue with no restart.
+    pub fn effective_priority(&self, handle: &str, default: Priority) -> Priority {
+        self.priority_override(handle).unwrap_or(default)
+    }
+
     /// True if the package is in scope: watched and not excluded.
     pub fn watched(&self, package: &str) -> bool {
         if self.exclusions.iter().any(|e| e == package) {
@@ -567,7 +646,181 @@ fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
             as u32,
         cleanup_usage_bytes_threshold: require_int(&map, "cleanup_usage_bytes_threshold", 0)?
             as u64,
+        priority_overrides: validate_priority_overrides(require_list(&map, "priority_overrides")?)?,
     })
+}
+
+/// Validate the `priority_overrides` value at config load: every
+/// entry is `handle:priority` (see `PriorityOverride`) — the
+/// priority word after the LAST colon, so a review ref carrying
+/// colons (`obs:123`, `gitea:owner/repo#1`) still parses. The
+/// handle must be non-empty with no whitespace; the word must be
+/// `security` | `hotfix` | `routine`. Duplicate handles are
+/// dropped, first-seen wins (like `forges`).
+fn validate_priority_overrides(
+    overrides: Vec<String>,
+) -> Result<Vec<PriorityOverride>, ConfigError> {
+    let mut entries: Vec<PriorityOverride> = Vec::new();
+    for entry in &overrides {
+        let (handle, word) = match entry.rsplit_once(':') {
+            Some((handle, word)) => (handle, word),
+            None => {
+                return Err(ConfigError(format!(
+                    "invalid priority_overrides entry {entry:?}: expected 'handle:priority'"
+                )));
+            }
+        };
+        if handle.is_empty() || handle.contains(char::is_whitespace) {
+            return Err(ConfigError(format!(
+                "invalid priority_overrides entry {entry:?}: the handle must be non-empty with no whitespace"
+            )));
+        }
+        let Some(priority) = Priority::parse(word) else {
+            return Err(ConfigError(format!(
+                "invalid priority_overrides entry {entry:?}: expected a priority of security, hotfix, or routine"
+            )));
+        };
+        let override_entry = PriorityOverride {
+            handle: handle.to_string(),
+            priority,
+        };
+        if !entries.iter().any(|e| e.handle == override_entry.handle) {
+            entries.push(override_entry);
+        }
+    }
+    Ok(entries)
+}
+
+/// Upsert one priority override into config file text, preserving
+/// every other line: replace the entry for `handle` when the
+/// `priority_overrides:` list already has one, append a line to
+/// the list when it does not, or append the whole list at the end
+/// of the file when the key is absent. The result is validated by
+/// the caller with `load_config_text` — this function only moves
+/// text, it never decides validity. A list item for another handle
+/// is never touched. The entry for the handle is found by parsing
+/// each list line (see `override_line_handle`), so a hand-written
+/// item at any indentation is replaced in place (keeping its
+/// indent), a handle that merely prefixes another
+/// (`gitea` vs `gitea:owner/repo#1`) is never confused with it,
+/// and any later duplicates for the handle are dropped. A trailing
+/// comment on the replaced entry is kept.
+/// The handle an override list line names, if the line is an
+/// override entry: the indent and `- ` stripped, the comment
+/// stripped, split on the last colon, the trailing word a
+/// priority. Anything else — another handle (including one that
+/// has this handle as a colon-prefix), a malformed line — names
+/// no handle.
+fn override_line_handle(line: &str) -> Option<&str> {
+    let item = strip_comment(line).trim_start().strip_prefix("- ")?;
+    let item = unquote(item.trim());
+    let (handle, word) = item.rsplit_once(':')?;
+    if handle.is_empty() || Priority::parse(word).is_none() {
+        return None;
+    }
+    Some(handle)
+}
+
+/// Strip one pair of matching surrounding quotes, mirroring
+/// `parse_scalar`: `"vim:routine"` and `'vim:routine'` both name
+/// `vim:routine`. A lone quote, or mismatched quotes, is left alone.
+fn unquote(item: &str) -> &str {
+    if item.len() >= 2
+        && ((item.starts_with('"') && item.ends_with('"'))
+            || (item.starts_with('\'') && item.ends_with('\'')))
+    {
+        &item[1..item.len() - 1]
+    } else {
+        item
+    }
+}
+
+pub fn upsert_priority_override(text: &str, handle: &str, priority: Priority) -> String {
+    let entry = format!("  - {handle}:{}", priority.as_str());
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    // The list header, if the key is present at the top level:
+    // a 0-indent line whose comment-stripped form splits on the
+    // first `:` into key `priority_overrides` with an empty
+    // remainder — exactly how the loader parses a key, so a space
+    // before the colon still matches and an indented occurrence
+    // (an `observer:` subkey) never does.
+    let header = lines.iter().position(|l| {
+        !l.starts_with(' ')
+            && !l.starts_with('\t')
+            && match strip_comment(l).split_once(':') {
+                Some((key, rest)) => key.trim() == "priority_overrides" && rest.trim().is_empty(),
+                None => false,
+            }
+    });
+    let Some(header) = header else {
+        // No list: append it at the end of the file.
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("priority_overrides:".to_string());
+        lines.push(entry);
+        return join_config_lines(&lines);
+    };
+    // The list runs from the header to the next top-level key or
+    // the end of the file. A list item is a line whose trimmed
+    // form starts with `- `, at any indentation — the loader
+    // accepts 0-indent items too, so the end must not stop at one.
+    // The loader strips comments first, so a comment-only line is
+    // skipped, not a key: judge the stripped line.
+    let mut end = lines.len();
+    for (i, line) in lines.iter().enumerate().skip(header + 1) {
+        let stripped = strip_comment(line);
+        let trimmed = stripped.trim_start();
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented && !trimmed.is_empty() && !trimmed.starts_with("- ") {
+            end = i;
+            break;
+        }
+    }
+    // Replace the entry for this handle, if one is already listed.
+    // The handle is parsed out of the line (see
+    // `override_line_handle`): a prefix match would mistake
+    // `gitea:owner/repo#1` for `gitea`. Any later duplicates for
+    // the handle are dropped with the replace.
+    if let Some(i) = lines[header + 1..end]
+        .iter()
+        .position(|l| override_line_handle(l) == Some(handle))
+        .map(|p| header + 1 + p)
+    {
+        let indent_len = lines[i].len() - lines[i].trim_start().len();
+        // A trailing comment on the replaced entry is kept: the
+        // part of the line after what `strip_comment` returns.
+        let stripped_len = strip_comment(&lines[i]).len();
+        let comment = &lines[i][stripped_len..];
+        lines[i] = format!(
+            "{}{}{}",
+            &lines[i][..indent_len],
+            entry.trim_start(),
+            comment
+        );
+        let mut j = i + 1;
+        while j < end {
+            if override_line_handle(&lines[j]) == Some(handle) {
+                lines.remove(j);
+                end -= 1;
+            } else {
+                j += 1;
+            }
+        }
+        return join_config_lines(&lines);
+    }
+    lines.insert(end, entry);
+    join_config_lines(&lines)
+}
+
+/// Join config lines back into file text. The output always
+/// ends with a trailing newline (when non-empty).
+fn join_config_lines(lines: &[String]) -> String {
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 /// Validate the `home_project` value at config load (fail early, not
@@ -1269,5 +1522,232 @@ mod tests {
     #[test]
     fn indented_key_outside_observer_rejected() {
         assert!(load_config_text("packages:\n  - foo\n  stray: 1\n").is_err());
+    }
+
+    #[test]
+    fn priority_overrides_parse() {
+        let cfg = load_config_text(
+            "priority_overrides:\n  - vim:security\n  - obs:123:hotfix\n  - gitea:owner/repo#1:routine\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.priority_overrides,
+            vec![
+                PriorityOverride {
+                    handle: "vim".to_string(),
+                    priority: Priority::Security,
+                },
+                PriorityOverride {
+                    handle: "obs:123".to_string(),
+                    priority: Priority::Hotfix,
+                },
+                PriorityOverride {
+                    handle: "gitea:owner/repo#1".to_string(),
+                    priority: Priority::Routine,
+                },
+            ]
+        );
+        // A duplicate handle is dropped, first-seen wins.
+        let cfg =
+            load_config_text("priority_overrides:\n  - vim:security\n  - vim:routine\n").unwrap();
+        assert_eq!(cfg.priority_overrides.len(), 1);
+        assert_eq!(cfg.priority_overrides[0].priority, Priority::Security);
+        // A bad priority word, a missing colon, and a handle with
+        // whitespace all fail at load.
+        assert!(load_config_text("priority_overrides:\n  - vim:urgent\n").is_err());
+        assert!(load_config_text("priority_overrides:\n  - vim\n").is_err());
+        assert!(load_config_text("priority_overrides:\n  - my pkg:security\n").is_err());
+        // Empty list is the default.
+        assert!(load_config_text("").unwrap().priority_overrides.is_empty());
+    }
+
+    #[test]
+    fn effective_priority_override_wins() {
+        let cfg = load_config_text("priority_overrides:\n  - vim:security\n").unwrap();
+        assert_eq!(
+            cfg.effective_priority("vim", Priority::Routine),
+            Priority::Security
+        );
+        assert_eq!(
+            cfg.effective_priority("other", Priority::Routine),
+            Priority::Routine
+        );
+        assert_eq!(cfg.priority_override("vim"), Some(Priority::Security));
+        assert_eq!(cfg.priority_override("other"), None);
+    }
+
+    #[test]
+    fn upsert_priority_override_text() {
+        // No list yet: the list is appended at the end of the file.
+        let out = upsert_priority_override("", "vim", Priority::Security);
+        assert_eq!(out, "priority_overrides:\n  - vim:security\n");
+        assert!(load_config_text(&out).is_ok());
+        // An existing list gains the entry after its last item,
+        // and other keys are untouched.
+        let out = upsert_priority_override(
+            "concurrency: 3\npriority_overrides:\n  - kernel:hotfix\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(
+            out,
+            "concurrency: 3\npriority_overrides:\n  - kernel:hotfix\n  - vim:security\n"
+        );
+        assert!(load_config_text(&out).is_ok());
+        // Replacing the entry for a handle already listed.
+        let out = upsert_priority_override(
+            "priority_overrides:\n  - vim:routine\n  - kernel:hotfix\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(
+            out,
+            "priority_overrides:\n  - vim:security\n  - kernel:hotfix\n"
+        );
+        assert!(load_config_text(&out).is_ok());
+        // A list followed by another key: the entry goes before
+        // the next key, not at the end of the file.
+        let out = upsert_priority_override(
+            "priority_overrides:\n  - kernel:hotfix\nconcurrency: 3\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(
+            out,
+            "priority_overrides:\n  - kernel:hotfix\n  - vim:security\nconcurrency: 3\n"
+        );
+        assert!(load_config_text(&out).is_ok());
+        // A review-ref handle (colons inside) round-trips.
+        let out = upsert_priority_override("", "obs:123", Priority::Hotfix);
+        assert_eq!(out, "priority_overrides:\n  - obs:123:hotfix\n");
+        assert!(load_config_text(&out).is_ok());
+        // A hand-written item at another indentation is replaced
+        // in place, keeping its indent, not duplicated.
+        let out = upsert_priority_override(
+            "priority_overrides:\n    - vim:routine\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(out, "priority_overrides:\n    - vim:security\n");
+        assert_eq!(
+            load_config_text(&out).unwrap().priority_override("vim"),
+            Some(Priority::Security)
+        );
+        // A later duplicate for the handle is dropped with the replace.
+        let out = upsert_priority_override(
+            "priority_overrides:\n  - vim:routine\n  - kernel:hotfix\n  - vim:hotfix\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(
+            out,
+            "priority_overrides:\n  - vim:security\n  - kernel:hotfix\n"
+        );
+        assert!(load_config_text(&out).is_ok());
+        // A 0-indent item is replaced in place too: the list
+        // runs past it to the next top-level key.
+        let out = upsert_priority_override(
+            "priority_overrides:\n- vim:routine\nconcurrency: 3\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(out, "priority_overrides:\n- vim:security\nconcurrency: 3\n");
+        assert_eq!(
+            load_config_text(&out).unwrap().priority_override("vim"),
+            Some(Priority::Security)
+        );
+        // A handle that prefixes another handle is never confused
+        // with it: `gitea` does not replace the
+        // `gitea:owner/repo#1` entry.
+        let out = upsert_priority_override(
+            "priority_overrides:\n  - gitea:owner/repo#1:routine\n",
+            "gitea",
+            Priority::Security,
+        );
+        assert_eq!(
+            out,
+            "priority_overrides:\n  - gitea:owner/repo#1:routine\n  - gitea:security\n"
+        );
+        let config = load_config_text(&out).unwrap();
+        assert_eq!(config.priority_override("gitea"), Some(Priority::Security));
+        assert_eq!(
+            config.priority_override("gitea:owner/repo#1"),
+            Some(Priority::Routine)
+        );
+        // A header carrying a trailing comment is still found:
+        // the upsert replaces in place instead of appending a
+        // second list.
+        let out = upsert_priority_override(
+            "priority_overrides:  # per-package priorities\n  - vim:routine\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(
+            out,
+            "priority_overrides:  # per-package priorities\n  - vim:security\n"
+        );
+        assert!(load_config_text(&out).is_ok());
+        // A quoted entry names the same handle: the loader
+        // unquotes list items, so the upsert must too.
+        let out = upsert_priority_override(
+            "priority_overrides:\n  - \"vim:routine\"\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(out, "priority_overrides:\n  - vim:security\n");
+        assert_eq!(
+            load_config_text(&out).unwrap().priority_override("vim"),
+            Some(Priority::Security)
+        );
+        let out = upsert_priority_override(
+            "priority_overrides:\n  - 'vim:routine'\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(out, "priority_overrides:\n  - vim:security\n");
+        assert!(load_config_text(&out).is_ok());
+        // A 0-indent comment line inside the list does not end
+        // it: items below the comment still belong to the list.
+        let out = upsert_priority_override(
+            "priority_overrides:\n  - kernel:hotfix\n# keep vim low\n  - vim:routine\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(
+            out,
+            "priority_overrides:\n  - kernel:hotfix\n# keep vim low\n  - vim:security\n"
+        );
+        assert!(load_config_text(&out).is_ok());
+        // A space before the colon is still the list header:
+        // the loader splits on the first colon and trims the key.
+        let out = upsert_priority_override(
+            "priority_overrides :\n  - vim:routine\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(out, "priority_overrides :\n  - vim:security\n");
+        assert!(load_config_text(&out).is_ok());
+        // An indented `priority_overrides:` is an `observer:`
+        // subkey, not the top-level list: the upsert leaves it
+        // alone and appends the top-level list. (The fixture
+        // itself fails load — `priority_overrides` is not an
+        // observer key — so only the text is asserted here.)
+        let out = upsert_priority_override(
+            "observer:\n  priority_overrides:\n    - vim:routine\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(
+            out,
+            "observer:\n  priority_overrides:\n    - vim:routine\n\npriority_overrides:\n  - vim:security\n"
+        );
+        // A trailing comment on the replaced entry is kept.
+        let out = upsert_priority_override(
+            "priority_overrides:\n  - vim:routine  # pinned low\n",
+            "vim",
+            Priority::Security,
+        );
+        assert_eq!(out, "priority_overrides:\n  - vim:security  # pinned low\n");
+        assert!(load_config_text(&out).is_ok());
     }
 }
