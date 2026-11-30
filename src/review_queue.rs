@@ -128,8 +128,9 @@
 //! closed and the item is skipped. Authority is checked too:
 //! the token owner acts only when a review is outstanding for
 //! the acting identity (the OBS Basic username, or the Gitea
-//! token owner via `whoami`); a team or group ask does not
-//! authorize, since the queue performs no membership read.
+//! token owner via `whoami`); a team or group ask authorizes
+//! when a membership read proves the acting identity holds it
+//! (`team_member_get` on Gitea, `group_members` on OBS).
 //! The review state is re-read too: changes already requested
 //! (by anyone) mean the item is skipped, never re-requested —
 //! and when the server review is ours, on the pinned head, with
@@ -1767,6 +1768,17 @@ pub trait PullRequestSource {
     /// arm. The OBS arm has no such read: its acting identity is
     /// the Basic username of the instance's OBS credentials.
     fn whoami(&self) -> Result<GiteaUser, GeectlError>;
+    /// Whether `login` is a member of Gitea team `team_id`,
+    /// through geectl's `GiteaClient::team_member_get`. A
+    /// non-member answers `Ok(false)` (geectl reads the 404 as
+    /// `NotFound`); any other failure is an error and the caller
+    /// fails closed.
+    fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError>;
+    /// The member logins of OBS group `group`, through geectl's
+    /// `ObsClient::group_members`. The caller checks whether the
+    /// acting login is in the list; a failed read is an error
+    /// and the caller fails closed.
+    fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError>;
 }
 
 impl<'a> PullRequestSource for PullRequestClient<'a> {
@@ -1852,6 +1864,30 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
             )
         })?;
         gitea.whoami()
+    }
+
+    fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
+        let gitea = self.gitea().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "the team membership read needs the Gitea arm: this client has no Gitea backend",
+            )
+        })?;
+        match gitea.team_member_get(team_id, login) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+        let obs = self.obs().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "the group membership read needs the OBS arm: this client has no OBS backend",
+            )
+        })?;
+        obs.group_members(group)
     }
 }
 
@@ -4561,11 +4597,67 @@ fn acting_login(
 /// asked-of target as `user <login>` (see
 /// `ReviewTarget::describe`), and a Gitea review's as the login
 /// (`@team` for a team review, which no login matches — a team
-/// ask is not proven authority for any one identity).
+/// ask authorizes through a membership read, not a direct match).
 fn asked_reviewer_for(backend: PullRequestBackend, login: &str) -> String {
     match backend {
         PullRequestBackend::Obs => format!("user {login}"),
         PullRequestBackend::Gitea => login.to_string(),
+    }
+}
+
+/// Whether the acting identity holds an outstanding asked review
+/// on the fresh pull request: a direct ask of the login, or a
+/// team (Gitea) or group (OBS) ask proven by a membership read.
+/// A membership read that fails is an error: the caller fails
+/// closed and the record is skipped, never acted on without
+/// proven authority.
+fn holds_asked_review(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    login: &str,
+    fresh: &PullRequest,
+) -> Result<bool, GeectlError> {
+    let asked_reviewer = asked_reviewer_for(backend, login);
+    if fresh
+        .reviews
+        .iter()
+        .any(|r| r.state == OpinionState::Asked && r.reviewer == asked_reviewer)
+    {
+        return Ok(true);
+    }
+    match backend {
+        PullRequestBackend::Gitea => {
+            for review in fresh
+                .reviews
+                .iter()
+                .filter(|r| r.state == OpinionState::Asked)
+            {
+                if let Some(team_id) = review.team_id {
+                    if source.is_team_member(team_id, login)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        PullRequestBackend::Obs => {
+            for review in fresh
+                .reviews
+                .iter()
+                .filter(|r| r.state == OpinionState::Asked)
+            {
+                if let Some(group) = &review.group {
+                    if source
+                        .group_members(group)?
+                        .iter()
+                        .any(|member| member == login)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
     }
 }
 
@@ -5186,9 +5278,10 @@ fn request_changes_with_scan(
 /// adopted into the action history, so a post whose local record
 /// was lost is recovered instead of re-requested. Authority is
 /// verified, not assumed: the acting identity must hold an
-/// outstanding asked review (a direct user ask — a team or group
-/// ask cannot be proven by the queue, since it performs no
-/// membership read, so it does not authorize). A re-run acts
+/// outstanding asked review — a direct user ask, or a team or
+/// group ask proven by a membership read (`team_member_get` on
+/// Gitea, `group_members` on OBS). A membership read that fails
+/// fails closed: the record is skipped. A re-run acts
 /// only on change: a request already
 /// recorded for the current fingerprint is skipped. On a Gitea
 /// ref the review is pinned to the fresh head commit; on OBS no
@@ -5407,8 +5500,9 @@ pub fn request_changes_on(
         // Authority: only act when a review is outstanding for
         // the acting identity. The token owner can act without
         // one; the aggregate state does not prove assignment.
-        // A team or group ask cannot be proven by the queue
-        // (no membership read), so it does not authorize.
+        // A team or group ask authorizes only when a membership
+        // read proves the acting identity holds it; a failed
+        // read fails closed and the record is skipped.
         let Some(login) = &acting else {
             eprintln!(
                 "warning: cannot resolve the acting identity for {} on {instance_alias}; skipping (authority unverifiable)",
@@ -5417,18 +5511,25 @@ pub fn request_changes_on(
             report.skipped_other += 1;
             continue;
         };
-        let asked_reviewer = asked_reviewer_for(backend, login);
-        if !fresh
-            .reviews
-            .iter()
-            .any(|r| r.state == OpinionState::Asked && r.reviewer == asked_reviewer)
-        {
-            eprintln!(
-                "warning: no review is asked of {asked_reviewer} for {} on {instance_alias}; skipping (no authority to request changes)",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
+        match holds_asked_review(source, backend, login, &fresh) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!(
+                    "warning: no review is asked of {} for {} on {instance_alias}; skipping (no authority to request changes)",
+                    asked_reviewer_for(backend, login),
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot prove a team or group ask for {login} for {} on {instance_alias}: {e}; skipping (authority unverifiable)",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
         }
         if !budget.can_spend(queue) {
             eprintln!(
@@ -5720,6 +5821,14 @@ mod tests {
         comments_answers: Vec<(String, Vec<ReviewComment>)>,
         obs_request_answers: Vec<(u64, Result<Request, GeectlError>)>,
         whoami_login: String,
+        /// Canned team-membership answers, as ((team id, login),
+        /// answer) pairs: a member read the queue performs when
+        /// a Gitea review is asked of a team.
+        team_member_answers: Vec<((i64, String), Result<bool, GeectlError>)>,
+        /// Canned group-member answers, as (group, answer) pairs:
+        /// the member logins a group read returns when a review
+        /// is asked of an OBS group.
+        group_members_answers: Vec<(String, Result<Vec<String>, GeectlError>)>,
         /// When true, `show` does not append the reviews
         /// recorded by `request_changes`: the post-read then
         /// does not see the review that was just posted, which
@@ -5752,6 +5861,8 @@ mod tests {
                 comments_answers: Vec::new(),
                 obs_request_answers: Vec::new(),
                 whoami_login: "freshcrab".to_string(),
+                team_member_answers: Vec::new(),
+                group_members_answers: Vec::new(),
                 suppress_posted_reviews: false,
                 posted_comments: std::cell::RefCell::new(Vec::new()),
                 next_comment_id: std::cell::Cell::new(0),
@@ -5774,6 +5885,26 @@ mod tests {
 
         fn with_whoami(mut self, login: &str) -> Self {
             self.whoami_login = login.to_string();
+            self
+        }
+
+        fn with_team_member(
+            mut self,
+            team_id: i64,
+            login: &str,
+            answer: Result<bool, GeectlError>,
+        ) -> Self {
+            self.team_member_answers
+                .push(((team_id, login.to_string()), answer));
+            self
+        }
+
+        fn with_group_members(
+            mut self,
+            group: &str,
+            answer: Result<Vec<String>, GeectlError>,
+        ) -> Self {
+            self.group_members_answers.push((group.to_string(), answer));
             self
         }
 
@@ -6036,6 +6167,36 @@ mod tests {
                 full_name: String::new(),
                 email: String::new(),
             })
+        }
+
+        fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
+            for ((stored_id, stored_login), answer) in &self.team_member_answers {
+                if *stored_id == team_id && *stored_login == login {
+                    return match answer {
+                        Ok(member) => Ok(*member),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("fake source has no team member answer for team {team_id} user {login}"),
+            ))
+        }
+
+        fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+            for (stored, answer) in &self.group_members_answers {
+                if *stored == group {
+                    return match answer {
+                        Ok(members) => Ok(members.clone()),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("fake source has no group members answer for {group}"),
+            ))
         }
     }
 
@@ -10810,10 +10971,9 @@ mod tests {
     }
 
     #[test]
-    fn request_changes_on_gitea_skips_team_ask() {
-        // A review asked of a team cannot be proven to be
-        // freshcrab's on Gitea either: `@team` asks do not
-        // authorize.
+    fn request_changes_on_gitea_skips_team_ask_without_membership() {
+        // A review asked of a team does not authorize when the
+        // membership read says freshcrab is not a member.
         let path = tmp_path("request-gitea-team");
         let live_run = live();
         let reference = PullRequestRef::Gitea {
@@ -10857,7 +11017,156 @@ mod tests {
         let mut team_ask = review_opinion("@reviewers", OpinionState::Asked);
         team_ask.team_id = Some(3);
         pr.reviews = vec![team_ask];
-        let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
+        let source = FakeSource::new(vec![])
+            .with_show(&reference.to_string(), Ok(pr))
+            .with_team_member(3, "freshcrab", Ok(false));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_gitea_team_member_proves_ask() {
+        // A review asked of a team authorizes when the
+        // membership read proves freshcrab holds the ask.
+        let path = tmp_path("request-gitea-team-member");
+        let live_run = live();
+        let reference = PullRequestRef::Gitea {
+            owner: "someone".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        };
+        let head = "a".repeat(40);
+        let mut binding = fake_pr_binding();
+        binding.source_commit = Some(head.clone());
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                &reference.to_string(),
+                "default",
+                "gitea",
+                "bump foo",
+                "someone",
+                Some(binding),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                &reference.to_string(),
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            assert!(queue.set_classification(
+                "default",
+                &reference.to_string(),
+                "auto",
+                "request-changes",
+                Some("test-reject"),
+                "9"
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = test_reject_ruleset();
+        let mut pr = fake_pr(
+            reference.clone(),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        let mut team_ask = review_opinion("@reviewers", OpinionState::Asked);
+        team_ask.team_id = Some(3);
+        pr.reviews = vec![team_ask];
+        pr.source.commit = Some(head.clone());
+        let source = FakeSource::new(vec![])
+            .with_show(&reference.to_string(), Ok(pr))
+            .with_team_member(3, "freshcrab", Ok(true));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 1);
+        assert_eq!(source.requested().len(), 1);
+        assert_eq!(source.requested()[0].2, Some(head));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_gitea_skips_team_ask_when_membership_read_fails() {
+        // A failed membership read fails closed: the team ask
+        // does not authorize and the record is skipped.
+        let path = tmp_path("request-gitea-team-read-fail");
+        let live_run = live();
+        let reference = PullRequestRef::Gitea {
+            owner: "someone".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        };
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                &reference.to_string(),
+                "default",
+                "gitea",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                &reference.to_string(),
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            assert!(queue.set_classification(
+                "default",
+                &reference.to_string(),
+                "auto",
+                "request-changes",
+                Some("test-reject"),
+                "9"
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = test_reject_ruleset();
+        let mut pr = fake_pr(
+            reference.clone(),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        let mut team_ask = review_opinion("@reviewers", OpinionState::Asked);
+        team_ask.team_id = Some(3);
+        pr.reviews = vec![team_ask];
+        let source = FakeSource::new(vec![])
+            .with_show(&reference.to_string(), Ok(pr))
+            .with_team_member(
+                3,
+                "freshcrab",
+                Err(err(ErrorKind::ServerError, "team read failed")),
+            );
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -10978,10 +11287,9 @@ mod tests {
     }
 
     #[test]
-    fn request_changes_on_skips_group_ask() {
-        // A review asked of a group cannot be proven to be
-        // freshcrab's: the queue performs no membership read, so
-        // a group ask does not authorize.
+    fn request_changes_on_skips_group_ask_without_membership() {
+        // A review asked of a group does not authorize when the
+        // membership read says freshcrab is not a member.
         let path = tmp_path("request-group");
         let live_run = live();
         request_queue(&path);
@@ -10989,7 +11297,83 @@ mod tests {
         let mut group_ask = review_opinion("group reviewers", OpinionState::Asked);
         group_ask.group = Some("reviewers".to_string());
         let pr = obs_pr_with_reviews(vec![group_ask]);
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(pr))
+            .with_group_members("reviewers", Ok(vec!["alice".to_string()]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_group_member_proves_ask() {
+        // A review asked of a group authorizes when the
+        // membership read lists freshcrab as a member.
+        let path = tmp_path("request-group-member");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let mut group_ask = review_opinion("group reviewers", OpinionState::Asked);
+        group_ask.group = Some("reviewers".to_string());
+        let pr = obs_pr_with_reviews(vec![group_ask]);
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(pr))
+            .with_group_members(
+                "reviewers",
+                Ok(vec!["alice".to_string(), "freshcrab".to_string()]),
+            );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 1);
+        assert_eq!(source.requested().len(), 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_skips_group_ask_when_membership_read_fails() {
+        // A failed membership read fails closed: the group ask
+        // does not authorize and the record is skipped.
+        let path = tmp_path("request-group-read-fail");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let mut group_ask = review_opinion("group reviewers", OpinionState::Asked);
+        group_ask.group = Some("reviewers".to_string());
+        let pr = obs_pr_with_reviews(vec![group_ask]);
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(pr))
+            .with_group_members(
+                "reviewers",
+                Err(err(ErrorKind::ServerError, "group read failed")),
+            );
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
