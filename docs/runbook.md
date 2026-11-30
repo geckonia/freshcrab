@@ -62,6 +62,47 @@ An invalid config fails fast with an error naming the problem (unknown
 key, wrong type, out-of-range value, tab indentation, inline flow
 syntax).
 
+## Configure the daemon sources and cleanup
+
+The daemon polls the forges and runs cleanups on the schedule and
+thresholds below. All five keys are optional; the defaults poll no
+forge and run no timed or threshold cleanup (a manual cleanup still
+works).
+
+```yaml
+# The forges the daemon polls each cycle. An entry may carry the
+# instance label after a colon — `obs:api.opensuse.org` — and the
+# queue handle keys on it (`obs:api.opensuse.org:<id>`); a bare
+# entry keys on the forge name. Only `obs` and `gitea` take an
+# instance. Empty (the default) polls no forge; a newly listed
+# forge is picked up on the next poll cycle, no restart.
+forges:
+  - obs:api.opensuse.org
+  - gitea:src.opensuse.org
+  - bugwarden
+
+# The Bugzilla search the bugwarden source polls (quicksearch text,
+# e.g. a product/component query). Empty (the default) leaves the
+# bugwarden source unconfigured: it reports NotConfigured and polls
+# nothing.
+bugzilla_search: product:openSUSE Tumbleweed
+
+# The cleanup timer interval in hours. 0 (the default) disables the
+# timer; the threshold and manual triggers still work.
+cleanup_interval_hours: 168
+
+# The queue-store item count that trips the cleanup threshold
+# trigger. 0 (the default) disables the item-count leg.
+cleanup_usage_items_threshold: 5000
+
+# The queue-store file size in bytes that trips the cleanup
+# threshold trigger. 0 (the default) disables the size leg.
+cleanup_usage_bytes_threshold: 104857600
+```
+
+The Bugzilla API key is not a config key: it comes from the
+environment or a mounted secret, and public reads work without one.
+
 ## Dry-run
 
 Dry-run is the default, and it is global: one mode governs the
