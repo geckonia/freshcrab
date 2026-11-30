@@ -194,6 +194,11 @@ impl ObsGateway for FakeObsGateway {
             Ok(Some((id, superseded))) => Ok(Some(FiledRequest {
                 id: id.clone(),
                 superseded: superseded.clone(),
+                // The fake wires no Gitea client into the filing path,
+                // so no freshness check runs; the target is a devel
+                // project, so no no-recorded-devel outcome applies.
+                freshness: geectl::obs::FreshnessOutcome::SkippedNoClient,
+                no_recorded_devel: None,
             })),
             Ok(None) => Ok(None),
             Err(e) => Err(e.clone()),
