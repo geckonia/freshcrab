@@ -1,0 +1,424 @@
+//! Forge sources: the daemon's pollable inputs.
+//!
+//! One coherent queue across forges, in one store: every forge feeds
+//! the same queue, and an item's forge is where it was discovered —
+//! an OBS submit request is OBS, a bug is bugwarden, and so on. An
+//! item never moves forges; work that moves to another forge is a new
+//! item. A down forge is skipped until it returns, and the daemon
+//! keeps working on the other forges. A newly configured forge is
+//! picked up on the next poll cycle, no restart: the registry is
+//! rebuilt from the configured forge list each cycle
+//! (`src/sources/registry.rs`).
+//!
+//! The trait here is the plug point: a lab adds a forge without
+//! changing the planner or the observer. Forge reads for the forges
+//! geectl covers (OBS, Gitea) go through geectl's library —
+//! freshcrab implements no forge logic of its own for those —
+//! through the unified pull-request surface
+//! (`geectl::pull_request::PullRequestClient`). Bugzilla is not
+//! geectl-covered, so the bugwarden source reads it directly over
+//! the shared HTTP client, following the collectors' pattern
+//! (`src/http.rs`). GitHub, GitLab and Jira are registered as inert
+//! sources: they report NotConfigured and poll nothing. Jira stays
+//! inert until plusky's Jira client lands — no Jira client is
+//! invented here.
+//!
+//! These modules compute and describe; they do not persist. The
+//! daemon core wires polled items into the single queue store
+//! (`src/queue.rs`, which owns all record fields) later.
+
+pub mod bugwarden;
+pub mod jira;
+pub mod registry;
+
+use std::fmt;
+use std::str::FromStr;
+
+/// The forges the daemon polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ForgeKind {
+    /// openSUSE Build Service, via geectl's library.
+    Obs,
+    /// Gitea (src.opensuse.org), via geectl's library.
+    Gitea,
+    /// Bugwarden bugs, polled from Bugzilla directly (Bugzilla is
+    /// not geectl-covered).
+    Bugwarden,
+    /// GitHub: registered, inert — no client yet.
+    GitHub,
+    /// GitLab: registered, inert — no client yet.
+    GitLab,
+    /// Jira: the source interface is built, but plusky's Jira
+    /// client is not up yet, so the source stays inert.
+    Jira,
+}
+
+impl ForgeKind {
+    /// The config spelling (`forges:` in `config.yaml`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ForgeKind::Obs => "obs",
+            ForgeKind::Gitea => "gitea",
+            ForgeKind::Bugwarden => "bugwarden",
+            ForgeKind::GitHub => "github",
+            ForgeKind::GitLab => "gitlab",
+            ForgeKind::Jira => "jira",
+        }
+    }
+
+    /// True for the forges geectl covers: their reads go through
+    /// geectl's library, never through freshcrab's own forge logic.
+    pub fn is_geectl_covered(&self) -> bool {
+        matches!(self, ForgeKind::Obs | ForgeKind::Gitea)
+    }
+
+    /// True for the forges with no client yet: they register so the
+    /// poll report names them, but they poll nothing.
+    pub fn is_inert(&self) -> bool {
+        matches!(
+            self,
+            ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::Jira
+        )
+    }
+}
+
+impl fmt::Display for ForgeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ForgeKind {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        match input {
+            "obs" => Ok(ForgeKind::Obs),
+            "gitea" => Ok(ForgeKind::Gitea),
+            "bugwarden" => Ok(ForgeKind::Bugwarden),
+            "github" => Ok(ForgeKind::GitHub),
+            "gitlab" => Ok(ForgeKind::GitLab),
+            "jira" => Ok(ForgeKind::Jira),
+            _ => Err(format!(
+                "unknown forge {input:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira"
+            )),
+        }
+    }
+}
+
+/// What a source is: its forge and the instance it polls. The
+/// instance is the config alias or base URL the daemon core owns
+/// (the core builds the clients); the handle keys on it, so an item
+/// never migrates between instances.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeDescription {
+    pub kind: ForgeKind,
+    /// The instance label, e.g. `api.opensuse.org` or
+    /// `src.opensuse.org`.
+    pub instance: String,
+    /// A human-readable label, e.g. `obs (api.opensuse.org)`.
+    pub label: String,
+}
+
+/// The health of a forge source, as the last poll left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceHealth {
+    /// The forge answers.
+    Up,
+    /// The forge does not answer: the daemon skips its items until
+    /// it returns.
+    Down { reason: String },
+    /// The forge is not configured: no client, no credentials, or
+    /// (bugwarden) no search configured.
+    NotConfigured { reason: String },
+}
+
+impl SourceHealth {
+    /// True only when the forge answers.
+    pub fn is_up(&self) -> bool {
+        matches!(self, SourceHealth::Up)
+    }
+}
+
+/// What kind of queue item a poll produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    /// A submission: an OBS submit request or a Gitea pull request.
+    Submission,
+    /// A bug, polled from Bugzilla.
+    Bug,
+}
+
+/// One item a forge source polled. The `handle` is the queue key:
+/// `obs:<instance>:<id>`, `gitea:<instance>:<owner>/<repo>#<number>`,
+/// `bugzilla:<instance>:<id>`, `jira:<instance>:<key>` — one record
+/// per ref, keyed by instance, so re-discovery updates the record
+/// in place and never duplicates it. No cross-forge dedup: the same
+/// logical change on two forges is two items, one per forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceItem {
+    /// The queue key for this item.
+    pub handle: String,
+    /// The forge the item was discovered on. The item stays on
+    /// this forge; work that moves forges is a new item.
+    pub forge: ForgeKind,
+    /// The instance the item was discovered on.
+    pub instance: String,
+    /// The title (request title, bug summary).
+    pub title: String,
+    /// The creator (OBS) / author login (Gitea) / reporter
+    /// (Bugzilla), when known.
+    pub author: String,
+    /// What the item is.
+    pub kind: ItemKind,
+    /// The unified state spelling (`open`, `merged`, …) or the
+    /// Bugzilla status (`CONFIRMED`, …).
+    pub status: String,
+    /// Where the change goes to: `project/package` on OBS,
+    /// `owner/repo` on Gitea, `product/component` on Bugzilla.
+    pub target: String,
+}
+
+/// A poll failure. A down forge is a skip (the registry records it
+/// and keeps polling the other forges); a malformed forge response
+/// is a wrong response carrying the trace — the registry records
+/// it as a per-forge outcome and keeps polling the other forges,
+/// instead of reading it as an empty list or failing the cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    /// The source is not configured (no client, no search). The
+    /// registry records the skip; the forge polls nothing.
+    NotConfigured(String),
+    /// The forge does not answer. The registry records the skip and
+    /// keeps working on the other forges until it returns.
+    Down(String),
+    /// The forge answered with something unusable (a malformed
+    /// response). Carries the trace, so the failure names what the
+    /// forge sent. The registry records it as a per-forge outcome;
+    /// it never fails the cycle.
+    WrongResponse(String),
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SourceError::NotConfigured(reason) => {
+                write!(f, "source not configured: {reason}")
+            }
+            SourceError::Down(reason) => write!(f, "source down: {reason}"),
+            SourceError::WrongResponse(trace) => {
+                write!(f, "malformed forge response: {trace}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+/// The scope one poll covers, as the daemon core passes it. The
+/// core decides the scope (from the config's watch list) and the
+/// limit; the sources only apply them — a source never decides
+/// scope itself. The core must pass a scope on every poll: an
+/// unscoped poll is the broad default, never a filter the source
+/// chose.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PollScope {
+    /// The repositories in scope (`project/package` on OBS,
+    /// `owner/repo` on Gitea, `product/component` on Bugzilla), or
+    /// empty for the broad default (every repository).
+    pub repositories: Vec<String>,
+    /// The most items one poll takes from one source, or None for
+    /// the source's default (Bugzilla: its `POLL_LIMIT`; the geectl
+    /// arms: no cap — the search itself is unbounded, so the cap
+    /// applies to the polled items).
+    pub limit: Option<usize>,
+}
+
+impl PollScope {
+    /// True when `target` is in scope: every repository is in
+    /// scope when the scope names none.
+    pub fn admits(&self, target: &str) -> bool {
+        self.repositories.is_empty() || self.repositories.iter().any(|r| r == target)
+    }
+}
+
+/// What one poll returns: the items found, and whether the poll
+/// truncated — more items matched than the limit asked for, so the
+/// list is a prefix, never a complete list. A truncated poll is
+/// not a complete poll: the registry reports it, and the next
+/// cycle re-polls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollPage {
+    /// The items found (at most the scope's limit).
+    pub items: Vec<SourceItem>,
+    /// True when more items matched than the limit asked for.
+    pub truncated: bool,
+}
+
+/// A pollable forge source: poll for new items, describe the forge,
+/// report health.
+///
+/// The trait is object-safe on purpose: the registry holds one
+/// boxed source per configured forge.
+pub trait ForgeSource {
+    /// The forge this source polls.
+    fn kind(&self) -> ForgeKind;
+
+    /// The forge and instance this source polls.
+    fn describe(&self) -> ForgeDescription;
+
+    /// The health as the last poll left it. A source that has never
+    /// polled reports Up when it is configured, NotConfigured when
+    /// it is not — health only turns Down on a failed poll.
+    fn health(&self) -> SourceHealth;
+
+    /// Poll for new items in `scope`. A down forge returns
+    /// [`SourceError::Down`]; an unconfigured one
+    /// [`SourceError::NotConfigured`]; a malformed response
+    /// [`SourceError::WrongResponse`]. A successful poll returns
+    /// the items found (possibly none) — never an error for an
+    /// empty forge — in a [`PollPage`] that says whether the poll
+    /// truncated at the scope's limit.
+    fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError>;
+}
+
+/// An inert source: registered so the poll report names the forge,
+/// but polling nothing. Used for the forges with no client yet
+/// (GitHub, GitLab); Jira has its own type (`src/sources/jira.rs`)
+/// because its inertness has its own reason (plusky's client).
+pub struct InertSource {
+    kind: ForgeKind,
+    instance: String,
+    reason: String,
+}
+
+impl InertSource {
+    /// An inert source for `kind` with the reason it polls nothing.
+    /// The instance is the forge name (nothing was configured).
+    pub fn new(kind: ForgeKind, reason: impl Into<String>) -> Self {
+        let instance = kind.as_str().to_string();
+        InertSource {
+            kind,
+            instance,
+            reason: reason.into(),
+        }
+    }
+
+    /// An inert source for `kind` on the configured `instance`,
+    /// with the reason it polls nothing: the poll report names the
+    /// instance the config listed, not just the forge.
+    pub fn with_instance(kind: ForgeKind, instance: &str, reason: impl Into<String>) -> Self {
+        InertSource {
+            kind,
+            instance: instance.to_string(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl ForgeSource for InertSource {
+    fn kind(&self) -> ForgeKind {
+        self.kind
+    }
+
+    fn describe(&self) -> ForgeDescription {
+        ForgeDescription {
+            kind: self.kind,
+            instance: self.instance.clone(),
+            label: format!("{} (not configured)", self.kind.as_str()),
+        }
+    }
+
+    fn health(&self) -> SourceHealth {
+        SourceHealth::NotConfigured {
+            reason: self.reason.clone(),
+        }
+    }
+
+    fn poll(&self, _scope: &PollScope) -> Result<PollPage, SourceError> {
+        Err(SourceError::NotConfigured(self.reason.clone()))
+    }
+}
+
+/// The queue handle for an OBS submit request on `instance`.
+pub fn obs_handle(instance: &str, id: u64) -> String {
+    format!("obs:{instance}:{id}")
+}
+
+/// The queue handle for a Gitea pull request on `instance`.
+pub fn gitea_handle(instance: &str, owner: &str, repo: &str, number: u64) -> String {
+    format!("gitea:{instance}:{owner}/{repo}#{number}")
+}
+
+/// The queue handle for a Bugzilla bug on `instance`.
+pub fn bugzilla_handle(instance: &str, id: u64) -> String {
+    format!("bugzilla:{instance}:{id}")
+}
+
+/// The queue handle for a Jira issue on `instance`.
+pub fn jira_handle(instance: &str, key: &str) -> String {
+    format!("jira:{instance}:{key}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forge_kind_round_trips() {
+        for (name, kind) in [
+            ("obs", ForgeKind::Obs),
+            ("gitea", ForgeKind::Gitea),
+            ("bugwarden", ForgeKind::Bugwarden),
+            ("github", ForgeKind::GitHub),
+            ("gitlab", ForgeKind::GitLab),
+            ("jira", ForgeKind::Jira),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(name.parse::<ForgeKind>().unwrap(), kind);
+        }
+        assert!("bitbucket".parse::<ForgeKind>().is_err());
+    }
+
+    #[test]
+    fn geectl_covered_forges() {
+        assert!(ForgeKind::Obs.is_geectl_covered());
+        assert!(ForgeKind::Gitea.is_geectl_covered());
+        assert!(!ForgeKind::Bugwarden.is_geectl_covered());
+        assert!(!ForgeKind::GitHub.is_geectl_covered());
+    }
+
+    #[test]
+    fn inert_source_reports_not_configured() {
+        let source = InertSource::new(ForgeKind::GitHub, "no GitHub client yet");
+        assert_eq!(source.kind(), ForgeKind::GitHub);
+        assert!(matches!(
+            source.health(),
+            SourceHealth::NotConfigured { .. }
+        ));
+        assert!(matches!(
+            source.poll(&PollScope::default()),
+            Err(SourceError::NotConfigured(_))
+        ));
+    }
+
+    #[test]
+    fn handles_match_the_design_key_shapes() {
+        assert_eq!(
+            obs_handle("api.opensuse.org", 140328),
+            "obs:api.opensuse.org:140328"
+        );
+        assert_eq!(
+            gitea_handle("src.opensuse.org", "openSUSE", "geectl", 42),
+            "gitea:src.opensuse.org:openSUSE/geectl#42"
+        );
+        assert_eq!(
+            bugzilla_handle("bugzilla.opensuse.org", 1285892),
+            "bugzilla:bugzilla.opensuse.org:1285892"
+        );
+        assert_eq!(
+            jira_handle("jira.opensuse.org", "OBS-123"),
+            "jira:jira.opensuse.org:OBS-123"
+        );
+    }
+}

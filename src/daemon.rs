@@ -1,0 +1,1374 @@
+//! The daemon core: the central queue planner's run loop.
+//!
+//! One long-running loop, one queue, one poll interval. Each cycle:
+//!
+//! 1. Reload the config (a new forge, a priority override, the kill
+//!    switch, or a new poll interval is picked up without a restart).
+//! 2. The kill switch pauses everything: no poll, no filing.
+//! 3. The budget headroom probe: a zero-token `check` (which costs
+//!    nothing and needs no model price) decides whether this cycle
+//!    may act. Exhausted finishes the daemon; throttled skips the
+//!    cycle until tomorrow.
+//! 4. Poll the forges through the registry and ingest the
+//!    submissions as review records (see [`ingest_poll_items`]).
+//! 5. Run one pipeline pass over the queue with the reloaded
+//!    config ([`crate::pipeline`]).
+//! 6. Run the cleanup sweeps when a trigger fires (report-only:
+//!    the plan is logged, nothing is deleted — deleting is
+//!    remaining work, see [`run_cleanup_if_due`]).
+//!
+//! A cycle that fails does not kill the daemon: a failed poll keeps
+//! the queue as-is, a failed pipeline is logged and retried next
+//! cycle, a failed cleanup is retried next cycle. Only a corrupt
+//! budget ledger at startup, or a spent monthly budget, finishes
+//! the run — the observer is fail-closed by design.
+//!
+//! The daemon keeps no state of its own: the queue store holds the
+//! items and the review records, the observer ledger holds the
+//! spend, the config holds the schedule — and the queue store holds
+//! the cleanup last-run time too, so a restart does not re-run a
+//! sweep on the first cycle.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use crate::cleanup::{plan_cleanup, run_sweeps, should_run, CleanupState, CleanupTrigger};
+use crate::config::{load_config, Config};
+use crate::dry_run::DryRun;
+use crate::factory::FactoryClient;
+use crate::hygiene::resolve_hygiene_projects_from_env;
+use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
+use crate::pipeline::run_pipeline_once;
+use crate::queue::{now_unix, Queue};
+use crate::review_queue::{
+    enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
+};
+use crate::sources::registry::{build_registry, ForgePoll, PollOutcome};
+use crate::sources::{ForgeKind, ItemKind, PollScope, SourceItem};
+use crate::watcher::Watcher;
+use geectl::auth::Credentials;
+use geectl::gitea::GiteaClient;
+use geectl::http::UreqClient;
+use geectl::obs::ObsClient;
+use geectl::pull_request::PullRequestClient;
+
+/// What one cycle did: continue with the next cycle, pause (the
+/// kill switch is on — the loop sleeps and re-checks), or stop
+/// (the monthly budget is spent — the daemon finishes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CycleOutcome {
+    /// Run the next cycle after the poll interval.
+    Continue,
+    /// The kill switch is on: sleep and re-check.
+    Paused,
+    /// The monthly budget is spent: finish the daemon (exit 0).
+    Stop(String),
+}
+
+/// What the startup reclaim did, across both stores.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReclaimSummary {
+    /// Queue entries requeued (their lock dropped).
+    pub queue_requeued: usize,
+    /// Queue entries parked (reclaimed with an unreconciled
+    /// action intent — escalated, never auto-retried).
+    pub queue_parked: usize,
+    /// Review records requeued.
+    pub review_requeued: usize,
+    /// Review records parked.
+    pub review_parked: usize,
+}
+
+/// Reclaim stale locks in both stores at run start, and persist
+/// the result: a lock a dead worker held is dropped (or the item
+/// parked when the lock carries an unreconciled action intent),
+/// so the daemon never starts behind a lock nobody holds. The
+/// save is part of the reclaim — without it the next start would
+/// reclaim the same locks again.
+pub fn reclaim_at_startup(
+    queue: &mut Queue,
+    now: u64,
+    dry_run: &DryRun,
+) -> Result<ReclaimSummary, String> {
+    let queue_report = queue
+        .reclaim_stale(now, dry_run)
+        .map_err(|e| e.to_string())?;
+    let review_report = {
+        let mut review = ReviewQueue::new(queue);
+        let report = review.reclaim_stale_records(now, dry_run);
+        review.save(dry_run).map_err(|e| e.0)?;
+        report
+    };
+    Ok(ReclaimSummary {
+        queue_requeued: queue_report.requeued,
+        queue_parked: queue_report.parked,
+        review_requeued: review_report.requeued,
+        review_parked: review_report.parked,
+    })
+}
+
+/// Probe the budget headroom for one cycle: a `check` with a zero
+/// `TokenUsage` estimate, then immediately `release` the
+/// reservation. Zero tokens cost nothing and need no model price
+/// (`cost_of` returns early on a zero total), so the probe reuses
+/// the exact cap/allowance decision logic without spending
+/// anything — and without needing a model the daemon does not use
+/// yet. The reservation is released on `Proceed` (the probe holds
+/// nothing); on `Throttled` / `BudgetExhausted` there is no
+/// reservation to release.
+pub fn budget_headroom(observer: &mut Observer) -> Result<BudgetDecision, BudgetError> {
+    let decision = observer.check(
+        BudgetClient::Obs,
+        "",
+        TokenUsage {
+            input: 0,
+            output: 0,
+        },
+    )?;
+    if let BudgetDecision::Proceed(reservation) = &decision {
+        observer.release(reservation.id);
+    }
+    Ok(decision)
+}
+
+/// The host part of an API base or host string: the scheme and
+/// any path are stripped (`https://api.opensuse.org` and
+/// `api.opensuse.org` both give `api.opensuse.org`). The registry
+/// labels its clients by host, so the host is what a polled
+/// handle's label maps through.
+pub fn url_host(url: &str) -> &str {
+    let without_scheme = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    match without_scheme.split_once('/') {
+        Some((host, _)) => host,
+        None => without_scheme,
+    }
+}
+
+/// The outcome of ingesting one poll's items into the review queue.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestReport {
+    /// Items upserted as records that did not exist yet.
+    pub upserted: usize,
+    /// Items that refreshed a record that already existed.
+    pub updated: usize,
+    /// Bug items logged and left alone: bugs are not review
+    /// records, and their shape is issue #74's to decide.
+    pub skipped_bugs: usize,
+    /// Items whose handle or label could not be mapped to a
+    /// record key (an unknown forge label, a handle shape the
+    /// ingest does not know).
+    pub skipped_unknown: usize,
+    /// Items whose target repository is outside the watch scope
+    /// (see `Config::watched_repository`): the pipeline's
+    /// discovery would drop them before acting, so ingesting them
+    /// only buys a wasted show/refresh per record.
+    pub skipped_out_of_scope: usize,
+}
+
+/// Map a polled submission to its review-record key: the instance
+/// alias and the reference (`obs:<id>` or
+/// `gitea:<owner>/<repo>#<number>`). The handle is built by
+/// `obs_handle` / `gitea_handle` in [`crate::sources`]; this is
+/// the inverse parse. `label_to_alias` maps the handle's label —
+/// the URL host, the geectl alias, or the forge name for the
+/// default instance — to the alias the record is keyed by.
+fn ingest_key(
+    item: &SourceItem,
+    label_to_alias: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    match item.forge {
+        ForgeKind::Obs => {
+            let rest = item.handle.strip_prefix("obs:")?;
+            let (label, id) = rest.rsplit_once(':')?;
+            let alias = label_to_alias.get(label)?;
+            Some((alias.clone(), format!("obs:{id}")))
+        }
+        ForgeKind::Gitea => {
+            let rest = item.handle.strip_prefix("gitea:")?;
+            let (label, repo_ref) = rest.rsplit_once(':')?;
+            let alias = label_to_alias.get(label)?;
+            Some((alias.clone(), format!("gitea:{repo_ref}")))
+        }
+        _ => None,
+    }
+}
+
+/// Ingest one poll's items into the review queue: each submission
+/// becomes (or refreshes) a review record keyed by
+/// (instance alias, reference), with `binding: None` until
+/// `discover()` fills it in — the acting stages refuse
+/// binding-less records, so an ingested record is never acted on
+/// before the pipeline has seen the server state. The record's
+/// status follows the item: `open` stays open, anything else
+/// (`merged`, …) is terminal — `discover()` re-opens a record
+/// the server still shows open, and the upsert re-opens a
+/// terminal record the same way, so either order converges. An
+/// existing record keeps its binding (and with it its
+/// classification): upserting with no binding would reset it.
+/// Bugs are not review records — they are logged and skipped,
+/// pending issue #74. Items whose target repository is outside the
+/// watch scope are skipped the same way: the pipeline's discovery
+/// applies the same predicate before acting (and re-discovers
+/// in-scope records on its own search, own filings included), so
+/// dropping one here loses nothing the pipeline would act on — it
+/// only skips the show/refresh an out-of-scope record would cost.
+/// The ingest saves the queue, so the records survive a pipeline
+/// that fails before its own save.
+pub fn ingest_poll_items(
+    review: &mut ReviewQueue,
+    items: &[SourceItem],
+    label_to_alias: &HashMap<String, String>,
+    config: &Config,
+    dry_run: &DryRun,
+) -> Result<IngestReport, ReviewQueueError> {
+    let mut report = IngestReport::default();
+    for item in items {
+        if item.kind == ItemKind::Bug {
+            report.skipped_bugs += 1;
+            eprintln!(
+                "ingest: bug {} is not a review record; skipped pending #74",
+                item.handle
+            );
+            continue;
+        }
+        if !config.watched_repository(&item.target) {
+            report.skipped_out_of_scope += 1;
+            eprintln!(
+                "ingest: {} targets {} which is outside the watch scope; skipped",
+                item.handle, item.target
+            );
+            continue;
+        }
+        let Some((instance, reference)) = ingest_key(item, label_to_alias) else {
+            report.skipped_unknown += 1;
+            eprintln!(
+                "ingest: cannot map {} to a review record; skipped",
+                item.handle
+            );
+            continue;
+        };
+        // Carry the existing binding into the upsert: upserting
+        // with no binding would reset the classification of a
+        // record discovery already bound.
+        let binding = review
+            .record(&instance, &reference)
+            .and_then(|record| record.binding.clone());
+        let mut record = ReviewRecord::new(
+            &reference,
+            &instance,
+            item.forge.as_str(),
+            &item.title,
+            &item.author,
+            binding,
+        );
+        if item.status != "open" {
+            record.status = "terminal".to_string();
+        }
+        if review.upsert(record) {
+            report.upserted += 1;
+        } else {
+            report.updated += 1;
+        }
+    }
+    review.save(dry_run)?;
+    Ok(report)
+}
+
+/// The labels a registry client registers under for one
+/// instance: the URL host, the geectl alias, and — for the
+/// default instance — the forge name (`obs` / `gitea`), so a bare
+/// config entry resolves to the default instance. A client must
+/// be findable by every label a config entry can carry
+/// (`client_for` matches the entry's instance exactly):
+/// registering only the host strands bare entries and
+/// alias-labeled entries. Mirrors `label_to_alias` (the ingest
+/// side), which maps the same labels to the alias.
+fn client_labels(instance: &Instance, forge: &str) -> Vec<String> {
+    let labels = vec![url_host(&instance.url).to_string(), instance.alias.clone()];
+    let mut labels = if instance.alias == "default" {
+        labels.into_iter().chain([forge.to_string()]).collect()
+    } else {
+        labels
+    };
+    let mut seen = std::collections::HashSet::new();
+    labels.retain(|label| seen.insert(label.clone()));
+    labels
+}
+
+/// What one registry poll produced, before the pipeline runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PollSummary {
+    /// Items the poll returned.
+    pub items: usize,
+    /// Forges that polled.
+    pub polled_forges: usize,
+    /// Forges skipped because they are down (their items wait).
+    pub skipped_down: usize,
+    /// Forges skipped because they are not configured.
+    pub skipped_not_configured: usize,
+    /// Forges skipped because they answered with a malformed
+    /// response (their items wait; the other forges still polled).
+    pub skipped_wrong_response: usize,
+    /// Items ingested as new review records.
+    pub upserted: usize,
+    /// Items that refreshed an existing review record.
+    pub updated: usize,
+    /// Bug items skipped, pending issue #74.
+    pub skipped_bugs: usize,
+    /// Items skipped for an unmappable handle or label.
+    pub skipped_unknown: usize,
+    /// Forges whose poll truncated at the scope's limit: a
+    /// truncated poll is a prefix, never a complete list, and the
+    /// next cycle re-polls.
+    pub truncated_forges: usize,
+    /// Items skipped because their target repository is outside
+    /// the watch scope.
+    pub skipped_out_of_scope: usize,
+}
+
+/// The poll scope for this cycle, from the config's watch list:
+/// the qualified `packages` entries (`project/package` on OBS,
+/// `owner/repo` on Gitea) are the repositories in scope. Bare
+/// package names are updater entries, not repositories, so they do
+/// not narrow the poll — an empty list is the broad default (every
+/// repository), and the ingest filter still applies the exact
+/// predicate, exclusions included, which the scope's exact match
+/// cannot express.
+fn watch_scope(config: &Config) -> PollScope {
+    PollScope {
+        repositories: config
+            .packages
+            .iter()
+            .filter(|p| p.contains('/'))
+            .cloned()
+            .collect(),
+        limit: None,
+    }
+}
+
+/// What one poll's per-forge outcomes add up to, for the cycle
+/// summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct OutcomeCounts {
+    /// Forges that polled.
+    polled: usize,
+    /// Forges skipped because they are down.
+    skipped_down: usize,
+    /// Forges skipped because they are not configured.
+    skipped_not_configured: usize,
+    /// Forges skipped because they answered with a malformed
+    /// response (their items wait; the other forges still polled).
+    skipped_wrong_response: usize,
+    /// Forges whose poll truncated at the scope's limit.
+    truncated: usize,
+}
+
+/// Fold one poll's per-forge outcomes into the summary counts. A
+/// truncated poll is a prefix, never a complete list — it is
+/// counted here so the cycle log says the poll was partial instead
+/// of silently ingesting a prefix as if it were the whole list.
+fn fold_poll_outcomes(outcomes: &[ForgePoll]) -> OutcomeCounts {
+    let mut counts = OutcomeCounts::default();
+    for outcome in outcomes {
+        match &outcome.outcome {
+            PollOutcome::Polled { truncated, .. } => {
+                counts.polled += 1;
+                if *truncated {
+                    counts.truncated += 1;
+                }
+            }
+            PollOutcome::SkippedDown { .. } => counts.skipped_down += 1,
+            PollOutcome::SkippedNotConfigured { .. } => counts.skipped_not_configured += 1,
+            PollOutcome::SkippedWrongResponse { .. } => counts.skipped_wrong_response += 1,
+        }
+    }
+    counts
+}
+
+/// Poll the forges through the registry and ingest the
+/// submissions. The backend clients are built first, then the
+/// pull-request clients borrowing them, all in this scope: the
+/// registry borrows the pull-request clients, so nothing here can
+/// outlive the poll. Each client is registered under its URL host;
+/// the label-to-alias map also carries the geectl alias and (for
+/// the default instance) the forge name, so a bare `obs` / `gitea`
+/// label resolves to the default instance. An instance with no
+/// usable credentials on either backend is not polled, and is
+/// named, never silently dropped. A wrong forge response is a
+/// per-forge outcome, named in the report and logged loudly, and
+/// the other forges still poll; a down or unconfigured forge is a
+/// skip and the other forges still poll. The Bugzilla key comes from
+/// `BUGZILLA_API_KEY` (empty or unset means public reads).
+pub fn poll_and_ingest(
+    geectl_http: &UreqClient,
+    http: &crate::http::UreqClient,
+    config: &Config,
+    queue: &mut Queue,
+    dry_run: &DryRun,
+) -> Result<PollSummary, String> {
+    let scan =
+        enumerate_instances().map_err(|e| format!("cannot enumerate geectl instances: {e}"))?;
+    for (alias, reason) in &scan.unscannable {
+        eprintln!("instance {alias} is unscannable ({reason}): its forges are not polled");
+    }
+    let mut obs_backends: Vec<ObsClient> = Vec::new();
+    let mut gitea_backends: Vec<GiteaClient> = Vec::new();
+    let mut obs_labels: Vec<(String, usize)> = Vec::new();
+    let mut gitea_labels: Vec<(String, usize)> = Vec::new();
+    let mut label_to_alias: HashMap<String, String> = HashMap::new();
+    for instance in &scan.instances {
+        if let Some(creds) = &instance.obs_credentials {
+            match ObsClient::with_base_and_credentials(geectl_http, &instance.url, creds.clone()) {
+                Ok(obs) => {
+                    obs_backends.push(obs);
+                    let index = obs_backends.len() - 1;
+                    for label in client_labels(instance, "obs") {
+                        obs_labels.push((label, index));
+                    }
+                }
+                Err(e) => eprintln!(
+                    "cannot build the OBS client for {} ({e}): its OBS arm is not polled",
+                    instance.alias
+                ),
+            }
+        }
+        if let Some(creds) = &instance.gitea_credentials {
+            match GiteaClient::with_base(geectl_http, &instance.url, creds.clone()) {
+                Ok(gitea) => {
+                    gitea_backends.push(gitea);
+                    let index = gitea_backends.len() - 1;
+                    for label in client_labels(instance, "gitea") {
+                        gitea_labels.push((label, index));
+                    }
+                }
+                Err(e) => eprintln!(
+                    "cannot build the Gitea client for {} ({e}): its Gitea arm is not polled",
+                    instance.alias
+                ),
+            }
+        }
+        let host = url_host(&instance.url).to_string();
+        label_to_alias
+            .entry(host)
+            .or_insert_with(|| instance.alias.clone());
+        label_to_alias
+            .entry(instance.alias.clone())
+            .or_insert_with(|| instance.alias.clone());
+        if instance.alias == "default" {
+            label_to_alias
+                .entry("obs".to_string())
+                .or_insert_with(|| instance.alias.clone());
+            label_to_alias
+                .entry("gitea".to_string())
+                .or_insert_with(|| instance.alias.clone());
+        }
+    }
+    let obs_clients: Vec<PullRequestClient> = obs_backends
+        .iter()
+        .map(|obs| PullRequestClient::new(Some(obs), None))
+        .collect();
+    let gitea_clients: Vec<PullRequestClient> = gitea_backends
+        .iter()
+        .map(|gitea| PullRequestClient::new(None, Some(gitea)))
+        .collect();
+    let obs_pairs: Vec<(&str, &PullRequestClient)> = obs_labels
+        .iter()
+        .map(|(label, i)| (label.as_str(), &obs_clients[*i]))
+        .collect();
+    let gitea_pairs: Vec<(&str, &PullRequestClient)> = gitea_labels
+        .iter()
+        .map(|(label, i)| (label.as_str(), &gitea_clients[*i]))
+        .collect();
+    let bugzilla_api_key = std::env::var("BUGZILLA_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty());
+    let registry = build_registry(config, &obs_pairs, &gitea_pairs, http, bugzilla_api_key);
+    let report = registry.poll_all(&watch_scope(config));
+    let counts = fold_poll_outcomes(&report.outcomes);
+    for outcome in &report.outcomes {
+        if let PollOutcome::SkippedDown { reason } = &outcome.outcome {
+            eprintln!(
+                "forge {} on {} is down ({reason}): its items wait until it returns",
+                outcome.forge.as_str(),
+                outcome.instance
+            );
+        }
+        if let PollOutcome::SkippedWrongResponse { reason } = &outcome.outcome {
+            eprintln!(
+                "forge {} on {} answered with a malformed response ({reason}): its items wait until it returns; the other forges still polled",
+                outcome.forge.as_str(),
+                outcome.instance
+            );
+        }
+    }
+    let mut summary = PollSummary {
+        items: report.items.len(),
+        polled_forges: counts.polled,
+        skipped_down: counts.skipped_down,
+        skipped_not_configured: counts.skipped_not_configured,
+        skipped_wrong_response: counts.skipped_wrong_response,
+        truncated_forges: counts.truncated,
+        ..PollSummary::default()
+    };
+    let mut review = ReviewQueue::new(queue);
+    let ingest = ingest_poll_items(&mut review, &report.items, &label_to_alias, config, dry_run)
+        .map_err(|e| e.0)?;
+    summary.upserted = ingest.upserted;
+    summary.updated = ingest.updated;
+    summary.skipped_bugs = ingest.skipped_bugs;
+    summary.skipped_unknown = ingest.skipped_unknown;
+    summary.skipped_out_of_scope = ingest.skipped_out_of_scope;
+    Ok(summary)
+}
+
+/// Run the cleanup sweeps when a trigger fires, and log the plan.
+/// The sweeps and the plan are report-only reads; the plan is
+/// logged and nothing is deleted — deleting stale packages and
+/// obsolete repositories has no executor yet (remaining work), so
+/// a cleanup that only logs is the honest wiring for this phase.
+/// The last-run time lives in the queue store
+/// (`Queue::cleanup_last_run`): a restart reads it back instead of
+/// re-running a sweep on the first cycle, and the cycle's queue
+/// save persists a run. A sweep failure is logged and retried next
+/// cycle; cleanup never stops the daemon.
+pub fn run_cleanup_if_due(
+    obs: &ObsClient,
+    config: &Config,
+    queue: &mut Queue,
+    queue_path: &str,
+    now: u64,
+) {
+    let state = CleanupState {
+        last_run_unix: queue.cleanup_last_run(),
+        now_unix: now,
+        // Entries and review records: the store holds both, and
+        // the threshold guards the store's growth, not just the
+        // dispatch queue.
+        item_count: (queue.entries().len() + queue.reviews().len()) as u64,
+        store_bytes: std::fs::metadata(queue_path).map(|m| m.len()).unwrap_or(0),
+    };
+    let timer_due = should_run(CleanupTrigger::Timer, config, &state);
+    let threshold_due = should_run(CleanupTrigger::Threshold, config, &state);
+    if !timer_due && !threshold_due {
+        return;
+    }
+    let trigger = if timer_due {
+        CleanupTrigger::Timer
+    } else {
+        CleanupTrigger::Threshold
+    };
+    let projects = match resolve_hygiene_projects_from_env(config, &[]) {
+        Ok(projects) => projects,
+        Err(e) => {
+            eprintln!("cleanup skipped: cannot resolve sweep projects: {e}");
+            return;
+        }
+    };
+    match run_sweeps(obs, &projects, now) {
+        Ok(report) => {
+            let plan = plan_cleanup(&report, &[]);
+            eprintln!(
+                "cleanup ({}): {} stale packages, {} obsolete repositories (plan only, nothing deleted)",
+                trigger.as_str(),
+                plan.stale_packages.qualified.len(),
+                plan.obsolete_repositories.len()
+            );
+            queue.set_cleanup_last_run(now);
+        }
+        Err(e) => {
+            eprintln!("cleanup sweep failed ({e}): the next cycle retries");
+        }
+    }
+}
+
+/// Reload the queue from disk at a cycle start, when the previous
+/// cycle ended with a clean save and this run writes for real. The
+/// daemon holds the queue open for its whole run, so a second
+/// `Queue::open` writer cannot have changed the file — but a
+/// lock-bypassing edit (a hand edit, a restore) can, and without a
+/// reload the cycle's save would silently overwrite it. A failed
+/// previous save leaves unsaved in-memory changes, so the reload is
+/// skipped then (the next cycle retries the save instead); in
+/// dry-run nothing was persisted, so the in-memory queue is the
+/// simulation and is kept as-is.
+fn maybe_reload_queue(queue: &mut Queue, queue_clean: bool, dry_run: &DryRun) {
+    if !queue_clean {
+        eprintln!(
+            "queue not reloaded: the previous cycle's save failed, keeping the in-memory queue so the unsaved changes are retried"
+        );
+        return;
+    }
+    if !dry_run.live() {
+        return;
+    }
+    if let Err(e) = queue.load() {
+        eprintln!("cannot reload the queue ({e}): keeping the in-memory queue for this cycle");
+    }
+}
+
+/// The effective dry-run mode for this cycle: the CLI/env override
+/// given at startup wins when one was given; otherwise the reloaded
+/// config's `dry_run` — an operator flipping `dry_run` in the
+/// config flips the daemon from this cycle, with no restart.
+fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: bool) -> bool {
+    dry_run_override.unwrap_or(config_dry_run)
+}
+
+/// Run one daemon cycle: the kill switch, the budget headroom
+/// probe, the forge poll with ingest, one pipeline pass, the
+/// cleanup triggers, and a queue save. A failed poll keeps the
+/// queue as-is and the pipeline still runs on it; a failed
+/// pipeline is logged and retried next cycle. The post-cycle save
+/// persists the ingest (and any pipeline additions the pipeline
+/// did not save itself, e.g. when it failed loudly on an auth
+/// rejection before its own save). Returns the outcome and whether
+/// the queue is clean after this cycle: true unless the post-cycle
+/// save failed — an early return (kill switch, budget gate) leaves
+/// the flag as it entered.
+#[allow(clippy::too_many_arguments)]
+fn cycle(
+    geectl_http: &UreqClient,
+    http: &crate::http::UreqClient,
+    credentials: &Option<Credentials>,
+    obs: &ObsClient,
+    factory: &FactoryClient,
+    watcher: &Watcher,
+    config: &Config,
+    queue: &mut Queue,
+    observer: &mut Observer,
+    queue_path: &str,
+    review_ruleset_path: &str,
+    dry_run: &DryRun,
+    queue_clean: bool,
+) -> (CycleOutcome, bool) {
+    // The observer caps reload every cycle: a tightened cap
+    // applies from this cycle's budget gate, not from the next
+    // restart. The ledger, reservations, and carried remainders
+    // are kept (see `Observer::update_settings`).
+    observer.update_settings(config.observer.clone());
+    let now = now_unix();
+    if config.kill_switch {
+        eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
+        return (CycleOutcome::Paused, queue_clean);
+    }
+    // The budget gate runs every cycle, not just at startup: a
+    // config reload that flips `report_only` off must not go live
+    // with an unlimited budget. A failed gate pauses the cycle
+    // (like a throttled budget), it never acts.
+    let live = dry_run.live() && !config.report_only;
+    if let Err(e) = observer.require_finite_for_live(live) {
+        eprintln!("budget gate: {e}; skipping this cycle");
+        return (CycleOutcome::Continue, queue_clean);
+    }
+    match budget_headroom(observer) {
+        Ok(BudgetDecision::Proceed(_)) => {}
+        Ok(BudgetDecision::Throttled { reason }) => {
+            eprintln!("budget throttled: {reason}; skipping this cycle");
+            return (CycleOutcome::Continue, queue_clean);
+        }
+        Ok(BudgetDecision::BudgetExhausted { reason }) => {
+            return (CycleOutcome::Stop(reason), queue_clean);
+        }
+        Err(e) => {
+            eprintln!("budget check failed ({e}): skipping this cycle");
+            return (CycleOutcome::Continue, queue_clean);
+        }
+    }
+    match poll_and_ingest(geectl_http, http, config, queue, dry_run) {
+        Ok(summary) => eprintln!(
+            "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} bugs pending #74, {} skipped, {} out of scope",
+            summary.items,
+            summary.polled_forges,
+            summary.skipped_down,
+            summary.skipped_not_configured,
+            summary.truncated_forges,
+            summary.upserted,
+            summary.updated,
+            summary.skipped_bugs,
+            summary.skipped_unknown,
+            summary.skipped_out_of_scope
+        ),
+        Err(e) => eprintln!("forge poll failed ({e}): continuing with the queue as-is"),
+    }
+    match run_pipeline_once(
+        geectl_http,
+        credentials,
+        obs,
+        factory,
+        watcher,
+        config,
+        queue,
+        None,
+        review_ruleset_path,
+        dry_run,
+        Some(observer),
+    ) {
+        Ok(report) => eprintln!(
+            "pipeline: dispatched {} filed {} planned {} skipped {} escalated {}",
+            report.dispatched, report.filed, report.planned, report.skipped, report.escalated
+        ),
+        Err(e) => eprintln!("pipeline failed ({e}): continuing next cycle"),
+    }
+    run_cleanup_if_due(obs, config, queue, queue_path, now);
+    // The save writes the whole store, so a success here means the
+    // in-memory queue matches the file — the next cycle may reload
+    // it. A failure leaves unsaved changes in memory, so the next
+    // cycle skips the reload and retries the save instead.
+    let queue_clean = match queue.save(dry_run) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("cannot save the queue ({e}): the next cycle retries the save");
+            false
+        }
+    };
+    (CycleOutcome::Continue, queue_clean)
+}
+
+/// Run the daemon: reclaim stale locks, check the budget is
+/// finite for a live run, then loop forever (until the monthly
+/// budget is spent). The config is reloaded each cycle; a reload
+/// failure keeps the last good config for that cycle. The queue is
+/// reloaded each cycle too, when the previous cycle saved cleanly
+/// (see `maybe_reload_queue`), and the dry-run mode is re-resolved
+/// from the reloaded config unless the CLI or env overrode it at
+/// startup (see `effective_dry_run`). The clients
+/// (`geectl_http`, `http`, `obs`, `factory`, `watcher`) are built once by
+/// the caller and shared across cycles; the per-cycle registry
+/// clients are built fresh each cycle inside [`poll_and_ingest`].
+/// Returns 0 when the budget finishes the daemon, 1 on a startup
+/// failure (an unreadable queue, a corrupt budget ledger, an
+/// unlimited budget on a live run, or an unreclaimable store).
+#[allow(clippy::too_many_arguments)]
+pub fn run_daemon(
+    geectl_http: &UreqClient,
+    http: &crate::http::UreqClient,
+    credentials: &Option<Credentials>,
+    obs: &ObsClient,
+    factory: &FactoryClient,
+    watcher: &Watcher,
+    config: Config,
+    config_path: &str,
+    queue_path: &str,
+    review_ruleset_path: &str,
+    dry_run: &DryRun,
+    dry_run_override: Option<bool>,
+) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    eprintln!(
+        "freshcrab daemon starting: poll interval {}s",
+        config.planner.poll_interval_seconds
+    );
+    let mut queue = match Queue::open(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("cannot open the queue ({e})");
+            return ExitCode::from(1);
+        }
+    };
+    let mut observer = match Observer::initialize(&config.observer, queue_path, dry_run) {
+        Ok(observer) => observer,
+        Err(e) => {
+            eprintln!("cannot initialize the budget observer ({e})");
+            return ExitCode::from(1);
+        }
+    };
+    let live = dry_run.live() && !config.report_only;
+    if let Err(e) = observer.require_finite_for_live(live) {
+        eprintln!("{e}");
+        return ExitCode::from(1);
+    }
+    match reclaim_at_startup(&mut queue, now_unix(), dry_run) {
+        Ok(reclaim) => eprintln!(
+            "reclaim at startup: queue requeued {} parked {}, review requeued {} parked {}",
+            reclaim.queue_requeued,
+            reclaim.queue_parked,
+            reclaim.review_requeued,
+            reclaim.review_parked
+        ),
+        Err(e) => {
+            eprintln!("cannot reclaim stale locks at startup ({e})");
+            return ExitCode::from(1);
+        }
+    }
+    let mut current = config;
+    // Freshly opened, the in-memory queue matches the file.
+    let mut queue_clean = true;
+    loop {
+        match load_config(config_path) {
+            Ok(reloaded) => current = reloaded,
+            Err(e) => eprintln!(
+                "cannot reload the config ({e}): keeping the last good config for this cycle"
+            ),
+        }
+        // The dry-run mode follows the reloaded config unless the
+        // CLI or env overrode it at startup: flipping `dry_run` in
+        // the config flips the daemon from this cycle. A flip is
+        // logged loudly, like the startup mode.
+        let effective = effective_dry_run(dry_run_override, current.dry_run);
+        if effective != dry_run.enabled() {
+            dry_run.set_enabled(effective);
+            eprintln!(
+                "dry-run mode changed from the reloaded config: now {}",
+                if effective { "dry-run" } else { "live" }
+            );
+            dry_run.log_mode();
+        }
+        maybe_reload_queue(&mut queue, queue_clean, dry_run);
+        let (outcome, clean) = cycle(
+            geectl_http,
+            http,
+            credentials,
+            obs,
+            factory,
+            watcher,
+            &current,
+            &mut queue,
+            &mut observer,
+            queue_path,
+            review_ruleset_path,
+            dry_run,
+            queue_clean,
+        );
+        queue_clean = clean;
+        match outcome {
+            CycleOutcome::Continue | CycleOutcome::Paused => {}
+            CycleOutcome::Stop(reason) => {
+                eprintln!("budget exhausted ({reason}): daemon finishing");
+                return ExitCode::from(0);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(current.planner.poll_interval_seconds));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{load_config_text, ModelPrice, ObserverSettings};
+    use crate::queue::{DedupChecks, QueueEntry, UpdateKind};
+    use crate::review_queue::ReviewBinding;
+    use crate::sources::{gitea_handle, obs_handle};
+    use crate::target::Target;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    fn live() -> DryRun {
+        DryRun::new(false)
+    }
+
+    fn tmp_queue(dir: &Path) -> Queue {
+        let path = dir.join("queue.json");
+        Queue::open(path.to_str().unwrap()).unwrap()
+    }
+
+    fn labels() -> HashMap<String, String> {
+        HashMap::from([
+            ("api.opensuse.org".to_string(), "default".to_string()),
+            ("src.opensuse.org".to_string(), "default".to_string()),
+            ("obs".to_string(), "default".to_string()),
+            ("gitea".to_string(), "default".to_string()),
+        ])
+    }
+
+    fn submission(handle: String, forge: ForgeKind) -> SourceItem {
+        SourceItem {
+            handle,
+            forge,
+            instance: "default".to_string(),
+            title: "title".to_string(),
+            author: "author".to_string(),
+            kind: ItemKind::Submission,
+            status: "open".to_string(),
+            target: "devel:foo/foo".to_string(),
+        }
+    }
+
+    fn settings(token_cap: u64, money_cap: u64) -> ObserverSettings {
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "test-model".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        ObserverSettings {
+            token_cap: Some(token_cap),
+            money_cap_micros: Some(money_cap),
+            model_prices: prices,
+            budget_file: String::new(),
+            action_unit_model: String::new(),
+            action_unit_estimate_input_tokens: 0,
+            action_unit_estimate_output_tokens: 0,
+        }
+    }
+
+    fn observer_in(dir: &Path, token_cap: u64, money_cap: u64) -> Observer {
+        let queue = dir.join("queue.json");
+        Observer::initialize(
+            &settings(token_cap, money_cap),
+            queue.to_str().unwrap(),
+            &live(),
+        )
+        .unwrap()
+    }
+
+    fn spend(observer: &mut Observer, tokens: u64) {
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected Proceed, got {decision:?}");
+        };
+        observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: tokens,
+                    output: 0,
+                },
+                &live(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn client_labels_cover_host_alias_and_forge_name() {
+        let default = Instance {
+            alias: "default".to_string(),
+            url: "https://api.opensuse.org".to_string(),
+            obs_credentials: None,
+            gitea_credentials: None,
+            obs_error: None,
+            gitea_error: None,
+        };
+        assert_eq!(
+            client_labels(&default, "obs"),
+            vec!["api.opensuse.org", "default", "obs"]
+        );
+        // A ported host keeps its port, and a non-default
+        // instance gets no forge name.
+        let named = Instance {
+            alias: "staging".to_string(),
+            url: "https://obs.example.com:8443".to_string(),
+            obs_credentials: None,
+            gitea_credentials: None,
+            obs_error: None,
+            gitea_error: None,
+        };
+        assert_eq!(
+            client_labels(&named, "obs"),
+            vec!["obs.example.com:8443", "staging"]
+        );
+    }
+
+    #[test]
+    fn url_host_strips_scheme_and_path() {
+        assert_eq!(url_host("https://api.opensuse.org"), "api.opensuse.org");
+        assert_eq!(url_host("https://api.opensuse.org/"), "api.opensuse.org");
+        assert_eq!(url_host("src.opensuse.org"), "src.opensuse.org");
+        assert_eq!(
+            url_host("https://gitea.example.com:3000/api"),
+            "gitea.example.com:3000"
+        );
+    }
+
+    #[test]
+    fn budget_headroom_proceeds_and_releases() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut observer = observer_in(dir.path(), 1_000_000, 1_000_000_000);
+        let decision = budget_headroom(&mut observer).unwrap();
+        assert!(matches!(decision, BudgetDecision::Proceed(_)));
+        // The probe holds nothing after it returns.
+        assert_eq!(observer.reserved(), (0, 0));
+    }
+
+    #[test]
+    fn budget_headroom_exhausted_when_month_spent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut observer = observer_in(dir.path(), 100, 1_000_000_000);
+        spend(&mut observer, 200);
+        let decision = budget_headroom(&mut observer).unwrap();
+        assert!(matches!(decision, BudgetDecision::BudgetExhausted { .. }));
+    }
+
+    #[test]
+    fn budget_headroom_throttled_when_day_allowance_spent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut observer = observer_in(dir.path(), 3000, 1_000_000_000);
+        // 2000 tokens today: over the daily share of a 3000-token
+        // month, under the month cap — throttled, not exhausted.
+        spend(&mut observer, 2000);
+        let decision = budget_headroom(&mut observer).unwrap();
+        assert!(matches!(decision, BudgetDecision::Throttled { .. }));
+    }
+
+    #[test]
+    fn ingest_upserts_submissions_and_skips_bugs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let items = vec![
+            submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs),
+            submission(
+                gitea_handle("src.opensuse.org", "openSUSE", "foo", 7),
+                ForgeKind::Gitea,
+            ),
+            SourceItem {
+                handle: "bugzilla:bugs.opensuse.org:1234567".to_string(),
+                forge: ForgeKind::Obs,
+                instance: "default".to_string(),
+                title: "a bug".to_string(),
+                author: "reporter".to_string(),
+                kind: ItemKind::Bug,
+                status: "CONFIRMED".to_string(),
+                target: "product/component".to_string(),
+            },
+            submission(obs_handle("unknown.example", 999), ForgeKind::Obs),
+        ];
+        let report =
+            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        assert_eq!(report.upserted, 2);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.skipped_bugs, 1);
+        assert_eq!(report.skipped_unknown, 1);
+        assert_eq!(report.skipped_out_of_scope, 0);
+        let stored = review.record("default", "obs:1400001").unwrap();
+        assert_eq!(stored.backend, "obs");
+        assert!(stored.binding.is_none());
+        let stored = review.record("default", "gitea:openSUSE/foo#7").unwrap();
+        assert_eq!(stored.backend, "gitea");
+        // A second ingest of the same items refreshes, never dupes.
+        let report =
+            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        assert_eq!(report.upserted, 0);
+        assert_eq!(report.updated, 2);
+        assert_eq!(report.skipped_bugs, 1);
+        assert_eq!(report.skipped_unknown, 1);
+        assert_eq!(report.skipped_out_of_scope, 0);
+    }
+
+    #[test]
+    fn ingest_preserves_binding_and_classification() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let binding = ReviewBinding {
+            source_repository: "home:foo/foo".to_string(),
+            source_commit: Some("abc".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: Some("def".to_string()),
+        };
+        let mut record = ReviewRecord::new(
+            "obs:1400001",
+            "default",
+            "obs",
+            "title",
+            "author",
+            Some(binding.clone()),
+        );
+        record.tier = "routine".to_string();
+        review.upsert(record);
+        review.save(&live()).unwrap();
+        let items = vec![SourceItem {
+            handle: obs_handle("api.opensuse.org", 1400001),
+            forge: ForgeKind::Obs,
+            instance: "default".to_string(),
+            title: "new title".to_string(),
+            author: "author".to_string(),
+            kind: ItemKind::Submission,
+            status: "open".to_string(),
+            target: "devel:foo/foo".to_string(),
+        }];
+        let report =
+            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        assert_eq!(report.upserted, 0);
+        assert_eq!(report.updated, 1);
+        let stored = review.record("default", "obs:1400001").unwrap();
+        assert_eq!(stored.binding, Some(binding));
+        assert_eq!(stored.tier, "routine");
+        assert_eq!(stored.title, "new title");
+    }
+
+    #[test]
+    fn ingest_marks_merged_terminal_and_reopens() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut merged = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
+        merged.status = "merged".to_string();
+        ingest_poll_items(
+            &mut review,
+            &[merged],
+            &labels(),
+            &Config::default(),
+            &live(),
+        )
+        .unwrap();
+        let stored = review.record("default", "obs:1400001").unwrap();
+        assert_eq!(stored.status, "terminal");
+        let open = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
+        ingest_poll_items(&mut review, &[open], &labels(), &Config::default(), &live()).unwrap();
+        let stored = review.record("default", "obs:1400001").unwrap();
+        assert_eq!(stored.status, "open");
+    }
+
+    #[test]
+    fn reclaim_at_startup_requeues_stale_locks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let path_str = path.to_str().unwrap();
+        let mut queue = Queue::open(path_str).unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        queue.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        {
+            let mut review = ReviewQueue::new(&mut queue);
+            let mut record =
+                ReviewRecord::new("obs:1400001", "default", "obs", "title", "author", None);
+            record.lock = Some(crate::queue::ItemLock::new("worker", 1000));
+            review.upsert(record);
+            // A fresh lock is not reclaimable at the same `now`.
+            let mut fresh =
+                ReviewRecord::new("obs:1400002", "default", "obs", "title", "author", None);
+            fresh.lock = Some(crate::queue::ItemLock::new("worker", 8200));
+            review.upsert(fresh);
+            review.save(&live()).unwrap();
+        }
+        queue.save(&live()).unwrap();
+        let summary = reclaim_at_startup(&mut queue, 8200, &live()).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert_eq!(summary.queue_parked, 0);
+        assert_eq!(summary.review_requeued, 1);
+        assert_eq!(summary.review_parked, 0);
+        // The reclaim persisted: reopen and the locks are gone,
+        // except the fresh one.
+        drop(queue);
+        let reopened = Queue::open(path_str).unwrap();
+        assert!(reopened.entries()[0].lock.is_none());
+        let reviews = reopened.reviews();
+        let stale = reviews
+            .iter()
+            .find(|r| r.reference == "obs:1400001")
+            .unwrap();
+        assert!(stale.lock.is_none());
+        let fresh = reviews
+            .iter()
+            .find(|r| r.reference == "obs:1400002")
+            .unwrap();
+        assert!(fresh.lock.is_some());
+    }
+
+    #[test]
+    fn ingest_skips_out_of_scope_targets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let config = load_config_text("packages:\n  - devel:foo/foo\n").unwrap();
+        let out_of_scope = SourceItem {
+            handle: obs_handle("api.opensuse.org", 1400002),
+            forge: ForgeKind::Obs,
+            instance: "default".to_string(),
+            title: "title".to_string(),
+            author: "author".to_string(),
+            kind: ItemKind::Submission,
+            status: "open".to_string(),
+            target: "devel:gcc/gcc".to_string(),
+        };
+        let items = vec![
+            submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs),
+            out_of_scope,
+        ];
+        let report = ingest_poll_items(&mut review, &items, &labels(), &config, &live()).unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.skipped_out_of_scope, 1);
+        assert!(review.record("default", "obs:1400001").is_some());
+        assert!(review.record("default", "obs:1400002").is_none());
+    }
+
+    #[test]
+    fn watch_scope_keeps_only_qualified_entries() {
+        let config =
+            load_config_text("packages:\n  - foo\n  - devel:foo/foo\n  - openSUSE:Factory\n")
+                .unwrap();
+        let scope = watch_scope(&config);
+        assert_eq!(scope.repositories, vec!["devel:foo/foo".to_string()]);
+        assert_eq!(scope.limit, None);
+        // The broad default names no repositories.
+        let scope = watch_scope(&Config::default());
+        assert!(scope.repositories.is_empty());
+    }
+
+    #[test]
+    fn fold_poll_outcomes_counts_truncation() {
+        let outcomes = vec![
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "default".to_string(),
+                outcome: PollOutcome::Polled {
+                    count: 3,
+                    truncated: true,
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Gitea,
+                instance: "default".to_string(),
+                outcome: PollOutcome::Polled {
+                    count: 1,
+                    truncated: false,
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "other".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Gitea,
+                instance: "other".to_string(),
+                outcome: PollOutcome::SkippedNotConfigured {
+                    reason: "no client".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Bugwarden,
+                instance: "other".to_string(),
+                outcome: PollOutcome::SkippedWrongResponse {
+                    reason: "malformed".to_string(),
+                },
+            },
+        ];
+        assert_eq!(
+            fold_poll_outcomes(&outcomes),
+            OutcomeCounts {
+                polled: 2,
+                skipped_down: 1,
+                skipped_not_configured: 1,
+                skipped_wrong_response: 1,
+                truncated: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn effective_dry_run_override_wins_over_config() {
+        assert!(effective_dry_run(Some(true), false));
+        assert!(!effective_dry_run(Some(false), true));
+        assert!(effective_dry_run(None, true));
+        assert!(!effective_dry_run(None, false));
+    }
+
+    /// Write a queue store file directly, bypassing the lock — the
+    /// shape a hand edit or a restore leaves behind.
+    fn write_store(dir: &Path, packages: &[&str]) {
+        let entries: Vec<serde_json::Value> = packages
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "package": p,
+                    "factory_version": "1.0",
+                    "upstream_version": "1.1",
+                    "source": "repology",
+                    "status": "pending",
+                    "target": "factory",
+                    "kind": "routine",
+                    "created_at": "100",
+                    "updated_at": "100",
+                })
+            })
+            .collect();
+        let store = serde_json::json!({
+            "entries": entries,
+            "reviews": [],
+            "pool_stamps": [],
+            "cleanup_last_run_unix": null,
+        });
+        std::fs::write(
+            dir.join("queue.json"),
+            serde_json::to_string_pretty(&store).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn queued_entry(queue: &mut Queue, package: &str) {
+        queue
+            .add(
+                QueueEntry::new(
+                    package,
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn maybe_reload_queue_reloads_on_clean_live_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queued_entry(&mut queue, "foo");
+        queue.save(&live()).unwrap();
+        // An external edit adds an entry behind the daemon's back.
+        write_store(dir.path(), &["foo", "external"]);
+        maybe_reload_queue(&mut queue, true, &live());
+        assert!(queue.find("foo").is_some());
+        assert!(queue.find("external").is_some());
+    }
+
+    #[test]
+    fn maybe_reload_queue_skips_when_previous_save_failed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        // No save: the entry exists only in memory.
+        queued_entry(&mut queue, "unsaved");
+        write_store(dir.path(), &["external"]);
+        maybe_reload_queue(&mut queue, false, &live());
+        assert!(queue.find("unsaved").is_some());
+        assert!(queue.find("external").is_none());
+    }
+
+    #[test]
+    fn maybe_reload_queue_skips_in_dry_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        // In dry-run nothing was persisted, so the in-memory queue
+        // is the simulation: an external edit must not wipe it.
+        queued_entry(&mut queue, "simulated");
+        write_store(dir.path(), &["external"]);
+        maybe_reload_queue(&mut queue, true, &DryRun::new(true));
+        assert!(queue.find("simulated").is_some());
+        assert!(queue.find("external").is_none());
+    }
+}
