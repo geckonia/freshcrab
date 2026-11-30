@@ -26,6 +26,7 @@
 //! human clears it.
 
 use crate::dry_run::DryRun;
+use crate::notify::{Notifier, NotifyEvent};
 use crate::review_queue::{
     compact_review_records, repair_review_records, ReviewRecord, TERMINAL_RETENTION_DAYS,
 };
@@ -515,6 +516,13 @@ pub struct Queue {
     /// is silenced.
     #[allow(dead_code)]
     lock_file: Option<std::fs::File>,
+    /// The notification sink for escalations. The store carries it
+    /// so every view over the store (`ReviewQueue`) notifies from
+    /// the same sink — and the same dedup set — without threading a
+    /// notifier through every pipeline function. Disabled (no
+    /// webhook URLs) until `set_notifier` attaches one; a store
+    /// that never gets one never notifies.
+    notifier: Notifier,
 }
 
 impl Queue {
@@ -548,11 +556,23 @@ impl Queue {
             entries: Vec::new(),
             reviews: Vec::new(),
             lock_file: Some(lock_file),
+            notifier: Notifier::disabled(),
         };
         if Path::new(path).exists() {
             queue.load()?;
         }
         Ok(queue)
+    }
+
+    /// The notification sink attached to this store.
+    pub fn notifier(&self) -> &Notifier {
+        &self.notifier
+    }
+
+    /// Attach the notification sink: the webhooks this store's
+    /// escalations notify. Replaces any sink attached before.
+    pub fn set_notifier(&mut self, notifier: Notifier) {
+        self.notifier = notifier;
     }
 
     /// Load the queue state file: the store object (`entries` plus
@@ -959,6 +979,8 @@ impl Queue {
         entry.escalation_reason = Some(reason.to_string());
         entry.escalated_at = Some(now_iso());
         entry.updated_at = now_iso();
+        let event = NotifyEvent::blocked_package(entry, reason);
+        self.notifier.notify(&event);
         Ok(())
     }
 

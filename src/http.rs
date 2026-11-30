@@ -69,6 +69,21 @@ fn map_ureq_error(e: ureq::Error) -> HttpError {
     }
 }
 
+/// Map a ureq error from a webhook send to [`HttpError`]: a
+/// webhook URL carries its secret in the path, and ureq's
+/// `BadUri` display is `bad uri: {url}` — the whole URL — so a
+/// misconfigured value would print the credential into the logs
+/// the send-failure message goes to. The mapped message never
+/// carries the URL; the channel (named by the caller) is the
+/// only identifier a send failure gets.
+fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
+    match map_ureq_error(e) {
+        HttpError::AuthRejected(msg) => HttpError::AuthRejected(msg.replace(url, "[webhook url]")),
+        HttpError::NotFound(msg) => HttpError::NotFound(msg.replace(url, "[webhook url]")),
+        HttpError::Other(msg) => HttpError::Other(msg.replace(url, "[webhook url]")),
+    }
+}
+
 /// Map a ureq error to [`HttpError`] for a credentialed call
 /// (`get_auth`, `post` with credentials): 401/403 is an auth rejection, everything
 /// else is a plain failure. ureq reports non-2xx statuses as
@@ -116,6 +131,15 @@ pub trait HttpClient {
     /// for HTTP Basic auth; None sends no `Authorization` header.
     /// Returns the response body as a string.
     fn post(&self, url: &str, body: &str, auth: Option<(&str, &str)>) -> Result<String, HttpError>;
+
+    /// A POST with a JSON body (no auth). The default implementation
+    /// delegates to `post` (fakes record it like any POST); the real
+    /// client sends `Content-Type: application/json` — `post` sends
+    /// `application/xml` for the OBS filing path, which webhooks
+    /// reject.
+    fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
+        self.post(url, body, None)
+    }
 }
 
 /// The real client, backed by ureq. Holds one agent (built once, with a
@@ -185,6 +209,19 @@ impl HttpClient for UreqClient {
             map_ureq_error
         };
         let mut resp = req.send(body).map_err(map_err)?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| HttpError::Other(e.to_string()))
+    }
+
+    fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
+        let mut resp = self
+            .agent
+            .post(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map_err(|e| map_ureq_webhook_error(url, e))?;
         resp.body_mut()
             .read_to_string()
             .map_err(|e| HttpError::Other(e.to_string()))
@@ -626,6 +663,29 @@ mod tests {
         let err = map_ureq_error(ureq::Error::StatusCode(500));
         assert!(!err.is_not_found());
         assert!(!err.is_auth_rejected());
+    }
+
+    #[test]
+    fn post_json_malformed_url_does_not_surface_the_url() {
+        // A webhook URL carries its secret in the path, and ureq's
+        // `BadUri` display is `bad uri: {url}` — the whole URL. A
+        // misconfigured value must not leak the credential into
+        // the send-failure message.
+        let client = UreqClient::new();
+        // A path-only value parses as a valid http::Uri, then
+        // ureq's `ensure_valid_url` fails with `BadUri`, whose
+        // display is the whole URL — the webhook secret included.
+        let url = "/hook/SECRET-TOKEN";
+        let err = client.post_json(url, "{}").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("SECRET-TOKEN"),
+            "malformed webhook URL leaked into the error: {msg}"
+        );
+        assert!(
+            !msg.contains(url),
+            "malformed webhook URL leaked into the error: {msg}"
+        );
     }
 
     #[test]

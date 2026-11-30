@@ -24,6 +24,7 @@ use freshcrab::dispatcher::Dispatcher;
 use freshcrab::dry_run::resolve as resolve_dry_run;
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::{map_obs_credentials_error, UreqClient};
+use freshcrab::notify::Notifier;
 use freshcrab::queue::{DedupChecks, Queue, QueueEntry};
 use freshcrab::review_queue::{
     classify_records, discover, effective_obs_url, freshness_token, human_handoff_report,
@@ -247,6 +248,11 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // The notification sink for this run: the review queue and the
+    // dispatcher notify it when an item needs human attention. The
+    // webhooks come from the environment; without them the sink is a
+    // no-op and the run behaves exactly as before.
+    queue.set_notifier(Notifier::from_env(dry_run.enabled()));
     for entry in &entries {
         let package = entry.package.as_str();
         // The devel-version check is a public-API read: on error, log
