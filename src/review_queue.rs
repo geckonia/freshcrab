@@ -5702,6 +5702,7 @@ pub fn request_changes_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::FakeHttpClient;
     use crate::queue::{QueueEntry, UpdateKind};
     use crate::target::Target;
     use geectl::obs::{parse_request, BuildResult, PackageBuildStatus};
@@ -5709,6 +5710,7 @@ mod tests {
     use std::env;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_path(suffix: &str) -> String {
@@ -6788,6 +6790,275 @@ mod tests {
         assert_eq!(decided.status, "terminal");
         assert_eq!(decided.human_decision.as_deref(), Some("approved"));
         assert_eq!(decided.title, "t4");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
+        // Canned 200s, so the posts succeed and the event is marked
+        // sent (without them the fake fails the post and the next
+        // notify retries it).
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            false,
+            client.clone(),
+        );
+        (notifier, client)
+    }
+
+    #[test]
+    fn upsert_sends_nothing() {
+        // Discovery upserts every in-scope open submission before
+        // classification runs: notifying here would post for items
+        // the ruleset will handle as `auto`. The landing
+        // notification fires at classification time instead.
+        let path = tmp_path("notify-upsert");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        let record = ReviewRecord::new("obs:123", "default", "obs", "Update foo", "alice", None);
+        assert!(q.upsert(record));
+        // Flush before asserting: recording is not sending, so
+        // an empty post list without a flush proves nothing.
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        // A refresh of the same record notifies nothing either.
+        let fresh = ReviewRecord::new("obs:123", "default", "obs", "Update foo", "alice", None);
+        assert!(!q.upsert(fresh));
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_sends_nothing_when_the_alias_rebounds() {
+        // The alias rebound resets the record, but the reset is
+        // not a landing: the record notifies only when
+        // classification lands it in the `mid`/`human` tier.
+        let path = tmp_path("notify-rebind");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        let mut record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        record.instance_url = "https://api.opensuse.org".to_string();
+        assert!(q.upsert(record));
+        // Flush before asserting: recording is not sending, so
+        // an empty post list without a flush proves nothing.
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        // The alias now points at another instance: the stored
+        // record is dropped and the fresh one inserted.
+        let mut rebound = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        rebound.instance_url = "https://api.example.org".to_string();
+        assert!(q.upsert(rebound));
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn classification_to_auto_sends_nothing() {
+        // The ruleset handles an `auto` verdict: the item never
+        // lands in the human review queue, so nothing notifies.
+        let path = tmp_path("notify-classify-auto");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        assert!(q.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "t", "a", None
+        )));
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        assert!(q.set_classification("default", "obs:123", "auto", "comment", None, "1"));
+        // Flush before asserting: recording is not sending, so
+        // an empty post list without a flush proves nothing.
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn classification_to_mid_sends_once() {
+        // First classification to `mid` lands the item in the
+        // human review queue; re-classifying to the same tier
+        // notifies nothing new.
+        let path = tmp_path("notify-classify-mid");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        assert!(q.upsert(ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "Update foo",
+            "alice",
+            None
+        )));
+        assert!(q.set_classification("default", "obs:123", "mid", "hold", None, "1"));
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted[0].1.contains("obs:123 needs human review"));
+        assert!(posted[0].1.contains("Update foo by alice"));
+        assert!(posted[0]
+            .1
+            .contains("https://build.opensuse.org/request/show/123"));
+        assert!(q.set_classification("default", "obs:123", "mid", "hold", None, "1"));
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn classification_to_human_sends_once() {
+        // First classification to `human` lands the item in the
+        // human review queue; re-classifying to the same tier
+        // notifies nothing new.
+        let path = tmp_path("notify-classify-human");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        assert!(q.upsert(ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "Update foo",
+            "alice",
+            None
+        )));
+        assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted[0].1.contains("obs:123 needs human review"));
+        assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn classification_landing_notifies_once() {
+        // A tier transition into `mid`/`human` notifies, even
+        // when the record was classified before: the item lands
+        // in the human review queue only at the transition.
+        let path = tmp_path("notify-classify-transition");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        assert!(q.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "t", "a", None
+        )));
+        assert!(q.set_classification("default", "obs:123", "auto", "comment", None, "1"));
+        assert!(client.posted().is_empty());
+        assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        assert_eq!(client.posted().len(), 2);
+        // A later transition out of the human review queue
+        // notifies nothing; the landing already happened.
+        assert!(q.set_classification("default", "obs:123", "mid", "hold", None, "1"));
+        // Flush before asserting: recording is not sending, so
+        // an unchanged post list without a flush proves nothing.
+        q.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        // And a transition back into `human` from `mid` notifies
+        // nothing either: the human was already pinged at the
+        // first landing, and the escalation event carries the
+        // human step.
+        assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        q.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn review_queue_uses_the_store_notifier() {
+        // The pipeline functions build their view with
+        // `ReviewQueue::new`, so the view must pick the sink up
+        // from the store — no notifier is threaded through them.
+        // The upsert itself notifies nothing; the classification
+        // to the human tier posts through the store's sink.
+        let path = tmp_path("notify-store");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut q = ReviewQueue::new(&mut store);
+        assert!(q.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "t", "a", None
+        )));
+        assert!(client.posted().is_empty());
+        assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
+        assert_eq!(client.posted().len(), 2);
+        assert!(client.posted()[0].1.contains("obs:123 needs human review"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn escalate_notifies_once_per_fingerprint() {
+        let path = tmp_path("notify-escalate");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        q.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "t", "a", None,
+        ));
+        assert!(client.posted().is_empty());
+        assert!(q.escalate(
+            "default",
+            "obs:123",
+            "build failed",
+            Some("What failed?"),
+            "fp1"
+        ));
+        assert_eq!(client.posted().len(), 2);
+        assert!(client.posted()[0].1.contains("obs:123 escalated"));
+        assert!(client.posted()[0].1.contains("build failed"));
+        // The same fingerprint again: no new notification.
+        assert!(q.escalate(
+            "default",
+            "obs:123",
+            "build failed",
+            Some("What failed?"),
+            "fp1"
+        ));
+        assert_eq!(client.posted().len(), 2);
+        // A new fingerprint (server state changed): notifies again.
+        assert!(q.escalate(
+            "default",
+            "obs:123",
+            "build failed",
+            Some("What failed?"),
+            "fp2"
+        ));
+        assert_eq!(client.posted().len(), 4);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_with_dry_run_notifier_sends_nothing() {
+        let path = tmp_path("notify-dry");
+        let mut store = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new());
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            true,
+            client.clone(),
+        );
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        assert!(q.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "t", "a", None
+        )));
+        assert!(client.posted().is_empty());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
