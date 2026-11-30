@@ -10,7 +10,7 @@
 
 use crate::collectors::valid_obs_name;
 use crate::target::Target;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 
@@ -26,13 +26,16 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// A parsed YAML scalar or string list (the only shapes the subset allows).
+/// A parsed YAML scalar, string list, or section (the only shapes
+/// the subset allows). A section is the `observer:` block: its
+/// indented `subkey: value` lines.
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     Str(String),
     Int(i64),
     Bool(bool),
     List(Vec<String>),
+    Section(HashMap<String, Value>),
 }
 
 const KNOWN_KEYS: &[&str] = &[
@@ -49,7 +52,41 @@ const KNOWN_KEYS: &[&str] = &[
     "review_request_changes_stage",
     "review_accept_stage",
     "hygiene_projects",
+    "observer",
 ];
+
+/// Micro-dollars per 1,000,000 tokens: the unit observer prices
+/// and money caps are stored in. One micro-dollar is 1e-6 USD, so a
+/// price of 1.25 USD per 1M tokens stores as 1,250,000.
+pub const MICROS_PER_MILLION: u64 = 1_000_000;
+
+/// The price of one model, in micro-dollars per 1,000,000 tokens,
+/// split by token type: input (prompt) and output (completion).
+/// Prices differ per model and token type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModelPrice {
+    pub input_per_million_micros: u64,
+    pub output_per_million_micros: u64,
+}
+
+/// The central observer's budget settings (the `observer:`
+/// section of config.yaml). Per-lab config; default unlimited —
+/// unlimited is valid only for report-only and dry-run, and a live
+/// run that acts on submissions refuses to run without a finite
+/// budget (see `crate::observer::Observer::require_finite_for_live`).
+/// No numbers are documented: the values live in the lab's own
+/// config file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ObserverSettings {
+    /// Raw-token cap for the month; `None` (absent or 0) = unlimited.
+    pub token_cap: Option<u64>,
+    /// Monetary cap for the month, in micro-dollars; `None` = unlimited.
+    pub money_cap_micros: Option<u64>,
+    /// Per-model pricing, in micro-dollars per 1M tokens.
+    pub model_prices: BTreeMap<String, ModelPrice>,
+    /// Ledger path override; empty means `budget.json` beside the queue file.
+    pub budget_file: String,
+}
 
 /// Validated configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +132,10 @@ pub struct Config {
     /// means the sweeps run over the home project only; pass
     /// `--project` to sweep a different project for one run.
     pub hygiene_projects: Vec<String>,
+    /// The central observer's budget settings (the `observer:`
+    /// section): the per-lab token and money caps and the per-model
+    /// pricing. Default: unlimited.
+    pub observer: ObserverSettings,
 }
 
 impl Default for Config {
@@ -113,6 +154,7 @@ impl Default for Config {
             review_request_changes_stage: false,
             review_accept_stage: false,
             hygiene_projects: Vec::new(),
+            observer: ObserverSettings::default(),
         }
     }
 }
@@ -223,7 +265,8 @@ fn parse_scalar(raw: &str) -> Result<Value, ConfigError> {
 /// Parse the documented YAML subset into a key/value map.
 fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
     let mut map: HashMap<String, Value> = HashMap::new();
-    let mut current_list_key: Option<String> = None;
+    let mut current_list_key: Option<(Option<String>, String)> = None;
+    let mut current_section: Option<String> = None;
 
     for (lineno, raw_line) in text.lines().enumerate() {
         let lineno = lineno + 1;
@@ -238,22 +281,42 @@ fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
             continue;
         }
 
-        // A list item belongs to the most recent `key:` with no value.
+        // A list item belongs to the most recent `key:` with no value,
+        // at the top level or inside the `observer:` section.
         if let Some(stripped) = trimmed.strip_prefix("- ") {
-            let key = current_list_key.clone().ok_or_else(|| {
+            let (section, key) = current_list_key.clone().ok_or_else(|| {
                 ConfigError(format!("line {lineno}: list item without a preceding key"))
             })?;
             let item = parse_scalar(stripped)
                 .map_err(|e| ConfigError(format!("line {lineno}: {}", e.0)))?;
             match item {
                 Value::Str(s) => {
-                    if let Some(Value::List(list)) = map.get_mut(&key) {
-                        list.push(s);
-                    } else {
-                        return Err(ConfigError(format!(
-                            "line {lineno}: list item for non-list key {key}"
-                        )));
-                    }
+                    let list = match &section {
+                        None => match map.get_mut(&key) {
+                            Some(Value::List(list)) => list,
+                            _ => {
+                                return Err(ConfigError(format!(
+                                    "line {lineno}: list item for non-list key {key}"
+                                )));
+                            }
+                        },
+                        Some(section) => match map.get_mut(section) {
+                            Some(Value::Section(entries)) => match entries.get_mut(&key) {
+                                Some(Value::List(list)) => list,
+                                _ => {
+                                    return Err(ConfigError(format!(
+                                        "line {lineno}: list item for non-list key {key}"
+                                    )));
+                                }
+                            },
+                            _ => {
+                                return Err(ConfigError(format!(
+                                    "line {lineno}: list item for non-list key {key}"
+                                )));
+                            }
+                        },
+                    };
+                    list.push(s);
                 }
                 _ => {
                     return Err(ConfigError(format!(
@@ -267,11 +330,48 @@ fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
             return Err(ConfigError(format!("line {lineno}: empty list item")));
         }
 
-        // A top-level key sits at column zero.
+        // An indented line belongs to the open `observer:` section,
+        // as `subkey: value` or `subkey:` (which starts a list);
+        // anywhere else only list items may be indented.
         if line.starts_with(' ') {
-            return Err(ConfigError(format!(
-                "line {lineno}: unexpected indentation (only list items may be indented)"
-            )));
+            let Some(section) = current_section.clone() else {
+                return Err(ConfigError(format!(
+                    "line {lineno}: unexpected indentation (only list items may be indented)"
+                )));
+            };
+            let (subkey, subvalue) = match trimmed.split_once(':') {
+                Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
+                None => {
+                    return Err(ConfigError(format!(
+                        "line {lineno}: expected 'subkey: value', got {trimmed:?}"
+                    )));
+                }
+            };
+            if subkey.is_empty() || subkey.contains(' ') {
+                return Err(ConfigError(format!(
+                    "line {lineno}: invalid key {subkey:?}"
+                )));
+            }
+            let Some(Value::Section(entries)) = map.get_mut(&section) else {
+                return Err(ConfigError(format!(
+                    "line {lineno}: observer section is not a section"
+                )));
+            };
+            if entries.contains_key(&subkey) {
+                return Err(ConfigError(format!(
+                    "line {lineno}: duplicate key {subkey}"
+                )));
+            }
+            if subvalue.is_empty() {
+                entries.insert(subkey.clone(), Value::List(Vec::new()));
+                current_list_key = Some((Some(section), subkey));
+            } else {
+                let parsed = parse_scalar(&subvalue)
+                    .map_err(|e| ConfigError(format!("line {lineno}: {}", e.0)))?;
+                entries.insert(subkey, parsed);
+                current_list_key = None;
+            }
+            continue;
         }
 
         let (key, value) = match line.split_once(':') {
@@ -292,11 +392,20 @@ fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
             return Err(ConfigError(format!("line {lineno}: duplicate key {key}")));
         }
         current_list_key = None;
+        current_section = None;
 
         if value.is_empty() {
-            // `key:` with no value starts a list.
-            map.insert(key.clone(), Value::List(Vec::new()));
-            current_list_key = Some(key);
+            if key == "observer" {
+                // `observer:` with no value opens the observer
+                // section: indented `subkey: value` lines below
+                // belong to it (see the indented-line branch).
+                map.insert(key.clone(), Value::Section(HashMap::new()));
+                current_section = Some(key);
+            } else {
+                // `key:` with no value starts a list.
+                map.insert(key.clone(), Value::List(Vec::new()));
+                current_list_key = Some((None, key));
+            }
         } else {
             let parsed =
                 parse_scalar(&value).map_err(|e| ConfigError(format!("line {lineno}: {}", e.0)))?;
@@ -411,6 +520,7 @@ fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
         review_request_changes_stage: require_bool(&map, "review_request_changes_stage", false)?,
         review_accept_stage: require_bool(&map, "review_accept_stage", false)?,
         hygiene_projects: validate_hygiene_projects(require_list(&map, "hygiene_projects")?)?,
+        observer: require_observer(&map)?,
     })
 }
 
@@ -487,6 +597,141 @@ fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, Confi
         }
     }
     Ok(projects)
+}
+
+/// The observer section's subkeys.
+const OBSERVER_KEYS: &[&str] = &["token_cap", "money_cap_micros", "budget_file", "prices"];
+
+/// Parse a decimal USD amount (e.g. `1.25`) into micro-dollars
+/// (1,250,000): exact fixed-point, no floats. Up to 6 fractional
+/// digits; anything else is rejected.
+fn parse_decimal_micros(raw: &str) -> Result<u64, ConfigError> {
+    let (whole, frac) = match raw.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (raw, None),
+    };
+    if whole.is_empty() || !whole.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ConfigError(format!("invalid decimal amount {raw:?}")));
+    }
+    let mut micros: u64 = whole
+        .parse::<u64>()
+        .map_err(|_| ConfigError(format!("invalid decimal amount {raw:?}")))?
+        .checked_mul(MICROS_PER_MILLION)
+        .ok_or_else(|| ConfigError(format!("decimal amount {raw:?} is too large")))?;
+    if let Some(frac) = frac {
+        if frac.is_empty() || frac.len() > 6 || !frac.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ConfigError(format!("invalid decimal amount {raw:?}")));
+        }
+        let mut digits = frac.to_string();
+        while digits.len() < 6 {
+            digits.push('0');
+        }
+        let frac_micros: u64 = digits
+            .parse()
+            .map_err(|_| ConfigError(format!("invalid decimal amount {raw:?}")))?;
+        micros = micros
+            .checked_add(frac_micros)
+            .ok_or_else(|| ConfigError(format!("decimal amount {raw:?} is too large")))?;
+    }
+    Ok(micros)
+}
+
+/// Parse one `model=input:output` price entry: decimal USD per
+/// 1M tokens, input then output, into micro-dollars.
+fn parse_model_price(raw: &str) -> Result<(String, ModelPrice), ConfigError> {
+    let (model, prices) = raw.split_once('=').ok_or_else(|| {
+        ConfigError(format!(
+            "invalid observer price {raw:?}: expected \"model=input:output\""
+        ))
+    })?;
+    if model.is_empty()
+        || model.contains(char::is_whitespace)
+        || model.contains(':')
+        || model.contains('=')
+    {
+        return Err(ConfigError(format!(
+            "invalid observer price model {model:?}"
+        )));
+    }
+    let (input, output) = prices.split_once(':').ok_or_else(|| {
+        ConfigError(format!(
+            "invalid observer price {raw:?}: expected \"model=input:output\""
+        ))
+    })?;
+    Ok((
+        model.to_string(),
+        ModelPrice {
+            input_per_million_micros: parse_decimal_micros(input)?,
+            output_per_million_micros: parse_decimal_micros(output)?,
+        },
+    ))
+}
+
+/// Validate the `observer:` section into `ObserverSettings`.
+/// Absent means unlimited (the default). A zero cap means
+/// unlimited too; a cap must be a non-negative integer, and
+/// prices must be `model=input:output` decimals.
+fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, ConfigError> {
+    let Some(section) = map.get("observer") else {
+        return Ok(ObserverSettings::default());
+    };
+    let Value::Section(section) = section else {
+        return Err(ConfigError("observer: expected a section".to_string()));
+    };
+    let unknown: Vec<&str> = section
+        .keys()
+        .filter(|k| !OBSERVER_KEYS.contains(&k.as_str()))
+        .map(|k| k.as_str())
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ConfigError(format!(
+            "unknown observer keys: {}",
+            unknown.join(", ")
+        )));
+    }
+    let cap = |name: &str| -> Result<Option<u64>, ConfigError> {
+        match section.get(name) {
+            None => Ok(None),
+            Some(Value::Int(n)) => {
+                if *n < 0 {
+                    return Err(ConfigError(format!("{name}: must be >= 0, got {n}")));
+                }
+                Ok(if *n == 0 { None } else { Some(*n as u64) })
+            }
+            Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
+        }
+    };
+    let token_cap = cap("token_cap")?;
+    let money_cap_micros = cap("money_cap_micros")?;
+    let budget_file = match section.get("budget_file") {
+        None => String::new(),
+        Some(Value::Str(s)) => s.clone(),
+        Some(_) => {
+            return Err(ConfigError(
+                "observer budget_file: expected a string".to_string(),
+            ));
+        }
+    };
+    let mut model_prices = BTreeMap::new();
+    if let Some(prices) = section.get("prices") {
+        let Value::List(entries) = prices else {
+            return Err(ConfigError("observer prices: expected a list".to_string()));
+        };
+        for entry in entries {
+            let (model, price) = parse_model_price(entry)?;
+            if model_prices.insert(model.clone(), price).is_some() {
+                return Err(ConfigError(format!(
+                    "observer prices: duplicate model {model:?}"
+                )));
+            }
+        }
+    }
+    Ok(ObserverSettings {
+        token_cap,
+        money_cap_micros,
+        model_prices,
+        budget_file,
+    })
 }
 
 /// Load and validate the config file at `path`.
@@ -742,5 +987,78 @@ mod tests {
         // A dotted project name is fine.
         let cfg = load_config_text("hygiene_projects:\n  - devel:languages:python3.11\n").unwrap();
         assert_eq!(cfg.hygiene_projects, vec!["devel:languages:python3.11"]);
+    }
+
+    #[test]
+    fn observer_defaults_to_unlimited() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.observer, ObserverSettings::default());
+        assert!(cfg.observer.token_cap.is_none());
+        assert!(cfg.observer.money_cap_micros.is_none());
+        assert!(cfg.observer.model_prices.is_empty());
+        assert!(cfg.observer.budget_file.is_empty());
+    }
+
+    #[test]
+    fn observer_section_parses() {
+        let cfg = load_config_text(
+            "observer:\n  token_cap: 1000000\n  money_cap_micros: 5000000\n  budget_file: /tmp/budget.json\n  prices:\n    - test-model=1.25:10.00\n    - other=0.15:0.60\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.observer.token_cap, Some(1_000_000));
+        assert_eq!(cfg.observer.money_cap_micros, Some(5_000_000));
+        assert_eq!(cfg.observer.budget_file, "/tmp/budget.json");
+        assert_eq!(
+            cfg.observer.model_prices["test-model"],
+            ModelPrice {
+                input_per_million_micros: 1_250_000,
+                output_per_million_micros: 10_000_000,
+            }
+        );
+        assert_eq!(
+            cfg.observer.model_prices["other"],
+            ModelPrice {
+                input_per_million_micros: 150_000,
+                output_per_million_micros: 600_000,
+            }
+        );
+    }
+
+    #[test]
+    fn observer_zero_cap_is_unlimited() {
+        let cfg = load_config_text("observer:\n  token_cap: 0\n  money_cap_micros: 0\n").unwrap();
+        assert!(cfg.observer.token_cap.is_none());
+        assert!(cfg.observer.money_cap_micros.is_none());
+    }
+
+    #[test]
+    fn observer_section_rejected() {
+        // Not a section.
+        assert!(load_config_text("observer: 5\n").is_err());
+        // Unknown subkey.
+        assert!(load_config_text("observer:\n  bogus: 1\n").is_err());
+        // Wrong types.
+        assert!(load_config_text("observer:\n  token_cap: lots\n").is_err());
+        assert!(load_config_text("observer:\n  token_cap: -1\n").is_err());
+        assert!(load_config_text("observer:\n  budget_file: 42\n").is_err());
+        assert!(load_config_text("observer:\n  prices: test-model=1.00:2.00\n").is_err());
+        // Bad price entries.
+        assert!(load_config_text("observer:\n  prices:\n    - test-model=1.00\n").is_err());
+        assert!(
+            load_config_text("observer:\n  prices:\n    - test-model=1.2345678:2.00\n").is_err()
+        );
+        assert!(load_config_text("observer:\n  prices:\n    - test-model=-1.00:2.00\n").is_err());
+        // Duplicate model.
+        assert!(load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\n    - test-model=1.00:2.00\n"
+        )
+        .is_err());
+        // Duplicate subkey.
+        assert!(load_config_text("observer:\n  token_cap: 1\n  token_cap: 2\n").is_err());
+    }
+
+    #[test]
+    fn indented_key_outside_observer_rejected() {
+        assert!(load_config_text("packages:\n  - foo\n  stray: 1\n").is_err());
     }
 }
