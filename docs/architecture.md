@@ -54,9 +54,17 @@ flowchart TD
 
 - Owns running the queues and the cleanups. It spawns the
   individual queues: updater, reviewer, submitter.
+- The planner keeps no spawn or cleanup state of its own; that
+  state lives in the queue store.
+- The kill switch pauses the planner: all queues stop together.
+- The planner schedule and the observer budgets live in
+  config.yaml, in their own section.
 - The planner is a long-running daemon, not a one-shot invocation:
   you start its container, set its budget and data, and it processes
-  things until they go quiet.
+  things until they go quiet. It wakes on a poll interval: it polls
+  the forges via geectl's pull-request surface and fills the queue
+  and the notification events itself from what the poll observes —
+  the forges push nothing.
 - The planner is the entry point: one freshcrab run is one planner
   run. Each queue runs under the planner's run; the queues share the
   one queue store.
@@ -119,6 +127,8 @@ flowchart TD
   requires an independent human approval bound to the exact reviewed
   revision. The queue's exact shape, its priority ordering, and
   what counts as a concentrated nit are open. See Open questions.
+- If one queue dies, the planner marks it and continues with the
+  others; a dead queue never blocks the run.
 
 ### Submitter queue
 
@@ -128,11 +138,10 @@ flowchart TD
   [#7](https://github.com/scarabeusiv/freshcrab/issues/7)).
 - Filing is the submitter queue's job: the worker builds the SR
   payload and hands filing to the submitter queue, which works in
-  the one queue. Filing items are inserted with priority, not
-  appended at the tail: the work (branch, bump, build, validate) is
-  already done when filing is queued, so a tail-appended filing
-  would sit while the completed work waits. The exact insertion
-  position is open. See Open questions.
+  the one queue. Filing items are inserted at the head of the
+  queue, not appended at the tail: the work (branch, bump, build,
+  validate) is already done when filing is queued, so a
+  tail-appended filing would sit while the completed work waits.
 - [#15](https://github.com/scarabeusiv/freshcrab/pull/15) reworks Leap
   maintenance-request filing to go through geectl only.
 
@@ -173,19 +182,19 @@ flowchart TD
   the queues stop new mutations (fail-closed), never run
   unbounded. See Open questions.
 - Clients that exist: the forge clients — OBS and Gitea through
-  geectl's library, later GitHub and GitLab as separate forges — and
-  the collectors (Repology, Anitya, PyPI, Distrowatch) that the
-  updater polls. Credentials for all of them live outside the repo
-  (environment variables / mounted secrets). Which of these the
-  observer budgets is open. See Open questions.
+  geectl's library, GitHub and GitLab as separate forges, each with
+  its own token and budget — and the collectors (Repology, Anitya,
+  PyPI, Distrowatch) that the updater polls. Credentials for all of
+  them live outside the repo (environment variables / mounted
+  secrets). Which of these the observer budgets is open. See Open
+  questions.
 - Budgets already enforced, per component (not observer-enforced):
   the dispatcher concurrency limit, the daily SR cap
   (`daily_sr_cap`, config), Repology pacing (1 request/second),
   the queue lock (one writer at a time). The observer's budget
   values are per-lab config and open. See Open questions.
 - Exhaustion: when the token budget is out, the daemon finishes: it
-  stops processing. Whether it then exits or idles waiting for the
-  next budget period is open. See Open questions.
+  stops processing and exits.
 - Coherent queue: one queue across forges, in one store for the whole
   queue — not the union of the per-queue state files. An item is
   identified by its handle, not by who filed it; one record per ref,
@@ -526,7 +535,7 @@ never logged.
 ## Layout
 
 ```
-config.yaml            broad defaults; exclusions; concurrency; SR cap; kill switch
+config.yaml            broad defaults; exclusions; concurrency; SR cap; kill switch; planner schedule; observer budgets
 Dockerfile             multi-stage: build the static binary, then a minimal
                        image with the binary + distro worker tools
 .github/workflows/
@@ -593,95 +602,63 @@ fetched at image build time from a tagged release, see the Dockerfile.)
 Each item needs a decision or clarification. Nothing here is answered
 by the design above.
 
-### Planner
-
-1. Wake-up: after the planner goes quiet, what wakes it for new work
-   — a timer, an event, a poll interval? Decision: wake-up trigger.
-
 ### Observer — token budget and cost
 
-2. Budget values: what are the numbers per client and forge? The
+1. Budget values: what are the numbers per client and forge? The
    values are per-lab config. Decision: budget values.
-3. Clients in scope: which clients does the observer budget — the
+2. Clients in scope: which clients does the observer budget — the
    forges only (OBS, Gitea, GitHub, GitLab), or also the collectors
    (Repology, Anitya, PyPI, Distrowatch)? Decision: observer scope.
-4. Pacing mechanism: how does the observer pace spending so the
+3. Pacing mechanism: how does the observer pace spending so the
    month's budget lasts the month — what does it throttle, and on
    what schedule? Decision: pacing mechanism.
-5. Post-exhaustion state: after the daemon finishes on budget
-   exhaustion, does it exit or idle waiting for the next budget
-   period? Decision: post-exhaustion state.
-
 ### Coherent queue
 
-6. Reprioritisation mechanism: how does a human tell the daemon to
+4. Reprioritisation mechanism: how does a human tell the daemon to
     prioritise CVEs or cleanups — a command, an API, a config file?
     Decision: reprioritisation mechanism.
-7. Lock durations: what is the per-worker duration limit, and after
+5. Lock durations: what is the per-worker duration limit, and after
     how long does the daemon reclaim a long-running item back into
     the queue? Decision: lock durations.
 
 ### Forge assignment
 
-8. Adding a forge mid-run: is a newly configured forge picked up on
+6. Adding a forge mid-run: is a newly configured forge picked up on
     the next run, or does the planner need a restart? Are existing
     items re-evaluated against the new forge? Decision: forge
     onboarding.
 
 ### Queue interaction
 
-9. Cooldown duration: how long is the cooldown on a self-owned
+7. Cooldown duration: how long is the cooldown on a self-owned
     submission before the reviewer acts on it? Decision: cooldown
     duration.
-10. Filing insertion position: filing items are inserted with
-    priority, not tail-appended — where exactly: at the head, or at
-    a high-priority position? Decision: filing insertion position.
-11. Hotfix queue shape: what is the hotfix queue's exact shape,
+8. Hotfix queue shape: what is the hotfix queue's exact shape,
     its priority ordering, and what counts as a concentrated nit?
     Decision: hotfix queue shape.
 
-### State, guards, config
-
-12. Planner state: does the planner keep spawn and cleanup state?
-    Decision: planner state.
-13. Kill switch scope: does the kill switch pause the planner (all
-    queues) or one queue? Decision: kill-switch scope.
-14. Config placement: where do the planner schedule and the observer
-    budgets live — `config.yaml`, the ruleset, or a separate file?
-    Decision: config placement.
-
 ### Cleanups
 
-15. Cleanup trigger: what triggers a cleanup — a planner schedule, a
+9. Cleanup trigger: what triggers a cleanup — a planner schedule, a
     threshold, manual? Is
     [#22](https://github.com/scarabeusiv/freshcrab/issues/22) hygiene
     invoked by the planner, or run
     manually? Decision: cleanup trigger.
-16. Cleanup safety: what guards an acting cleanup (dry-run, kill
+10. Cleanup safety: what guards an acting cleanup (dry-run, kill
     switch, human approval), and when does
     [#22](https://github.com/scarabeusiv/freshcrab/issues/22) move from
     report-only
     to acting? Decision: cleanup authorisation.
 
-### Failure modes
-
-17. Queue death: if one queue dies, does the planner restart it, mark
-    it, or continue with the others? Does a dead queue block the
-    run? Decision: queue-failure handling.
-
 ### Scope
 
-18. Planner boundary ("whatever"): is release tooling (
+11. Planner boundary ("whatever"): is release tooling (
     [#24](https://github.com/scarabeusiv/freshcrab/issues/24) crates.io
     publish) planner-owned, or outside the architecture? Decision:
     planner boundary.
-19. GitHub and GitLab (
-    [#26](https://github.com/scarabeusiv/freshcrab/issues/26)): are
-    they forges under the observer (with
-    tokens and budgets), or out of scope? Decision: forge scope.
-20. Bugwarden integration shape: how does discovery pull bugs from
+12. Bugwarden integration shape: how does discovery pull bugs from
     bugwarden (Bugzilla) into the queue — what fields, what filters,
     what maps to a queue item? Decision: bugwarden integration
     shape.
-21. Jira as a queue source: does Jira join bugwarden as a source of
+13. Jira as a queue source: does Jira join bugwarden as a source of
     queue items, and with what scope? Decision: Jira queue source.
