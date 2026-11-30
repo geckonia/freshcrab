@@ -129,7 +129,7 @@
 //! the token owner acts only when a review is outstanding for
 //! the acting identity (the OBS Basic username, or the Gitea
 //! token owner via `whoami`); a team or group ask does not
-//! authorize, since membership is unresolvable in geectl 0.2.3.
+//! authorize, since the queue performs no membership read.
 //! The review state is re-read too: changes already requested
 //! (by anyone) mean the item is skipped, never re-requested —
 //! and when the server review is ours, on the pinned head, with
@@ -535,10 +535,8 @@ pub fn obs_stamp_key(
 /// merge-base tree, not the base branch).
 ///
 /// The forge reads that feed it — the head-tree and merge-base-tree
-/// file lists — have no geectl leaf in 0.2.3 (no tree listing), so
-/// the daemon cannot re-derive the key live until geectl exposes
-/// one (tracked as a geectl issue); until then the caller supplies
-/// the inputs it already holds.
+/// file lists — are not re-derived live: the daemon lists no trees
+/// itself, so the caller supplies the inputs it already holds.
 #[allow(clippy::too_many_arguments)]
 pub fn gitea_stamp_key(
     id: &str,
@@ -768,7 +766,7 @@ pub struct ReviewSignal {
     pub reviews: Vec<ReviewEntry>,
     /// The head commit the reviews were read at (the PR's source
     /// commit). Recorded for future use; the state does not
-    /// re-check it, because geectl 0.2.3 exposes no commit on a
+    /// re-check it, because no commit is carried on a
     /// review and approvals persist across pushes. None for
     /// snapshots written before the head was recorded.
     #[serde(default)]
@@ -2740,7 +2738,7 @@ fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal
 /// the Tumbleweed and Leap 16 repositories and the x86_64 and
 /// aarch64 architectures. Returns the aggregate status and the
 /// per-cell codes behind it. The build is the package's current
-/// status in the project: geectl 0.2.3's read surface does not tie
+/// status in the project: the read surface does not tie
 /// a build to the request's exact source revision, so an older
 /// green build cannot be told from a current one here — that needs
 /// the build-test flow, not this read.
@@ -4573,7 +4571,7 @@ fn asked_reviewer_for(backend: PullRequestBackend, login: &str) -> String {
 
 /// The durable id of a recorded request-changes action: the
 /// reviewer's server-side name plus the head it was pinned to.
-/// geectl 0.2.3 exposes no server review id, so this composite
+/// No server review id is carried on a review, so this composite
 /// is the identity the recovery path matches on (actor + commit
 /// + body).
 fn review_action_id(reviewer: &str, commit: Option<&str>) -> String {
@@ -5189,8 +5187,9 @@ fn request_changes_with_scan(
 /// was lost is recovered instead of re-requested. Authority is
 /// verified, not assumed: the acting identity must hold an
 /// outstanding asked review (a direct user ask — a team or group
-/// ask cannot be proven in geectl 0.2.3, so it does not
-/// authorize). A re-run acts only on change: a request already
+/// ask cannot be proven by the queue, since it performs no
+/// membership read, so it does not authorize). A re-run acts
+/// only on change: a request already
 /// recorded for the current fingerprint is skipped. On a Gitea
 /// ref the review is pinned to the fresh head commit; on OBS no
 /// pin is passed. The review text is the triage comment body,
@@ -5372,8 +5371,8 @@ pub fn request_changes_on(
             // adopted. The head check below is vacuous by
             // construction — on Gitea the expected head IS the
             // fresh head, on OBS the binding-equality check
-            // above already implies it — because geectl 0.2.3
-            // exposes no commit on a review: adoption matches
+            // above already implies it — because no commit is carried
+            // on a review: adoption matches
             // on (reviewer, state, body) only, and the durable
             // id records the head the review was read at.
             let adopted = match &acting {
@@ -5408,7 +5407,7 @@ pub fn request_changes_on(
         // Authority: only act when a review is outstanding for
         // the acting identity. The token owner can act without
         // one; the aggregate state does not prove assignment.
-        // A team or group ask cannot be proven in geectl 0.2.3
+        // A team or group ask cannot be proven by the queue
         // (no membership read), so it does not authorize.
         let Some(login) = &acting else {
             eprintln!(
@@ -5457,7 +5456,7 @@ pub fn request_changes_on(
         budget.pace();
         match source.request_changes(&reference, Some(&body), commit, &geectl_dry) {
             Ok(Some(opinion)) => {
-                // Post-read verification: geectl 0.2.3's pin is
+                // Post-read verification: the pin is
                 // best-effort — a push landing between the
                 // re-read and the post attaches the review to
                 // the old head. Re-read and verify the review is
@@ -10981,7 +10980,7 @@ mod tests {
     #[test]
     fn request_changes_on_skips_group_ask() {
         // A review asked of a group cannot be proven to be
-        // freshcrab's: geectl 0.2.3 has no membership read, so
+        // freshcrab's: the queue performs no membership read, so
         // a group ask does not authorize.
         let path = tmp_path("request-group");
         let live_run = live();
