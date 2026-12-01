@@ -152,7 +152,7 @@ jobs:
               git commit -m "chore: bump opensuse-packaging-skill to ${latest}"
               git push origin "${branch}"
               ;;
-            *) echo "git ls-remote failed (${rc})" >&2; exit 1 ;;
+            *) echo "::error::git ls-remote failed (${rc})" >&2; exit 1 ;;
           esac
           # Reuse the PR for this branch if one exists, else open it.
           # --head matches fork PRs by branch name too: only this repo's
@@ -199,7 +199,7 @@ jobs:
             if gh workflow run test.yml --ref "${branch}"; then dispatched=1; break; fi
             if [ "${attempt}" -lt 3 ]; then echo "dispatch attempt ${attempt} failed; retrying..." >&2; sleep 10; fi
           done
-          if [ -z "${dispatched}" ]; then echo "failed to dispatch test.yml on ${branch} after 3 attempts" >&2; exit 1; fi
+          if [ -z "${dispatched}" ]; then echo "::error::failed to dispatch test.yml on ${branch} after 3 attempts" >&2; exit 1; fi
           # The dispatch only proves the request was accepted, not
           # that a run exists: poll for a workflow_dispatch run on this
           # branch whose head is the pushed commit, log its URL, and
@@ -223,5 +223,5 @@ jobs:
             if [ "${attempt}" -lt 18 ]; then sleep 10; fi
           done
           rm -f "${run_err}"
-          if [ -z "${run_url}" ]; then echo "no test.yml run appeared for ${branch} at ${head_sha}" >&2; exit 1; fi
+          if [ -z "${run_url}" ]; then echo "::error::no test.yml run appeared for ${branch} at ${head_sha}" >&2; exit 1; fi
           echo "Dispatched test run: ${run_url}"
