@@ -53,6 +53,7 @@ const KNOWN_KEYS: &[&str] = &[
     "review_accept_stage",
     "hygiene_projects",
     "observer",
+    "planner",
     "forges",
     "bugzilla_search",
     "cleanup_interval_hours",
@@ -132,6 +133,26 @@ pub struct PriorityOverride {
     pub priority: Priority,
 }
 
+/// The planner schedule (the `planner:` section of config.yaml):
+/// how often the daemon wakes to poll the forges. The default
+/// (600 seconds, ten minutes) picks new work up promptly without
+/// hammering the forge APIs — each cycle is bounded reads plus the
+/// queued work, never a full rescan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannerSettings {
+    /// Seconds between poll cycles. Must be >= 1: a zero interval
+    /// would spin the loop with no pause.
+    pub poll_interval_seconds: u64,
+}
+
+impl Default for PlannerSettings {
+    fn default() -> Self {
+        PlannerSettings {
+            poll_interval_seconds: 600,
+        }
+    }
+}
+
 /// The central observer's budget settings (the `observer:`
 /// section of config.yaml). Per-lab config; default unlimited —
 /// unlimited is valid only for report-only and dry-run, and a live
@@ -199,6 +220,9 @@ pub struct Config {
     /// section): the per-lab token and money caps and the per-model
     /// pricing. Default: unlimited.
     pub observer: ObserverSettings,
+    /// The planner schedule (the `planner:` section): how often
+    /// the daemon wakes to poll the forges. Default: 600 seconds.
+    pub planner: PlannerSettings,
     /// The forges the daemon polls each cycle (`src/sources/`):
     /// any of `obs`, `gitea`, `bugwarden`, `github`, `gitlab`,
     /// `jira`. Empty (the default) polls no forge; a newly listed
@@ -251,6 +275,7 @@ impl Default for Config {
             review_accept_stage: false,
             hygiene_projects: Vec::new(),
             observer: ObserverSettings::default(),
+            planner: PlannerSettings::default(),
             forges: Vec::new(),
             bugzilla_search: String::new(),
             cleanup_interval_hours: 0,
@@ -400,7 +425,7 @@ fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
         }
 
         // A list item belongs to the most recent `key:` with no value,
-        // at the top level or inside the `observer:` section.
+        // at the top level or inside a section (`observer:` or `planner:`).
         if let Some(stripped) = trimmed.strip_prefix("- ") {
             let (section, key) = current_list_key.clone().ok_or_else(|| {
                 ConfigError(format!("line {lineno}: list item without a preceding key"))
@@ -448,9 +473,9 @@ fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
             return Err(ConfigError(format!("line {lineno}: empty list item")));
         }
 
-        // An indented line belongs to the open `observer:` section,
-        // as `subkey: value` or `subkey:` (which starts a list);
-        // anywhere else only list items may be indented.
+        // An indented line belongs to the open section (`observer:`
+        // or `planner:`), as `subkey: value` or `subkey:` (which
+        // starts a list); anywhere else only list items may be indented.
         if line.starts_with(' ') {
             let Some(section) = current_section.clone() else {
                 return Err(ConfigError(format!(
@@ -472,7 +497,7 @@ fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
             }
             let Some(Value::Section(entries)) = map.get_mut(&section) else {
                 return Err(ConfigError(format!(
-                    "line {lineno}: observer section is not a section"
+                    "line {lineno}: {section} section is not a section"
                 )));
             };
             if entries.contains_key(&subkey) {
@@ -513,8 +538,8 @@ fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
         current_section = None;
 
         if value.is_empty() {
-            if key == "observer" {
-                // `observer:` with no value opens the observer
+            if key == "observer" || key == "planner" {
+                // `observer:` / `planner:` with no value opens the
                 // section: indented `subkey: value` lines below
                 // belong to it (see the indented-line branch).
                 map.insert(key.clone(), Value::Section(HashMap::new()));
@@ -639,6 +664,7 @@ fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
         review_accept_stage: require_bool(&map, "review_accept_stage", false)?,
         hygiene_projects: validate_hygiene_projects(require_list(&map, "hygiene_projects")?)?,
         observer: require_observer(&map)?,
+        planner: require_planner(&map)?,
         forges: validate_forges(require_list(&map, "forges")?)?,
         bugzilla_search: require_string(&map, "bugzilla_search")?,
         cleanup_interval_hours: require_int(&map, "cleanup_interval_hours", 0)? as u32,
@@ -901,6 +927,8 @@ fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, Confi
 /// The observer section's subkeys.
 const OBSERVER_KEYS: &[&str] = &["token_cap", "money_cap_micros", "budget_file", "prices"];
 
+const PLANNER_KEYS: &[&str] = &["poll_interval_seconds"];
+
 /// Parse a decimal USD amount (e.g. `1.25`) into micro-dollars
 /// (1,250,000): exact fixed-point, no floats. Up to 6 fractional
 /// digits; anything else is rejected.
@@ -1030,6 +1058,49 @@ fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, Co
         money_cap_micros,
         model_prices,
         budget_file,
+    })
+}
+
+/// Validate the `planner:` section at config load: only
+/// `poll_interval_seconds` is known, and it must be a positive
+/// integer (a zero interval would spin the poll loop with no
+/// pause). Absent (or an empty section) means the default.
+fn require_planner(map: &HashMap<String, Value>) -> Result<PlannerSettings, ConfigError> {
+    let Some(section) = map.get("planner") else {
+        return Ok(PlannerSettings::default());
+    };
+    let Value::Section(section) = section else {
+        return Err(ConfigError("planner: expected a section".to_string()));
+    };
+    let unknown: Vec<&str> = section
+        .keys()
+        .filter(|k| !PLANNER_KEYS.contains(&k.as_str()))
+        .map(|k| k.as_str())
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ConfigError(format!(
+            "unknown planner keys: {}",
+            unknown.join(", ")
+        )));
+    }
+    let poll_interval_seconds = match section.get("poll_interval_seconds") {
+        None => PlannerSettings::default().poll_interval_seconds,
+        Some(Value::Int(n)) => {
+            if *n < 1 {
+                return Err(ConfigError(format!(
+                    "poll_interval_seconds: must be >= 1, got {n}"
+                )));
+            }
+            *n as u64
+        }
+        Some(_) => {
+            return Err(ConfigError(
+                "poll_interval_seconds: expected an integer".to_string(),
+            ));
+        }
+    };
+    Ok(PlannerSettings {
+        poll_interval_seconds,
     })
 }
 
@@ -1517,6 +1588,40 @@ mod tests {
         .is_err());
         // Duplicate subkey.
         assert!(load_config_text("observer:\n  token_cap: 1\n  token_cap: 2\n").is_err());
+    }
+
+    #[test]
+    fn planner_defaults_to_ten_minutes() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.planner, PlannerSettings::default());
+        assert_eq!(cfg.planner.poll_interval_seconds, 600);
+    }
+
+    #[test]
+    fn planner_section_parses() {
+        let cfg = load_config_text("planner:\n  poll_interval_seconds: 60\n").unwrap();
+        assert_eq!(cfg.planner.poll_interval_seconds, 60);
+        // An empty section means the default.
+        let cfg = load_config_text("planner:\n").unwrap();
+        assert_eq!(cfg.planner.poll_interval_seconds, 600);
+    }
+
+    #[test]
+    fn planner_section_rejected() {
+        // Not a section.
+        assert!(load_config_text("planner: 5\n").is_err());
+        // Unknown subkey.
+        assert!(load_config_text("planner:\n  bogus: 1\n").is_err());
+        // A zero interval would spin the loop with no pause.
+        assert!(load_config_text("planner:\n  poll_interval_seconds: 0\n").is_err());
+        assert!(load_config_text("planner:\n  poll_interval_seconds: -1\n").is_err());
+        // Wrong type.
+        assert!(load_config_text("planner:\n  poll_interval_seconds: often\n").is_err());
+        // Duplicate subkey.
+        assert!(load_config_text(
+            "planner:\n  poll_interval_seconds: 60\n  poll_interval_seconds: 120\n"
+        )
+        .is_err());
     }
 
     #[test]
