@@ -398,7 +398,7 @@ fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
     }
 
     Ok(Config {
-        packages: require_list(&map, "packages")?,
+        packages: validate_packages(require_list(&map, "packages")?)?,
         exclusions: require_list(&map, "exclusions")?,
         targets: require_targets(&map)?,
         concurrency: require_int(&map, "concurrency", 1)? as u32,
@@ -436,6 +436,42 @@ fn validate_home_project(raw: String) -> Result<String, ConfigError> {
         )));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validate the `packages` value at config load: every entry must
+/// be a valid OBS package name, or a qualified repository. A dot
+/// segment (`.` or `..`) would otherwise reach the collectors
+/// verbatim and request a different resource than the one named (a
+/// front end normalizes a dot segment away even when percent-encoded).
+fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    for package in &packages {
+        if !valid_package_entry(package) {
+            return Err(ConfigError(format!(
+                "invalid packages entry {package:?}: expected a valid OBS package name or a qualified repository (project/package)"
+            )));
+        }
+    }
+    Ok(packages)
+}
+
+/// A `packages` entry is a bare package name, or a qualified
+/// repository `project/package` (OBS) or `owner/repo` (Gitea):
+/// exactly one `/`, with a valid OBS name on each side. The
+/// qualified form is what `watched_repository` matches against, so
+/// rejecting it here would break narrowing the watch to one
+/// repository.
+fn valid_package_entry(entry: &str) -> bool {
+    if valid_obs_name(entry) {
+        return true;
+    }
+    let Some((project, package)) = entry.split_once('/') else {
+        return false;
+    };
+    !project.is_empty()
+        && !package.is_empty()
+        && !package.contains('/')
+        && valid_obs_name(project)
+        && valid_obs_name(package)
 }
 
 /// Validate the `hygiene_projects` value at config load: every
@@ -535,6 +571,22 @@ mod tests {
     #[test]
     fn packages_must_be_a_list() {
         assert!(load_config_text("packages: foo\n").is_err());
+    }
+
+    #[test]
+    fn packages_dot_segment_rejected() {
+        // A dot segment would reach the collectors verbatim and
+        // request a different resource than the one named.
+        assert!(load_config_text("packages:\n  - .\n").is_err());
+        assert!(load_config_text("packages:\n  - ..\n").is_err());
+        // A qualified repository entry loads: the review queue
+        // matches it against full repositories.
+        let cfg = load_config_text("packages:\n  - devel:foo/foo\n").unwrap();
+        assert_eq!(cfg.packages, vec!["devel:foo/foo"]);
+        // Malformed qualified forms are rejected, not passed through.
+        assert!(load_config_text("packages:\n  - /foo\n").is_err());
+        assert!(load_config_text("packages:\n  - foo/\n").is_err());
+        assert!(load_config_text("packages:\n  - a/b/c\n").is_err());
     }
 
     #[test]

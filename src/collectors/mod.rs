@@ -85,7 +85,7 @@ pub(crate) fn encode_query(value: &str) -> String {
 /// dot segment away even when it is percent-encoded, so a name that
 /// is only a dot segment would resolve to a different resource than
 /// the one requested.
-pub(crate) fn valid_obs_name(name: &str) -> bool {
+pub fn valid_obs_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
