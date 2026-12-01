@@ -190,6 +190,30 @@ impl<'a> Watcher<'a> {
             .policy
             .needs_update(&factory_version, &upstream_version)
         {
+            // Date confirmation (issue #76): a higher version string can
+            // be an older release — upstream renumbering (the skill's
+            // flowgrind case: packaged 0.8.2 from 2021, tags 0.11/0.12
+            // from 2009). When the upstream checker can date both
+            // versions and the candidate is not newer by date, it is not
+            // an update. Either date unknown (or the date fetch failing)
+            // keeps the string verdict: the date check vetoes only on
+            // positive evidence.
+            if let Some(checker) = upstream_ref {
+                match checker.newer_by_date(package, &upstream_version, &factory_version) {
+                    Ok(Some(false)) => {
+                        self.dry_run.note(&format!(
+                            "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
+                        ));
+                        return Ok(None);
+                    }
+                    Ok(Some(true)) | Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "warning: date check failed for {package}: {e}; keeping the string verdict"
+                        );
+                    }
+                }
+            }
             let mut entry = QueueEntry::new(
                 package,
                 &factory_version,
@@ -707,5 +731,202 @@ mod tests {
         let entries = watcher.check_packages(&["bad", "good"]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].package, "good");
+    }
+
+    fn watcher_with_upstream(
+        http: &'static FakeHttpClient,
+        dry_run: &'static DryRun,
+        repo: &'static str,
+    ) -> Watcher<'static> {
+        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let checker = crate::collectors::upstream::GithubReleasesChecker::new(http, repo);
+        Watcher::new(
+            http,
+            FactoryClient::new(obs),
+            Some(Box::new(checker)),
+            dry_run,
+        )
+    }
+
+    #[test]
+    fn check_package_older_by_date_is_not_queued() {
+        // flowgrind: 0.12 sorts higher than 0.8.2 but dates to 2009
+        // while 0.8.2 dates to 2021 — a higher string that is an older
+        // release does not read as newer.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/flowgrind",
+                r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<html></html>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "Name: flowgrind\nVersion: 0.8.2\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
+                r#"[{"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_upstream(http, live(), "owner/flowgrind");
+        assert!(watcher.check_package("flowgrind").unwrap().is_none());
+    }
+
+    #[test]
+    fn date_veto_is_noted_in_dry_run() {
+        let dry_run = dry();
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/flowgrind",
+                r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<html></html>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "Name: flowgrind\nVersion: 0.8.2\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
+                r#"[{"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_upstream(http, dry_run, "owner/flowgrind");
+        assert!(watcher.check_package("flowgrind").unwrap().is_none());
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would-skip flowgrind: 0.12 is older by release date than 0.8.2"]
+        );
+    }
+
+    #[test]
+    fn check_package_newer_by_date_is_queued() {
+        // 2.0 sorts higher than 1.9 AND dates later — queued.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<html></html>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_upstream(http, live(), "owner/foo");
+        let entry = watcher.check_package("foo").unwrap().unwrap();
+        assert_eq!(entry.upstream_version, "2.0");
+    }
+
+    #[test]
+    fn check_package_equal_date_is_not_queued() {
+        // Strictly newer by date: the candidate sorts higher than 1.9
+        // but both releases share one date, so it is not an update.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<html></html>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "published_at": "2024-01-15T10:30:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_upstream(http, live(), "owner/foo");
+        assert!(watcher.check_package("foo").unwrap().is_none());
+    }
+
+    #[test]
+    fn check_package_unknown_date_keeps_string_verdict() {
+        // The candidate has a dated release but the current version has
+        // none: no date evidence, so the string verdict stands.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<html></html>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_upstream(http, live(), "owner/foo");
+        let entry = watcher.check_package("foo").unwrap().unwrap();
+        assert_eq!(entry.upstream_version, "2.0");
+    }
+
+    #[test]
+    fn check_package_date_check_error_keeps_string_verdict() {
+        // No canned releases URL: the date fetch errors, the string
+        // verdict stands.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<html></html>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_upstream(http, live(), "owner/foo");
+        let entry = watcher.check_package("foo").unwrap().unwrap();
+        assert_eq!(entry.upstream_version, "2.0");
     }
 }

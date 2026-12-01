@@ -438,6 +438,11 @@ in pure Rust in `src/version.rs` — version-segment ordering:
 - separators (`.`, `-`, `_`, `+`, `%`, `{`, `}`) are skipped,
 - epoch dominates version, version dominates release.
 
+A flagged "newer" version is confirmed by release date when the
+upstream checker can date both versions: a higher version string with
+an older release date is not newer (upstream renumbering), so it is
+not queued. An unknown date, or a failed date fetch, keeps the string verdict.
+
 ### Gate rules
 
 - Branch from the devel project; Factory takes submissions from devel only.

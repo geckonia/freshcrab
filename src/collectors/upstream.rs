@@ -11,7 +11,7 @@
 //! package by the caller; the package name plays no part in it.
 
 use crate::http::{HttpClient, HttpError};
-use crate::version::rpmvercmp;
+use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
 use serde::Deserialize;
 use std::cmp::Ordering;
 
@@ -19,6 +19,20 @@ use std::cmp::Ordering;
 /// release for exactly `version`.
 pub trait UpstreamChecker {
     fn confirm(&self, package: &str, version: &str) -> Result<bool, HttpError>;
+
+    /// True when the upstream release for `candidate` is newer (by
+    /// release date) than the release for `current`. None when either
+    /// version has no dated release upstream — the caller keeps the
+    /// string verdict then. The default is None (no dates known);
+    /// checkers that list dated releases override it.
+    fn newer_by_date(
+        &self,
+        _package: &str,
+        _candidate: &str,
+        _current: &str,
+    ) -> Result<Option<bool>, HttpError> {
+        Ok(None)
+    }
 }
 
 /// An upstream check that confirms nothing.
@@ -34,6 +48,22 @@ impl UpstreamChecker for NoUpstreamChecker {
 struct GithubRelease {
     #[serde(default)]
     tag_name: String,
+    /// When the release was published (RFC 3339). Absent on old
+    /// releases and on draft releases.
+    #[serde(default)]
+    published_at: Option<String>,
+}
+
+/// The release whose tag matches `version` (leading `v` stripped,
+/// compared with RPM comparison), if any.
+fn matching_release<'a>(releases: &'a [GithubRelease], version: &str) -> Option<&'a GithubRelease> {
+    releases.iter().find(|release| {
+        let tag = release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name);
+        rpmvercmp(tag, version) == Ordering::Equal
+    })
 }
 
 /// Parse a GitHub releases list and check whether any tag matches
@@ -43,13 +73,15 @@ pub fn github_has_release(body: &str, version: &str) -> bool {
         Ok(releases) => releases,
         Err(_) => return false,
     };
-    releases.iter().any(|release| {
-        let tag = release
-            .tag_name
-            .strip_prefix('v')
-            .unwrap_or(&release.tag_name);
-        rpmvercmp(tag, version) == Ordering::Equal
-    })
+    matching_release(&releases, version).is_some()
+}
+
+/// The release date (`published_at`) of the release whose tag matches
+/// `version`, or None when there is no such release or it carries no
+/// date.
+pub fn github_release_date(body: &str, version: &str) -> Option<String> {
+    let releases: Vec<GithubRelease> = serde_json::from_str(body).ok()?;
+    matching_release(&releases, version)?.published_at.clone()
 }
 
 pub struct GithubReleasesChecker<'a> {
@@ -67,12 +99,13 @@ impl<'a> GithubReleasesChecker<'a> {
     }
 }
 
-impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
-    fn confirm(&self, _package: &str, version: &str) -> Result<bool, HttpError> {
-        // The repo is caller-supplied config; validate its shape before
-        // interpolating it into the URL (a `?` or `/` in it would rewrite
-        // the request). Dot-only segments (`.`, `..`) are rejected too:
-        // they pass the charset check but fail the repository-name check.
+impl<'a> GithubReleasesChecker<'a> {
+    /// The releases-list URL, after the repository-shape validation:
+    /// the repo is caller-supplied config, so validate it before
+    /// interpolating it into the URL (a `?` or `/` in it would rewrite
+    /// the request). Dot-only segments (`.`, `..`) are rejected too:
+    /// they pass the charset check but fail the repository-name check.
+    fn releases_url(&self) -> Result<String, HttpError> {
         let segments: Vec<&str> = self.repo.split('/').collect();
         let valid = segments.len() == 2
             && segments.iter().all(|seg| {
@@ -88,18 +121,53 @@ impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
                 self.repo
             )));
         }
-        let url = format!(
+        Ok(format!(
             "https://api.github.com/repos/{}/releases?per_page=100",
             self.repo
-        );
+        ))
+    }
+}
+
+impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
+    fn confirm(&self, _package: &str, version: &str) -> Result<bool, HttpError> {
+        let url = self.releases_url()?;
         let body = self.http.get(&url)?;
         Ok(github_has_release(&body, version))
+    }
+
+    fn newer_by_date(
+        &self,
+        _package: &str,
+        candidate: &str,
+        current: &str,
+    ) -> Result<Option<bool>, HttpError> {
+        // One fetch serves both dates: the list holds every release
+        // with its tag and publication date.
+        let url = self.releases_url()?;
+        let body = self.http.get(&url)?;
+        let candidate_date = github_release_date(&body, candidate);
+        let current_date = github_release_date(&body, current);
+        match (candidate_date, current_date) {
+            (Some(candidate), Some(current)) => {
+                match (
+                    parse_rfc3339_to_epoch(&candidate),
+                    parse_rfc3339_to_epoch(&current),
+                ) {
+                    (Some(candidate), Some(current)) => Ok(Some(candidate > current)),
+                    // An unparsable date is no date: no verdict.
+                    _ => Ok(None),
+                }
+            }
+            // Either version undated: no verdict.
+            _ => Ok(None),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::FakeHttpClient;
 
     const FIXTURE: &str = r#"[
         {"tag_name": "v2.0"},
@@ -148,5 +216,106 @@ mod tests {
     #[test]
     fn invalid_json_does_not_match() {
         assert!(!github_has_release("not json", "2.0"));
+    }
+
+    const DATED_FIXTURE: &str = r#"[
+        {"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"},
+        {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"},
+        {"tag_name": "2.0.1"}
+    ]"#;
+
+    #[test]
+    fn release_date_returns_published_at_for_matching_tag() {
+        assert_eq!(
+            github_release_date(DATED_FIXTURE, "2.0"),
+            Some("2024-01-15T10:30:00Z".to_string())
+        );
+        assert_eq!(
+            github_release_date(DATED_FIXTURE, "1.9"),
+            Some("2023-05-01T00:00:00Z".to_string())
+        );
+    }
+
+    #[test]
+    fn release_date_missing_version_or_date_is_none() {
+        assert_eq!(github_release_date(DATED_FIXTURE, "3.0"), None);
+        // 2.0.1 exists as a tag but carries no published_at.
+        assert_eq!(github_release_date(DATED_FIXTURE, "2.0.1"), None);
+        assert_eq!(github_release_date("not json", "2.0"), None);
+    }
+
+    #[test]
+    fn newer_by_date_older_candidate_is_false() {
+        // flowgrind shape: 0.12 sorts higher than 0.8.2 but is older.
+        let body = r#"[
+            {"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"},
+            {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}
+        ]"#;
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
+            body,
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/flowgrind");
+        assert_eq!(
+            checker.newer_by_date("flowgrind", "0.12", "0.8.2").unwrap(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn newer_by_date_newer_candidate_is_true() {
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            DATED_FIXTURE,
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert_eq!(
+            checker.newer_by_date("foo", "2.0", "1.9").unwrap(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn newer_by_date_unknown_version_is_none() {
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            DATED_FIXTURE,
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        // 1.9 exists; 3.0 has no release.
+        assert_eq!(checker.newer_by_date("foo", "3.0", "1.9").unwrap(), None);
+        assert_eq!(checker.newer_by_date("foo", "2.0", "3.0").unwrap(), None);
+    }
+
+    #[test]
+    fn newer_by_date_equal_dates_is_false() {
+        // Strictly newer: the same release date is not newer.
+        let body = r#"[
+            {"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"},
+            {"tag_name": "v1.9", "published_at": "2024-01-15T10:30:00Z"}
+        ]"#;
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            body,
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert_eq!(
+            checker.newer_by_date("foo", "2.0", "1.9").unwrap(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn newer_by_date_unparsable_date_is_none() {
+        let body = r#"[
+            {"tag_name": "v2.0", "published_at": "yesterday"},
+            {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}
+        ]"#;
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            body,
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
     }
 }
