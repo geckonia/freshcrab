@@ -442,4 +442,101 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
         assert!(err.to_string().contains("daemon"));
     }
+
+    /// Read a deployment file from the repo (quadlet unit, Containerfile).
+    fn deployment_file(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/contrib/quadlet/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn quadlet_unit_exec_is_a_valid_daemon_invocation() {
+        // The deployed daemon is the image ENTRYPOINT composed with
+        // the unit Exec: podman runs ENTRYPOINT + Exec, so Exec holds
+        // args only. A binary name in Exec would compose to
+        // (freshcrab, freshcrab, daemon, ...) and clap would exit 2,
+        // so the test composes the two exactly like podman does.
+        let containerfile = deployment_file("Containerfile");
+        let entrypoint = containerfile
+            .lines()
+            .find_map(|line| line.strip_prefix("ENTRYPOINT "))
+            .expect("Containerfile has no ENTRYPOINT");
+        let argv0 = entrypoint
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim()
+            .trim_matches('"');
+        assert!(
+            argv0.ends_with("freshcrab"),
+            "Containerfile ENTRYPOINT is not the freshcrab binary: {entrypoint}"
+        );
+        let unit = deployment_file("freshcrab.container");
+        let exec = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("Exec="))
+            .expect("quadlet unit has no Exec line");
+        // Args-only: the first token is the subcommand, not the binary.
+        assert_eq!(
+            exec.split_whitespace().next(),
+            Some("daemon"),
+            "quadlet Exec must be args-only (ENTRYPOINT supplies argv[0]): {exec}"
+        );
+        let mut argv: Vec<&str> = vec![argv0];
+        argv.extend(exec.split_whitespace());
+        let cli = Cli::try_parse_from(argv).unwrap();
+        match cli.command {
+            Some(Commands::Daemon { config }) => {
+                assert_eq!(config.as_deref(), Some("/etc/freshcrab/config.yaml"));
+            }
+            _ => panic!("quadlet Exec is not a daemon invocation: {exec}"),
+        }
+    }
+
+    #[test]
+    fn containerfile_workdir_is_a_writable_state_mount() {
+        // The unit runs ReadOnly, and the state files default to
+        // relative paths (queue.json, budget.json, review_ruleset.json),
+        // so they land in the image WORKDIR: it must be a path the
+        // unit mounts writable, or every state write fails with EROFS.
+        let containerfile = deployment_file("Containerfile");
+        // The runtime stage is the last WORKDIR in the file (the
+        // build stage has its own).
+        let workdir = containerfile
+            .lines()
+            .filter_map(|line| line.strip_prefix("WORKDIR "))
+            .next_back()
+            .expect("Containerfile runtime stage has no WORKDIR")
+            .trim();
+        let unit = deployment_file("freshcrab.container");
+        let writable = unit
+            .lines()
+            .filter_map(|line| line.strip_prefix("Volume="))
+            .any(|volume| {
+                let mut parts = volume.split(':');
+                let dest = parts.nth(1).unwrap_or("");
+                let opts: Vec<&str> = parts.collect();
+                dest == workdir && !opts.iter().any(|opt| opt.split(',').any(|o| o == "ro"))
+            });
+        assert!(
+            writable,
+            "Containerfile WORKDIR {workdir} is not mounted writable by the quadlet unit"
+        );
+    }
+
+    #[test]
+    fn containerfile_ships_no_system_ca_store() {
+        // TLS roots come from the Cargo tree (ureq rustls +
+        // webpki-roots), never the system store: a ca-certificates
+        // layer is dead weight and a CVE surface, so the
+        // Containerfile must not install it.
+        let containerfile = deployment_file("Containerfile");
+        assert!(
+            !containerfile.contains("ca-certificates"),
+            "Containerfile installs ca-certificates, but TLS uses the bundled webpki-roots"
+        );
+    }
 }

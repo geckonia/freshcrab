@@ -4,7 +4,8 @@
 # What changed from the skill shape:
 # - the opencode serve process, the socat relay service and the host
 #   workdir mount are gone: the unit runs the daemon binary as
-#   `freshcrab --daemon`;
+#   `freshcrab daemon --config /etc/freshcrab/config.yaml` (the image
+#   ENTRYPOINT supplies argv[0]; the Exec below is args-only);
 # - the volumes are the daemon's: state (queue store), memory,
 #   toolstate, scratch — plus a tmpfs for cache and a read-only
 #   config volume;
@@ -47,7 +48,7 @@ Volume=freshcrab-toolstate:/var/lib/freshcrab/toolstate:U
 Volume=freshcrab-scratch:/var/tmp
 Tmpfs=/var/cache/freshcrab:rw,mode=0700,U
 Volume=%h/.config/freshcrab:/etc/freshcrab:ro,Z
-Exec=freshcrab --daemon
+Exec=daemon --config /etc/freshcrab/config.yaml
 
 [Service]
 Restart=on-failure
