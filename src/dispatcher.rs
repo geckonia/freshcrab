@@ -14,8 +14,10 @@
 //!    from queue entries carrying a filed `sr_id` with today's
 //!    `updated_at`; dry-run filings do not exist, so dry-run never
 //!    consumes the cap),
-//! 4. hands each entry to the [`Worker`](crate::worker::Worker), which
-//!    re-checks the deduplication rules and drives the update, and
+//! 4. locks each entry for the run, hands it to the
+//!    [`Worker`](crate::worker::Worker), which re-checks the
+//!    deduplication rules and drives the update, and releases the lock
+//!    once the outcome is recorded, and
 //! 5. applies the outcome to the queue status (`done` when the SR was
 //!    filed or the update was already handled, `escalated` when a human
 //!    must look, unchanged when the run was a dry-run plan) and saves
@@ -27,13 +29,18 @@
 //!
 //! Crash recovery: entries stranded in `in_progress` (`Queue::pending`
 //! only matches `pending`) are reset to `pending` at the start of every
-//! run. The dispatcher does not pre-mark an entry before the worker runs:
-//! a crash during the worker leaves the entry `pending`, so the next run
-//! retries it, and the worker's dedup re-check (open SR, Factory) is the backstop
-//! against filing twice. For maintenance entries there is no worker-side
-//! re-check: a duplicate is found at filing time and escalates with the
-//! blocking id for human triage (the dedup identity carries no fix/CVE
-//! identity). A filed SR
+//! run, and locks a crashed run left behind are reclaimed
+//! (`Queue::reclaim_stale`: no intent requeues, an unreconciled action
+//! intent parks the entry for manual handling). The dispatcher takes the
+//! assignment lock on each entry before the worker runs
+//! (`Queue::lock_entry`, executor `dispatcher`) and releases it once the
+//! outcome is recorded; the status still stays `pending` while the worker
+//! runs, so a crash leaves the entry pending with a stale lock for the
+//! next run's reclaim, and the worker's dedup re-check (open SR, Factory)
+//! is the backstop against filing twice. For maintenance entries there is
+//! no worker-side re-check: a duplicate is found at filing time and
+//! escalates with the blocking id for human triage (the dedup identity
+//! carries no fix/CVE identity). A filed SR
 //! is saved to the queue file immediately after `mark_filed`, not only
 //! at the end of the batch, so a crash cannot lose the filed id.
 //!
@@ -52,7 +59,7 @@
 
 use crate::config::Config;
 use crate::dry_run::DryRun;
-use crate::queue::{Queue, QueueError};
+use crate::queue::{now_unix, Queue, QueueError};
 use crate::worker::{Worker, WorkerOutcome};
 use serde::Serialize;
 
@@ -87,6 +94,10 @@ pub struct DispatchReport {
     pub cap_remaining: u32,
     pub outcomes: Vec<DispatchEntryOutcome>,
 }
+
+/// The executor id the dispatcher locks entries under: the
+/// assignment lock names the executor holding the item.
+const DISPATCHER_EXECUTOR: &str = "dispatcher";
 
 /// The dispatcher. Holds the worker (which drives OBS through the gateway),
 /// the config (concurrency, daily SR cap), and the dry-run mode.
@@ -132,6 +143,22 @@ impl<'a> Dispatcher<'a> {
         if recovered > 0 && self.dry_run.live() {
             eprintln!("recovered {recovered} stranded in_progress queue entries");
         }
+        // Lock recovery, same crash story one level down: locks a
+        // crashed run left behind are reclaimed (requeued, or parked
+        // when they carry an unreconciled action intent) before the
+        // batch is taken. The daemon's run start does the same
+        // reclaim; doing it here too keeps the one-shot path from
+        // tripping over a stale lock a crashed daemon left behind.
+        let now = now_unix();
+        let reclaimed = queue.reclaim_stale(now, self.dry_run)?;
+        if self.dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
+            eprintln!(
+                "reclaimed {} stale locks ({} requeued, {} parked with unreconciled intent)",
+                reclaimed.requeued + reclaimed.parked,
+                reclaimed.requeued,
+                reclaimed.parked
+            );
+        }
         // Dispatch order comes from Queue::pending_prioritized():
         // security first, then hotfixes, then routine, with the
         // config's priority overrides applied. Clone the batch up
@@ -164,6 +191,33 @@ impl<'a> Dispatcher<'a> {
                     filed_today
                 ));
                 break;
+            }
+            // Take the assignment lock before the worker runs: the
+            // daemon assigns the item to one executor, and the lock
+            // is the assignment marker while the worker runs (the
+            // status stays `pending`, so a crash leaves the entry
+            // pending with a stale lock for the next reclaim). A
+            // lock held by another executor means a concurrent run
+            // owns the item — skip it, do not steal it. The lock
+            // timestamp is read fresh per entry, not from the
+            // batch-start clock above: a batch-start timestamp makes
+            // a late lock look older than it is, so a slow batch's
+            // late locks go stale (30 minutes without progress) and
+            // reclaimable (1 hour) early by up to the batch duration.
+            if let Err(e) = queue.lock_entry(
+                &entry.package,
+                DISPATCHER_EXECUTOR,
+                now_unix(),
+                self.dry_run,
+            ) {
+                report.skipped += 1;
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: entry.package.clone(),
+                    outcome: "skipped".to_string(),
+                    reason: e.to_string(),
+                    sr_id: None,
+                });
+                continue;
             }
             report.dispatched += 1;
             // No pre-mark: the entry stays `pending` while the worker
@@ -242,6 +296,9 @@ impl<'a> Dispatcher<'a> {
                     // and any earlier in-memory mutations (escalations,
                     // skips, the stale-reset) are unsaved — all are
                     // re-derived on the next run, so nothing is lost.
+                    // Release the lock before failing loudly: the
+                    // entry stays pending for the next run, unowned.
+                    queue.unlock_entry(&entry.package, self.dry_run)?;
                     // The batch stops here with the queue unsaved:
                     // drop the notifications recorded so far, so
                     // the next stage's flush cannot send them for
@@ -299,6 +356,10 @@ impl<'a> Dispatcher<'a> {
                     });
                 }
             }
+            // Release the lock once the outcome is recorded: the
+            // lock is the assignment marker while the worker runs,
+            // not a status — a recorded outcome needs no lock.
+            queue.unlock_entry(&entry.package, self.dry_run)?;
         }
         report.cap_remaining = remaining_cap;
         // Save the queue (a no-op in dry-run); a failed save is an
@@ -882,6 +943,216 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_locks_entry_for_assignment_and_releases_it() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let report = dispatcher.dispatch(&mut queue).unwrap();
+        assert_eq!(report.filed, 1);
+        // The assignment lock is released once the outcome is
+        // recorded: the filed entry carries no lock, and the
+        // assignment bumped the attempt count once.
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "done");
+        assert!(found.lock.is_none());
+        assert_eq!(found.attempts, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_dry_run_plans_the_lock_and_takes_none() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let report = dispatcher.dispatch(&mut queue).unwrap();
+        assert_eq!(report.planned, 1);
+        // Dry-run plans the lock and takes none: no lock, no
+        // attempt bump.
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_none());
+        assert_eq!(found.attempts, 0);
+        assert!(dry
+            .plan()
+            .iter()
+            .any(|l| l.contains("lock foo for dispatcher")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_skips_entry_locked_by_another_executor() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("bar", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        // A concurrent run owns foo: its lock is fresh, so the
+        // reclaim at dispatch start leaves it alone.
+        queue
+            .lock_entry("foo", "other-daemon", now_unix(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("bar", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let report = dispatcher.dispatch(&mut queue).unwrap();
+        // foo is skipped, not stolen; bar files.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.filed, 1);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(report.outcomes[0]
+            .reason
+            .contains("already locked by other-daemon"));
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert!(queue.find("foo").unwrap().lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_reclaims_stale_lock_at_start() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        // A crashed run left foo locked two hours ago with no
+        // progress: the dispatch reclaims the lock, requeues the
+        // entry, and files it — the crashed attempt stays counted,
+        // so the re-dispatch bumps attempts to 2.
+        let crashed_at = now_unix().saturating_sub(7200);
+        queue
+            .lock_entry("foo", "crashed-daemon", crashed_at, &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let report = dispatcher.dispatch(&mut queue).unwrap();
+        assert_eq!(report.filed, 1);
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "done");
+        assert!(found.lock.is_none());
+        assert_eq!(found.attempts, 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_parks_stale_lock_with_unreconciled_intent() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        // A crashed run left foo locked two hours ago with a
+        // recorded action intent: the dispatch parks it for manual
+        // handling instead of auto-retrying.
+        let crashed_at = now_unix().saturating_sub(7200);
+        queue
+            .lock_entry("foo", "crashed-daemon", crashed_at, &live)
+            .unwrap();
+        queue
+            .record_action_intent("foo", "file SR 1400001 for foo", &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let report = dispatcher.dispatch(&mut queue).unwrap();
+        // The park happens in the reclaim before the batch is
+        // taken, so it is not a batch outcome: the report counts
+        // nothing, while the entry itself is escalated.
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.escalated, 0);
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "escalated");
+        assert!(found
+            .escalation_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("unreconciled action intent"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn dispatch_dry_run_does_not_recover_stale_in_progress() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -1282,6 +1553,79 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("no maintained instance for foo on leap-15.6"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// An executor that takes one second for `slow-a` and panics for
+    /// `slow-b`: the panic strands `slow-b`'s lock mid-batch, like a
+    /// crash, so the test can read the timestamp the lock carries.
+    struct SlowThenCrashExecutor;
+    impl UpdateExecutor for SlowThenCrashExecutor {
+        fn execute(&self, plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            if plan.package == "slow-a" {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                Ok(Execution::Completed)
+            } else {
+                panic!("simulated crash mid-batch for {}", plan.package);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_late_lock_carries_a_fresh_timestamp() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("slow-a", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("slow-b", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("slow-a", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = SlowThenCrashExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        // The batch takes a second before slow-b locks: slow-a's
+        // worker run sleeps, then slow-b's worker panics, stranding
+        // slow-b's lock like a crash mid-batch. The panic is caught
+        // here (the test's point is the crash, not the unwind), so
+        // the test keeps the queue and can read the stranded lock.
+        let start = now_unix();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dispatcher.dispatch(&mut queue, None)
+        }))
+        .is_err();
+        assert!(panicked, "slow-b's worker did not panic");
+        // slow-b locked after slow-a's one-second worker run: the lock
+        // timestamp is fresh, not the batch-start clock — a batch-start
+        // timestamp would read `start` (the lock was taken a second
+        // after the batch started).
+        let lock = queue.find("slow-b").unwrap().lock.clone().unwrap();
+        let locked_at: u64 = lock.locked_at.parse().unwrap();
+        assert!(
+            locked_at > start,
+            "late lock carries batch-start timestamp: locked_at={locked_at} start={start}"
+        );
+        // slow-a filed before the crash; slow-b is still pending with
+        // its stranded lock for the next run's reclaim.
+        assert_eq!(queue.find("slow-a").unwrap().status, "done");
+        assert_eq!(queue.find("slow-b").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
