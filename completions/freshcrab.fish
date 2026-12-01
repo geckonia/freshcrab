@@ -34,9 +34,13 @@ complete -c freshcrab -n "__fish_freshcrab_needs_command" -l live -d 'force live
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -s V -l version -d 'Print version'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "hygiene" -d 'run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "daemon" -d 'run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l config -d 'path to config.yaml (default: config.yaml, or the top-level --config when given before hygiene)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l project -d 'sweep this OBS project (repeatable; overrides hygiene_projects in the config)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -s h -l help -d 'Print help'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene help" -f -a "hygiene" -d 'run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand daemon" -l config -d 'path to config.yaml (default: config.yaml, or the top-level --config when given before daemon)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand daemon" -s h -l help -d 'Print help'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon help" -f -a "hygiene" -d 'run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon help" -f -a "daemon" -d 'run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
