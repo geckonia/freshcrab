@@ -72,6 +72,11 @@ flowchart TD
 - The planner runs items in parallel, as defined in configuration.
   Default concurrency: 1 worker per 4 cores or 1 worker per 4 GB of
   RAM — whichever is the binding constraint.
+- One package per worker; parallel workers stay below the configured
+  concurrency limit, and a worker plus its reviewer counts as two
+  against it. An interrupted worker resumes its item instead of
+  starting over. Decisions and landed ids are durable records in the
+  queue store, never a per-task file.
 - A planner crash is handled by the lock reclaim: locks expire and
   in-flight items go back to the queue on restart. On restart, the
   already-attempted items are prioritised in the processing schedule
@@ -118,6 +123,15 @@ flowchart TD
   authorization: a self-authored submission always requires an
   independent human approval bound to the exact reviewed revision,
   cooldown or no cooldown. The cooldown is 24 hours.
+- Two reviewer roles: the own-change review (binary PASS/BLOCK) and
+  the contributor-submission review (ternary PASS/FIXABLE/BLOCK,
+  text-only — the submission is never parsed or executed). The
+  verdicts are not collapsed. The own-change review is re-timed to
+  post-cooldown re-discovery: it does not run inline before filing.
+- A FIXABLE verdict holds the Factory forward while the target still
+  equals the reviewed source. The hold is the hotfix queue's record:
+  an agent-found small fix (the skill's 'concentrated nit'),
+  quick-fixed and forwarded as priority.
 - A hotfix queue carries agent-found small fixes:
   quick commit and forward, processed and reviewed as priority,
   ordered first — ahead of the normal queue, behind security work.
@@ -129,6 +143,10 @@ flowchart TD
   or direct-commit rules — a self-authored submission still
   requires an independent human approval bound to the exact reviewed
   revision.
+- The dispatch gate decides whether a package takes a new worker:
+  in-flight STOP beats INCOMING beats landed-STOP beats FORWARD
+  beats PROCEED. A gate that cannot read its inputs fails closed
+  instead of reporting proceed.
 - If one queue dies, the planner marks it and continues with the
   others; a dead queue never blocks the run.
 
@@ -144,6 +162,14 @@ flowchart TD
   queue, not appended at the tail: the work (branch, bump, build,
   validate) is already done when filing is queued, so a
   tail-appended filing would sit while the completed work waits.
+- Forwarding follows the forward taxonomy: a forward files only on
+  DUE (no blocking forward state, gate ELIGIBLE, no older
+  foreign-declined forward), or on MINE-DECLINED once the decline is
+  fixed — and only on proof of an accepted own request bound to the
+  exact reviewed revision, except when Factory already holds the
+  package, where DUE rests on gate ELIGIBLE alone. WRONG-DEVEL (the
+  project is not Factory's devel project for the package) files
+  nothing. FOREIGN-DECLINED means ask, never supersede.
 - [#15](https://github.com/geckonia/freshcrab/pull/15) reworks Leap
   maintenance-request filing to go through geectl only.
 
@@ -188,6 +214,9 @@ flowchart TD
   unlimited, with no numbers in the docs. The pacing mechanism is
   a daily allowance: the month's budget is divided into a daily
   allowance. The initial setup is 'unlimited' by default.
+- The observer's pacing counts the worker's brief and tool output as
+  spend: a worker's brief is bounded and a worker hands back a short
+  report, not a transcript.
   'Unlimited' is never the live acting
   default: a queue goes live only with a finite budget configured —
   unlimited is valid only for report-only and dry-run — and a live
@@ -258,11 +287,22 @@ flowchart TD
   operations, not part of the queue surface. A newly configured
   forge is picked up on the next cycle, no restart; existing items
   are re-evaluated against it.
+- One scope module defines which repo and arch counts, shared by the
+  observer and the queues: Factory and Leap 16 repos on x86_64 and
+  aarch64; `disabled` is the only off state — an `excluded` repo or
+  arch still counts, because exclusion follows the spec the change
+  may edit. A further target is added in that one module, never
+  per-consumer.
 - Fail-closed throughout: a failed signal read is never read as
   green; a malformed forge response bails out with a wrong-response
   error carrying the trace; a missing credential fails the dedup
   check and the package is skipped, never queued on an unchecked
   dedup.
+- Discovery never reports "nothing pending" from a partial read: a
+  failed forge leg reads UNKNOWN, a lost updater source degrades to
+  the remaining sources with a WARNING and a coverage verdict, and a
+  dispatch gate that cannot read its inputs fails closed. A cap on
+  listed rows is disclosed, never silent.
 
 ### Piece map
 
@@ -451,6 +491,19 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   fix spec-cleaner and apply its diff whole.
 - rpmcrab over the built RPMs: target 0 errors / 0 warnings. Findings
   are fixed at the cause. Info-severity findings stay informational.
+- Pre-submit checks, one call, one verdict: target, tracked,
+  skill-scripts, source_validator, download_files, rpmspec, prep,
+  spec-cleaner, changes-lint, changes-guard, changes-patches,
+  build-summary, spec-notices, spec-header, spec-comments, patch-tags,
+  changes-entry, source-binaries. A check that ends UNKNOWN (host
+  limits) is "not proven on this host", never green.
+- `rpmspec` and `%prep` run only inside an OS-enforced sandbox (no
+  network, read-only inputs, fresh HOME, empty env); without a
+  sandbox on the host they end UNKNOWN, never GREEN.
+- A GREEN pre-submit check stamps the exact tree; a red run deletes
+  the stamp. Review, build and RPM-check are separable records; a
+  `.changes`-only diff keeps build and RPM-check but never the
+  review.
 - Pre-filing adversarial audit over the exact final diff, evaluated
   for every product the spec builds for (openSUSE / Leap / SLE /
   SL Micro).
@@ -557,6 +610,17 @@ unchecked dedup. The credentials are read from the `OSC_USERNAME` /
 auth) when present, and filing a submit request requires them (the OBS
 API accepts HTTP Basic auth with oscrc credentials). The values are
 never logged.
+
+## Deployment
+
+- The daemon ships as a rootless podman unit: read-only rootfs, no
+  new privileges, all capabilities dropped, secrets via podman
+  secrets, separate volumes for state, memory, toolstate and scratch,
+  restart on failure, and a nightly update timer the operator enables
+  deliberately.
+- Forge credentials are delivered process/sidecar-scoped to the
+  deterministic executor only; no secret is mounted into an agent or
+  worker sandbox.
 
 ## Layout
 
