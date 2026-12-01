@@ -78,6 +78,17 @@ pub enum Commands {
         #[arg(long, value_name = "project")]
         project: Vec<String>,
     },
+
+    /// run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent
+    // Repeated here even though the root setting propagates to
+    // subcommands: a repeated daemon --config must stay last-wins
+    // if the root ever drops it.
+    #[command(args_override_self = true)]
+    Daemon {
+        /// path to config.yaml (default: config.yaml, or the top-level --config when given before daemon)
+        #[arg(long, value_name = "path")]
+        config: Option<String>,
+    },
 }
 
 /// The shared clap `Command` definition, for the generator.
@@ -383,5 +394,52 @@ mod tests {
         let err = Cli::try_parse_from(["freshcrab", "hygiene", "--help"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
         assert!(err.to_string().contains("hygiene"));
+    }
+
+    #[test]
+    fn daemon_repeated_config_last_wins() {
+        // `args_override_self` on the root propagates to subcommands,
+        // so a repeated daemon --config is last-wins like the
+        // top-level one — never a duplicate error.
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "daemon",
+            "--config",
+            "first.yaml",
+            "--config",
+            "second.yaml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Daemon { config }) => {
+                assert_eq!(config.as_deref(), Some("second.yaml"));
+            }
+            _ => panic!("expected the daemon subcommand"),
+        }
+    }
+
+    #[test]
+    fn daemon_subcommand_args_parse() {
+        let cli = Cli::try_parse_from(["freshcrab", "daemon", "--config", "c.yaml"]).unwrap();
+        match cli.command {
+            Some(Commands::Daemon { config }) => {
+                assert_eq!(config.as_deref(), Some("c.yaml"));
+            }
+            _ => panic!("expected the daemon subcommand"),
+        }
+    }
+
+    #[test]
+    fn top_level_config_before_daemon_parses() {
+        let cli = Cli::try_parse_from(["freshcrab", "--config", "c.yaml", "daemon"]).unwrap();
+        assert_eq!(cli.config, "c.yaml");
+        assert!(matches!(cli.command, Some(Commands::Daemon { .. })));
+    }
+
+    #[test]
+    fn daemon_help_is_a_display_help_error() {
+        let err = Cli::try_parse_from(["freshcrab", "daemon", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(err.to_string().contains("daemon"));
     }
 }

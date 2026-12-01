@@ -12,7 +12,10 @@
 //! The effective mode is resolved once at startup, in this precedence:
 //! CLI flag (`--dry-run` / `--live`) > env var (`FRESHCRAB_DRY_RUN`) >
 //! config file (`dry_run`). It is logged loudly at startup so it is
-//! always obvious which mode is running.
+//! always obvious which mode is running. The daemon re-resolves the
+//! config-sourced value every cycle (see `set_enabled`): a CLI or
+//! env override is fixed for the run, but a config flip takes effect
+//! without a restart.
 //!
 //! Reads are NOT gated: the watcher still polls the collectors in dry-run
 //! (it has to, to say what it WOULD queue), and the queue still evaluates
@@ -20,11 +23,12 @@
 //! external actions are gated.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The global dry-run mode.
 #[derive(Debug)]
 pub struct DryRun {
-    enabled: bool,
+    enabled: AtomicBool,
     plan: RefCell<Vec<String>>,
 }
 
@@ -33,19 +37,28 @@ impl DryRun {
     /// nothing, print the plan); `false` = live.
     pub fn new(enabled: bool) -> Self {
         DryRun {
-            enabled,
+            enabled: AtomicBool::new(enabled),
             plan: RefCell::new(Vec::new()),
         }
     }
 
     /// True when dry-run is on (nothing is written or filed).
     pub fn enabled(&self) -> bool {
-        self.enabled
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Replace the mode, visible to every holder of this `DryRun`
+    /// (the watcher included — it reads the same flag). The daemon
+    /// uses this to re-resolve the config-sourced value each cycle:
+    /// the CLI/env override never reaches here, so a flip only ever
+    /// follows a config edit.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
     }
 
     /// True when live (dry-run off).
     pub fn live(&self) -> bool {
-        !self.enabled
+        !self.enabled()
     }
 
     /// The would-do plan recorded so far (in order). Tests assert on this;
@@ -63,7 +76,7 @@ impl DryRun {
     /// no-op — and a live `DryRun` records nothing even if lines are
     /// passed in, keeping the "live plan is empty" invariant.
     pub fn merge_plan(&self, lines: &[String]) {
-        if self.enabled {
+        if self.enabled() {
             self.plan.borrow_mut().extend(lines.iter().cloned());
         }
     }
@@ -72,7 +85,7 @@ impl DryRun {
     /// the operation may proceed (live mode). In dry-run, records and
     /// prints the would-do action and returns false.
     pub fn allow(&self, action: &str) -> bool {
-        if self.enabled {
+        if self.enabled() {
             self.note(&format!("would: {action}"));
             false
         } else {
@@ -83,7 +96,7 @@ impl DryRun {
     /// Record (and print) a would-do decision, e.g. a would-skip with its
     /// reason. Gating is `allow`'s job.
     pub fn note(&self, message: &str) {
-        if self.enabled {
+        if self.enabled() {
             let line = format!("[dry-run] {message}");
             eprintln!("{line}");
             self.plan.borrow_mut().push(line);
@@ -93,7 +106,7 @@ impl DryRun {
     /// Log the effective mode loudly at startup (stderr, so stdout stays
     /// machine-readable JSON).
     pub fn log_mode(&self) {
-        if self.enabled {
+        if self.enabled() {
             eprintln!("=== freshcrab DRY-RUN mode: no changes will be made ===");
         } else {
             eprintln!("=== freshcrab LIVE mode: changes WILL be made ===");
@@ -139,6 +152,16 @@ pub fn resolve(cli: Option<bool>, env: Option<String>, config: bool) -> Result<D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_enabled_flips_the_guard() {
+        let dry = DryRun::new(true);
+        assert!(!dry.allow("write the queue file"));
+        dry.set_enabled(false);
+        assert!(dry.allow("write the queue file"));
+        dry.set_enabled(true);
+        assert!(!dry.allow("write the queue file"));
+    }
 
     #[test]
     fn allow_live_proceeds() {
