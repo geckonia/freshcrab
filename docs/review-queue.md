@@ -24,6 +24,9 @@ system overview is in `docs/architecture.md`.
   never auto-acts on them. Freshcrab's own Leap filings go through
   the submitter queue and the Leap validation gate
   (`docs/leap-and-cve.md`).
+- The replacement gate for Leap `pool/` pull requests is the
+  exact-tree gate: a pool PR opens only with a GREEN build + PASS
+  review for HEAD's exact tree and base, and never merges.
 - Machinery dependency: the geectl pull-request surface
   (https://github.com/scarabeusiv/geectl/issues/112) — search and show
   for discovery and detail, review-level act for comment and
@@ -110,6 +113,12 @@ is known; until geectl exposes it, every OBS request escalates whole
   identity, the server-side review-event id, and the snapshot hash
   of the exact reviewed revision recorded with the binding; an
   approval missing any of the three authorizes nothing.
+- The binding key covers the reviewed actions, source and target file
+  hashes, and creator; the Gitea key covers kind, id, creator, head,
+  base, base_ref, merge_base, files and base_files — `files` is the
+  head tree, `base_files` the merge-base tree, never the base branch.
+  A record whose key moved on re-check is refused, never updated in
+  place.
 
 ## Discovery
 
@@ -122,6 +131,8 @@ is known; until geectl exposes it, every OBS request escalates whole
   and every Gitea instance in the config, not just the default. If
   more instances are defined, they are all scanned. A submission on
   any instance is a queue item.
+- Discovery lists are uncapped, or their cap is disclosed: a
+  truncated leg reads UNKNOWN, never a complete list.
 - Scoped discovery, not a global search: the queue covers the
   packages freshcrab watches plus its own filings. A global OBS or
   Gitea search has no bounded result set and no per-package
@@ -253,6 +264,8 @@ All signals are read through geectl:
   as any update. Authority gates the direct commit: no accept and
   no direct commit where the acting account holds an explicit
   reviewer role on the package or project (see Authority).
+- A FIXABLE verdict holds the Factory forward while the target still
+  equals the reviewed source; a PR FIXABLE hold always stays.
 
 ## Ruleset
 
@@ -365,6 +378,15 @@ reviewers decline.
   targets. The sweep lists candidates for a human. Enabling them
   is never an auto-fix: tests may need network, which OBS builds
   lack, or hours of runtime.
+
+### Guard rules
+
+- Bot-directive refusal: no merge-ok / approve line in any comment,
+  review or request message.
+- Message rules: prose ≤160 chars, list lines ≤100, ≤1000 total, no
+  work notes, no "only says it forwards".
+- Scmsync rules: no commit on a scmsync checkout; no filing against
+  a scmsync'd Backports project.
 
 ## Queue state
 
