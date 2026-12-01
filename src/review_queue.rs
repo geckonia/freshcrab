@@ -1753,8 +1753,9 @@ impl<'a> ReviewQueue<'a> {
         self.actionable_prioritized(&Config::default(), now)
     }
 
-    /// Records the reviewer may act on now: status `open`, no
-    /// active cooldown (see `cooldown_active`), ordered by
+    /// Records the reviewer may act on now: status `open` or
+    /// `triaged` (discovered, or classified and awaiting action),
+    /// no active cooldown (see `cooldown_active`), ordered by
     /// effective priority, already-attempted records first within
     /// each rank (they are prioritised in the processing
     /// schedule), then file order. The effective priority is the
@@ -1768,7 +1769,9 @@ impl<'a> ReviewQueue<'a> {
         let mut records: Vec<&ReviewRecord> = self
             .records
             .iter()
-            .filter(|r| r.status == "open" && !Self::cooldown_active(r, now))
+            .filter(|r| {
+                (r.status == "open" || r.status == "triaged") && !Self::cooldown_active(r, now)
+            })
             .collect();
         records.sort_by_key(|r| {
             let default = if r.hotfix {
@@ -5264,6 +5267,7 @@ pub fn post_comments(
     dry_run: &DryRun,
     budget: &ActionBudget,
     freshness: Option<&str>,
+    now: u64,
 ) -> Result<CommentReport, ReviewQueueError> {
     if !review_stage_ready(config, ReviewStage::Comment)? {
         return Ok(CommentReport::default());
@@ -5273,7 +5277,7 @@ pub fn post_comments(
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     post_comments_with_scan(
-        config, own_sr_ids, http, &mut queue, dry_run, scan, &ruleset, budget, freshness,
+        config, own_sr_ids, http, &mut queue, dry_run, scan, &ruleset, budget, freshness, now,
     )
 }
 
@@ -5294,6 +5298,7 @@ fn post_comments_with_scan(
     ruleset: &Ruleset,
     budget: &ActionBudget,
     freshness: Option<&str>,
+    now: u64,
 ) -> Result<CommentReport, ReviewQueueError> {
     run_arms(
         http,
@@ -5302,9 +5307,9 @@ fn post_comments_with_scan(
         own_sr_ids,
         queue,
         dry_run,
-        |source, backend, instance, _config, _own_sr_ids, queue, dry_run| {
+        |source, backend, instance, config, _own_sr_ids, queue, dry_run| {
             comment_on(
-                source, backend, instance, queue, dry_run, ruleset, budget, freshness,
+                source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
             )
         },
     )
@@ -5330,6 +5335,13 @@ fn post_comments_with_scan(
 /// A snapshot this run did not refresh is stale: the acting stage
 /// skips it, like classification does, so a refresh outage for an
 /// instance never leaves last run's signals driving an action.
+/// The stage dispatches from the actionable list (see
+/// `ReviewQueue::actionable_prioritized`): targets run in
+/// effective-priority order, and a record still in its self-filed
+/// cooldown is never acted on — the cooldown is a timer before
+/// the reviewer acts. Records already actioned still re-scan:
+/// their skip/adopt accounting is re-verification, not a new
+/// action.
 //
 // The arm drivers take their inputs flat, like the other drivers
 // here; the budget and the freshness token push this one past
@@ -5340,6 +5352,8 @@ pub fn comment_on(
     backend: PullRequestBackend,
     instance: &Instance,
     queue: &mut ReviewQueue,
+    config: &Config,
+    now: u64,
     dry_run: &DryRun,
     ruleset: &Ruleset,
     budget: &ActionBudget,
@@ -5356,7 +5370,20 @@ pub fn comment_on(
     // record, so a flaky `whoami` cannot change the adoption
     // decision mid-arm.
     let acting = acting_login(source, backend, instance);
-    let targets: Vec<ReviewRecord> = queue
+    // The daemon core dispatches from `actionable_prioritized`
+    // (see `ReviewQueue::actionable_prioritized`): the stage
+    // takes its targets in that order — effective priority,
+    // already-attempted first, hotfix first behind security — so
+    // the shared action budget is spent on the highest-priority
+    // items first. Records already actioned still re-scan, in
+    // queue order after the actionable ones: their skip/adopt
+    // accounting is re-verification, not a new action.
+    let actionable: Vec<ReviewRecord> = queue
+        .actionable_prioritized(config, now)
+        .into_iter()
+        .cloned()
+        .collect();
+    let mut targets: Vec<ReviewRecord> = queue
         .entries()
         .iter()
         .filter(|r| {
@@ -5368,7 +5395,24 @@ pub fn comment_on(
         })
         .cloned()
         .collect();
+    targets.sort_by_key(|r| {
+        actionable
+            .iter()
+            .position(|a| a.instance == r.instance && a.reference == r.reference)
+            .unwrap_or(usize::MAX)
+    });
     for (i, record) in targets.iter().enumerate() {
+        // A record still in its self-filed cooldown is never
+        // acted on: the cooldown is a timer before the reviewer
+        // acts, and the actionable list excludes it. Records
+        // already actioned re-scan regardless: the cooldown
+        // expired before they were acted on (or a hotfix
+        // bypassed it), and their skip/adopt accounting is
+        // re-verification, not a new action.
+        if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+            report.skipped_other += 1;
+            continue;
+        }
         let Some(stored) = &record.signal_snapshot else {
             report.skipped_other += 1;
             continue;
@@ -5696,6 +5740,7 @@ pub fn request_changes(
     dry_run: &DryRun,
     budget: &ActionBudget,
     freshness: Option<&str>,
+    now: u64,
 ) -> Result<RequestChangesReport, ReviewQueueError> {
     if !review_stage_ready(config, ReviewStage::RequestChanges)? {
         return Ok(RequestChangesReport::default());
@@ -5705,7 +5750,7 @@ pub fn request_changes(
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     request_changes_with_scan(
-        config, own_sr_ids, http, &mut queue, dry_run, scan, &ruleset, budget, freshness,
+        config, own_sr_ids, http, &mut queue, dry_run, scan, &ruleset, budget, freshness, now,
     )
 }
 
@@ -5726,6 +5771,7 @@ fn request_changes_with_scan(
     ruleset: &Ruleset,
     budget: &ActionBudget,
     freshness: Option<&str>,
+    now: u64,
 ) -> Result<RequestChangesReport, ReviewQueueError> {
     run_arms(
         http,
@@ -5734,9 +5780,9 @@ fn request_changes_with_scan(
         own_sr_ids,
         queue,
         dry_run,
-        |source, backend, instance, _config, _own_sr_ids, queue, dry_run| {
+        |source, backend, instance, config, _own_sr_ids, queue, dry_run| {
             request_changes_on(
-                source, backend, instance, queue, dry_run, ruleset, budget, freshness,
+                source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
             )
         },
     )
@@ -5774,7 +5820,14 @@ fn request_changes_with_scan(
 /// posts; repeated failures stop the arm. A snapshot this run
 /// did not refresh is stale: the acting stage skips it, like
 /// classification does, so a refresh outage for an instance
-/// never leaves last run's signals driving an action.
+/// never leaves last run's signals driving an action. The stage
+/// dispatches from the actionable list (see
+/// `ReviewQueue::actionable_prioritized`): targets run in
+/// effective-priority order, and a record still in its self-filed
+/// cooldown is never acted on — the cooldown is a timer before
+/// the reviewer acts. Records already actioned still re-scan:
+/// their skip/adopt accounting is re-verification, not a new
+/// action.
 //
 // The arm drivers take their inputs flat, like the other drivers
 // here; the budget and the freshness token push this one past
@@ -5785,6 +5838,8 @@ pub fn request_changes_on(
     backend: PullRequestBackend,
     instance: &Instance,
     queue: &mut ReviewQueue,
+    config: &Config,
+    now: u64,
     dry_run: &DryRun,
     ruleset: &Ruleset,
     budget: &ActionBudget,
@@ -5801,7 +5856,20 @@ pub fn request_changes_on(
     // record, so a flaky `whoami` cannot change the adoption or
     // authority decision mid-arm.
     let acting = acting_login(source, backend, instance);
-    let targets: Vec<ReviewRecord> = queue
+    // The daemon core dispatches from `actionable_prioritized`
+    // (see `ReviewQueue::actionable_prioritized`): the stage
+    // takes its targets in that order — effective priority,
+    // already-attempted first, hotfix first behind security — so
+    // the shared action budget is spent on the highest-priority
+    // items first. Records already actioned still re-scan, in
+    // queue order after the actionable ones: their skip/adopt
+    // accounting is re-verification, not a new action.
+    let actionable: Vec<ReviewRecord> = queue
+        .actionable_prioritized(config, now)
+        .into_iter()
+        .cloned()
+        .collect();
+    let mut targets: Vec<ReviewRecord> = queue
         .entries()
         .iter()
         .filter(|r| {
@@ -5813,7 +5881,24 @@ pub fn request_changes_on(
         })
         .cloned()
         .collect();
+    targets.sort_by_key(|r| {
+        actionable
+            .iter()
+            .position(|a| a.instance == r.instance && a.reference == r.reference)
+            .unwrap_or(usize::MAX)
+    });
     for (i, record) in targets.iter().enumerate() {
+        // A record still in its self-filed cooldown is never
+        // acted on: the cooldown is a timer before the reviewer
+        // acts, and the actionable list excludes it. Records
+        // already actioned re-scan regardless: the cooldown
+        // expired before they were acted on (or a hotfix
+        // bypassed it), and their skip/adopt accounting is
+        // re-verification, not a new action.
+        if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+            report.skipped_other += 1;
+            continue;
+        }
         let Some(stored) = &record.signal_snapshot else {
             report.skipped_other += 1;
             continue;
@@ -10703,6 +10788,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -10721,6 +10808,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -10729,6 +10818,134 @@ mod tests {
         assert_eq!(report.posted, 0);
         assert_eq!(report.skipped_unchanged, 1);
         assert_eq!(source.posted().len(), 1);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_skips_record_in_cooldown_then_posts_after() {
+        let path = tmp_path("comment-cooldown");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // Mark the record self-filed at epoch 1000: the reviewer
+        // must not act until 87400 (24 hours).
+        assert!(queue.record_self_filed("default", "obs:123", 1000, &live_run));
+        queue.save(&live_run).unwrap();
+        // During the cooldown the stage posts nothing and counts
+        // the skip; the record stays open with its action decided.
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        assert_eq!(queue.find("default", "obs:123").unwrap().status, "triaged");
+        // After the cooldown the same stage posts.
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000 + 86_400,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(source.posted().len(), 1);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_posts_hotfix_before_routine() {
+        let path = tmp_path("comment-order");
+        let live_run = live();
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            // Routine first in the queue, hotfix second: the stage
+            // still posts the hotfix first (the actionable order:
+            // hotfix ahead of routine, behind security).
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            let mut hotfix = ReviewRecord::new(
+                "obs:124",
+                "default",
+                "obs",
+                "fix typo",
+                "someone",
+                Some(fake_pr_binding()),
+            );
+            hotfix.hotfix = true;
+            queue.upsert(hotfix);
+            for reference in ["obs:123", "obs:124"] {
+                queue.set_signal_snapshot(
+                    "default",
+                    reference,
+                    serde_json::to_value(base_snapshot()).unwrap(),
+                );
+            }
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_show(
+                "obs:124",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(124),
+                    PullRequestStatus::Open,
+                    "devel:foo/foo",
+                    None,
+                )),
+            );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 2);
+        let posted = source.posted();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[0].0, "obs:124");
+        assert_eq!(posted[1].0, "obs:123");
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -10763,6 +10980,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -10792,6 +11011,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &dry(),
             &ruleset,
             &ActionBudget::for_tests(),
@@ -10827,6 +11048,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &dry(),
             &ruleset,
             &budget,
@@ -10839,6 +11062,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &dry(),
             &ruleset,
             &budget,
@@ -10867,6 +11092,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -10893,6 +11120,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -10914,6 +11143,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -10951,6 +11182,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -10974,6 +11207,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11002,6 +11237,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11027,6 +11264,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11070,6 +11309,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11103,6 +11344,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11137,6 +11380,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11227,6 +11472,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11252,6 +11499,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11259,6 +11508,65 @@ mod tests {
         );
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_unchanged, 1);
+        assert_eq!(source.requested().len(), 1);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_skips_record_in_cooldown_then_requests_after() {
+        let path = tmp_path("request-cooldown");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        // The review is asked of freshcrab, so freshcrab has the
+        // authority to request changes.
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::Asked,
+            )])),
+        );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // Mark the record self-filed at epoch 1000: the reviewer
+        // must not act until 87400 (24 hours).
+        assert!(queue.record_self_filed("default", "obs:123", 1000, &live_run));
+        queue.save(&live_run).unwrap();
+        // During the cooldown the stage requests nothing and counts
+        // the skip; the record stays open with its action decided.
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
+        assert_eq!(queue.find("default", "obs:123").unwrap().status, "triaged");
+        // After the cooldown the same stage requests changes.
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000 + 86_400,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 1);
         assert_eq!(source.requested().len(), 1);
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
@@ -11281,6 +11589,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11311,6 +11621,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11360,6 +11672,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11387,6 +11701,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11421,6 +11737,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11452,6 +11770,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &dry(),
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11493,6 +11813,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &dry(),
             &ruleset,
             &budget,
@@ -11505,6 +11827,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &dry(),
             &ruleset,
             &budget,
@@ -11533,6 +11857,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11608,6 +11934,8 @@ mod tests {
             PullRequestBackend::Gitea,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11678,6 +12006,8 @@ mod tests {
             PullRequestBackend::Gitea,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11713,6 +12043,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11738,6 +12070,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11774,6 +12108,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11847,6 +12183,8 @@ mod tests {
             PullRequestBackend::Gitea,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11920,6 +12258,8 @@ mod tests {
             PullRequestBackend::Gitea,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -11994,6 +12334,8 @@ mod tests {
             PullRequestBackend::Gitea,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -12061,6 +12403,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -12094,6 +12438,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -12239,6 +12585,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -12275,6 +12623,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -12313,6 +12663,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -12352,6 +12704,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
@@ -12393,6 +12747,8 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &mut queue,
+            &test_config(),
+            1000,
             &live_run,
             &ruleset,
             &ActionBudget::for_tests(),
