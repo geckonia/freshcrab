@@ -308,6 +308,17 @@ Forges and queues are pluggable: a lab adds a forge — via geectl or
 as a separate forge — or a queue, without changing the planner or the
 observer. GitHub and GitLab are separate, not reached through geectl.
 
+## Transport rule
+
+The daemon is a single process: the watcher and the workers run in
+it, with the durable queue store between them, and there is no
+transport between processes. ZeroMQ is a transport between watcher
+and worker processes, not the queue itself: it provides no
+persistence and no ack/retry, so it never replaces the queue store.
+It is introduced only when work is actually distributed across
+processes or machines
+([#26](https://github.com/geckonia/freshcrab/issues/26)).
+
 ## Updater queue
 
 ### Components
