@@ -29,6 +29,7 @@ pub mod hygiene;
 pub mod notify;
 pub mod obs_gateway;
 pub mod observer;
+pub mod pipeline;
 pub mod queue;
 pub mod review_queue;
 pub mod scope;
