@@ -2865,16 +2865,20 @@ enum BuildCodeKind {
     NoEvidence,
 }
 
-/// The kind of one OBS package build code. `disabled`, `excluded`,
-/// and `locked` carry no evidence either way: the package is not
-/// built in that cell, which is neither green nor failed.
+/// The kind of one OBS package build code. The in-progress set
+/// mirrors geectl's waiting set (and hygiene's `WAITING_BUILD_CODES`):
+/// a `scheduling` cell still carries the previous build's statuses
+/// and a `finished` cell is built but not yet published, so both are
+/// a build in flight. `finishing` is not an OBS code — it appears in
+/// no authoritative enumeration — so it earns no signal. `disabled`,
+/// `excluded`, and `locked` carry no evidence either way: the package
+/// is not built in that cell, which is neither green nor failed.
 fn build_code_kind(code: &str) -> BuildCodeKind {
     match code {
         "succeeded" => BuildCodeKind::Green,
         "failed" | "unresolvable" | "broken" => BuildCodeKind::Failed,
-        "building" | "scheduled" | "dispatching" | "signing" | "finishing" | "blocked" => {
-            BuildCodeKind::Building
-        }
+        "building" | "scheduled" | "scheduling" | "dispatching" | "signing" | "finished"
+        | "blocked" => BuildCodeKind::Building,
         _ => BuildCodeKind::NoEvidence,
     }
 }
@@ -8434,6 +8438,25 @@ mod tests {
         assert_eq!(
             classify_build(&[cell("openSUSE_Tumbleweed", "x86_64", "building")]),
             "building"
+        );
+        // The in-progress set mirrors geectl's waiting set: a
+        // scheduling cell (still carrying the previous build's
+        // statuses) and a finished cell (built, not yet published)
+        // are a build in flight, not no evidence.
+        assert_eq!(
+            classify_build(&[cell("openSUSE_Tumbleweed", "x86_64", "scheduling")]),
+            "building"
+        );
+        assert_eq!(
+            classify_build(&[cell("openSUSE_Tumbleweed", "x86_64", "finished")]),
+            "building"
+        );
+        // "finishing" is not an OBS code: it appears in no
+        // authoritative enumeration (geectl's waiting set, hygiene's),
+        // so it earns no signal.
+        assert_eq!(
+            classify_build(&[cell("openSUSE_Tumbleweed", "x86_64", "finishing")]),
+            "unknown"
         );
         assert_eq!(classify_build(&[]), "unknown");
         assert_eq!(
