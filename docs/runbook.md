@@ -74,7 +74,9 @@ works).
 # instance label after a colon — `obs:api.opensuse.org` — and the
 # queue handle keys on it (`obs:api.opensuse.org:<id>`); a bare
 # entry keys on the forge name. Only `obs` and `gitea` take an
-# instance. Empty (the default) polls no forge; a newly listed
+# instance. A label never contains a colon, so an instance whose
+# URL carries a port is addressed by its geectl alias, or by a
+# bare entry. Empty (the default) polls no forge; a newly listed
 # forge is picked up on the next poll cycle, no restart.
 forges:
   - obs:api.opensuse.org
@@ -98,10 +100,28 @@ cleanup_usage_items_threshold: 5000
 # The queue-store file size in bytes that trips the cleanup
 # threshold trigger. 0 (the default) disables the size leg.
 cleanup_usage_bytes_threshold: 104857600
+
+# Seconds between poll cycles. Default 600 (10 minutes); 0 is
+# rejected (the loop would spin with no pause).
+planner:
+  poll_interval_seconds: 600
 ```
 
-The Bugzilla API key is not a config key: it comes from the
-environment or a mounted secret, and public reads work without one.
+The Bugzilla API key is not a config key: it comes from
+`BUGZILLA_API_KEY` in the environment or a mounted secret, and
+public reads work without one.
+
+## Run the daemon
+
+```sh
+freshcrab daemon
+```
+
+The daemon is the long-running queue planner: it reclaims stale locks at startup, then loops — reload the config, check the budget headroom, poll the forges and ingest submissions as review records, run one pipeline pass, run the cleanup sweeps when a trigger fires — and sleeps `poll_interval_seconds` between cycles. A cycle that fails (a forge down, a pipeline error, a sweep error) is logged and retried next cycle; only a spent monthly budget finishes the daemon cleanly (exit 0). Startup failures — an unreadable queue, a corrupt budget ledger, an unlimited budget on a live run, an unreclaimable store — exit 1.
+
+The daemon reads its config from `--config` (`freshcrab daemon --config d.yaml`, or the top-level `--config` before `daemon`); the startup gates and the per-cycle reloads all read that file.
+
+Dry-run is the default, like the one-shot path: the daemon polls and plans but files nothing until `--live` (or `dry_run: false` in the config). A live run needs a finite observer budget — `token_cap` and/or `money_cap_micros` in the `observer:` section — and refuses to start without one. The kill switch (`kill_switch: true`) pauses the loop: nothing is polled or filed, and the daemon sleeps and re-checks each cycle until it is lifted. Changing the observer budget caps (`token_cap`, `money_cap_micros`), prices, or the action-unit estimate is picked up on the next cycle, like other config changes. Only `budget_file` needs a restart: the ledger file is fixed at startup, so switching files mid-run would split the month's spend across two ledgers. Other config changes — forges, priorities, kill switch, poll interval — are picked up on the next cycle.
 
 ## Dry-run
 
