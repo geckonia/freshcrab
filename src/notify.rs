@@ -31,9 +31,11 @@
 //! goes out, so a human never sees a notification for state that
 //! did not land. A failed save drops the recorded events (see
 //! `Notifier::discard_pending`), so a later stage's flush cannot
-//! send them either. A notification failure never fails the run:
-//! it is a stderr warning, and the queue state change it reports
-//! still stands.
+//! send them either — but a failed send is re-queued separately
+//! from the recorded events, so a later failed save cannot drop
+//! the retry: the state it reports already landed. A notification
+//! failure never fails the run: it is a stderr warning, and the
+//! queue state change it reports still stands.
 //!
 //! Rate limiting is dedup by (event, item): each (event, instance,
 //! instance URL, reference, link) notifies at most once per
@@ -43,17 +45,21 @@
 //! — same ref, new link — notifies again instead of leaving the
 //! human with the stale link; the instance URL is part of the key
 //! so a rebind across two non-default instances does not suppress
-//! the second notify. A failed send is never marked sent: it is
-//! re-queued for the next save-then-flush, so a transient failure
-//! is retried in the same process without a new notify; a later
-//! state change re-notifies across runs.
+//! the second notify. The instance URL and the link are
+//! canonicalized in the key (lowercased scheme and host, default
+//! port dropped — the `same_api_url` equivalence), so a config
+//! respelling of the same instance does not notify twice. A failed
+//! send is never marked sent: it is re-queued for the next
+//! save-then-flush, so a transient failure is retried in the same
+//! process without a new notify; a later state change re-notifies
+//! across runs.
 //!
 //! In dry-run, nothing is sent: the would-send is noted through
 //! the run's `DryRun` at flush time, like every other would-do in
 //! the codebase.
 
 use crate::dry_run::DryRun;
-use crate::http::{HttpClient, UreqClient};
+use crate::http::{scrub_webhook_url, HttpClient, UreqClient};
 use crate::queue::QueueEntry;
 use crate::review_queue::ReviewRecord;
 use geectl::auth::same_api_url;
@@ -126,11 +132,19 @@ impl NotifyItem {
             .filter(|sr_id| !sr_id.is_empty() && sr_id.chars().all(|c| c.is_ascii_digit()))
             .map(|sr_id| format!("{OBS_WEB_BASE}/request/show/{sr_id}"))
             .or_else(|| {
-                Some(format!(
-                    "{OBS_WEB_BASE}/package/show/{}/{}",
-                    entry.target.obs_project(),
-                    entry.package
-                ))
+                // The project and package are built straight into
+                // the link line: a space, `?`, `#`, or newline in
+                // either would yield a malformed URL appended raw,
+                // so an unparsable pair links nothing.
+                let project = entry.target.obs_project();
+                if is_url_path_segment(&project) && is_url_path_segment(&entry.package) {
+                    Some(format!(
+                        "{OBS_WEB_BASE}/package/show/{project}/{}",
+                        entry.package
+                    ))
+                } else {
+                    None
+                }
             });
         NotifyItem {
             instance: "default".to_string(),
@@ -172,13 +186,113 @@ pub fn submission_url(reference: &str, instance_url: &str) -> Option<String> {
         if repo.is_empty() || number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
+        // The repo is two path segments built straight into the
+        // link line: a space, `?`, `#`, or newline in it would
+        // yield a malformed URL (or an injected line) appended raw.
+        // Only the characters an owner/repo name can carry link;
+        // anything else links nothing.
+        let mut segments = repo.split('/');
+        let owner = segments.next().unwrap_or_default();
+        let name = segments.next().unwrap_or_default();
+        if segments.next().is_some() || !is_url_path_segment(owner) || !is_url_path_segment(name) {
+            return None;
+        }
         if instance_url.is_empty() {
             return None;
         }
         let host = instance_url.trim_end_matches('/');
+        if !is_http_base(host) {
+            return None;
+        }
         return Some(format!("{host}/{repo}/pulls/{number}"));
     }
     None
+}
+
+/// True when `text` is a safe URL path segment: ASCII letters,
+/// digits, and `-_.+:` — the characters an OBS project/package or
+/// a Gitea owner/repo name can carry. (`:` is a legal path
+/// character; OBS projects use it as a separator.) Anything else
+/// (a space, `?`, `#`, a newline) would break the link line the
+/// segment is built into, so it links nothing instead.
+fn is_url_path_segment(text: &str) -> bool {
+    !text.is_empty()
+        && text != "."
+        && text != ".."
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':'))
+}
+
+/// True when `url` is a usable http(s) base for a link: a scheme
+/// (case-insensitive, like geectl's `split_api_url`), a non-empty
+/// authority with no userinfo, and no whitespace, query, or
+/// fragment — any of those would break (or inject lines into) the
+/// link line, or point it at a host the authority only pretends
+/// to name.
+fn is_http_base(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '"' | '<' | '>'))
+}
+
+/// Canonicalize a URL for the dedup key: lowercased scheme and
+/// host, default port dropped — a refinement of the
+/// `same_api_url` equivalence — so a config respelling (`:443` vs
+/// a bare host, case) of the same instance keys the same. The path
+/// is kept, so distinct API roots stay distinct (unlike
+/// `same_api_url`, which ignores it); spellings it rejects
+/// (non-numeric ports, userinfo, a query or fragment) key as
+/// written instead. An unparsable URL keys as written, with only
+/// trailing slashes trimmed, like today.
+fn canonical_url(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return trimmed.to_string();
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return trimmed.to_string();
+    }
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once("]:") {
+            Some((host, port)) => (format!("[{host}]"), Some(port)),
+            None => (authority.to_string(), None),
+        },
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                (host.to_string(), Some(port))
+            }
+            _ => (authority.to_string(), None),
+        },
+    };
+    let host = host.to_ascii_lowercase();
+    let default_port = if scheme == "https" { "443" } else { "80" };
+    let port = port.filter(|p| *p != default_port);
+    let mut out = format!("{scheme}://{host}");
+    if let Some(port) = port {
+        out.push(':');
+        out.push_str(port);
+    }
+    out.push_str(&path);
+    out
 }
 
 /// One notification event: what happened, to which item. The
@@ -278,7 +392,11 @@ impl NotifyEvent {
     /// the key so an instance-alias rebound — same ref, new link —
     /// notifies again instead of leaving the human with the stale
     /// link; the instance URL is part of the key so the same
-    /// reference on two different instances notifies twice.
+    /// reference on two different instances notifies twice. Both
+    /// the instance URL and the link are canonicalized (see
+    /// `canonical_url`), so a config respelling of the same
+    /// instance — `:443` vs a bare host, case — keys the same
+    /// instead of notifying twice.
     fn dedup_key(&self) -> NotifyKey {
         let (reason, fingerprint) = match self {
             NotifyEvent::BlockedEscalated {
@@ -292,11 +410,11 @@ impl NotifyEvent {
         NotifyKey {
             event: self.kind().to_string(),
             instance: item.instance.clone(),
-            instance_url: item.instance_url.trim_end_matches('/').to_string(),
+            instance_url: canonical_url(&item.instance_url),
             reference: item.reference.clone(),
             reason,
             fingerprint,
-            url: item.url.clone().unwrap_or_default(),
+            url: item.url.as_deref().map_or_else(String::new, canonical_url),
         }
     }
 }
@@ -305,11 +423,12 @@ impl NotifyEvent {
 /// state, with the title and author when present, the instance
 /// when it is not the default, and the link on its own line when
 /// there is one. Informational only: no approve action, no
-/// quoted submission text. The Discord body escapes brackets in
-/// the forge-controlled fields, so a hostile title cannot smuggle
-/// a masked `[text](url)` link past the reader (see
-/// `discord_escape`); the Slack body escapes `&`, `<`, `>` instead
-/// (see `format_message_slack`).
+/// quoted submission text. The Discord body escapes backslashes
+/// and brackets in the forge-controlled fields, and strips
+/// newlines, so a hostile title cannot smuggle a masked
+/// `[text](url)` link — or an injected line — past the reader (see
+/// `discord_escape`); the Slack body escapes `&`, `<`, `>` and
+/// strips newlines instead (see `format_message_slack`).
 fn format_message(event: &NotifyEvent) -> String {
     format_message_for(event, false)
 }
@@ -324,21 +443,39 @@ fn format_message_slack(event: &NotifyEvent) -> String {
     format_message_for(event, true)
 }
 
+/// Strip line breaks: `\r` and `\n`, and the Unicode separators
+/// U+2028, U+2029, and U+0085, which Discord/Slack clients also
+/// render as line breaks. A forge-controlled field must not inject
+/// extra lines into the one-line head (or forge a freshcrab-styled
+/// line in the operator channel).
+fn strip_newlines(text: &str) -> String {
+    text.replace(['\r', '\n', '\u{2028}', '\u{2029}', '\u{85}'], "")
+}
+
 /// Escape `&`, `<`, `>` for Slack: `&` first, so the entities
-/// themselves are not re-escaped.
+/// themselves are not re-escaped. Newlines are stripped first, so
+/// a forge-controlled field cannot inject extra lines (see
+/// `discord_escape`).
 fn slack_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
+    strip_newlines(text)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-/// Escape `[` and `]` for Discord: a backslash before a bracket
-/// stops Discord's markdown from reading `[text](url)` as a masked
-/// hyperlink, so a hostile title, author, or reference stays
-/// literal text. Only the brackets need breaking: without an
+/// Escape for Discord: the backslash first, then `[` and `]`.
+/// A backslash before a bracket stops Discord's markdown from
+/// reading `[text](url)` as a masked hyperlink, so a hostile title,
+/// author, or reference stays literal text — and the backslash
+/// must go first, or a hostile backslash of its own un-escapes the
+/// bracket that follows it (`\[` would read as a literal backslash
+/// plus a live `[`). Only the brackets need breaking: without an
 /// opening bracket the link syntax cannot start.
 fn discord_escape(text: &str) -> String {
-    text.replace('[', "\\[").replace(']', "\\]")
+    strip_newlines(text)
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
 }
 
 fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
@@ -422,6 +559,13 @@ pub struct Notifier {
     /// state change they report is saved. Shared across clones,
     /// like `sent`, so every view over one store flushes together.
     pending: Arc<Mutex<Vec<NotifyEvent>>>,
+    /// Failed sends, re-queued by `flush` for the next
+    /// save-then-flush. Kept apart from `pending` on purpose: a
+    /// later stage's failed save drops the recorded events (see
+    /// `discard_pending`), but the retries report state that
+    /// already landed, so the drop must not take them with it.
+    /// Shared across clones, like `pending`.
+    retries: Arc<Mutex<Vec<NotifyEvent>>>,
 }
 
 /// A webhook URL as stored: trimmed, and empty (or whitespace-only)
@@ -452,6 +596,7 @@ impl Notifier {
             client: Arc::new(UreqClient::new()),
             sent: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
+            retries: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -464,6 +609,7 @@ impl Notifier {
             client: Arc::new(UreqClient::new()),
             sent: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
+            retries: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -480,6 +626,7 @@ impl Notifier {
             client,
             sent: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
+            retries: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -493,8 +640,9 @@ impl Notifier {
     /// reports is saved — recording without flushing sends nothing,
     /// so a crash or a failed save before the flush means no
     /// notification goes out for state that did not land. An event
-    /// already sent, or already pending, is not recorded again. A
-    /// disabled sink (no URLs configured) records nothing.
+    /// already sent, already pending, or already queued for retry,
+    /// is not recorded again. A disabled sink (no URLs configured)
+    /// records nothing.
     pub fn notify(&self, event: &NotifyEvent) {
         if !self.enabled() {
             return;
@@ -502,7 +650,11 @@ impl Notifier {
         let key = event.dedup_key();
         let sent = lock_or_recover(&self.sent);
         let mut pending = lock_or_recover(&self.pending);
-        if sent.contains(&key) || pending.iter().any(|e| e.dedup_key() == key) {
+        let retries = lock_or_recover(&self.retries);
+        if sent.contains(&key)
+            || pending.iter().any(|e| e.dedup_key() == key)
+            || retries.iter().any(|e| e.dedup_key() == key)
+        {
             return;
         }
         pending.push(event.clone());
@@ -512,44 +664,75 @@ impl Notifier {
     /// runs this when the save the events report failed: the
     /// pending set is shared across views of the store, so without
     /// the drop a later stage's successful save and flush would
-    /// send notifications for state that never landed.
+    /// send notifications for state that never landed. Retries are
+    /// not dropped: they report state that already landed (an
+    /// earlier save succeeded and only the send failed), so a later
+    /// stage's failed save must not lose them.
     pub fn discard_pending(&self) {
         let mut pending = lock_or_recover(&self.pending);
         pending.clear();
     }
 
     /// Send every recorded event, in recording order, once per
-    /// (event, item). Call after the state change the events
-    /// report is saved: a failed save drops the recorded events
-    /// (see `discard_pending`), so no notification goes out for
-    /// state that did not land, and a later stage's flush cannot
-    /// send them either. A channel with no URL configured is skipped; a
+    /// (event, item) — retries first, then the newly recorded
+    /// events. Call after the state change the events report is
+    /// saved: a failed save drops the recorded events (see
+    /// `discard_pending`), so no notification goes out for state
+    /// that did not land, and a later stage's flush cannot send
+    /// them either. A channel with no URL configured is skipped; a
     /// failed send is a stderr warning, never an error — the
     /// notification never fails the run — and the event is
-    /// re-queued for the next save-then-flush, so a transient
-    /// failure is retried without a new notify. A failed save
-    /// before that retry drops the re-queued event too (see
-    /// `discard_pending`), so the retry is lost with it. A later
-    /// state change that produces a new event re-notifies. An event is marked
-    /// sent only when every configured channel accepted it: a
-    /// partial failure retries the whole event (and may duplicate
-    /// the channel that accepted it). In dry-run, nothing is sent:
-    /// the would-send is noted through `dry_run` instead, and the
+    /// re-queued, apart from the recorded events, for the next
+    /// save-then-flush, so a transient failure is retried without
+    /// a new notify. A failed save before that retry drops the
+    /// recorded events but not the retry (see `discard_pending`):
+    /// the retry reports state that already landed, so it survives
+    /// for the next save-then-flush. A later state change that
+    /// produces a new event re-notifies. An event is marked sent
+    /// only when every configured channel accepted it: a partial
+    /// failure retries the whole event (and may duplicate the
+    /// channel that accepted it). In dry-run, nothing is sent:
+    /// the would-send is noted through `dry_run` instead, once per
+    /// configured channel in that channel's rendering, and the
     /// event is marked sent so it is not noted again.
     pub fn flush(&self, dry_run: &DryRun) {
         if !self.enabled() {
             return;
         }
-        let events = {
-            let mut pending = lock_or_recover(&self.pending);
-            std::mem::take(&mut *pending)
+        // Retries first: they report the oldest landed state, and
+        // they stay ahead of events recorded since.
+        let mut events = {
+            let mut retries = lock_or_recover(&self.retries);
+            std::mem::take(&mut *retries)
         };
+        {
+            let mut pending = lock_or_recover(&self.pending);
+            events.extend(std::mem::take(&mut *pending));
+        }
+        // Dedup by key, keeping the first occurrence: `notify`
+        // dedups against both sets, so a duplicate here means a
+        // bug — but a double send is user-visible, so the flush
+        // never sends one twice.
+        let mut seen = HashSet::new();
+        events.retain(|e| seen.insert(e.dedup_key()));
         let mut failed = Vec::new();
         for event in &events {
             let key = event.dedup_key();
             let message = format_message(event);
             if dry_run.enabled() {
-                dry_run.note(&format!("would notify: {message}"));
+                // Preview per configured channel, in that
+                // channel's rendering: a Slack-only deployment
+                // must not preview Discord bracket-escaping it
+                // will never send (and vice versa).
+                if self.discord_url.is_some() {
+                    dry_run.note(&format!("would notify (discord): {message}"));
+                }
+                if self.slack_url.is_some() {
+                    dry_run.note(&format!(
+                        "would notify (slack): {}",
+                        format_message_slack(event)
+                    ));
+                }
                 lock_or_recover(&self.sent).insert(key);
                 continue;
             }
@@ -565,14 +748,24 @@ impl Notifier {
                 })
                 .to_string();
                 if let Err(e) = self.client.post_json(url, &body) {
-                    eprintln!("warning: discord notification failed: {e}");
+                    // Scrub the URL at the call site too: only
+                    // `UreqClient` redacts it, and any other impl
+                    // (a fake, a future client) may print it
+                    // verbatim into the failure message.
+                    eprintln!(
+                        "warning: discord notification failed: {}",
+                        scrub_webhook_url(url, &e.to_string())
+                    );
                     ok = false;
                 }
             }
             if let Some(url) = &self.slack_url {
                 let body = serde_json::json!({"text": format_message_slack(event)}).to_string();
                 if let Err(e) = self.client.post_json(url, &body) {
-                    eprintln!("warning: slack notification failed: {e}");
+                    eprintln!(
+                        "warning: slack notification failed: {}",
+                        scrub_webhook_url(url, &e.to_string())
+                    );
                     ok = false;
                 }
             }
@@ -586,14 +779,14 @@ impl Notifier {
             // A failed send is re-queued for the next
             // save-then-flush, not dropped: a transient failure
             // must not silently lose the notification. The failed
-            // events keep their order and stay ahead of events
-            // recorded since, and a later notify of the same event
-            // dedups against the re-queued one instead of
-            // recording it twice.
-            let mut pending = lock_or_recover(&self.pending);
-            let rest: Vec<NotifyEvent> = pending.drain(..).collect();
-            pending.extend(failed);
-            pending.extend(rest);
+            // events keep their order in the retry set, apart from
+            // the recorded events — a later stage's failed save
+            // drops the recorded events (see `discard_pending`)
+            // but must not drop these retries, which report state
+            // that already landed. A later notify of the same event
+            // dedups against the retry instead of recording it twice.
+            let mut retries = lock_or_recover(&self.retries);
+            retries.extend(failed);
         }
     }
 
@@ -1017,18 +1210,18 @@ mod tests {
 
     #[test]
     fn notify_dry_run_flush_marks_sent() {
-        // A dry-run flush notes the would-send once: a second
-        // notify + flush does not note it again.
+        // A dry-run flush notes the would-send once per channel:
+        // a second notify + flush does not note it again.
         let (notifier, client) = test_notifier();
         let dry_run = dry();
         let event = NotifyEvent::ReviewQueueItem(test_item());
         notifier.notify(&event);
         notifier.flush(&dry_run);
         assert!(client.posted().is_empty());
-        assert_eq!(dry_run.plan().len(), 1);
+        assert_eq!(dry_run.plan().len(), 2);
         notifier.notify(&event);
         notifier.flush(&dry_run);
-        assert_eq!(dry_run.plan().len(), 1);
+        assert_eq!(dry_run.plan().len(), 2);
     }
 
     #[test]
@@ -1064,6 +1257,12 @@ mod tests {
         let poisoned = notifier.clone();
         let _ = std::thread::spawn(move || {
             let _guard = poisoned.pending.lock().unwrap();
+            panic!("poison the notifier lock");
+        })
+        .join();
+        let poisoned = notifier.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.retries.lock().unwrap();
             panic!("poison the notifier lock");
         })
         .join();
@@ -1129,5 +1328,356 @@ mod tests {
             item.url.as_deref(),
             Some("https://build.opensuse.org/package/show/openSUSE:Factory/foo")
         );
+        // A space or newline in the package name would yield a
+        // malformed URL appended raw as the link line: link nothing.
+        entry.sr_id = None;
+        entry.package = "foo bar".to_string();
+        assert_eq!(NotifyItem::for_package(&entry).url, None);
+        entry.package = "foo\nbar".to_string();
+        assert_eq!(NotifyItem::for_package(&entry).url, None);
+    }
+
+    #[test]
+    fn discord_escape_escapes_backslash_first() {
+        // A hostile backslash of its own un-escapes the bracket
+        // that follows it: `\[` would read as a literal backslash
+        // plus a live `[`, and `[b](evil)` after it would render
+        // as a masked link. The backslash goes first, so the
+        // bracket stays broken.
+        assert_eq!(
+            discord_escape("\\[b](https://evil.example)"),
+            "\\\\\\[b\\](https://evil.example)"
+        );
+        assert_eq!(discord_escape("[b]"), "\\[b\\]");
+        assert_eq!(discord_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn notify_discord_body_breaks_hostile_backslash_links() {
+        // The same bypass through the message: a backslash before
+        // the bracket must not smuggle the masked link through.
+        let mut item = test_item();
+        item.title = "\\[legit](https://evil.example) look here".to_string();
+        let event = NotifyEvent::ReviewQueueItem(item);
+        let message = format_message(&event);
+        assert!(!message.contains("[legit](https://evil.example)"));
+        assert!(message.contains("\\\\\\[legit\\](https://evil.example)"));
+        assert!(message.ends_with("https://build.opensuse.org/request/show/123"));
+    }
+
+    #[test]
+    fn format_message_strips_newlines_from_forge_fields() {
+        // A forge title can inject extra lines — and forge a
+        // freshcrab-styled line — in the operator channel. The
+        // head stays one line: the injected lines join into it.
+        let mut item = test_item();
+        item.title = "first line\ninjected second line".to_string();
+        item.author = "mallory\r\ninjected author line".to_string();
+        let event = NotifyEvent::ReviewQueueItem(item);
+        let message = format_message(&event);
+        assert_eq!(message.lines().count(), 2);
+        assert!(message
+            .lines()
+            .next()
+            .unwrap()
+            .contains("injected second line"));
+        assert!(message
+            .lines()
+            .next()
+            .unwrap()
+            .contains("injected author line"));
+        let slack = format_message_slack(&event);
+        assert_eq!(slack.lines().count(), 2);
+        // The Unicode separators render as line breaks in
+        // Discord/Slack clients too: they are stripped as well.
+        // (Rust's `lines()` does not split on them, so assert on
+        // the characters themselves.)
+        let mut item = test_item();
+        item.title = "first\u{2028}second\u{2029}third\u{85}fourth".to_string();
+        let message = format_message(&NotifyEvent::ReviewQueueItem(item));
+        assert!(!message.contains('\u{2028}'));
+        assert!(!message.contains('\u{2029}'));
+        assert!(!message.contains('\u{85}'));
+    }
+
+    #[test]
+    fn submission_url_gitea_rejects_unsafe_repo() {
+        // A space, `?`, `#`, or newline in the repo would yield a
+        // malformed URL appended raw as the link line.
+        assert_eq!(
+            submission_url("gitea:owner/repo with space#42", "https://gitea.example"),
+            None
+        );
+        assert_eq!(
+            submission_url("gitea:owner/repo?x=1#42", "https://gitea.example"),
+            None
+        );
+        assert_eq!(
+            submission_url("gitea:owner/repo#extra#42", "https://gitea.example"),
+            None
+        );
+        assert_eq!(
+            submission_url("gitea:owner/repo\n#42", "https://gitea.example"),
+            None
+        );
+        assert_eq!(
+            submission_url("gitea:owner/repo/sub#42", "https://gitea.example"),
+            None
+        );
+        assert_eq!(
+            submission_url("gitea:owner#42", "https://gitea.example"),
+            None
+        );
+        assert_eq!(
+            submission_url("gitea:../..#42", "https://gitea.example"),
+            None
+        );
+        assert_eq!(
+            submission_url("gitea:./repo#42", "https://gitea.example"),
+            None
+        );
+        // A well-formed repo still links.
+        assert_eq!(
+            submission_url("gitea:owner/repo-name.js#42", "https://gitea.example"),
+            Some("https://gitea.example/owner/repo-name.js/pulls/42".to_string())
+        );
+    }
+
+    #[test]
+    fn submission_url_gitea_rejects_unsafe_host() {
+        assert_eq!(
+            submission_url("gitea:owner/repo#42", "https://gitea.example/x y"),
+            None
+        );
+        assert_eq!(submission_url("gitea:owner/repo#42", "gitea.example"), None);
+        // Userinfo in the host would point the link at the host
+        // after the `@`, not the one before it.
+        assert_eq!(
+            submission_url("gitea:owner/repo#42", "https://gitea.example@evil.example"),
+            None
+        );
+        // The scheme is case-insensitive (geectl accepts it too).
+        assert_eq!(
+            submission_url("gitea:owner/repo#42", "HTTPS://gitea.example"),
+            Some("HTTPS://gitea.example/owner/repo/pulls/42".to_string())
+        );
+        assert_eq!(
+            submission_url("gitea:owner/repo#42", "https://gitea.example"),
+            Some("https://gitea.example/owner/repo/pulls/42".to_string())
+        );
+    }
+
+    #[test]
+    fn dedup_key_canonicalizes_default_port_spelling() {
+        // `:443` vs a bare host is the same instance
+        // (`same_api_url`), so it keys the same: a config
+        // respelling must not notify twice.
+        let mut first = test_item();
+        first.instance_url = "https://api.example.org:443".to_string();
+        first.url = Some("https://api.example.org:443/owner/repo/pulls/1".to_string());
+        let mut second = test_item();
+        second.instance_url = "https://API.example.org".to_string();
+        second.url = Some("https://api.example.org/owner/repo/pulls/1".to_string());
+        assert_eq!(
+            NotifyEvent::ReviewQueueItem(first).dedup_key(),
+            NotifyEvent::ReviewQueueItem(second.clone()).dedup_key()
+        );
+        // Distinct instances still key apart.
+        let mut third = test_item();
+        third.instance_url = "https://api.other.org".to_string();
+        assert_ne!(
+            NotifyEvent::ReviewQueueItem(second).dedup_key(),
+            NotifyEvent::ReviewQueueItem(third).dedup_key()
+        );
+    }
+
+    #[test]
+    fn notify_same_instance_respelling_posts_once() {
+        // The canonical key at work end to end: the same item on
+        // the same instance under two spellings notifies once.
+        let (notifier, client) = test_notifier();
+        let mut first = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        first.instance_url = "https://api.example.org:443".to_string();
+        let mut second = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        second.instance_url = "https://api.example.org".to_string();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(NotifyItem::from_record(
+            &first,
+        )));
+        notifier.notify(&NotifyEvent::ReviewQueueItem(NotifyItem::from_record(
+            &second,
+        )));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+    }
+
+    /// An [`HttpClient`] that fails the first `n` `post_json`
+    /// calls, then succeeds: a transient webhook outage, for the
+    /// retry tests.
+    struct FlakyHttpClient {
+        failures_left: Mutex<usize>,
+        posted: Mutex<Vec<(String, String)>>,
+    }
+
+    impl FlakyHttpClient {
+        fn new(failures: usize) -> Self {
+            FlakyHttpClient {
+                failures_left: Mutex::new(failures),
+                posted: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn posted(&self) -> Vec<(String, String)> {
+            lock_or_recover(&self.posted).clone()
+        }
+    }
+
+    impl HttpClient for FlakyHttpClient {
+        fn get(&self, _url: &str) -> Result<String, crate::http::HttpError> {
+            Err(crate::http::HttpError::Other("flaky get".to_string()))
+        }
+
+        fn post(
+            &self,
+            url: &str,
+            body: &str,
+            _auth: Option<(&str, &str)>,
+        ) -> Result<String, crate::http::HttpError> {
+            lock_or_recover(&self.posted).push((url.to_string(), body.to_string()));
+            Ok(String::new())
+        }
+
+        fn post_json(&self, url: &str, body: &str) -> Result<String, crate::http::HttpError> {
+            let mut left = lock_or_recover(&self.failures_left);
+            if *left > 0 {
+                *left -= 1;
+                return Err(crate::http::HttpError::Other("flaky post_json".to_string()));
+            }
+            drop(left);
+            self.post(url, body, None)
+        }
+    }
+
+    #[test]
+    fn notify_discard_pending_keeps_retries() {
+        // A failed send is re-queued apart from the recorded
+        // events: a later stage's failed save drops the recorded
+        // events but must not drop the retry — the state it
+        // reports already landed.
+        let client = Arc::new(FlakyHttpClient::new(2));
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        let event = NotifyEvent::ReviewQueueItem(test_item());
+        notifier.notify(&event);
+        notifier.flush(&live());
+        // Both sends failed: nothing posted, the event is queued
+        // for retry.
+        assert!(client.posted().is_empty());
+        // A second event recorded since must not survive the drop:
+        // only the retry posts on the next flush.
+        let mut other = test_item();
+        other.reference = "obs:124".to_string();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(other));
+        // A later stage's save fails: the recorded events drop —
+        // but the retry survives the drop.
+        notifier.discard_pending();
+        notifier.flush(&live());
+        // The retry posts now that the webhook answers.
+        assert_eq!(client.posted().len(), 2);
+        assert!(client.posted()[0].1.contains("obs:123 needs human review"));
+        // And it is marked sent: a third flush sends nothing new.
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+    }
+
+    #[test]
+    fn notify_retry_dedups_against_new_notify() {
+        // A failed send stays queued for retry: a later notify of
+        // the same event does not record it twice.
+        let client = Arc::new(FlakyHttpClient::new(2));
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        let event = NotifyEvent::ReviewQueueItem(test_item());
+        notifier.notify(&event);
+        notifier.flush(&live());
+        assert!(client.posted().is_empty());
+        notifier.notify(&event);
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+    }
+
+    #[test]
+    fn notify_dry_run_previews_each_channel_in_its_own_rendering() {
+        // A Slack-only deployment previews the Slack rendering,
+        // not the Discord one it will never send (and vice versa).
+        let (notifier, _client) = test_notifier();
+        let dry_run = dry();
+        let mut item = test_item();
+        item.title = "[x] & y".to_string();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(item));
+        notifier.flush(&dry_run);
+        let plan = dry_run.plan();
+        assert_eq!(plan.len(), 2);
+        let discord = plan.iter().find(|l| l.contains("(discord)")).unwrap();
+        let slack = plan.iter().find(|l| l.contains("(slack)")).unwrap();
+        assert!(discord.contains("\\[x\\]"));
+        assert!(!discord.contains("&amp;"));
+        assert!(slack.contains("&amp;"));
+        assert!(!slack.contains("\\[x\\]"));
+    }
+
+    #[test]
+    fn notify_dry_run_previews_single_channel_only() {
+        // The reported bug was a Slack-only deployment: it must
+        // preview one Slack note, not a Discord one (and vice
+        // versa for a Discord-only sink).
+        let client = Arc::new(FakeHttpClient::new());
+        let slack_only = Notifier::with_urls(
+            None,
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        let dry_run = dry();
+        let mut item = test_item();
+        item.title = "[x] & y".to_string();
+        slack_only.notify(&NotifyEvent::ReviewQueueItem(item.clone()));
+        slack_only.flush(&dry_run);
+        let plan = dry_run.plan();
+        assert_eq!(plan.len(), 1);
+        assert!(plan[0].contains("would notify (slack):"));
+        assert!(plan[0].contains("&amp;"));
+        let discord_only = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client,
+        );
+        let dry_run = dry();
+        discord_only.notify(&NotifyEvent::ReviewQueueItem(item));
+        discord_only.flush(&dry_run);
+        let plan = dry_run.plan();
+        assert_eq!(plan.len(), 1);
+        assert!(plan[0].contains("would notify (discord):"));
+        assert!(plan[0].contains("\\[x\\]"));
+    }
+
+    #[test]
+    fn scrub_webhook_url_replaces_url_and_guards_empty() {
+        // Pins the scrub helper the flush call sites use: a client
+        // impl that formats `... for {url}` into its errors (the
+        // fake does) must not print the webhook secret verbatim.
+        // The print itself reaches stderr only, so the helper is
+        // asserted directly here.
+        let url = "https://discord.example/hook/secret-token";
+        let msg = format!("http status: 500 for {url}");
+        assert_eq!(
+            scrub_webhook_url(url, &msg),
+            "http status: 500 for [webhook url]"
+        );
+        assert_eq!(scrub_webhook_url("", &msg), msg);
     }
 }

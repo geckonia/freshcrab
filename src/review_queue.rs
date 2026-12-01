@@ -6994,6 +6994,9 @@ mod tests {
             "obs:123", "default", "obs", "t", "a", None
         )));
         assert!(q.set_classification("default", "obs:123", "auto", "comment", None, "1"));
+        // Flush before asserting: recording is not sending, so
+        // an empty post list without a flush proves nothing.
+        q.notifier().flush(&live());
         assert!(client.posted().is_empty());
         assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
         q.notifier().flush(&live());
@@ -7031,6 +7034,9 @@ mod tests {
         assert!(q.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "t", "a", None
         )));
+        // Flush before asserting: recording is not sending, so
+        // an empty post list without a flush proves nothing.
+        q.notifier().flush(&live());
         assert!(client.posted().is_empty());
         assert!(q.set_classification("default", "obs:123", "human", "escalate-human", None, "1"));
         q.notifier().flush(&live());
@@ -7049,6 +7055,9 @@ mod tests {
         q.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "t", "a", None,
         ));
+        // Flush before asserting: recording is not sending, so
+        // an empty post list without a flush proves nothing.
+        q.notifier().flush(&live());
         assert!(client.posted().is_empty());
         assert!(q.escalate(
             "default",

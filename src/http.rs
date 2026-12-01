@@ -69,18 +69,35 @@ fn map_ureq_error(e: ureq::Error) -> HttpError {
     }
 }
 
+/// Scrub a webhook URL out of an error message: the URL carries
+/// its secret in the path, so a message that embeds it would print
+/// the credential into the logs. An empty URL has nothing to scrub
+/// — `str::replace` on an empty pattern would corrupt the message
+/// (it inserts the replacement between every character).
+pub(crate) fn scrub_webhook_url(url: &str, msg: &str) -> String {
+    if url.is_empty() {
+        msg.to_string()
+    } else {
+        msg.replace(url, "[webhook url]")
+    }
+}
+
 /// Map a ureq error from a webhook send to [`HttpError`]: a
 /// webhook URL carries its secret in the path, and ureq's
 /// `BadUri` display is `bad uri: {url}` — the whole URL — so a
 /// misconfigured value would print the credential into the logs
-/// the send-failure message goes to. The mapped message never
-/// carries the URL; the channel (named by the caller) is the
-/// only identifier a send failure gets.
+/// the send-failure message goes to. `BadUri` is matched directly
+/// with a fixed message, never carrying the URL (a `replace` would
+/// miss a normalized or encoded spelling of it); every other error
+/// has the configured URL scrubbed out of its text. The mapped
+/// message never carries the URL; the channel (named by the caller)
+/// is the only identifier a send failure gets.
 fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
-    match map_ureq_error(e) {
-        HttpError::AuthRejected(msg) => HttpError::AuthRejected(msg.replace(url, "[webhook url]")),
-        HttpError::NotFound(msg) => HttpError::NotFound(msg.replace(url, "[webhook url]")),
-        HttpError::Other(msg) => HttpError::Other(msg.replace(url, "[webhook url]")),
+    let text = e.to_string();
+    match e {
+        ureq::Error::BadUri(_) => HttpError::Other("bad webhook uri".to_string()),
+        ureq::Error::StatusCode(404) => HttpError::NotFound(scrub_webhook_url(url, &text)),
+        _ => HttpError::Other(scrub_webhook_url(url, &text)),
     }
 }
 
@@ -685,6 +702,36 @@ mod tests {
         assert!(
             !msg.contains(url),
             "malformed webhook URL leaked into the error: {msg}"
+        );
+    }
+
+    #[test]
+    fn webhook_error_mapper_bad_uri_is_a_fixed_message() {
+        // `BadUri` is matched directly, never scrubbed by replace:
+        // a normalized or encoded spelling of the URL cannot slip
+        // through, and the message carries no URL at all.
+        let err = map_ureq_webhook_error(
+            "https://discord.example/hook/SECRET-TOKEN",
+            ureq::Error::BadUri("https://discord.example/hook/SECRET-TOKEN".to_string()),
+        );
+        assert_eq!(err.to_string(), "http error: bad webhook uri");
+    }
+
+    #[test]
+    fn webhook_error_mapper_scrubs_url_and_guards_empty() {
+        // Any other error has the configured URL scrubbed out of
+        // its text; an empty URL has nothing to scrub, and the
+        // message must pass through uncorrupted.
+        let err = map_ureq_webhook_error(
+            "https://discord.example/hook/SECRET-TOKEN",
+            ureq::Error::StatusCode(500),
+        );
+        assert!(!err.to_string().contains("SECRET-TOKEN"));
+        let err = map_ureq_webhook_error("", ureq::Error::StatusCode(500));
+        assert_eq!(err.to_string(), "http error: http status: 500");
+        assert_eq!(
+            scrub_webhook_url("", "http status: 500"),
+            "http status: 500"
         );
     }
 
