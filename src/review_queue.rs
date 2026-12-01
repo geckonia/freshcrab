@@ -4605,9 +4605,23 @@ fn asked_reviewer_for(backend: PullRequestBackend, login: &str) -> String {
     }
 }
 
+/// True when a reviewer string names `asked`: the string is
+/// `ReviewTarget::describe`, whose parts are joined with ", ", so
+/// one ask can name several targets ("user freshcrab, group foo").
+/// Every part is evaluated, exactly — a part naming the identity
+/// matches, nothing else does. The server re-reads a declined
+/// review with the element's full describe() string (the post flips
+/// the state on the existing element, keeping its other by_*), so
+/// this match is used wherever a re-read review is compared with
+/// the acting identity or the posted opinion.
+fn reviewer_names(reviewer: &str, asked: &str) -> bool {
+    reviewer.split(", ").any(|part| part == asked)
+}
+
 /// Whether the acting identity holds an outstanding asked review
-/// on the fresh pull request: a direct ask of the login, or a
-/// team (Gitea) or group (OBS) ask proven by a membership read.
+/// on the fresh pull request: a direct ask of the login (alone, or
+/// as one target among several in a multi-target ask), or a team
+/// (Gitea) or group (OBS) ask proven by a membership read.
 /// A membership read that fails is an error: the caller fails
 /// closed and the record is skipped, never acted on without
 /// proven authority.
@@ -4621,7 +4635,7 @@ fn holds_asked_review(
     if fresh
         .reviews
         .iter()
-        .any(|r| r.state == OpinionState::Asked && r.reviewer == asked_reviewer)
+        .any(|r| r.state == OpinionState::Asked && reviewer_names(&r.reviewer, &asked_reviewer))
     {
         return Ok(true);
     }
@@ -5478,7 +5492,7 @@ pub fn request_changes_on(
                     head_ok
                         && fresh.reviews.iter().any(|r| {
                             r.state == OpinionState::ChangesRequested
-                                && r.reviewer == reviewer
+                                && reviewer_names(&r.reviewer, &reviewer)
                                 && r.comment == body
                         })
                 }
@@ -5572,7 +5586,7 @@ pub fn request_changes_on(
                         let head_ok = post.source.commit.as_deref() == expected_head;
                         let review_visible = post.reviews.iter().any(|r| {
                             r.state == OpinionState::ChangesRequested
-                                && r.reviewer == opinion.reviewer
+                                && reviewer_names(&r.reviewer, &opinion.reviewer)
                                 && r.comment == body
                         });
                         if post.status == PullRequestStatus::Open && head_ok && review_visible {
@@ -6140,9 +6154,33 @@ mod tests {
                 comment: message.unwrap_or_default().to_string(),
                 when: None,
             };
+            // The server flips the state on the existing review
+            // element (keeping its other by_*), so a later read
+            // shows the element's describe() string, not the
+            // single-target reviewer geectl returns. Record the
+            // posted review with the ask's full reviewer string
+            // when the show answer carries an Asked review naming
+            // the acting user as one part among several; the
+            // returned opinion keeps geectl's form.
+            let mut visible = opinion.clone();
+            for (stored, answer) in &self.show_answers {
+                if *stored == reference.to_string() {
+                    if let Ok(pr) = answer {
+                        if let Some(asked) = pr.reviews.iter().find(|r| {
+                            r.state == OpinionState::Asked
+                                && r.reviewer
+                                    .split(", ")
+                                    .any(|part| part == visible.reviewer.as_str())
+                        }) {
+                            visible.reviewer = asked.reviewer.clone();
+                        }
+                    }
+                    break;
+                }
+            }
             self.requested_reviews
                 .borrow_mut()
-                .push((reference.to_string(), opinion.clone()));
+                .push((reference.to_string(), visible));
             Ok(Some(opinion))
         }
 
@@ -11282,6 +11320,118 @@ mod tests {
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_other, 1);
         assert!(source.requested().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_multi_target_ask_authorizes() {
+        // A review asked of freshcrab as one target among several
+        // authorizes: the reviewer string is `ReviewTarget::describe`,
+        // whose parts are joined with ", ". The post-read models the
+        // server: the declined element re-reads with its full
+        // describe() string, so the verification must match per part
+        // too, or the post escalates.
+        let path = tmp_path("request-multi-target");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let pr = obs_pr_with_reviews(vec![review_opinion(
+            "user freshcrab, group foo",
+            OpinionState::Asked,
+        )]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 1);
+        assert_eq!(source.requested().len(), 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_multi_target_ask_without_login_skips() {
+        // A multi-target ask naming a longer login that merely
+        // contains the acting login does not authorize: parts match
+        // exactly, never by substring.
+        let path = tmp_path("request-multi-target-none");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let pr = obs_pr_with_reviews(vec![review_opinion(
+            "user alice, user freshcrab2",
+            OpinionState::Asked,
+        )]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_adopts_multi_target_declined_review() {
+        // A declined review asked of freshcrab as one target among
+        // several is adopted as ours: the server re-reads the
+        // element with its full describe() string, so adoption must
+        // match per part too.
+        let path = tmp_path("request-multi-target-adopt");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let snapshot = base_snapshot();
+        let body = triage_comment_body(&snapshot, &classify(&ruleset, &snapshot));
+        let mut declined =
+            review_opinion("user freshcrab, group foo", OpinionState::ChangesRequested);
+        declined.comment = body;
+        let pr = obs_pr_with_reviews(vec![declined]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_already_requested, 1);
+        assert!(source.requested().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].action, "request-changes");
+        assert_eq!(record.action_history[0].id, "user freshcrab@srcmd5");
+        queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
