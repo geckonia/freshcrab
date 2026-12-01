@@ -42,6 +42,7 @@ use geectl::pull_request::{
     PullRequestBackend, PullRequestClient, PullRequestRef, PullRequestSearch,
     PullRequestSearchResult, PullRequestStatus, PullRequestSummary,
 };
+use std::collections::HashSet;
 
 /// Map a geectl search error to a source error: a malformed forge
 /// response is a wrong response (the trace is the geectl error,
@@ -400,7 +401,11 @@ impl<'a> SourceRegistry<'a> {
 /// queue handle keys on them, so a second instance is a second
 /// entry with its own client. A forge listed with no client for its
 /// instance (or, for bugwarden, no search) is registered inert, so
-/// the poll report names it.
+/// the poll report names it. Two entries resolving to the same
+/// client register one source: the dedupe key is (forge kind,
+/// resolved client), so a bare `obs` and `obs:api.opensuse.org`
+/// poll the default instance once, while two genuinely distinct
+/// instances still poll separately.
 pub fn build_registry<'a>(
     config: &Config,
     obs: &[(&str, &'a PullRequestClient<'a>)],
@@ -409,6 +414,11 @@ pub fn build_registry<'a>(
     bugzilla_api_key: Option<String>,
 ) -> SourceRegistry<'a> {
     let mut sources: Vec<Box<dyn ForgeSource + 'a>> = Vec::new();
+    // The clients already resolved: (forge kind, client identity).
+    // Two entries naming one instance under different labels
+    // resolve to the same client, so the second registration would
+    // poll that instance twice.
+    let mut seen: HashSet<(ForgeKind, *const PullRequestClient<'a>)> = HashSet::new();
     for entry in &config.forges {
         let Ok(kind) = entry.forge.parse::<ForgeKind>() else {
             // The config parser rejects unknown forge names at load,
@@ -419,6 +429,9 @@ pub fn build_registry<'a>(
         match kind {
             ForgeKind::Obs => match client_for(obs, &entry.instance) {
                 Some(client) => {
+                    if !seen.insert((ForgeKind::Obs, client as *const PullRequestClient<'a>)) {
+                        continue;
+                    }
                     sources.push(Box::new(ObsSource::new(client, &entry.instance)));
                 }
                 None => sources.push(Box::new(InertSource::with_instance(
@@ -429,6 +442,9 @@ pub fn build_registry<'a>(
             },
             ForgeKind::Gitea => match client_for(gitea, &entry.instance) {
                 Some(client) => {
+                    if !seen.insert((ForgeKind::Gitea, client as *const PullRequestClient<'a>)) {
+                        continue;
+                    }
                     sources.push(Box::new(GiteaSource::new(client, &entry.instance)));
                 }
                 None => sources.push(Box::new(InertSource::with_instance(
