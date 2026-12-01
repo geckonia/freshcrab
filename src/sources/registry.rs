@@ -485,7 +485,7 @@ mod tests {
         )
         .unwrap();
         let http = FakeHttpClient::new().with(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component,last_change_time&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
             r#"{"bugs": [{"id": 1, "summary": "a bug", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "c"}]}"#,
         );
         let registry = build_registry(&config, &[], &[], &http, None);
@@ -538,7 +538,7 @@ mod tests {
         let config =
             load_config_text("forges:\n  - bugwarden\n  - github\nbugzilla_search: foo\n").unwrap();
         let http = FakeHttpClient::new().with_status(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component,last_change_time&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
             500,
             "internal error",
         );
@@ -565,7 +565,7 @@ mod tests {
         )
         .unwrap();
         let http = FakeHttpClient::new().with(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component,last_change_time&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
             "{not json",
         );
         let registry = build_registry(&config, &[], &[], &http, None);
