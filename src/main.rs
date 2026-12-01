@@ -602,10 +602,10 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
     let projects = match freshcrab::hygiene::resolve_hygiene_projects_from_env(&config, &projects) {
         Ok(projects) => projects,
         Err(e) => {
-            // The error can name the username (an invalid
-            // OSC_USERNAME is named for diagnosability), so it is
-            // never printed raw: print a static message per case
-            // instead, so no username reaches the log.
+            // The error can name user input (an invalid --project
+            // carries the value), so it is never printed raw: print
+            // a static message per case instead, so no username or
+            // project value reaches the log.
             if e.starts_with("invalid OSC_USERNAME") {
                 eprintln!("invalid OSC_USERNAME: expected a valid OBS username");
             } else if e.starts_with("invalid --project") {
