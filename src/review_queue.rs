@@ -448,7 +448,12 @@ pub struct ReviewRecord {
     /// the normal queue and behind security, and it bypasses the
     /// cooldown on self-owned submissions. Priority is scheduling
     /// only — it never changes authorization, accept, or
-    /// direct-commit rules.
+    /// direct-commit rules. Membership is the live FIXABLE verdict:
+    /// `record_verdict` sets it exactly when the verdict is FIXABLE
+    /// (contributor role) and clears it when the verdict leaves
+    /// FIXABLE or the stamp key moves. A hotfix sighting sticks:
+    /// once true, later sightings never un-hotfix a record (see
+    /// `upsert`).
     #[serde(default)]
     pub hotfix: bool,
     #[serde(default)]
@@ -1259,6 +1264,9 @@ impl<'a> ReviewQueue<'a> {
                     existing.verdict_role = String::new();
                     existing.stamp_key = None;
                     existing.hold = false;
+                    // The hotfix membership rested on the dropped
+                    // verdict, so it goes with it.
+                    existing.hotfix = false;
                     existing.status = "open".to_string();
                     let had_lock = existing.lock.is_some();
                     existing.lock = None;
@@ -1837,8 +1845,8 @@ impl<'a> ReviewQueue<'a> {
     /// reads). The two shapes are not collapsed: an own-change
     /// verdict is binary PASS/BLOCK, so FIXABLE is refused there;
     /// a contributor verdict is ternary PASS/FIXABLE/BLOCK. A
-    /// FIXABLE verdict sets the hold (see `fixable_holds`); any
-    /// other verdict clears it.
+    /// FIXABLE verdict sets the hold (see `fixable_holds`) and the
+    /// hotfix membership; any other verdict clears both.
     ///
     /// A key that moved refuses the verdict: when the record
     /// already carries a stamp key and the re-derived key differs,
@@ -1883,6 +1891,9 @@ impl<'a> ReviewQueue<'a> {
                         existing.verdict_role = String::new();
                         existing.stamp_key = None;
                         existing.hold = false;
+                        // The verdict the membership rested on is
+                        // gone, so the hotfix flag goes with it.
+                        existing.hotfix = false;
                         existing
                             .audit_log
                             .push(format!("{now}: stamp key moved; verdict dropped"));
@@ -1897,6 +1908,15 @@ impl<'a> ReviewQueue<'a> {
                 existing.verdict_role = role.to_string();
                 existing.stamp_key = Some(key.to_string());
                 existing.hold = verdict == "FIXABLE";
+                // Hotfix membership follows the live verdict
+                // exactly, like `hold`: a FIXABLE verdict is the
+                // reviewer finding a concentrated nit (trivial:
+                // changelog wording/format only), and the record
+                // is the hotfix queue's record — processed first
+                // and bypassing the cooldown so the nit is
+                // quick-fixed and forwarded as priority. A
+                // superseding PASS/BLOCK ends the membership.
+                existing.hotfix = verdict == "FIXABLE";
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 Ok(true)
@@ -7109,6 +7129,7 @@ mod tests {
         assert_eq!(record.verdict_role, "contributor");
         assert_eq!(record.stamp_key.as_deref(), Some("a".repeat(64).as_str()));
         assert!(record.hold);
+        assert!(record.hotfix);
         // Recording again under the same key replaces the verdict
         // and clears the hold.
         assert!(queue
@@ -7117,6 +7138,7 @@ mod tests {
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("PASS"));
         assert!(!record.hold);
+        assert!(!record.hotfix);
         // The own-change review is binary: FIXABLE is refused.
         assert!(queue
             .record_verdict(
@@ -7134,6 +7156,7 @@ mod tests {
             queue.find("default", "obs:42").unwrap().verdict.as_deref(),
             Some("BLOCK")
         );
+        assert!(!queue.find("default", "obs:42").unwrap().hotfix);
         // Unknown roles and verdicts are refused, never stored.
         assert!(queue
             .record_verdict("default", "obs:42", "reviewer", "PASS", &"a".repeat(64))
@@ -7162,6 +7185,8 @@ mod tests {
                 &"a".repeat(64)
             )
             .unwrap());
+        // The FIXABLE made it a hotfix; the move must drop that too.
+        assert!(queue.find("default", "obs:42").unwrap().hotfix);
         // The content moved: the re-derived key differs, so the
         // verdict is refused and the old stamp is dropped.
         assert!(queue
@@ -7172,6 +7197,7 @@ mod tests {
         assert_eq!(record.verdict_role, "");
         assert_eq!(record.stamp_key, None);
         assert!(!record.hold);
+        assert!(!record.hotfix);
         assert!(record
             .audit_log
             .iter()
@@ -7246,9 +7272,18 @@ mod tests {
                 target_commit: Some("targetmd5".to_string()),
             }),
         ));
+        // FIXABLE makes it a hotfix; the binding change must drop
+        // the membership with the stamp.
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "PASS", &"a".repeat(64))
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                &"a".repeat(64)
+            )
             .unwrap());
+        assert!(queue.find("default", "obs:42").unwrap().hotfix);
         // A changed binding is a moved key: the stamp goes with
         // the classification.
         queue.upsert(ReviewRecord::new(
@@ -7268,6 +7303,7 @@ mod tests {
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
         assert!(!record.hold);
+        assert!(!record.hotfix);
         assert_eq!(record.tier, "");
         assert!(record.audit_log.iter().any(|e| e.contains("stamp dropped")));
         let _ = fs::remove_file(&path);

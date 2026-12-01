@@ -16,6 +16,13 @@
 //! (a product/component query). An empty search leaves the source
 //! unconfigured: it reports NotConfigured and polls nothing, instead
 //! of polling an unbounded bug list.
+//!
+//! Selection (issue #74): a bug becomes a queue item when it
+//! matches the operator's quicksearch and one of the pinned open
+//! statuses (`OPEN_STATUSES`), within the repositories the daemon
+//! core puts in the `PollScope`. No severity, priority, or keyword
+//! selection — the queue does not triage by them, and keywords are
+//! empty on most bugs.
 
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
@@ -44,10 +51,14 @@ const MAX_POLL_PAGES: u32 = 10;
 /// poll to what the queue can act on.
 const OPEN_STATUSES: &str = "UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED";
 
-/// The bug fields one poll reads: the identity, the title, the
-/// state, the reporter, and the product/component routing hint.
-const INCLUDE_FIELDS: &str =
-    "id,summary,status,creator,assigned_to,product,component,last_change_time";
+/// The bug fields one poll reads: exactly the fields a queue item
+/// carries — the identity, the title, the state, the reporter, and
+/// the product/component routing hint. Nothing else is requested:
+/// `assigned_to` and `last_change_time` were dropped (issue #74) —
+/// no queue item carries an assignee or a last-change time, and the
+/// queue does not triage by severity, priority, or keywords, so
+/// those fields stay unread.
+const INCLUDE_FIELDS: &str = "id,summary,status,creator,product,component";
 
 /// Percent-encode a query value (RFC 3986 unreserved set kept
 /// bare). The standard library has no URL encoder; the search text
