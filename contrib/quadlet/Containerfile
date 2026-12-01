@@ -23,3 +23,6 @@ FROM docker.io/library/debian:bookworm-slim
 WORKDIR /var/lib/freshcrab
 COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab
 ENTRYPOINT ["/usr/local/bin/freshcrab"]
+# Default args: the daemon. The unit Exec overrides this with the
+# same args; Exec is args-only because the ENTRYPOINT supplies argv[0].
+CMD ["daemon", "--config", "/etc/freshcrab/config.yaml"]

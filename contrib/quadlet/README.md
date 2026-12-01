@@ -5,7 +5,7 @@ packaging skill's `contrib/container/` skeleton (issue #44).
 
 | File | What it is |
 |---|---|
-| `freshcrab.container` | the daemon unit: `freshcrab --daemon` |
+| `freshcrab.container` | the daemon unit: `freshcrab daemon --config /etc/freshcrab/config.yaml` |
 | `freshcrab-update.service` | rebuilds the image, restarts the daemon |
 | `freshcrab-update.timer` | nightly update, enabled deliberately |
 | `Containerfile` | minimal daemon image (builds the release binary) |
@@ -57,11 +57,9 @@ unencrypted under the home directory (mode 0600).
 
 ## Run
 
-Not yet: the daemon entry point does not exist. The unit runs the
-daemon binary as `freshcrab --daemon`, and that entry point lands
-with the daemon-core area — until then, do not `enable --now` the
-service (or the update timer, which restarts it): the units install
-fine, but the service would fail to start. Once `--daemon` lands:
+The daemon entry point exists: the unit runs the daemon as
+`freshcrab daemon --config /etc/freshcrab/config.yaml`, reading
+`config.yaml` from the read-only config volume:
 
 ```sh
 systemctl --user enable --now freshcrab.service
@@ -77,9 +75,8 @@ update runs from the start.
 
 - The `opencode serve` process, the socat relay service and the
   host workdir mount are gone: the unit runs the daemon binary as
-  `freshcrab --daemon` (the daemon entry point the daemon-core
-  area wires; it reads `config.yaml` from the read-only config
-  volume).
+  `freshcrab daemon --config /etc/freshcrab/config.yaml` (it reads
+  `config.yaml` from the read-only config volume).
 - The six agent secrets (oscrc, tea config, GitHub hosts, Bugzilla
   API key, SSH key, agent password) are four executor-scoped ones
   (OBS login, Gitea token, Bugzilla API key). The SSH key, tea
