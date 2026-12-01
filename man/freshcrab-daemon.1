@@ -1,0 +1,16 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-daemon 1  "freshcrab-daemon 0.1.1" 
+.SH NAME
+freshcrab\-daemon \- run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent
+.SH SYNOPSIS
+\fBfreshcrab daemon\fR [\fB\-\-config\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent
+.SH OPTIONS
+.TP
+\fB\-\-config\fR \fI<path>\fR
+path to config.yaml (default: config.yaml, or the top\-level \-\-config when given before daemon)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

@@ -43,6 +43,13 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(daemon)
+_arguments "${_arguments_options[@]}" : \
+'--config=[path to config.yaml (default\: config.yaml, or the top-level --config when given before daemon)]:path:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_freshcrab__subcmd__help_commands" \
@@ -56,6 +63,10 @@ _arguments "${_arguments_options[@]}" : \
         curcontext="${curcontext%:*:*}:freshcrab-help-command-$line[1]:"
         case $line[1] in
             (hygiene)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(daemon)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -76,17 +87,29 @@ esac
 _freshcrab_commands() {
     local commands; commands=(
 'hygiene:run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON' \
+'daemon:run the daemon loop\: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__daemon_commands] )) ||
+_freshcrab__subcmd__daemon_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab daemon commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__help_commands] )) ||
 _freshcrab__subcmd__help_commands() {
     local commands; commands=(
 'hygiene:run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON' \
+'daemon:run the daemon loop\: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab help commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__help__subcmd__daemon_commands] )) ||
+_freshcrab__subcmd__help__subcmd__daemon_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help daemon commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__help__subcmd__help_commands] )) ||
 _freshcrab__subcmd__help__subcmd__help_commands() {

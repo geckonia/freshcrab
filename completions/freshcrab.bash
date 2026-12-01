@@ -16,11 +16,17 @@ _freshcrab() {
             ",$1")
                 cmd="freshcrab"
                 ;;
+            freshcrab,daemon)
+                cmd="freshcrab__subcmd__daemon"
+                ;;
             freshcrab,help)
                 cmd="freshcrab__subcmd__help"
                 ;;
             freshcrab,hygiene)
                 cmd="freshcrab__subcmd__hygiene"
+                ;;
+            freshcrab__subcmd__help,daemon)
+                cmd="freshcrab__subcmd__help__subcmd__daemon"
                 ;;
             freshcrab__subcmd__help,help)
                 cmd="freshcrab__subcmd__help__subcmd__help"
@@ -35,7 +41,7 @@ _freshcrab() {
 
     case "${cmd}" in
         freshcrab)
-            opts="-h -V --config --packages --queue --review-ruleset --review-decide --dry-run --live --help --version hygiene help"
+            opts="-h -V --config --packages --queue --review-ruleset --review-decide --dry-run --live --help --version hygiene daemon help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -68,9 +74,41 @@ _freshcrab() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
-        freshcrab__subcmd__help)
-            opts="hygiene help"
+        freshcrab__subcmd__daemon)
+            opts="-h --config --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__help)
+            opts="hygiene daemon help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__help__subcmd__daemon)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
