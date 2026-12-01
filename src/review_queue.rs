@@ -1143,6 +1143,14 @@ impl<'a> ReviewQueue<'a> {
             .copied()
     }
 
+    /// The record for (`instance`, `reference`), if the queue holds
+    /// one. The daemon's ingest uses it to carry the existing
+    /// binding into an upsert: upserting with no binding would reset
+    /// the classification of a record discovery already bound.
+    pub fn record(&self, instance: &str, reference: &str) -> Option<&ReviewRecord> {
+        self.position(instance, reference).map(|i| &self.records[i])
+    }
+
     /// Write the records back into the store and save the whole
     /// store file atomically. In dry-run, prints what it WOULD
     /// write and writes nothing. Terminal pruning (records older

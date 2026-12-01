@@ -569,6 +569,13 @@ fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
+/// Epoch seconds now, for lock/cooldown arithmetic. The daemon loop
+/// and the dispatcher read the clock through this instead of
+/// inlining the `SystemTime` call.
+pub fn now_unix() -> u64 {
+    now_epoch()
+}
+
 /// Maps a package to the devel project's version of it (or None when the
 /// devel project is unknown). Used by `Queue::add` for deduplication.
 pub type DevelVersionCheck<'a> = dyn Fn(&str) -> Option<String> + 'a;

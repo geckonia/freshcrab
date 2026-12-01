@@ -22,7 +22,7 @@ use clap::{CommandFactory, FromArgMatches};
 use freshcrab::cli::Cli;
 use freshcrab::collectors::valid_obs_name;
 use freshcrab::config::load_config;
-use freshcrab::dry_run::resolve as resolve_dry_run;
+use freshcrab::dry_run::{parse_env_bool, resolve as resolve_dry_run};
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
@@ -61,6 +61,30 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(err) => err.exit(),
     };
+    // The daemon subcommand is detected before the hygiene branch
+    // (which moves `cli.command`): the daemon shares the one-shot
+    // setup below (config load, dry-run resolve, clients), so only
+    // its --config is kept here. `--packages` scopes the one-shot
+    // watcher only — the daemon polls the broad default from the
+    // config — and `--review-decide` records a decision with the
+    // one-shot path, never inside the loop; both are refused, like
+    // hygiene's unused flags. `--queue` and `--review-ruleset` are
+    // consumed (the queue store and the pipeline's ruleset), and
+    // `--live` / `--dry-run` set the mode like the one-shot path.
+    let mut daemon_config: Option<Option<String>> = None;
+    if let Some(freshcrab::cli::Commands::Daemon { config }) = &cli.command {
+        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
+            eprintln!("--packages has no effect on daemon: the daemon polls the broad default from the config");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-decide has no effect on daemon: record decisions with the one-shot path"
+            );
+            return ExitCode::from(2);
+        }
+        daemon_config = Some(config.clone());
+    }
     if let Some(freshcrab::cli::Commands::Hygiene { config, project }) = cli.command {
         // A `--config` before `hygiene` is the top-level one: it
         // reaches the subcommand when the subcommand has none of its
@@ -99,7 +123,16 @@ fn main() -> ExitCode {
         let config_path = config.unwrap_or(cli.config);
         return run_hygiene_cli(config_path, project);
     }
-    let config_path = cli.config;
+    // The daemon's --config wins over the top-level one: the
+    // effective path is resolved before the config is loaded, so
+    // the startup gates (observer budget, poll interval) read the
+    // file the daemon actually runs from — and a missing daemon
+    // config fails fast here instead of being silently tolerated
+    // by the per-cycle reload.
+    let config_path = daemon_config
+        .as_ref()
+        .and_then(|c| c.clone())
+        .unwrap_or(cli.config);
     let packages = cli.packages;
     let queue_path = cli.queue;
     let review_ruleset_path = cli.review_ruleset;
@@ -129,8 +162,13 @@ fn main() -> ExitCode {
         }
     }
 
-    // Resolve the effective dry-run mode and log it loudly.
+    // Resolve the effective dry-run mode and log it loudly. The
+    // daemon re-resolves the config-sourced value every cycle, so
+    // the CLI/env override is kept alongside the resolved mode:
+    // Some(v) when the CLI or env fixed the mode at startup, None
+    // when the config decides it (and may flip it per cycle).
     let env_dry_run = std::env::var("FRESHCRAB_DRY_RUN").ok();
+    let dry_run_override = cli_dry_run.or_else(|| env_dry_run.as_deref().and_then(parse_env_bool));
     let dry_run = match resolve_dry_run(cli_dry_run, env_dry_run, config.dry_run) {
         Ok(dry_run) => dry_run,
         Err(e) => {
@@ -194,9 +232,12 @@ fn main() -> ExitCode {
         }
     }
 
-    if config.kill_switch {
+    if config.kill_switch && daemon_config.is_none() {
         // The human message goes to stderr; stdout stays valid JSON
         // (an empty report) so `freshcrab | jq` keeps working when the
+        // pipeline is paused. The daemon does not exit here: its
+        // cycle checks the kill switch each round and runs paused
+        // (logging, sleeping, re-checking) until it is lifted.
         eprintln!("kill switch is on: pipeline paused, nothing queued.");
         println!("[]");
         return ExitCode::from(0);
@@ -247,6 +288,25 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    }
+    if let Some(_daemon_config) = daemon_config {
+        // The config path was resolved above (the subcommand
+        // --config wins); the daemon owns the config from here
+        // (the loop reloads it each cycle from this path).
+        return freshcrab::daemon::run_daemon(
+            &geectl_http,
+            &http,
+            &credentials,
+            &obs,
+            &factory,
+            &watcher,
+            config,
+            &config_path,
+            &queue_path,
+            &review_ruleset_path,
+            &dry_run,
+            dry_run_override,
+        );
     }
     let mut queue = match Queue::open(&queue_path) {
         Ok(queue) => queue,
