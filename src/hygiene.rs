@@ -816,9 +816,12 @@ pub fn resolve_hygiene_projects(
             // home project, so a value that breaks the project name
             // fails here instead of reaching a URL.
             if username.contains(':') || !crate::collectors::valid_obs_name(username) {
-                return Err(format!(
-                    "invalid OSC_USERNAME {username:?}: expected a valid OBS username"
-                ));
+                // The value never goes into the error: it is a
+                // credential, and the error is logged — a static
+                // message keeps the username out of every log.
+                return Err(
+                    "invalid OSC_USERNAME: expected a valid OBS username".to_string(),
+                );
             }
             Ok(vec![format!("home:{username}")])
         }
@@ -1230,10 +1233,14 @@ mod tests {
     fn resolve_projects_rejects_an_invalid_derived_username() {
         use crate::config::load_config_text;
         let cfg = load_config_text("").unwrap();
-        let err = resolve_hygiene_projects(&cfg, &[], Some("foo/bar")).unwrap_err();
-        assert!(err.contains("foo/bar"), "invalid username was not rejected");
-        let err = resolve_hygiene_projects(&cfg, &[], Some("foo:bar")).unwrap_err();
-        assert!(err.contains("foo:bar"), "invalid username was not rejected");
+        // The rejection stays; the value never reaches the error:
+        // it is a credential, and the error is logged — the message
+        // names the variable, never the username.
+        for bad in ["foo/bar", "foo:bar"] {
+            let err = resolve_hygiene_projects(&cfg, &[], Some(bad)).unwrap_err();
+            assert_eq!(err, "invalid OSC_USERNAME: expected a valid OBS username");
+            assert!(!err.contains(bad), "error leaks the invalid username");
+        }
     }
 
     #[test]
