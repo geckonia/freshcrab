@@ -51,6 +51,30 @@ fn bare_packages_fails_on_stderr_with_exit_two_and_empty_stdout() {
     assert!(!out.stderr.is_empty());
 }
 #[test]
+fn packages_dot_segment_refused_with_exit_one() {
+    // `--packages .` is refused at use, before the collectors run:
+    // a dot segment would request Repology `/project/.`.
+    let config_path = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-packages-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&config_path, "").unwrap();
+    let out = freshcrab()
+        .args(["--config", config_path.to_str().unwrap(), "--packages", "."])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&config_path);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("invalid --packages entry"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
 fn hygiene_config_equals_form_reaches_usage() {
     // The `=` form is parsed by clap: `--help` prints the usage
     // to stdout and exits 0 without reading any config or OBS.

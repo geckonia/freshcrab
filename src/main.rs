@@ -20,6 +20,7 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches};
 use freshcrab::cli::Cli;
+use freshcrab::collectors::valid_obs_name;
 use freshcrab::config::load_config;
 use freshcrab::dispatcher::Dispatcher;
 use freshcrab::dry_run::resolve as resolve_dry_run;
@@ -231,6 +232,14 @@ fn main() -> ExitCode {
 
     let entries = match &packages {
         Some(list) => {
+            for package in list {
+                if !valid_obs_name(package) {
+                    eprintln!(
+                        "invalid --packages entry {package:?}: expected a valid OBS package name (a qualified project/package belongs in config `packages`, not `--packages`)"
+                    );
+                    return ExitCode::from(1);
+                }
+            }
             let in_scope: Vec<&str> = list
                 .iter()
                 .map(|s| s.as_str())
