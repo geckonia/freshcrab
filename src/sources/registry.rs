@@ -201,15 +201,15 @@ impl ForgeSource for ObsSource<'_> {
         check_search_result(&result, PullRequestBackend::Obs, "OBS")?;
         // The geectl search itself is unscoped (no per-project
         // filter on the OBS arm): the scope filter applies to the
-        // polled items.
+        // polled items. It runs on the summary's target before the
+        // map: an out-of-scope summary is never cloned into an
+        // item first.
         let items: Vec<SourceItem> = result
             .summaries
             .iter()
+            .filter(|summary| scope.admits(&summary.target.repository))
             .map(|summary| summary_to_item(summary, ForgeKind::Obs, &self.instance))
-            .collect::<Result<Vec<SourceItem>, SourceError>>()?
-            .into_iter()
-            .filter(|item| scope.admits(&item.target))
-            .collect();
+            .collect::<Result<Vec<SourceItem>, SourceError>>()?;
         let truncated = scope.limit.is_some_and(|limit| items.len() > limit);
         let items = match scope.limit {
             Some(limit) => items.into_iter().take(limit).collect(),
@@ -264,15 +264,15 @@ impl ForgeSource for GiteaSource<'_> {
         check_search_result(&result, PullRequestBackend::Gitea, "Gitea")?;
         // The geectl search itself is unscoped for a list of repos
         // (its repo filter takes one repo): the scope filter applies
-        // to the polled items.
+        // to the polled items. It runs on the summary's target
+        // before the map: an out-of-scope summary is never cloned
+        // into an item first.
         let items: Vec<SourceItem> = result
             .summaries
             .iter()
+            .filter(|summary| scope.admits(&summary.target.repository))
             .map(|summary| summary_to_item(summary, ForgeKind::Gitea, &self.instance))
-            .collect::<Result<Vec<SourceItem>, SourceError>>()?
-            .into_iter()
-            .filter(|item| scope.admits(&item.target))
-            .collect();
+            .collect::<Result<Vec<SourceItem>, SourceError>>()?;
         let truncated = scope.limit.is_some_and(|limit| items.len() > limit);
         let items = match scope.limit {
             Some(limit) => items.into_iter().take(limit).collect(),
