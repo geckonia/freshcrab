@@ -243,8 +243,14 @@ impl<'a> Dispatcher<'a> {
                     // The batch stops here with the queue unsaved:
                     // drop the notifications recorded so far, so
                     // the next stage's flush cannot send them for
-                    // state that never landed.
+                    // state that never landed — then flush the
+                    // retries: they report state that already
+                    // landed, and the dispatcher is the last stage,
+                    // so no later flush exists to send them. The
+                    // flush sends retries-only: the recorded events
+                    // were just discarded.
                     queue.notifier().discard_pending();
+                    queue.notifier().flush(self.dry_run);
                     return Err(QueueError(format!(
                         "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
                     )));
@@ -260,8 +266,15 @@ impl<'a> Dispatcher<'a> {
                         // recorded so far, so the next stage's
                         // flush cannot send them for state that
                         // never landed (the pending set is shared
-                        // across views of the store).
+                        // across views of the store) — then flush
+                        // the retries: they report state that
+                        // already landed, and the dispatcher is
+                        // the last stage, so no later flush exists
+                        // to send them. The flush sends
+                        // retries-only: the recorded events were
+                        // just discarded.
                         queue.notifier().discard_pending();
+                        queue.notifier().flush(self.dry_run);
                         return Err(e);
                     }
                     // The save succeeded: send the notifications
@@ -293,8 +306,13 @@ impl<'a> Dispatcher<'a> {
             // recorded, so the next stage's flush cannot send
             // them for state that never landed (see the flush
             // above: the pending set is shared across views of
-            // the store).
+            // the store) — then flush the retries: they report
+            // state that already landed, and the dispatcher is
+            // the last stage, so no later flush exists to send
+            // them. The flush sends retries-only: the recorded
+            // events were just discarded.
             queue.notifier().discard_pending();
+            queue.notifier().flush(self.dry_run);
             return Err(e);
         }
         // The save succeeded: send the notifications the run
@@ -309,6 +327,8 @@ impl<'a> Dispatcher<'a> {
 mod tests {
     use super::*;
     use crate::dry_run::DryRun;
+    use crate::http::{HttpClient, HttpError};
+    use crate::notify::{Notifier, NotifyEvent};
     use crate::obs_gateway::FakeObsGateway;
     use crate::queue::{DedupChecks, QueueEntry, UpdateKind};
     use crate::target::Target;
@@ -317,6 +337,7 @@ mod tests {
     use geectl::obs::MaintainedInstance;
     use std::env;
     use std::fs;
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_path() -> String {
@@ -393,6 +414,89 @@ mod tests {
             daily_sr_cap,
             ..Config::default()
         }
+    }
+
+    /// An [`HttpClient`] that fails the first `n` `post_json`
+    /// calls, then succeeds: a transient webhook outage, for the
+    /// abort-path retry tests. Mirrors the flaky client in the
+    /// notify tests; the dispatcher cannot see that one.
+    struct FlakyHttpClient {
+        failures_left: Mutex<usize>,
+        posted: Mutex<Vec<(String, String)>>,
+    }
+
+    impl FlakyHttpClient {
+        fn new(failures: usize) -> Self {
+            FlakyHttpClient {
+                failures_left: Mutex::new(failures),
+                posted: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn posted(&self) -> Vec<(String, String)> {
+            self.posted.lock().unwrap().clone()
+        }
+    }
+
+    impl HttpClient for FlakyHttpClient {
+        fn get(&self, _url: &str) -> Result<String, HttpError> {
+            Err(HttpError::Other("flaky get".to_string()))
+        }
+
+        fn post(
+            &self,
+            url: &str,
+            body: &str,
+            _auth: Option<(&str, &str)>,
+        ) -> Result<String, HttpError> {
+            self.posted
+                .lock()
+                .unwrap()
+                .push((url.to_string(), body.to_string()));
+            Ok(String::new())
+        }
+
+        fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
+            let mut left = self.failures_left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(HttpError::Other("flaky post_json".to_string()));
+            }
+            drop(left);
+            self.post(url, body, None)
+        }
+    }
+
+    /// Attach a webhook sink whose first two sends fail, then seed
+    /// a retry: one event notified and flushed while the webhook
+    /// is down (both channel sends fail, so the event is queued
+    /// for retry), plus a second event recorded since that must
+    /// not survive an abort. Returns the client so the test can
+    /// assert on what the abort-path flush sent.
+    fn seed_retry(queue: &mut Queue) -> Arc<FlakyHttpClient> {
+        let client = Arc::new(FlakyHttpClient::new(2));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        ));
+        let live = DryRun::new(false);
+        // The seed event reports already-landed state (an earlier
+        // save succeeded and only the send failed): the abort must
+        // still send it.
+        queue.notifier().notify(&NotifyEvent::blocked_package(
+            &entry("seed-pkg", UpdateKind::Routine),
+            "seed reason",
+        ));
+        queue.notifier().flush(&live);
+        assert!(client.posted().is_empty());
+        // Recorded since: the abort discards this one, so it must
+        // never post.
+        queue.notifier().notify(&NotifyEvent::blocked_package(
+            &entry("other-pkg", UpdateKind::Routine),
+            "other reason",
+        ));
+        client
     }
 
     #[test]
@@ -618,6 +722,124 @@ mod tests {
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         assert_eq!(queue.find("bar").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_auth_rejection_flushes_landed_retries() {
+        // The dispatcher is the last stage: an auth rejection
+        // aborts the run, so a retry from an earlier transient
+        // webhook failure would die here if the abort dropped
+        // it — the abort flushes retries-only after discarding
+        // the recorded events.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("bar", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let client = seed_retry(&mut queue);
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.has_open_sr = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let err = dispatcher.dispatch(&mut queue).unwrap_err();
+        assert!(format!("{err}").contains("authentication rejected"));
+        // The retry fired on the abort path; the recorded event
+        // did not.
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted.iter().all(|(_, body)| body.contains("seed-pkg")));
+        assert!(posted.iter().all(|(_, body)| !body.contains("other-pkg")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_filed_save_failure_flushes_landed_retries() {
+        // The filing succeeds but the immediate save fails: the
+        // abort drops the recorded events, then flushes the
+        // retries — the state they report already landed.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        let client = seed_retry(&mut queue);
+        // The save fails: the queue path becomes a directory
+        // after opening (see `failed_save_cleans_up_its_tmp`).
+        fs::create_dir(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let _err = dispatcher.dispatch(&mut queue).unwrap_err();
+        // The retry fired on the abort path; the recorded event
+        // did not.
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted.iter().all(|(_, body)| body.contains("seed-pkg")));
+        assert!(posted.iter().all(|(_, body)| !body.contains("other-pkg")));
+        drop(queue);
+        let _ = fs::remove_dir(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_final_save_failure_flushes_landed_retries() {
+        // The batch escalates (no devel project) and records the
+        // escalation, then the final save fails: the abort drops
+        // the recorded escalation but still flushes the retry.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        let client = seed_retry(&mut queue);
+        fs::create_dir(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.devel_project = Ok(None);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let _err = dispatcher.dispatch(&mut queue).unwrap_err();
+        // The retry fired on the abort path; the escalation
+        // recorded during this run did not (its save failed).
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted.iter().all(|(_, body)| body.contains("seed-pkg")));
+        assert!(posted
+            .iter()
+            .all(|(_, body)| !body.contains("foo escalated")));
+        drop(queue);
+        let _ = fs::remove_dir(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
