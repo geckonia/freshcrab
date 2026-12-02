@@ -120,7 +120,7 @@ pub struct ForgeDescription {
     pub label: String,
 }
 
-/// The health of a forge source, as the last poll left it.
+/// The health of a forge source, as the source reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceHealth {
     /// The forge answers.
@@ -267,9 +267,13 @@ pub trait ForgeSource {
     /// The forge and instance this source polls.
     fn describe(&self) -> ForgeDescription;
 
-    /// The health as the last poll left it. A source that has never
-    /// polled reports Up when it is configured, NotConfigured when
-    /// it is not — health only turns Down on a failed poll.
+    /// The health as the source reports it: Up when it is
+    /// configured, NotConfigured when it is not. No implementation
+    /// tracks poll outcomes — a failed poll does not turn health
+    /// Down; poll failures surface as [`SourceError`] from
+    /// [`poll`](ForgeSource::poll) and as per-forge outcomes in
+    /// the registry instead. `Down` is the variant a poll-tracking
+    /// implementation would return; none returns it yet.
     fn health(&self) -> SourceHealth;
 
     /// Poll for new items in `scope`. A down forge returns
