@@ -464,12 +464,12 @@ impl<'a> Dispatcher<'a> {
                     if let Err(e) = obs.commit(res.id, actual, self.dry_run) {
                         eprintln!("budget commit failed ({e}): stopping dispatch");
                         // The commit failed with the reservation still
-                        // held (commit records the spend before dropping
+                        // held: commit records the spend before dropping
                         // it, so a failed record leaves the hold in
-                        // place): release it without recording spend
-                        // instead of leaking it until the reservation
-                        // TTL expires.
-                        obs.release(res.id);
+                        // place — keep it. Releasing it would report
+                        // zero spent and zero reserved for work that
+                        // ran; the estimate stays counted until the
+                        // reservation TTL expires instead.
                         queue.unlock_entry(&entry.package, self.dry_run)?;
                         break;
                     }
@@ -1765,6 +1765,41 @@ mod tests {
         // the recorded spend, and no reservation is left held.
         assert_eq!(observer.reserved(), (0, 0));
         assert_eq!(observer.spent_today(), (60, 80));
+    }
+
+    #[test]
+    fn dispatch_with_observer_keeps_the_hold_when_the_commit_fails() {
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
+        // Break the ledger after the observer is up: the commit's
+        // save fails. The ledger file becomes a directory, so the
+        // atomic write cannot land.
+        let ledger = observer.path().to_path_buf();
+        fs::remove_file(&ledger).unwrap();
+        fs::create_dir(&ledger).unwrap();
+        let live = DryRun::new(false);
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let report = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        // The batch stopped after the first entry: foo escalated,
+        // bar never attempted and still pending.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+        // The hold is kept — its estimate still counts — and no
+        // spend is recorded: a failed commit changes nothing but
+        // degrading the observer.
+        assert_eq!(observer.reserved(), (30, 40));
+        assert_eq!(observer.spent_today(), (0, 0));
     }
 
     #[test]
