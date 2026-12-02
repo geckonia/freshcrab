@@ -430,6 +430,11 @@ reviewers decline.
 - Stale reset: the update queue's convention — a record stranded in an
   in-progress state by a crashed run is reset to open on the next run,
   after server reconciliation where the record is mutating.
+- Instance rebind: the instance alias is not an identity — the URL
+  is persisted with the record, and an alias rebound to another URL
+  is another instance, so the stored record is dropped and a fresh
+  one inserted instead. Only the self-filed cooldown carries across
+  the rebind; the human decision does not survive it.
 - Guards: `kill_switch` pauses the queue entirely; `report_only`
   suppresses all reviewer writes — comments, review-state changes,
   and follow-up writes, as well as filing; `dry_run` is the global
