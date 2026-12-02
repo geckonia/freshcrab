@@ -791,14 +791,18 @@ impl Observer {
     }
 
     /// Finish a reserved action unit: record the actual spend in
-    /// today's ledger, then release the reservation. The actual
-    /// spend is recorded even when it exceeds the estimate — the
-    /// tokens are already spent, and the ledger must say so. The
-    /// spend is accounted before the reservation is dropped, so a
-    /// failed record leaves the reservation held — its estimate
-    /// still counted — instead of losing both the reservation and
-    /// the spend. A degraded observer refuses before touching the
-    /// reservation, like `check` and `record_spend`.
+    /// today's ledger, persist it, then release the reservation.
+    /// The actual spend is recorded even when it exceeds the
+    /// estimate — the tokens are already spent, and the ledger
+    /// must say so. The spend is accounted and persisted before
+    /// the reservation is dropped, so a failed record or a failed
+    /// save leaves the reservation held — its estimate still
+    /// counted — instead of losing both the reservation and the
+    /// spend; a failed record or save rolls the in-memory ledger —
+    /// and the pruned reservations — back, so a failed commit
+    /// changes nothing but degrading the observer. A degraded
+    /// observer refuses before touching the reservation, like
+    /// `check` and `record_spend`.
     pub fn commit(
         &mut self,
         reservation_id: u64,
@@ -808,6 +812,13 @@ impl Observer {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
+        // Snapshot before the prune: a failed commit restores both
+        // the ledger and the reservations, so it changes nothing
+        // but degrading the observer — the prune itself, and a
+        // rollover inside the spend record, are rolled back with
+        // them.
+        let ledger_before = self.ledger.clone();
+        let reservations_before = self.reservations.clone();
         self.prune_expired_reservations();
         let Some(reservation) = self
             .reservations
@@ -815,11 +826,31 @@ impl Observer {
             .find(|r| r.id == reservation_id)
             .cloned()
         else {
+            self.ledger = ledger_before;
+            self.reservations = reservations_before;
             return Err(BudgetError(format!(
                 "no such reservation: {reservation_id}"
             )));
         };
-        let cost = self.record_spend_inner(reservation.client, &reservation.model, actual)?;
+        // Persist before dropping the reservation: a failed
+        // save leaves the hold in place — its estimate still
+        // counted — instead of losing both the reservation and
+        // the spend. The in-memory ledger is rolled back on a
+        // failed record or a failed save, so a failed commit
+        // changes nothing but degrading the observer.
+        let cost = match self.record_spend_inner(reservation.client, &reservation.model, actual) {
+            Ok(cost) => cost,
+            Err(error) => {
+                self.ledger = ledger_before;
+                self.reservations = reservations_before;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.save(dry_run) {
+            self.ledger = ledger_before;
+            self.reservations = reservations_before;
+            return Err(error);
+        }
         if let Some(position) = self
             .reservations
             .iter()
@@ -827,7 +858,6 @@ impl Observer {
         {
             self.reservations.remove(position);
         }
-        self.save(dry_run)?;
         Ok(cost)
     }
 
@@ -1631,6 +1661,159 @@ mod tests {
         assert_eq!(cost, 5);
         assert_eq!(observer.reserved(), (0, 0));
         assert_eq!(observer.spent_this_month(), (5, 5));
+    }
+
+    #[test]
+    fn commit_changes_nothing_when_accounting_fails_after_rollover() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let dry = DryRun::new(false);
+        // Spend in the current month first, so the ledger has days
+        // a rollover would clear.
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        // Move the ledger back a month and plant an expired hold:
+        // the commit's rollover would clear the days and the prune
+        // would drop the hold, so a failed commit must restore both.
+        let (year, month, _) = today_utc();
+        let (prev_year, prev_month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        let stale = month_key(prev_year, prev_month);
+        observer.ledger.month = stale.clone();
+        observer.reservations.push(Reservation {
+            id: 999,
+            client: BudgetClient::Obs,
+            model: "test-model".to_string(),
+            estimate: TokenUsage {
+                input: 0,
+                output: 0,
+            },
+            estimate_micros: 0,
+            created_secs: now_unix_secs().saturating_sub(RESERVATION_TTL_SECS + 1),
+        });
+        // Drop the model's price: the commit can no longer account
+        // the actual spend, so it must fail with the ledger still
+        // on the stale month, its days intact, and both holds kept.
+        let mut unpriced = settings(1_000_000, 1_000_000_000);
+        unpriced.model_prices.clear();
+        observer.update_settings(unpriced);
+        assert!(observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 5,
+                    output: 0,
+                },
+                &dry,
+            )
+            .is_err());
+        assert_eq!(observer.month(), stale);
+        assert_eq!(observer.spent_this_month(), (100, 100));
+        assert_eq!(observer.reserved(), (10, 10));
+        assert!(observer.reservations.iter().any(|r| r.id == 999));
+        // The price returns: the same reservation still commits —
+        // and the rollover it performs now stands.
+        observer.update_settings(settings(1_000_000, 1_000_000_000));
+        let cost = observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 5,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cost, 5);
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.month(), month_key(year, month));
+        assert_eq!(observer.spent_this_month(), (5, 5));
+    }
+
+    #[test]
+    fn commit_keeps_the_reservation_when_the_save_fails() {
+        let dir = tmpdir();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let settings = ObserverSettings {
+            budget_file: sub.join("budget.json").to_str().unwrap().to_string(),
+            ..settings(300_000, 3_000_000_000)
+        };
+        let queue = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &live).unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let reservation = match decision {
+            BudgetDecision::Proceed(reservation) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        assert_eq!(observer.reserved(), (100, 100));
+        // Break the ledger path after the reservation is held:
+        // the commit's save fails.
+        fs::remove_dir_all(&sub).unwrap();
+        assert!(observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 100,
+                    output: 0
+                },
+                &live
+            )
+            .is_err());
+        // The reservation is still held — its estimate still
+        // counts — and no spend is recorded: a failed commit
+        // changes nothing but degrading the observer.
+        assert_eq!(observer.reserved(), (100, 100));
+        assert_eq!(observer.spent_today(), (0, 0));
+        // The observer is degraded: a retry refuses, like the
+        // other mutating paths, and the hold stays.
+        assert!(observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 100,
+                    output: 0
+                },
+                &live
+            )
+            .is_err());
+        assert_eq!(observer.reserved(), (100, 100));
+        assert_eq!(observer.spent_today(), (0, 0));
     }
 
     #[test]
