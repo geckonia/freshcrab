@@ -1259,11 +1259,12 @@ impl Queue {
     /// a restart); a different executor gets an error naming the
     /// holder. Locking bumps the entry's attempt count: a reclaimed
     /// entry keeps its attempts, so the schedule prioritises
-    /// already-attempted items. Locking a done, blocked, or
-    /// escalated entry is refused: reclaim only looks at
-    /// `in_progress` and `pending` entries, so the lock would pin
-    /// until the prune. In dry-run, logs the would-do and changes
-    /// nothing.
+    /// already-attempted items. Only `pending` and `in_progress`
+    /// entries can be locked (an allowlist, not a refusal list):
+    /// reclaim only looks at those two statuses, so a lock on any
+    /// other status would pin until the prune — including a status
+    /// no code writes any more. In dry-run, logs the would-do and
+    /// changes nothing.
     pub fn lock_entry(
         &mut self,
         package: &str,
@@ -1279,7 +1280,7 @@ impl Queue {
             .iter_mut()
             .find(|e| e.package == package)
             .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
-        if entry.status == "done" || entry.status == "blocked" || entry.status == "escalated" {
+        if entry.status != "pending" && entry.status != "in_progress" {
             return Err(QueueError(format!(
                 "cannot lock {package}: entry is {}",
                 entry.status
@@ -3453,6 +3454,17 @@ mod tests {
         }
         q.set_status("foo", "pending", &live()).unwrap();
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        // An entry carrying a status no code writes any more is
+        // refused too: the lockable set is an allowlist
+        // (pending/in_progress), not a refusal list.
+        let weird_path = tmp_path();
+        let weird_json = r#"[{"package": "foo", "factory_version": "1.9", "upstream_version": "2.0", "source": "repology", "status": "migrating", "created_at": "1", "updated_at": "1"}]"#;
+        fs::write(&weird_path, weird_json).unwrap();
+        let mut weird = Queue::open(&weird_path).unwrap();
+        assert!(weird.lock_entry("foo", "worker-1", 1000, &live()).is_err());
+        drop(weird);
+        let _ = fs::remove_file(&weird_path);
+        let _ = fs::remove_file(format!("{weird_path}.lock"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
