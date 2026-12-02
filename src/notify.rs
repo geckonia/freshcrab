@@ -1638,10 +1638,20 @@ mod tests {
         notifier.flush(&live());
         let json = client.posted_json();
         assert_eq!(json.len(), 2);
+        // The entries are in send order — discord first, then
+        // slack — so the URL pins which channel each body went
+        // to; a swapped or misrouted send fails here, not at the
+        // webhook.
+        assert_eq!(json[0].0, "https://discord.example/hook");
+        assert_eq!(json[1].0, "https://slack.example/hook");
         for (_, body) in &json {
             let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
             assert!(parsed.is_object());
         }
+        let discord: serde_json::Value = serde_json::from_str(&json[0].1).unwrap();
+        assert!(discord.get("content").is_some());
+        let slack: serde_json::Value = serde_json::from_str(&json[1].1).unwrap();
+        assert!(slack.get("text").is_some());
         assert!(json[0].1.contains("needs human review"));
     }
 
