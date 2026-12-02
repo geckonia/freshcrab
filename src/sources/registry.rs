@@ -62,38 +62,79 @@ fn map_search_error(e: GeectlError) -> SourceError {
 /// the signal is the context its HTTP layer writes for one:
 /// `"<url> returned <code>"`, with the server's own diagnosis
 /// appended as `": <summary>"` when the error body carried one.
-/// The status is the code in that one position: the text before
-/// `returned` is the bare URL — a URL carries no literal space —
-/// and the code is followed by the end of the string or the `": "`
-/// summary separator. Anything else that mentions a 5xx is not
-/// the answer's status: the summary is server text, and other
-/// `ServerError` contexts quote wire data, so only that anchored
-/// match counts. A `ServerError` without that shape is a malformed
-/// wire answer (an unparsable document, a body over the cap), not
-/// a failure to retry — and if geectl ever changes the shape, the
-/// error lands as a wrong response, loudly and per-forge, instead
-/// of silently reclassifying.
+/// The status is the code in that one position: the FIRST
+/// shape-valid `returned` anchors the match — an http(s) URL token
+/// right before it, exactly three digits right after it, and a
+/// valid tail (the end of the string, the `": "` summary
+/// separator, or a closing wrapper char when the phrase itself is
+/// quoted). The geectl occurrence always precedes any server text
+/// (geectl 0.3.0 builds the `returned` context exactly once, in
+/// `http.rs::status_action`, and the summary follows it), so a
+/// later `returned` lives in the summary and is server text, and
+/// a prose `returned` before the URL is not the status position.
+/// A `ServerError` without that shape is a malformed wire answer
+/// (an unparsable document, a body over the cap), not a failure
+/// to retry — and if geectl ever changes the shape, the error
+/// lands as a wrong response, loudly and per-forge, instead of
+/// silently reclassifying.
 fn is_transient_server_error(e: &GeectlError) -> bool {
     let context = e.context.trim_end();
-    let Some((before, after)) = context.split_once(" returned ") else {
-        return false;
-    };
-    // The status position is the bare URL: any space before
-    // `returned` means the match sits in prose or quoted wire
-    // data, not in geectl's `<url> returned <code>` shape.
-    if before.contains(' ') {
-        return false;
+    // Scan `returned` occurrences left to right and take the FIRST
+    // shape-valid one: an http(s) URL token right before it,
+    // exactly three digits right after it, and a valid tail. The
+    // geectl occurrence always precedes any server text (geectl
+    // 0.3.0 builds the `returned` context exactly once, in
+    // `http.rs::status_action`, and the summary follows it), so a
+    // later `returned` lives in the summary: a 5xx mentioned there
+    // does not make a 404 answer transient, and a prose `returned`
+    // before the URL does not demote a 5xx to a wrong response.
+    let mut rest = context;
+    while let Some(idx) = rest.find(" returned ") {
+        let before = &rest[..idx];
+        let after = &rest[idx + " returned ".len()..];
+        // The status position is the URL token immediately before
+        // this `returned`: a prefix before it is geectl context
+        // words, and the token may be wrapped in punctuation
+        // (quotes, backticks, parens) or start a new line — strip
+        // the wrapping and the token itself is the bare http(s) URL.
+        if let Some(url_token) = before.split_whitespace().last() {
+            let url = url_token.trim_matches(|c| {
+                matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>')
+            });
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let mut chars = after.chars();
+                let code = match (chars.next(), chars.next(), chars.next()) {
+                    (Some('4'), Some('2'), Some('9')) => Some(true),
+                    (Some('5'), Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
+                        Some(true)
+                    }
+                    (Some(a), Some(b), Some(c))
+                        if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                if let Some(transient) = code {
+                    // Exactly three digits, then the end of the
+                    // string, the summary separator, or a closing
+                    // wrapper char (the `<url> returned <code>`
+                    // phrase itself may be quoted): a fourth digit
+                    // is a longer number, not an HTTP status, and
+                    // any other tail is not geectl's shape.
+                    let tail = chars.as_str();
+                    let tail = tail
+                        .strip_prefix(|c| matches!(c, '"' | '\'' | '`' | ')' | ']' | '>'))
+                        .unwrap_or(tail);
+                    if tail.is_empty() || tail.starts_with(':') {
+                        return transient;
+                    }
+                }
+            }
+        }
+        rest = after;
     }
-    let mut chars = after.chars();
-    let transient = match (chars.next(), chars.next(), chars.next()) {
-        (Some('4'), Some('2'), Some('9')) => true,
-        (Some('5'), Some(a), Some(b)) => a.is_ascii_digit() && b.is_ascii_digit(),
-        _ => false,
-    };
-    // Exactly three digits, then the end of the string or the
-    // summary separator: a fourth digit is a longer number, not an
-    // HTTP status, and any other tail is not geectl's shape.
-    transient && chars.next().is_none_or(|c| c == ':')
+    false
 }
 
 /// Check a geectl search answer for the arm the search ran on: an
@@ -502,7 +543,7 @@ mod tests {
         )
         .unwrap();
         let http = FakeHttpClient::new().with(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101&assigned_to=a%40example.com",
             r#"{"bugs": [{"id": 1, "summary": "a bug", "status": "CONFIRMED", "creator": "a", "assigned_to": "a@example.com", "product": "p", "component": "c"}]}"#,
         );
         let registry = build_registry(&config, &[], &[], &http, None);
@@ -555,7 +596,7 @@ mod tests {
         let config =
             load_config_text("forges:\n  - bugwarden\n  - github\nbugzilla_search: foo\nbugzilla_assignees:\n  - a@example.com\n").unwrap();
         let http = FakeHttpClient::new().with_status(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101&assigned_to=a%40example.com",
             500,
             "internal error",
         );
@@ -582,7 +623,7 @@ mod tests {
         )
         .unwrap();
         let http = FakeHttpClient::new().with(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101&assigned_to=a%40example.com",
             "{not json",
         );
         let registry = build_registry(&config, &[], &[], &http, None);
@@ -648,6 +689,18 @@ mod tests {
             map_search_error(summary_mentions_5xx),
             SourceError::WrongResponse(_)
         ));
+        // Plusky's counterexample: the summary quotes a 5xx URL,
+        // but the answer's own status is 404 — the FIRST
+        // shape-valid `returned` decides, so this is a wrong
+        // response, not a transient failure.
+        let summary_quotes_5xx_url = GeectlError::new(
+            ErrorKind::ServerError,
+            "https://api.opensuse.org/request returned 404: see https://evil.example/x returned 500",
+        );
+        assert!(matches!(
+            map_search_error(summary_quotes_5xx_url),
+            SourceError::WrongResponse(_)
+        ));
         // Wire data quoted in the context is not the status
         // position: the text before `returned` is prose here, not
         // the bare URL.
@@ -658,6 +711,53 @@ mod tests {
         assert!(matches!(
             map_search_error(quoted_5xx),
             SourceError::WrongResponse(_)
+        ));
+        // A prefixed geectl context still carries the transient
+        // status: the FIRST shape-valid `returned` anchors the
+        // match, so context words before it do not demote a 5xx
+        // to a wrong response — even when the prefix itself
+        // contains `returned`.
+        let prefixed = GeectlError::new(
+            ErrorKind::ServerError,
+            "search failed: https://api.opensuse.org/request returned 500",
+        );
+        assert!(matches!(map_search_error(prefixed), SourceError::Down(_)));
+        let prefix_returns = GeectlError::new(
+            ErrorKind::ServerError,
+            "search failed: the request returned an error: https://api.opensuse.org/request returned 500",
+        );
+        assert!(matches!(
+            map_search_error(prefix_returns),
+            SourceError::Down(_)
+        ));
+        // A URL token wrapped in punctuation is still the status
+        // position: the wrapping is stripped before the check.
+        let backticked_url = GeectlError::new(
+            ErrorKind::ServerError,
+            "search failed: `https://api.opensuse.org/request` returned 503",
+        );
+        assert!(matches!(
+            map_search_error(backticked_url),
+            SourceError::Down(_)
+        ));
+        let paren_url = GeectlError::new(
+            ErrorKind::ServerError,
+            "search failed: (https://api.opensuse.org/request) returned 500",
+        );
+        assert!(matches!(map_search_error(paren_url), SourceError::Down(_)));
+        let quoted_url = GeectlError::new(
+            ErrorKind::ServerError,
+            "unexpected response: \"https://example.com/x returned 500\"",
+        );
+        assert!(matches!(map_search_error(quoted_url), SourceError::Down(_)));
+        // ... and so is a URL starting a new line.
+        let newline_url = GeectlError::new(
+            ErrorKind::ServerError,
+            "search failed:\nhttps://api.opensuse.org/request returned 500",
+        );
+        assert!(matches!(
+            map_search_error(newline_url),
+            SourceError::Down(_)
         ));
         // A longer number is not a three-digit HTTP status.
         let four_digits = GeectlError::new(
