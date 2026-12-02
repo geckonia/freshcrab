@@ -422,6 +422,11 @@ reviewers decline.
   those exists the act stays human-only.
 - Re-check: every run re-checks every non-terminal record. A record
   with no server change is skipped without a re-post.
+- Self-filed cooldown: a submission freshcrab filed itself gets a
+  24-hour cooldown before the reviewer acts on it. Recording the
+  filing again restarts the cooldown from the new call; a hotfix
+  record still gets the cooldown recorded, but it never holds it
+  back.
 - Stale reset: the update queue's convention — a record stranded in an
   in-progress state by a crashed run is reset to open on the next run,
   after server reconciliation where the record is mutating.
