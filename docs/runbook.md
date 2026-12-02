@@ -191,7 +191,8 @@ FRESHCRAB_DRY_RUN=false podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro
 ## The dispatcher (report_only: false)
 
 With `report_only: true` (the default) the watcher prints the queue
-and stops. Report-only gates the dispatcher only: the watcher still
+and stops. Report-only gates the dispatcher and the acting review
+stages (no comments posted, no changes requested): the watcher still
 enqueues, and in live mode `queue.json` is written (use `dry_run` to
 prevent all writes). With `report_only: false` the dispatcher runs after the
 watcher: it picks pending queue entries — security (CVE-driven) first,

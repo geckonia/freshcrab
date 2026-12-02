@@ -29,7 +29,8 @@ use crate::observer::Observer;
 use crate::queue::{now_unix, DedupChecks, Queue, QueueEntry};
 use crate::review_queue::{
     classify_records, discover, effective_obs_url, freshness_token, human_handoff_report,
-    own_sr_ids, post_comments, refresh_signals, request_changes, ActionBudget,
+    own_sr_ids, post_comments, refresh_signals, request_changes, review_stage_ready, ActionBudget,
+    ReviewStage,
 };
 use crate::watcher::Watcher;
 use crate::worker::{DryRunExecutor, Worker};
@@ -66,9 +67,10 @@ pub struct PipelineReport {
 /// commits its estimated spend after the outcome (see
 /// `crate::dispatcher`). The review stages run before the
 /// `report_only` return, like the one-shot path: the stage flags
-/// gate the queue's actions, and `dry_run` gates whether they
-/// write — `report_only` only skips the dispatcher (no submit
-/// requests filed).
+/// gate the queue's actions, `dry_run` gates whether they write,
+/// and `report_only` suppresses the acting stages (no comments
+/// posted, no changes requested) as well as the dispatcher (no
+/// submit requests filed).
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
@@ -373,11 +375,14 @@ pub fn run_pipeline_once(
     // stage is off by default and runs only on its explicit
     // go-ahead (`review_comment_stage`); the driver refuses a
     // misordered stage. Like discovery, refresh, and classify,
-    // this runs before the `report_only` return below: the stage
-    // flags gate whether it acts, and `dry_run` gates whether it
-    // writes — `report_only` only skips the dispatcher below (no
-    // submit requests filed), it does not stop this stage from
-    // posting. A failure is logged loudly and the run continues.
+    // this runs before the `report_only` return below — but
+    // `report_only` suppresses it: the stage flags gate whether
+    // it acts, `dry_run` gates whether it writes, and
+    // `report_only` stops it from posting at all. A failure is
+    // logged loudly and the run continues.
+    if config.report_only && config.review_comment_stage {
+        eprintln!("review queue: comment stage skipped: report_only suppresses reviewer writes");
+    }
     match post_comments(
         config,
         &sr_ids,
@@ -428,11 +433,24 @@ pub fn run_pipeline_once(
     // (`review_request_changes_stage`, which needs the comment
     // stage on); the driver refuses a misordered stage. Like the
     // comment stage, this runs before the `report_only` return
-    // below: the stage flags gate whether it acts, and `dry_run`
-    // gates whether it writes — `report_only` only skips the
-    // dispatcher below (no submit requests filed), it does not
-    // stop this stage from requesting changes. A failure is
-    // logged loudly and the run continues.
+    // below — but `report_only` suppresses it: the stage flags
+    // gate whether it acts, `dry_run` gates whether it writes,
+    // and `report_only` stops it from requesting changes at all.
+    // A failure is logged loudly and the run continues.
+    // The skip log fires only when the stage is otherwise ready:
+    // the ordering check runs before the `report_only` check, so
+    // a misordered stage (request-changes on, comment off) errors
+    // in `request_changes` below instead of logging a skip it
+    // never took. The comment stage needs no such gate: its
+    // readiness can never Err (`earlier_on` is hardcoded true).
+    if config.report_only
+        && config.review_request_changes_stage
+        && review_stage_ready(config, ReviewStage::RequestChanges).is_ok()
+    {
+        eprintln!(
+            "review queue: request-changes stage skipped: report_only suppresses reviewer writes"
+        );
+    }
     match request_changes(
         config,
         &sr_ids,
@@ -476,10 +494,11 @@ pub fn run_pipeline_once(
         }
     }
 
-    // Report-only gates the dispatcher only: the watcher above has
-    // already enqueued, and in live mode the queue state file was
-    // already written (the queue is the watcher's staging state, not a
-    // filing). `dry_run` is the flag that prevents all writes.
+    // Report-only gates the dispatcher and the acting review
+    // stages: the watcher above has already enqueued, and in live
+    // mode the queue state file was already written (the queue is
+    // the watcher's staging state, not a filing). `dry_run` is the
+    // flag that prevents all writes.
     if config.report_only {
         let json = serde_json::to_string_pretty(&entries)
             .map_err(|e| format!("cannot serialize queue: {e}"))?;
