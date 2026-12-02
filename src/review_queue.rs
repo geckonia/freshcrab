@@ -2356,7 +2356,7 @@ pub struct Instance {
 /// the ones that could not be scanned, each with its reason. An
 /// unscannable instance is skipped, never silently dropped: it is
 /// named in the discovery report.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct InstanceScan {
     pub instances: Vec<Instance>,
     /// (alias, reason) for each instance with no usable credentials
@@ -3120,7 +3120,24 @@ impl ArmSummary<SignalInstanceReport> for SignalReport {
 /// mirroring `run_arms`. An arm without credentials yields None —
 /// its leg reads UNKNOWN from the search error, never "nothing
 /// pending". A client that fails to build logs loudly and yields
-/// None, so the caller still sees the other arm.
+/// None, so the caller still sees the other arm. A struct, not a
+/// 4-tuple: two trailing `Option<String>` errors invite reading one
+/// as the other (an OBS error taken for a Gitea one).
+pub(crate) struct InstanceClients<'a> {
+    /// The OBS client, when the instance carries OBS credentials
+    /// and the client built.
+    pub obs: Option<ObsClient<'a>>,
+    /// The Gitea client, when the instance carries Gitea
+    /// credentials and the client built.
+    pub gitea: Option<GiteaClient<'a>>,
+    /// The OBS client build error, when credentials were present
+    /// but no client could be built.
+    pub obs_error: Option<String>,
+    /// The Gitea client build error, when credentials were present
+    /// but no client could be built.
+    pub gitea_error: Option<String>,
+}
+
 /// Build the OBS and Gitea clients for an instance. A client that
 /// fails to build is None, and the build error is returned alongside
 /// (not just logged): the status view warns in the view itself when
@@ -3129,12 +3146,7 @@ impl ArmSummary<SignalInstanceReport> for SignalReport {
 pub(crate) fn instance_clients<'a>(
     http: &'a dyn geectl::http::HttpClient,
     instance: &Instance,
-) -> (
-    Option<ObsClient<'a>>,
-    Option<GiteaClient<'a>>,
-    Option<String>,
-    Option<String>,
-) {
+) -> InstanceClients<'a> {
     let (obs, obs_error) = match &instance.obs_credentials {
         Some(creds) => {
             match ObsClient::with_base_and_credentials(http, &instance.url, creds.clone()) {
@@ -3165,7 +3177,12 @@ pub(crate) fn instance_clients<'a>(
         },
         None => (None, None),
     };
-    (obs, gitea, obs_error, gitea_error)
+    InstanceClients {
+        obs,
+        gitea,
+        obs_error,
+        gitea_error,
+    }
 }
 
 /// Run one per-arm function over every instance arm: build the

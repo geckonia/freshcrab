@@ -26,6 +26,7 @@ use crate::discovery::{
     ProjectMetaRead, ReviewerDiscovery, ReviewerRoleRead,
 };
 use crate::dispatcher::Dispatcher;
+use crate::dispatcher::GateSource;
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
@@ -38,8 +39,8 @@ use crate::queue::{
 use crate::review_queue::{
     acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
     freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
-    notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments,
-    refresh_signals, request_changes, review_stage_ready, target_package, ActionBudget,
+    notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments, refresh_signals,
+    request_changes, review_stage_ready, target_package, ActionBudget, PullRequestSource,
     ReviewStage,
 };
 use crate::watcher::{WatchCoverage, Watcher};
@@ -352,7 +353,19 @@ pub fn run_pipeline_once(
     // A discovery failure is logged loudly and the run continues,
     // like the review queue steps above: the buckets inform the
     // gate, they never break the update pipeline.
-    let identities = run_reviewer_discovery(geectl_http, &mut *queue, dry_run);
+    // One instance enumeration for this run, shared by reviewer
+    // discovery and the delta watch below: enumerating twice reads
+    // the geectl config twice, and the two reads can disagree.
+    // On failure both stages log loudly and continue with no
+    // instances, like before.
+    let instance_scan = enumerate_instances();
+    let (identities, fresh_discovery) = match &instance_scan {
+        Ok(scan) => run_reviewer_discovery(geectl_http, &mut *queue, dry_run, scan.clone()),
+        Err(e) => {
+            eprintln!("reviewer discovery: cannot enumerate instances: {e}");
+            (InstanceIdentities::new(), None)
+        }
+    };
 
     // The review queue reads the signal snapshot for every
     // non-terminal record on every run (step 2, report-only: it
@@ -427,12 +440,29 @@ pub fn run_pipeline_once(
     // lives on, never on the filing instance's client.
     let mut delta_obs: std::collections::HashMap<String, geectl::obs::ObsClient<'_>> =
         std::collections::HashMap::new();
-    match enumerate_instances() {
+    // The filing instance's alias: the enumerated instance whose
+    // URL is the effective OBS URL the pipeline files to. The
+    // dispatch gate needs it to scope the reviewer-role
+    // self-filter to the filing instance (see `gate_input`).
+    let mut filing_alias: Option<String> = None;
+    match &instance_scan {
         Ok(scan) => {
             for instance in &scan.instances {
+                if filing_alias.is_none()
+                    && geectl::auth::same_api_url(&instance.url, &filing_url).unwrap_or(false)
+                {
+                    filing_alias = Some(instance.alias.clone());
+                }
                 let (obs_arm, _, _, _) = instance_clients(geectl_http, instance);
                 if let Some(obs_arm) = obs_arm {
-                    delta_obs.insert(instance.alias.clone(), obs_arm);
+                    // One OBS client per alias: two scan entries
+                    // sharing an alias (the two defaults) must not
+                    // overwrite each other — the first entry in
+                    // scan order wins, matching how `filing_alias`
+                    // above takes the first URL match, and the
+                    // gate's per-instance reads stay on the
+                    // instance the alias names.
+                    delta_obs.entry(instance.alias.clone()).or_insert(obs_arm);
                 }
             }
         }
@@ -715,7 +745,36 @@ pub fn run_pipeline_once(
         &config.home_project,
         dry_run,
     );
-    let dispatcher = Dispatcher::new(&worker, config, dry_run);
+    // The dispatch gate (issue #40, component 5) reads the
+    // store's review records plus live OBS reads. The reviewer
+    // record is this run's fresh one when discovery produced
+    // one: a dry run never persists it, so the stored record
+    // would hand the gate the previous run's buckets. The fresh
+    // record does not change mid-run.
+    let obs_user_fallback = match credentials {
+        Some(Credentials::Basic { username, .. }) => Some(username.clone()),
+        _ => None,
+    };
+    // The gate reads open OBS requests on the instance they live
+    // on: the per-instance clients come from the delta watch's
+    // enumeration, which covers the same instances discovery just
+    // scanned. An instance with no client fails the gate closed
+    // for its records (see `gate_input`), never reads on the
+    // filing instance's client.
+    let gate_instance_obs: std::collections::HashMap<String, &geectl::obs::ObsClient<'_>> =
+        delta_obs
+            .iter()
+            .map(|(alias, obs)| (alias.clone(), obs))
+            .collect();
+    let gate_source = PipelineGateSource::new(
+        obs,
+        identities,
+        discovery_for_gate(fresh_discovery),
+        obs_user_fallback,
+        gate_instance_obs,
+        filing_alias,
+    );
+    let dispatcher = Dispatcher::new(&worker, config, dry_run, &gate_source);
     let report = dispatcher
         .dispatch(&mut *queue, observer)
         .map_err(|e| format!("error: dispatch failed: {e}"))?;
@@ -756,6 +815,13 @@ impl ProjectMetaRead for NoMeta {
     }
 
     fn project_has_scmsync(&self, _project: &str) -> Result<bool, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "no OBS arm on this instance: project meta unavailable",
+        ))
+    }
+
+    fn reviewers(&self, _project: &str, _package: &str) -> Result<Vec<String>, GeectlError> {
         Err(GeectlError::new(
             ErrorKind::ServerError,
             "no OBS arm on this instance: project meta unavailable",
@@ -847,15 +913,21 @@ fn run_reviewer_discovery(
     geectl_http: &dyn geectl::http::HttpClient,
     queue: &mut Queue,
     dry_run: &DryRun,
-) -> InstanceIdentities {
-    let scan = match enumerate_instances() {
-        Ok(scan) => scan,
-        Err(e) => {
-            eprintln!("reviewer discovery: cannot enumerate instances: {e}");
-            return InstanceIdentities::new();
-        }
-    };
+    scan: crate::review_queue::InstanceScan,
+) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>) {
     run_reviewer_discovery_with(geectl_http, queue, dry_run, scan)
+}
+
+/// The reviewer-discovery record the dispatch gate reads: this
+/// run's fresh record, and nothing else. A dry run never persists
+/// the fresh record, so the gate reads it from here, not the store
+/// — and when discovery produced no fresh record (it failed this
+/// run), the stored record is stale, never current: presenting it
+/// as current would let the gate PROCEED on the previous run's
+/// buckets after a total discovery failure. The gate fails closed
+/// on None instead (see `gate_input`).
+fn discovery_for_gate(fresh: Option<ReviewerDiscoveryRecord>) -> Option<ReviewerDiscoveryRecord> {
+    fresh
 }
 
 fn run_reviewer_discovery_with(
@@ -863,7 +935,7 @@ fn run_reviewer_discovery_with(
     queue: &mut Queue,
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
-) -> InstanceIdentities {
+) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>) {
     let mut identities = InstanceIdentities::new();
     let mut instances = Vec::new();
     // Scope the legs to the queued packages (Factory name plus
@@ -880,10 +952,11 @@ fn run_reviewer_discovery_with(
     // least the unscoped 50); the detail budget allows four
     // reads per kept row in each leg (one show plus up to three
     // follow-up reads), shared across both legs. A leg dropping
-    // an in-scope row at its cap still reads Truncated and warns
-    // loudly, never silently drops rows. Unscoped (the set could
-    // not be built), the fixed 50-row / 10-lookup budgets apply
-    // as before.
+    // any row at its cap still reads Truncated and warns loudly,
+    // never silently drops rows: a dropped tail row is unproven,
+    // its summary may predate a retarget into scope. Unscoped
+    // (the set could not be built), the fixed 50-row / 10-lookup
+    // budgets apply as before.
     let (packages, unresolved_devel_packages) = queued_package_set(geectl_http, queue, &scan);
     if !unresolved_devel_packages.is_empty() {
         eprintln!(
@@ -911,21 +984,49 @@ fn run_reviewer_discovery_with(
     // config and dispatch skips everything.
     let mut groups: Vec<(String, Vec<&crate::review_queue::Instance>)> = Vec::new();
     for instance in &scan.instances {
+        match groups
+            .iter_mut()
+            .find(|(alias, _)| alias == &instance.alias)
+        {
+            Some((_, members)) => members.push(instance),
+            None => groups.push((instance.alias.clone(), vec![instance])),
+        }
+    }
+    for (alias, members) in &groups {
         // One client per arm, and one acting login per arm: the
         // OBS leg drops the OBS identity's own items, the Gitea
         // leg the Gitea identity's — a single login for both legs
         // misattributes split logins. An arm without credentials
         // is not a failure — its leg reads UNKNOWN from the search
-        // error, never "nothing pending".
-        let (obs, gitea, _, _) = instance_clients(geectl_http, instance);
+        // error, never "nothing pending". Each arm is built from
+        // the first member carrying credentials for it, so the OBS
+        // leg reads on the OBS URL and the Gitea leg on the Gitea
+        // URL, never both on one entry's URL.
+        let mut obs = None;
+        let mut gitea = None;
+        for entry in members {
+            let clients = instance_clients(geectl_http, entry);
+            if obs.is_none() {
+                obs = clients.obs;
+            }
+            if gitea.is_none() {
+                gitea = clients.gitea;
+            }
+            if obs.is_some() && gitea.is_some() {
+                break;
+            }
+        }
         let obs_client = PullRequestClient::new(obs.as_ref(), None);
         let gitea_client = PullRequestClient::new(None, gitea.as_ref());
-        let obs_user = acting_login(&obs_client, PullRequestBackend::Obs, instance);
-        let gitea_user = acting_login(&gitea_client, PullRequestBackend::Gitea, instance);
-        identities.insert(
-            instance.alias.clone(),
-            (obs_user.clone(), gitea_user.clone()),
-        );
+        let obs_user = members
+            .iter()
+            .find(|entry| entry.obs_credentials.is_some())
+            .and_then(|entry| acting_login(&obs_client, PullRequestBackend::Obs, entry));
+        let gitea_user = members
+            .iter()
+            .find(|entry| entry.gitea_credentials.is_some())
+            .and_then(|entry| acting_login(&gitea_client, PullRequestBackend::Gitea, entry));
+        identities.insert(alias.clone(), (obs_user.clone(), gitea_user.clone()));
         let Some(user) = obs_user.clone().or(gitea_user.clone()) else {
             // No acting identity: own items cannot be dropped, so
             // the buckets would be meaningless — record the miss
@@ -935,10 +1036,10 @@ fn run_reviewer_discovery_with(
             // buckets standing as if they were current.
             eprintln!(
                 "reviewer discovery: {} skipped: no acting identity on either arm",
-                strip_newlines(&instance.alias)
+                strip_newlines(alias)
             );
             instances.push(unknown_discovery_instance(
-                &instance.alias,
+                alias,
                 "no acting identity on either arm",
             ));
             continue;
@@ -959,19 +1060,21 @@ fn run_reviewer_discovery_with(
         );
         let complete = discovery.is_complete();
         for warning in &discovery.warnings {
-            eprintln!("reviewer discovery: {} warning: {warning}", instance.alias);
+            eprintln!("reviewer discovery: {} {}", alias, strip_newlines(warning));
         }
         for item in &discovery.unknown_items {
             eprintln!(
                 "reviewer discovery: {} unknown item {}: {}",
-                instance.alias, item.handle, item.reason
+                alias,
+                strip_newlines(&item.handle),
+                strip_newlines(&item.reason)
             );
         }
         eprintln!(
             "reviewer discovery: {} obs={} gitea={} buckets A={} B={} C={} unknown={} complete={complete}",
-            instance.alias,
-            leg_string(&discovery.obs_leg),
-            leg_string(&discovery.gitea_leg),
+            alias,
+            strip_newlines(&leg_string(&discovery.obs_leg)),
+            strip_newlines(&leg_string(&discovery.gitea_leg)),
             discovery.bucket_a.len(),
             discovery.bucket_b.len(),
             discovery.bucket_c.len(),
@@ -980,11 +1083,11 @@ fn run_reviewer_discovery_with(
         if !complete {
             eprintln!(
                 "reviewer discovery: {} incomplete: nothing pending cannot be read from this run",
-                instance.alias
+                alias
             );
         }
         let record = ReviewerDiscoveryInstance {
-            alias: instance.alias.clone(),
+            alias: alias.clone(),
             user,
             obs_leg: strip_newlines(&leg_string(&discovery.obs_leg)),
             gitea_leg: strip_newlines(&leg_string(&discovery.gitea_leg)),
@@ -1007,24 +1110,72 @@ fn run_reviewer_discovery_with(
             strip_newlines(alias),
             strip_newlines(reason)
         );
+        // An unscannable entry for an alias the merged record
+        // already covers folds into that record's warnings
+        // instead of a second record for the same alias: the
+        // gate's filing filter matches by alias, so a duplicate
+        // record would fail the same instance closed twice — and
+        // a misconfigured arm on one URL must not hide the other
+        // URL's known legs. The folded reason keeps the
+        // misconfiguration loud; the record's own UNKNOWN leg
+        // already fails the gate closed for it.
+        match instances
+            .iter_mut()
+            .find(|instance| instance.alias == *alias)
+        {
+            Some(record) => record.warnings.push(format!(
+                "reviewer discovery: {} unscannable: {}",
+                strip_newlines(alias),
+                strip_newlines(reason)
+            )),
+            None => instances.push(unknown_discovery_instance(
+                alias,
+                &format!("unscannable: {}", strip_newlines(reason)),
+            )),
+        }
+    }
+    // The filing instance is production: the pipeline files
+    // submit requests there (see `effective_obs_url`), so the
+    // gate must read production reviewer state before it proceeds
+    // on a filing. When no enumerated instance matches the
+    // production API base — a custom `obs_url` points the
+    // default at staging, or no OBS instance is configured at
+    // all — there is no production leg in the record, and with
+    // `filing_alias` None the gate reads the other instances'
+    // buckets as if they covered production, proceeding over
+    // contributor rows it never saw. Record the filing instance
+    // as unknown instead, the same shape as an unscannable
+    // instance: the gate fails closed on its UNKNOWN leg, never
+    // silently proceeds on another instance's state. A scan
+    // instance already aliased "production" (a mislabeled
+    // staging instance) keeps its own record — this pushes a
+    // second one, and a duplicate fails the same instance
+    // closed twice, which is the safe direction.
+    if !scan.instances.iter().any(|instance| {
+        geectl::auth::same_api_url(&instance.url, geectl::obs::OBS_API_BASE).unwrap_or(false)
+    }) {
         instances.push(unknown_discovery_instance(
-            alias,
-            &format!("unscannable: {}", strip_newlines(reason)),
+            "production",
+            "no production OBS instance in the geectl config: the pipeline files to production, but reviewer state there was never read",
         ));
     }
-    if !instances.is_empty() {
-        queue.record_reviewer_discovery(
-            ReviewerDiscoveryRecord {
-                recorded_at: now_iso(),
-                instances,
-            },
-            dry_run,
-        );
+    // The fresh record, for the dispatch gate: a dry run never
+    // persists it, so the gate reads it from here, not the store.
+    let fresh = if instances.is_empty() {
+        None
+    } else {
+        Some(ReviewerDiscoveryRecord {
+            recorded_at: now_iso(),
+            instances,
+        })
+    };
+    if let Some(record) = &fresh {
+        queue.record_reviewer_discovery(record.clone(), dry_run);
         if let Err(e) = queue.save(dry_run) {
             eprintln!("reviewer discovery: cannot save queue: {e}");
         }
     }
-    identities
+    (identities, fresh)
 }
 
 /// The project half of a `project/package` (OBS) or `owner/repo`
@@ -1604,6 +1755,470 @@ fn run_delta_watch(
     );
     if let Err(e) = queue.save(dry_run) {
         eprintln!("delta watch: cannot save queue: {e}");
+    }
+}
+
+/// The production dispatch-gate source (issue #40, component 5):
+/// gate inputs built from the store's review records plus live
+/// OBS reads, all through geectl. The reviewer-discovery record
+/// supplies the contributor buckets; the OBS user falls back to
+/// the pipeline's own credentials when reviewer discovery
+/// resolved no identity for an instance.
+struct PipelineGateSource<'h, 'o> {
+    obs: &'o geectl::obs::ObsClient<'h>,
+    identities: InstanceIdentities,
+    reviewer_discovery: Option<ReviewerDiscoveryRecord>,
+    obs_user_fallback: Option<String>,
+    /// One OBS client per instance, for the open-request reads:
+    /// the same numeric request id on two instances is two
+    /// requests, and reading both on the filing instance's client
+    /// misjudges the second. The map serves only those reads: the
+    /// gate's other reads (devel project, versions, reviewers)
+    /// run on the pipeline's own `obs` client, not on a map entry
+    /// — the filing instance's entry, when present, is a separate
+    /// client for the same endpoint.
+    instance_obs: std::collections::HashMap<String, &'o geectl::obs::ObsClient<'h>>,
+    /// The filing instance's alias, for the reviewer-role
+    /// self-filter: only the filing instance's acting identity
+    /// proves a role holder is self. None when the run could not
+    /// match the filing URL to an enumerated instance.
+    filing_alias: Option<String>,
+}
+
+impl<'h, 'o> PipelineGateSource<'h, 'o> {
+    fn new(
+        obs: &'o geectl::obs::ObsClient<'h>,
+        identities: InstanceIdentities,
+        reviewer_discovery: Option<ReviewerDiscoveryRecord>,
+        obs_user_fallback: Option<String>,
+        instance_obs: std::collections::HashMap<String, &'o geectl::obs::ObsClient<'h>>,
+        filing_alias: Option<String>,
+    ) -> Self {
+        if reviewer_discovery.is_none() {
+            eprintln!(
+                "dispatch gate: no reviewer-discovery record: contributor items cannot be matched, other-authored items read as foreign"
+            );
+        }
+        PipelineGateSource {
+            obs,
+            identities,
+            reviewer_discovery,
+            obs_user_fallback,
+            instance_obs,
+            filing_alias,
+        }
+    }
+}
+
+impl GateSource for PipelineGateSource<'_, '_> {
+    fn gate_input(
+        &self,
+        queue: &Queue,
+        package: &str,
+        entry: &QueueEntry,
+    ) -> Result<GateInput, GateError> {
+        let mut input_errors: Vec<String> = Vec::new();
+        // A reviewer-discovery record is required: without it the
+        // contributor buckets are unknown, so the gate would PROCEED
+        // where a partial record would CheckFailed — a total
+        // discovery failure must fail closed, never read as "nothing
+        // pending". (A stale stored record is never substituted:
+        // `discovery_for_gate` returns the fresh record only.)
+        if self.reviewer_discovery.is_none() {
+            input_errors.push(
+                "reviewer discovery: no record: contributor items cannot be matched".to_string(),
+            );
+        }
+        // The acting OBS identity, per instance: a login on one
+        // instance never proves authorship on another. When
+        // discovery resolved no identity for an instance, the
+        // pipeline's own credentials name its user there; an
+        // instance discovery never saw has no identity at all, so
+        // its records read as foreign, never own.
+        let obs_user_for = |instance: &str| -> Option<String> {
+            match self.identities.get(instance) {
+                Some((Some(user), _)) => Some(user.clone()),
+                Some((None, _)) => self.obs_user_fallback.clone(),
+                None => None,
+            }
+        };
+        // Without a devel project there is nothing to gate
+        // against: the worker escalates NoDevelProject, so the
+        // gate must not CHECK-FAILED a package that simply has no
+        // devel project. A failed lookup is different: the gate
+        // cannot read its inputs, so it fails closed.
+        let (devel_project, devel_package) = match self.obs.devel_project(FACTORY_PROJECT, package)
+        {
+            Ok(Some((project, package))) => (project, package),
+            Ok(None) => {
+                return Ok(GateInput {
+                    package: package.to_string(),
+                    devel_scmsync: Some(false),
+                    input_errors,
+                    ..GateInput::default()
+                });
+            }
+            Err(e) => {
+                // Chain the devel error after the discovery error
+                // pushed above: a fresh GateInput here would drop
+                // it, and CheckFailed would keep only the devel
+                // half of the context.
+                input_errors.push(format!("devel project lookup failed: {e}"));
+                return Ok(GateInput {
+                    package: package.to_string(),
+                    input_errors,
+                    ..GateInput::default()
+                });
+            }
+        };
+        // Landed: devel already at the entry's upstream version.
+        // The Factory version is the old one in the normal
+        // pre-update state (devel == Factory == old), so comparing
+        // against it would STOP every package; an already-landed
+        // new devel would read as not landed instead.
+        let landed = match self.obs.devel_version(package) {
+            Ok(version) => version.as_deref() == Some(entry.upstream_version.as_str()),
+            // A 404 is a fact (the package is not in devel yet),
+            // never an error — like the spec/.changes read below:
+            // a new package proceeds to the worker instead of
+            // blocking dispatch on an input error.
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => {
+                input_errors.push(format!("devel version lookup failed: {e}"));
+                false
+            }
+        };
+        // Spec + .changes readability (preflight check 1): a failed
+        // read fails the gate closed; a 404 is a fact (the package
+        // is not in devel yet), never an error.
+        for file in [
+            format!("{devel_package}.spec"),
+            format!("{devel_package}.changes"),
+        ] {
+            match self.obs.cat(&devel_project, &devel_package, &file, None) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => input_errors.push(format!(
+                    "cannot read {devel_project}/{devel_package}/{file}: {e}"
+                )),
+            }
+        }
+        // Scmsync + reviewer role (preflight checks 4-5).
+        let devel_scmsync = match self.obs.project_has_scmsync(&devel_project) {
+            Ok(has) => Some(has),
+            Err(e) => {
+                input_errors.push(format!("scmsync lookup failed: {e}"));
+                None
+            }
+        };
+        // The reviewer role is read on the filing instance, so only
+        // the filing instance's acting identity filters it: a login
+        // that is the user on another instance never proves the
+        // holder is self here. The fallback is the filing client's
+        // own username (the pipeline's OBS credentials), so it is a
+        // filing-instance identity too.
+        let mut filing_users: Vec<String> = Vec::new();
+        if let Some(alias) = &self.filing_alias {
+            if let Some(user) = obs_user_for(alias) {
+                filing_users.push(user);
+            }
+        }
+        if let Some(user) = &self.obs_user_fallback {
+            if !filing_users.contains(user) {
+                filing_users.push(user.clone());
+            }
+        }
+        let reviewer_role = match self.obs.reviewers(&devel_project, &devel_package) {
+            Ok(holders) => {
+                let others: Vec<&str> = holders
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|holder| !filing_users.iter().any(|user| user == holder))
+                    .collect();
+                if others.is_empty() {
+                    ReviewerRoleRead::None
+                } else {
+                    ReviewerRoleRead::Present(others.join(", "))
+                }
+            }
+            Err(e) => ReviewerRoleRead::Unknown(e.to_string()),
+        };
+        // A partial discovery never reads as complete: empty
+        // buckets from an UNKNOWN or truncated leg — or with
+        // unreadable items — are not "nothing pending". The same
+        // fail-closed conditions as `ReviewerDiscovery::check_complete`,
+        // over the stored record's leg strings. But only on the
+        // filing instance, when it is known: partiality on another
+        // instance means that instance's buckets are incomplete,
+        // not this package's filing state — a second instance's
+        // outage must not gate every package filed on the first.
+        // The filing instance is the one the SR goes to, so its
+        // buckets are the ones that must be whole. When the filing
+        // instance is unknown (`filing_alias` None) there is no
+        // instance to scope to, so every instance fails closed as
+        // before. Partiality on a non-filing instance is still
+        // logged loudly once per run by reviewer discovery itself
+        // ("incomplete: nothing pending cannot be read from this
+        // run") and by the watcher coverage verdict — it is not
+        // silent, it just does not block this filing.
+        if let Some(record) = &self.reviewer_discovery {
+            for instance in &record.instances {
+                if let Some(filing) = &self.filing_alias {
+                    if &instance.alias != filing {
+                        continue;
+                    }
+                }
+                if !instance.unknown_items.is_empty() {
+                    input_errors.push(format!(
+                        "reviewer discovery: {} unknown item(s) on instance {}, first {}",
+                        instance.unknown_items.len(),
+                        instance.alias,
+                        instance.unknown_items[0]
+                    ));
+                }
+                for (leg, outcome) in [("obs", &instance.obs_leg), ("gitea", &instance.gitea_leg)] {
+                    if outcome != "known" {
+                        input_errors.push(format!(
+                            "reviewer discovery: {leg} leg not known on instance {}: {outcome}",
+                            instance.alias
+                        ));
+                    }
+                }
+                if !instance.complete
+                    && instance.unknown_items.is_empty()
+                    && instance.obs_leg == "known"
+                    && instance.gitea_leg == "known"
+                {
+                    input_errors.push(format!(
+                        "reviewer discovery: instance {} marked incomplete",
+                        instance.alias
+                    ));
+                }
+            }
+        }
+        // Contributor items for this package, from the
+        // reviewer-discovery record's buckets A, B and C: a
+        // bucket-C Gitea PR is a contributor's submission on a
+        // scmsync devel repo awaiting the user's review, so it
+        // gates INCOMING like the OBS buckets do. A bucket item
+        // names its devel package, so it matches the Factory name
+        // or the devel name: comparing to the Factory name only
+        // misses renamed devel packages. Only the filing
+        // instance's buckets count — a contributor item on
+        // another instance is that instance's state, not this
+        // filing's, and must not INCOMING-gate a filing on the
+        // first. When the filing instance is unknown (None)
+        // there is nothing to scope to, so every instance reads
+        // as before.
+        let contributor: Vec<String> = self
+            .reviewer_discovery
+            .as_ref()
+            .map(|record| {
+                record
+                    .instances
+                    .iter()
+                    .filter(|instance| match &self.filing_alias {
+                        Some(filing) => &instance.alias == filing,
+                        None => true,
+                    })
+                    .flat_map(|instance| {
+                        instance
+                            .bucket_a
+                            .iter()
+                            .chain(instance.bucket_b.iter())
+                            .chain(instance.bucket_c.iter())
+                            // An empty package cannot be proven
+                            // irrelevant: the target was unparsable,
+                            // so the item matches (fails closed) —
+                            // filing over it would submit on top of
+                            // an unknown in-flight update.
+                            .filter(|item| {
+                                item.package.is_empty()
+                                    || item.package == package
+                                    || item.package == devel_package
+                            })
+                            .map(|item| item.reference.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The open records for this package, partitioned by target
+        // and author. Only the filing instance's records count:
+        // a record on another instance is that instance's state,
+        // not this filing's — it must not STOP/INCOMING-gate a
+        // filing on the first, and its unreadable identity must
+        // not CheckFailed every filing. When the filing instance
+        // is unknown (None) there is nothing to scope to, so
+        // every record reads as before. Submit actions only: the
+        // raw request must carry exactly one submit action — a
+        // set_bugowner, add_role or delete request moves no code
+        // and is not an update in flight. An unreadable request
+        // fails the gate closed.
+        let mut outgoing = Vec::new();
+        let mut own_incoming = Vec::new();
+        let mut own_prs = Vec::new();
+        let mut sweep_blocking = Vec::new();
+        let mut foreign_in_flight = Vec::new();
+        // Instances whose Gitea identity could not be proven, so
+        // the unresolvable-identity error is reported once each.
+        let mut gitea_identity_unproven: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for record in queue.reviews() {
+            if record.status == "terminal" {
+                continue;
+            }
+            if let Some(filing) = &self.filing_alias {
+                if &record.instance != filing {
+                    continue;
+                }
+            }
+            let Some(binding) = &record.binding else {
+                continue;
+            };
+            // The target names the devel package when the devel
+            // package is renamed, so a record matches the Factory
+            // name or the devel name: filtering on the Factory
+            // name only drops renamed in-flight submissions.
+            // A target naming no package cannot be classified:
+            // it fails the gate closed instead of being silently
+            // skipped — filing over a record the gate cannot read
+            // would submit on top of an unknown in-flight update.
+            let Some(target) = target_package(&binding.target_repository) else {
+                input_errors.push(format!(
+                    "unparsable target repository for review record {}: {:?}",
+                    record.reference, binding.target_repository
+                ));
+                continue;
+            };
+            if target != package && target != devel_package.as_str() {
+                continue;
+            }
+            match record.backend.as_str() {
+                "obs" => {
+                    let id = match record
+                        .reference
+                        .strip_prefix("obs:")
+                        .and_then(|rest| rest.parse::<u64>().ok())
+                    {
+                        Some(id) => id,
+                        None => {
+                            input_errors
+                                .push(format!("malformed OBS reference: {}", record.reference));
+                            continue;
+                        }
+                    };
+                    // The request is read on the instance it lives
+                    // on: the same numeric id on another instance is
+                    // another request, and the filing instance's
+                    // client would report the wrong request's shape.
+                    // No client for the instance fails closed: the
+                    // record cannot be judged, so the gate cannot
+                    // PROCEED past it.
+                    let Some(instance_obs) = self.instance_obs.get(&record.instance) else {
+                        input_errors.push(format!(
+                            "cannot read obs:{id}: no OBS client for instance {}",
+                            record.instance
+                        ));
+                        continue;
+                    };
+                    let client = PullRequestClient::new(Some(*instance_obs), None);
+                    match client.obs_request(id) {
+                        Ok(request) => {
+                            let types: Vec<&str> = request
+                                .actions
+                                .iter()
+                                .map(|action| action.type_name())
+                                .collect();
+                            // Anything but exactly one submit action
+                            // is unknown, never classified from the
+                            // first action's endpoints: fail closed
+                            // like the review queue's signal read
+                            // does, instead of silently skipping the
+                            // record and filing over it.
+                            if !(request.actions.len() == 1 && types.first() == Some(&"submit")) {
+                                input_errors.push(format!(
+                                    "obs:{id} carries {} action(s) ({}); only a single submit action is supported",
+                                    request.actions.len(),
+                                    types.join(", ")
+                                ));
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            input_errors.push(format!("cannot read obs:{id}: {e}"));
+                            continue;
+                        }
+                    }
+                    let is_own = obs_user_for(&record.instance)
+                        .as_deref()
+                        .is_some_and(|user| user == record.author.as_str());
+                    if target_project(&binding.target_repository) == FACTORY_PROJECT {
+                        outgoing.push(record.reference.clone());
+                    } else if is_own {
+                        own_incoming.push(record.reference.clone());
+                    } else if target_project(&binding.target_repository) == devel_project {
+                        if !contributor.contains(&record.reference) {
+                            foreign_in_flight.push(record.reference.clone());
+                        }
+                    } else {
+                        sweep_blocking.push(record.reference.clone());
+                    }
+                }
+                "gitea" => {
+                    // Ownership is proven per instance only: a
+                    // login on another instance never proves this
+                    // record is the user's own. When the instance
+                    // has no resolved Gitea identity and the devel
+                    // project is scmsync-backed, ownership cannot
+                    // be proven at all, so the gate fails closed
+                    // instead of letting the PR pass as PROCEED.
+                    match self
+                        .identities
+                        .get(&record.instance)
+                        .and_then(|(_, gitea)| gitea.clone())
+                    {
+                        Some(user) => {
+                            // The Gitea PR leg runs only on a
+                            // scmsync devel project: with no
+                            // scmsync the list stays empty, or the
+                            // gate would error on its own input.
+                            if user == record.author && devel_scmsync == Some(true) {
+                                own_prs.push(record.reference.clone());
+                            }
+                        }
+                        None => {
+                            if devel_scmsync == Some(true)
+                                && gitea_identity_unproven.insert(record.instance.clone())
+                            {
+                                input_errors.push(format!(
+                                    "cannot prove Gitea ownership for instance {}: no resolved Gitea identity (scmsync devel: own PRs unreadable)",
+                                    record.instance
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(GateInput {
+            package: package.to_string(),
+            outgoing,
+            own_incoming,
+            own_prs,
+            sweep_blocking,
+            contributor_incoming: contributor,
+            foreign_in_flight,
+            landed,
+            // Forward-state evaluation lands with #43 (submitter
+            // forward rules): until then the gate never returns
+            // FORWARD, and a stranded devel update is not detected
+            // here.
+            stranded_forward: false,
+            devel_scmsync,
+            reviewer_role,
+            input_errors,
+        })
     }
 }
 
@@ -2306,8 +2921,7 @@ mod discovery_tests {
             }],
             unscannable: vec![(
                 "other".to_string(),
-                "no OBS credentials and no Gitea token configured for this instance"
-                    .to_string(),
+                "no OBS credentials and no Gitea token configured for this instance".to_string(),
             )],
         }
     }
@@ -2318,17 +2932,19 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new();
-        let identities =
+        let (identities, fresh) =
             run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
         // No acting identity on either arm: the map still names
         // the instance, with nothing resolved.
         assert_eq!(identities.get("api"), Some(&(None, None)));
+        // The fresh record is returned for the dispatch gate,
+        // whether or not the run persisted it.
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 2);
         // The record is stored, with an explicit unknown entry per
         // skipped instance — not the previous run's buckets, and
         // not a dropped instance the gate would read as empty.
-        let record = queue
-            .reviewer_discovery()
-            .expect("discovery record stored");
+        let record = queue.reviewer_discovery().expect("discovery record stored");
         assert_eq!(record.instances.len(), 2);
         for instance in &record.instances {
             assert!(!instance.complete, "{} reads complete", instance.alias);
@@ -2342,18 +2958,14 @@ mod discovery_tests {
         // The counterfactual: without the unknown entries the run
         // records nothing, and the gate keeps reading the previous
         // run's stored record as if it were current.
-        assert!(
-            record
-                .instances
-                .iter()
-                .any(|instance| instance.alias == "api")
-        );
-        assert!(
-            record
-                .instances
-                .iter()
-                .any(|instance| instance.alias == "other")
-        );
+        assert!(record
+            .instances
+            .iter()
+            .any(|instance| instance.alias == "api"));
+        assert!(record
+            .instances
+            .iter()
+            .any(|instance| instance.alias == "other"));
     }
 
     #[test]
@@ -2375,9 +2987,25 @@ mod discovery_tests {
         };
         let (_identities, fresh) = run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
         let fresh = fresh.expect("fresh discovery record returned");
-        assert_eq!(fresh.instances.len(), 1);
-        let instance = &fresh.instances[0];
-        assert_eq!(instance.alias, "other\ninjected");
+        // No production instance in the scan: the record also
+        // carries the synthetic filing instance (see
+        // `filing_alias_points_at_staging_not_production`).
+        assert_eq!(fresh.instances.len(), 2);
+        let instance = fresh
+            .instances
+            .iter()
+            .find(|instance| instance.alias == "other\ninjected")
+            .expect("unscannable instance in the record");
+        let production = fresh
+            .instances
+            .iter()
+            .find(|instance| instance.alias == "production")
+            .expect("synthetic production instance in the record");
+        assert!(!production.complete);
+        assert!(production.obs_leg.starts_with("unknown:"));
+        assert!(production.gitea_leg.starts_with("unknown:"));
+        assert!(!production.obs_leg.contains('\n'));
+        assert!(!production.gitea_leg.contains('\n'));
         assert!(!instance.obs_leg.contains('\n'));
         assert!(!instance.gitea_leg.contains('\n'));
         assert!(instance.obs_leg.contains("no credsforged line"));
@@ -2389,6 +3017,1364 @@ mod discovery_tests {
             .warnings
             .iter()
             .all(|warning| !warning.contains('\n')));
+    }
+
+    /// A dry run never persists the fresh record, so the gate
+    /// cannot read it from the store: the run returns it, and the
+    /// store holds nothing.
+    #[test]
+    fn dry_run_returns_the_fresh_record_for_gate_use() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(true);
+        let http = FakeHttpClient::new();
+        let (_identities, fresh) =
+            run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        assert!(queue.reviewer_discovery().is_none());
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 2);
+        assert!(fresh.instances.iter().all(|instance| !instance.complete));
+    }
+
+    #[test]
+    fn filing_alias_points_at_staging_not_production() {
+        // The round-17 fail-open: a custom `obs_url` points the
+        // default instance at staging, while the pipeline files
+        // submit requests to production. The record must carry a
+        // synthetic unknown filing instance for production, so the
+        // gate fails closed on it instead of reading the staging
+        // buckets as if they covered a production filing.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        let http = FakeHttpClient::new()
+            .with(
+                "https://staging.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                "{\"login\": \"scarabeusiv\"}",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "[]",
+            );
+        let scan = InstanceScan {
+            instances: vec![
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://staging.opensuse.org".to_string(),
+                    obs_credentials: Some(Credentials::Basic {
+                        username: "scarabeusiv".to_string(),
+                        password: "test-password".to_string(),
+                    }),
+                    gitea_credentials: None,
+                    obs_error: None,
+                    gitea_error: None,
+                },
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://src.opensuse.org".to_string(),
+                    obs_credentials: None,
+                    gitea_credentials: Some(Credentials::Bearer {
+                        token: "test-token".to_string(),
+                    }),
+                    obs_error: None,
+                    gitea_error: None,
+                },
+            ],
+            unscannable: Vec::new(),
+        };
+        let (identities, fresh) = run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        // The staging OBS identity and the Gitea identity merge
+        // under the default alias, as in the production config.
+        assert_eq!(
+            identities.get("default"),
+            Some(&(
+                Some("scarabeusiv".to_string()),
+                Some("scarabeusiv".to_string())
+            ))
+        );
+        let fresh = fresh.expect("fresh discovery record returned");
+        // The staging instance reads Known on both legs, and the
+        // record carries the synthetic production filing instance
+        // alongside it — not a second copy of the staging state.
+        assert_eq!(fresh.instances.len(), 2);
+        let staging = fresh
+            .instances
+            .iter()
+            .find(|instance| instance.alias == "default")
+            .expect("staging instance in the record");
+        assert_eq!(staging.obs_leg, "known");
+        assert_eq!(staging.gitea_leg, "known");
+        assert!(staging.complete);
+        let production = fresh
+            .instances
+            .iter()
+            .find(|instance| instance.alias == "production")
+            .expect("synthetic production instance in the record");
+        assert!(!production.complete);
+        assert!(production.obs_leg.starts_with("unknown:"));
+        assert!(production.gitea_leg.starts_with("unknown:"));
+        assert!(production.obs_leg.contains("production"));
+        assert!(!production.unknown_items.is_empty());
+        assert!(production.bucket_a.is_empty());
+        assert!(production.bucket_b.is_empty());
+        assert!(production.bucket_c.is_empty());
+    }
+
+    /// The gate reads this run's fresh record when discovery
+    /// produced one, and nothing when it did not: a stale stored
+    /// record is never presented as current after a total
+    /// discovery failure — the gate fails closed on None instead.
+    #[test]
+    fn duplicate_default_aliases_merge_into_one_discovery_record() {
+        // The default scan yields two entries both aliased
+        // `default` (OBS default + Gitea default URLs, dedup by
+        // URL only): they merge into one discovery record
+        // carrying both legs, the identities merge instead of
+        // overwriting, and the gate sees one complete record —
+        // not two UNKNOWN-legged records that fail every package
+        // closed in the default dual-forge config.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                "{\"login\": \"scarabeusiv\"}",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "[]",
+            );
+        let scan = InstanceScan {
+            instances: vec![
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://api.opensuse.org".to_string(),
+                    obs_credentials: Some(Credentials::Basic {
+                        username: "scarabeusiv".to_string(),
+                        password: "secret".to_string(),
+                    }),
+                    gitea_credentials: None,
+                    obs_error: None,
+                    gitea_error: None,
+                },
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://src.opensuse.org".to_string(),
+                    obs_credentials: None,
+                    gitea_credentials: Some(Credentials::Bearer {
+                        token: "token".to_string(),
+                    }),
+                    obs_error: None,
+                    gitea_error: None,
+                },
+            ],
+            unscannable: Vec::new(),
+        };
+        let (identities, fresh) = run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        // The OBS identity survives the merge: without it the
+        // second entry overwrote the first and the map read
+        // (None, Some(..)) — the OBS identity lost.
+        assert_eq!(
+            identities.get("default"),
+            Some(&(
+                Some("scarabeusiv".to_string()),
+                Some("scarabeusiv".to_string())
+            ))
+        );
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 1);
+        let instance = &fresh.instances[0];
+        assert_eq!(instance.alias, "default");
+        assert_eq!(instance.obs_leg, "known");
+        assert_eq!(instance.gitea_leg, "known");
+        assert!(instance.complete);
+    }
+
+    #[test]
+    fn discovery_for_gate_uses_only_the_fresh_record() {
+        let fresh = ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-03T00:00:00Z".to_string(),
+            instances: Vec::new(),
+        };
+        assert_eq!(
+            discovery_for_gate(Some(fresh.clone())).unwrap().recorded_at,
+            "2026-12-03T00:00:00Z"
+        );
+        assert!(discovery_for_gate(None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::discovery::{dispatch_gate, GateKind};
+    use crate::http::FakeHttpClient;
+    use crate::queue::UpdateKind;
+    use crate::review_queue::{ReviewBinding, ReviewRecord};
+    use crate::target::Target;
+
+    fn tmp_path() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!(
+            "{}/freshcrab-test-pipeline-gate-{}-{n}-{nanos}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )
+    }
+
+    /// An OBS client over canned reads for package `foo`: devel
+    /// `devel:foo/foo` at Version 1.0, a scmsync devel project,
+    /// and no reviewer role.
+    fn gate_obs() -> &'static geectl::obs::ObsClient<'static> {
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "Name: foo\nVersion: 1.0\n",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        Box::leak(Box::new(geectl::obs::ObsClient::new(http)))
+    }
+
+    /// An OBS client over canned reads for Factory package `foo`
+    /// whose package has no devel project: the `_meta` carries no
+    /// `<devel>` element, so the devel lookup reads `Ok(None)`.
+    fn no_devel_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title></package>",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        Box::leak(Box::new(geectl::obs::ObsClient::new(http)))
+    }
+
+    /// An OBS client whose devel lookup fails: the `_meta` read
+    /// answers 500, so the devel lookup reads `Err`.
+    fn broken_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
+        let http = FakeHttpClient::new().with_status(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            500,
+            "boom",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        Box::leak(Box::new(geectl::obs::ObsClient::new(http)))
+    }
+
+    fn discovery_record(bucket_c: Vec<ReviewerDiscoveryBucketItem>) -> ReviewerDiscoveryRecord {
+        ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "api".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: "known".to_string(),
+                gitea_leg: "known".to_string(),
+                bucket_c,
+                complete: true,
+                ..Default::default()
+            }],
+        }
+    }
+
+    /// A credentialed OBS client over the `gate_obs` canned reads
+    /// plus canned raw-request reads: `show_request` refuses
+    /// unauthenticated calls before any request, so the record
+    /// reads need Basic credentials. Each `(id, xml)` pair cans
+    /// `GET /request/{id}?withhistory=1`.
+    fn gate_obs_with_requests(
+        requests: &[(&str, &str)],
+    ) -> &'static geectl::obs::ObsClient<'static> {
+        let mut http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "Name: foo\nVersion: 1.0\n",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
+            );
+        for (id, xml) in requests {
+            http = http.with(
+                &format!("https://api.opensuse.org/request/{id}?withhistory=1"),
+                xml,
+            );
+        }
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        Box::leak(Box::new(
+            geectl::obs::ObsClient::with_credentials(
+                http,
+                Credentials::Basic {
+                    username: "freshcrab".to_string(),
+                    password: "test".to_string(),
+                },
+            )
+            .unwrap(),
+        ))
+    }
+
+    /// A credentialed OBS client over the renamed-devel canned
+    /// reads (Factory `foo` → devel `devel:foo/foo-renamed` at
+    /// Version 1.0, scmsync devel project) plus canned raw-request
+    /// reads, as [`gate_obs_with_requests`].
+    fn renamed_gate_obs_full(
+        requests: &[(&str, &str)],
+    ) -> &'static geectl::obs::ObsClient<'static> {
+        let mut http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo-renamed/foo-renamed.spec",
+                "Name: foo-renamed\nVersion: 1.0\n",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo-renamed/foo-renamed.changes",
+                "",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo-renamed/_meta",
+                "<package name=\"foo-renamed\" project=\"devel:foo\"><title>foo-renamed</title></package>",
+            );
+        for (id, xml) in requests {
+            http = http.with(
+                &format!("https://api.opensuse.org/request/{id}?withhistory=1"),
+                xml,
+            );
+        }
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        Box::leak(Box::new(
+            geectl::obs::ObsClient::with_credentials(
+                http,
+                Credentials::Basic {
+                    username: "freshcrab".to_string(),
+                    password: "test".to_string(),
+                },
+            )
+            .unwrap(),
+        ))
+    }
+
+    /// A raw single-submit OBS request, as `obs_request` returns
+    /// it: one submit action from `source` to `target`.
+    fn single_submit_request(id: u64, creator: &str, source: &str, target: &str) -> String {
+        format!(
+            "<request id=\"{id}\" creator=\"{creator}\"><action type=\"submit\"><source package=\"foo\" project=\"{source}\" /><target package=\"foo\" project=\"{target}\" /></action><state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"{creator}\" /></request>"
+        )
+    }
+
+    /// A raw OBS request with a submit action plus a second
+    /// (delete) action: not a clean update in flight.
+    fn multi_action_request() -> String {
+        "<request id=\"125\" creator=\"alice\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"devel:foo\" /></action><action type=\"delete\"><target project=\"deleteme\" /></action><state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>"
+            .to_string()
+    }
+
+    fn obs_record(reference: &str, instance: &str, author: &str, target: &str) -> ReviewRecord {
+        ReviewRecord::new(
+            reference,
+            instance,
+            "obs",
+            "update foo",
+            author,
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                target_repository: target.to_string(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn gitea_record(reference: &str, instance: &str, author: &str, target: &str) -> ReviewRecord {
+        ReviewRecord::new(
+            reference,
+            instance,
+            "gitea",
+            "contributor fix",
+            author,
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                target_repository: target.to_string(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// A complete discovery record with no instances: discovery
+    /// ran and found nothing pending anywhere.
+    fn empty_discovery_record() -> ReviewerDiscoveryRecord {
+        ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: Vec::new(),
+        }
+    }
+
+    fn gate_entry(factory: &str, upstream: &str) -> QueueEntry {
+        QueueEntry::new(
+            "foo",
+            factory,
+            upstream,
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        )
+    }
+
+    #[test]
+    fn gate_input_keeps_the_discovery_error_on_early_devel_returns() {
+        // Reviewer discovery failed this run (no record) and the
+        // devel lookup returns early: the discovery error pushed
+        // above must survive in `input_errors` on both early
+        // returns, so CheckFailed keeps full context instead of
+        // only the devel half.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        // No devel project: the Ok(None) arm.
+        let source = PipelineGateSource::new(
+            no_devel_gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("reviewer discovery: no record")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        // Devel lookup fails: the Err arm chains both errors.
+        let source = PipelineGateSource::new(
+            broken_gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("reviewer discovery: no record")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("devel project lookup failed")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+    }
+
+    #[test]
+    fn gate_reads_the_merged_default_record_not_the_split_pair() {
+        // The merged discovery record for the default dual-forge
+        // config is one `default` instance with both legs known:
+        // the gate scoped to filing alias `default` finds no
+        // discovery error and can proceed. The counterfactual is
+        // the pre-merge shape — two `default` records, each
+        // UNKNOWN on its missing arm — which fails every package
+        // closed on the pair.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let merged = ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-04T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "default".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: "known".to_string(),
+                gitea_leg: "known".to_string(),
+                complete: true,
+                ..Default::default()
+            }],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(merged),
+            None,
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            !input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("reviewer discovery")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        // The counterfactual: the split pair fails closed.
+        let split = ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-04T00:00:00Z".to_string(),
+            instances: vec![
+                ReviewerDiscoveryInstance {
+                    alias: "default".to_string(),
+                    user: "scarabeusiv".to_string(),
+                    obs_leg: "known".to_string(),
+                    gitea_leg: "unknown: no acting identity on the Gitea arm".to_string(),
+                    complete: false,
+                    ..Default::default()
+                },
+                ReviewerDiscoveryInstance {
+                    alias: "default".to_string(),
+                    user: "scarabeusiv".to_string(),
+                    obs_leg: "unknown: no acting identity on the OBS arm".to_string(),
+                    gitea_leg: "known".to_string(),
+                    complete: false,
+                    ..Default::default()
+                },
+            ],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(split),
+            None,
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("reviewer discovery: gitea leg not known on instance default")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+    }
+
+    #[test]
+    fn gate_input_includes_bucket_c_contributor_prs() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(discovery_record(vec![ReviewerDiscoveryBucketItem {
+                reference: "gitea:devel/foo#7".to_string(),
+                package: "foo".to_string(),
+            }])),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert_eq!(
+            input.contributor_incoming,
+            vec!["gitea:devel/foo#7".to_string()]
+        );
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::Incoming);
+    }
+
+    #[test]
+    fn gate_input_includes_empty_package_bucket_items() {
+        // A bucket item whose target was unparsable (empty package)
+        // cannot be proven irrelevant, so it gates like a match:
+        // filing over it would submit on top of an unknown
+        // in-flight update.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(discovery_record(vec![ReviewerDiscoveryBucketItem {
+                reference: "gitea:devel/foo#7".to_string(),
+                package: "".to_string(),
+            }])),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert_eq!(
+            input.contributor_incoming,
+            vec!["gitea:devel/foo#7".to_string()]
+        );
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::Incoming);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// Landed compares devel against the upstream version: devel
+    /// at 1.0 with upstream at 1.0 already holds the update, even
+    /// though Factory still sits at 1.9.
+    #[test]
+    fn gate_landed_compares_devel_to_upstream() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "1.0"))
+            .unwrap();
+        assert!(input.landed);
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::LandedStop);
+    }
+
+    /// The normal pre-update state — devel at 1.0, Factory at 1.0,
+    /// upstream at 2.0 — has not landed: comparing against the
+    /// Factory version would STOP every package.
+    #[test]
+    fn gate_not_landed_when_devel_matches_factory_only() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.0", "2.0"))
+            .unwrap();
+        assert!(!input.landed);
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
+    }
+
+    /// A bucket item names its devel package: with a renamed
+    /// devel package the item still gates INCOMING.
+    #[test]
+    fn gate_contributor_match_uses_devel_name_too() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let source = PipelineGateSource::new(
+            renamed_gate_obs_full(&[]),
+            InstanceIdentities::new(),
+            Some(discovery_record(vec![ReviewerDiscoveryBucketItem {
+                reference: "gitea:devel/foo#7".to_string(),
+                package: "foo-renamed".to_string(),
+            }])),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert_eq!(
+            input.contributor_incoming,
+            vec!["gitea:devel/foo#7".to_string()]
+        );
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Incoming);
+    }
+
+    /// A review record targeting the renamed devel package still
+    /// gates: filtering on the Factory name only drops it before
+    /// any branch, and a duplicate could file over it.
+    #[test]
+    fn gate_review_records_match_renamed_devel_target() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(obs_record(
+            "obs:123",
+            "api",
+            "scarabeusiv",
+            "devel:foo/foo-renamed",
+        ));
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("scarabeusiv".to_string()), None));
+        let request = single_submit_request(123, "scarabeusiv", "home:scarabeusiv", "devel:foo");
+        let obs = renamed_gate_obs_full(&[("123", request.as_str())]);
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert("api".to_string(), obs);
+        let source = PipelineGateSource::new(
+            obs,
+            identities,
+            Some(empty_discovery_record()),
+            None,
+            instance_obs,
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert_eq!(input.own_incoming, vec!["obs:123".to_string()]);
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Stop);
+    }
+
+    /// A request with more than one action fails the gate closed
+    /// instead of being silently skipped: its shape is unknown,
+    /// never "not an update in flight".
+    #[test]
+    fn gate_multi_action_request_fails_closed() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:125", "api", "alice", "devel:foo/foo"));
+        let request = multi_action_request();
+        let obs = gate_obs_with_requests(&[("125", request.as_str())]);
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert("api".to_string(), obs);
+        let source = PipelineGateSource::new(
+            obs,
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            None,
+            instance_obs,
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(!input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
+    #[test]
+    fn gate_partial_discovery_on_other_instance_proceeds() {
+        // Partial discovery fails closed only on the filing
+        // instance: the "other" instance's unknown leg means its
+        // buckets are incomplete, not this package's filing state —
+        // the filing instance ("api") is whole, so the gate
+        // proceeds.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let record = ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![
+                ReviewerDiscoveryInstance {
+                    alias: "api".to_string(),
+                    user: "scarabeusiv".to_string(),
+                    obs_leg: "known".to_string(),
+                    gitea_leg: "known".to_string(),
+                    complete: true,
+                    ..Default::default()
+                },
+                ReviewerDiscoveryInstance {
+                    alias: "other".to_string(),
+                    user: "scarabeusiv".to_string(),
+                    obs_leg: "unknown: search failed".to_string(),
+                    gitea_leg: "known".to_string(),
+                    unknown_items: vec!["obs:1: detail read failed".to_string()],
+                    complete: false,
+                    ..Default::default()
+                },
+            ],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.0", "2.0"))
+            .unwrap();
+        assert!(
+            input.input_errors.is_empty(),
+            "non-filing partiality blocked the filing: {:?}",
+            input.input_errors
+        );
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
+    }
+
+    #[test]
+    fn gate_partial_discovery_on_filing_instance_fails_closed() {
+        // The counterfactual: the same partial leg on the filing
+        // instance itself still fails closed — the gate must not
+        // file on unknown buckets where the SR goes.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let record = ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![
+                ReviewerDiscoveryInstance {
+                    alias: "api".to_string(),
+                    user: "scarabeusiv".to_string(),
+                    obs_leg: "unknown: search failed".to_string(),
+                    gitea_leg: "known".to_string(),
+                    unknown_items: vec!["obs:1: detail read failed".to_string()],
+                    complete: false,
+                    ..Default::default()
+                },
+                ReviewerDiscoveryInstance {
+                    alias: "other".to_string(),
+                    user: "scarabeusiv".to_string(),
+                    obs_leg: "known".to_string(),
+                    gitea_leg: "known".to_string(),
+                    complete: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(!input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
+    #[test]
+    fn gate_contributor_on_other_instance_does_not_gate_filing() {
+        // A contributor item on a non-filing instance must not
+        // INCOMING-gate a filing on the first: the gate files on
+        // one instance, and the other instance's buckets are that
+        // instance's state.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let record = ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "other".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: "known".to_string(),
+                gitea_leg: "known".to_string(),
+                bucket_a: vec![ReviewerDiscoveryBucketItem {
+                    reference: "obs:9".to_string(),
+                    package: "foo".to_string(),
+                }],
+                complete: true,
+                ..Default::default()
+            }],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(input.contributor_incoming.is_empty());
+        assert!(input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
+    }
+
+    #[test]
+    fn gate_review_record_on_other_instance_does_not_gate_filing() {
+        // An open record on a non-filing instance must not
+        // STOP-gate a filing on the first: the record is that
+        // instance's state, and the gate never even reads its
+        // request — no client for the other instance is needed.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:124", "other", "alice", "devel:foo/foo"));
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("scarabeusiv".to_string()), None));
+        identities.insert("other".to_string(), (Some("mallory".to_string()), None));
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            identities,
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(input.foreign_in_flight.is_empty());
+        assert!(input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
+    }
+
+    #[test]
+    fn gate_gitea_identity_unproven_on_other_instance_does_not_fail_filing() {
+        // An unresolved Gitea identity on a non-filing instance
+        // must not CheckFailed every filing on the first: the
+        // record is skipped by the instance filter before the
+        // identity is ever consulted.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(gitea_record(
+            "gitea:devel/foo#9",
+            "other",
+            "alice",
+            "devel:foo/foo",
+        ));
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
+    }
+
+    #[test]
+    fn gate_unparsable_target_review_record_fails_closed() {
+        // A review record whose target names no package cannot be
+        // classified: it fails the gate closed instead of being
+        // silently skipped — filing over it would submit on top
+        // of an unknown in-flight update.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:126", "api", "alice", "openSUSE:Factory"));
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("unparsable target repository")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
+    /// The OBS identity is scoped per instance: `scarabeusiv` on
+    /// `api` does not make a record by that login on `other` the
+    /// user's own — it reads as foreign in flight. Observed with
+    /// filing_alias None (all-instance reads): with a filing alias
+    /// the other-instance record is skipped by the instance
+    /// filter, not partitioned.
+    #[test]
+    fn gate_obs_identity_is_scoped_per_instance() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(obs_record(
+            "obs:124",
+            "other",
+            "scarabeusiv",
+            "devel:foo/foo",
+        ));
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("scarabeusiv".to_string()), None));
+        identities.insert("other".to_string(), (Some("mallory".to_string()), None));
+        let request = single_submit_request(124, "scarabeusiv", "home:scarabeusiv", "devel:foo");
+        let obs = gate_obs_with_requests(&[("124", request.as_str())]);
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert("api".to_string(), obs);
+        // The record lives on `other`, so the gate reads request 124
+        // on the `other` client; the one canned client stands in
+        // for both instances here.
+        instance_obs.insert("other".to_string(), obs);
+        let source = PipelineGateSource::new(
+            obs,
+            identities,
+            Some(empty_discovery_record()),
+            None,
+            instance_obs,
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(input.own_incoming.is_empty());
+        assert_eq!(input.foreign_in_flight, vec!["obs:124".to_string()]);
+    }
+
+    /// The Gitea identity is scoped per instance: `alice` on `api`
+    /// does not prove a record by that login on `other` is the
+    /// user's own, and with a scmsync devel project the unproven
+    /// ownership fails the gate closed instead of passing PROCEED.
+    #[test]
+    fn gate_gitea_identity_is_scoped_per_instance() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(gitea_record(
+            "gitea:devel/foo#9",
+            "other",
+            "alice",
+            "devel:foo/foo",
+        ));
+        let mut identities = InstanceIdentities::new();
+        identities.insert(
+            "api".to_string(),
+            (Some("scarabeusiv".to_string()), Some("alice".to_string())),
+        );
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            identities.clone(),
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(input.own_prs.is_empty());
+        assert!(!input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+        // The same record on `api`, where `alice` is the resolved
+        // Gitea identity, is own: no error, and the gate STOPs.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(gitea_record(
+            "gitea:devel/foo#9",
+            "api",
+            "alice",
+            "devel:foo/foo",
+        ));
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            identities,
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(input.input_errors.is_empty());
+        assert_eq!(input.own_prs, vec!["gitea:devel/foo#9".to_string()]);
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Stop);
+    }
+
+    /// A partial reviewer-discovery record fails the gate closed:
+    /// empty buckets from an UNKNOWN leg with unreadable items are
+    /// not "nothing pending".
+    #[test]
+    fn gate_partial_discovery_fails_closed() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let incomplete = ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "api".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: "unknown: search failed".to_string(),
+                gitea_leg: "known".to_string(),
+                unknown_items: vec!["obs:1: detail read failed".to_string()],
+                complete: false,
+                ..Default::default()
+            }],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(incomplete),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(!input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
+    /// The same numeric OBS request id on two instances is two
+    /// requests: each is read on its own instance's client, never
+    /// both on the filing instance's. The two request 42s differ in
+    /// shape — a single submit on `api`, a multi-action request on
+    /// `other` — so a filing-client read of both misjudges the
+    /// other record as a clean single submit instead of failing
+    /// it closed. Observed with filing_alias None (all-instance
+    /// reads): with a filing alias the other-instance record is
+    /// skipped by the instance filter.
+    #[test]
+    fn gate_obs_request_reads_per_instance() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(obs_record(
+            "obs:42",
+            "api",
+            "scarabeusiv",
+            "openSUSE:Factory/foo",
+        ));
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:42", "other", "alice", "devel:foo/foo"));
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("scarabeusiv".to_string()), None));
+        identities.insert("other".to_string(), (Some("mallory".to_string()), None));
+        // The filing (api) instance's request 42 is a clean single
+        // submit: outgoing. The other instance's request 42 carries
+        // a second action, so its record fails closed and never
+        // reads as foreign in flight.
+        let api_request =
+            single_submit_request(42, "scarabeusiv", "home:scarabeusiv", "openSUSE:Factory");
+        let other_request = multi_action_request();
+        let api_obs = gate_obs_with_requests(&[("42", api_request.as_str())]);
+        let other_http = FakeHttpClient::new().with(
+            "https://api.example.org/request/42?withhistory=1",
+            other_request.as_str(),
+        );
+        let other_http: &'static FakeHttpClient = Box::leak(Box::new(other_http));
+        let other_obs = Box::leak(Box::new(
+            geectl::obs::ObsClient::with_base_and_credentials(
+                other_http,
+                "https://api.example.org",
+                Credentials::Basic {
+                    username: "freshcrab".to_string(),
+                    password: "secret".to_string(),
+                },
+            )
+            .unwrap(),
+        ));
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert("api".to_string(), api_obs);
+        instance_obs.insert("other".to_string(), other_obs);
+        let source = PipelineGateSource::new(
+            api_obs,
+            identities,
+            Some(empty_discovery_record()),
+            None,
+            instance_obs,
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert_eq!(input.outgoing, vec!["obs:42".to_string()]);
+        assert!(input.foreign_in_flight.is_empty());
+        assert!(!input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
+    /// A package missing from devel (its spec 404s) is not landed
+    /// and does not fail the gate: the 404 is a fact, like the
+    /// spec/.changes read below it — the package proceeds to the
+    /// worker instead of blocking dispatch.
+    #[test]
+    fn gate_new_package_missing_from_devel_proceeds() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
+            )
+            .with_status(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                404,
+                "not found",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let source = PipelineGateSource::new(
+            obs,
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(!input.landed);
+        assert!(input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
+    }
+
+    /// A total reviewer-discovery failure fails the gate closed:
+    /// with no record the contributor buckets are unknown, so the
+    /// gate cannot PROCEED — it CheckFaileds instead of reading
+    /// the empty buckets as "nothing pending".
+    #[test]
+    fn gate_without_a_discovery_record_fails_closed() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(!input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
+    /// The reviewer-role self-filter is scoped to the filing
+    /// instance: a login that is the user on another instance
+    /// never proves a role holder on the filing instance is self.
+    #[test]
+    fn gate_reviewer_role_filter_is_filing_instance_scoped() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("scarabeusiv".to_string()), None));
+        identities.insert("other".to_string(), (Some("martin".to_string()), None));
+        // "martin" holds the reviewer role on the filing devel
+        // project — but is the user only on `other`, so the role
+        // still counts: the flattened filter would drop him.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "Name: foo\nVersion: 1.0\n",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "<project name=\"devel:foo\"><person userid=\"martin\" role=\"reviewer\"/><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let source = PipelineGateSource::new(
+            obs,
+            identities,
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        match &input.reviewer_role {
+            ReviewerRoleRead::Present(detail) => {
+                assert!(detail.contains("martin"), "role detail was: {detail}");
+            }
+            other => panic!("reviewer role read as {other:?}, want Present(martin)"),
+        }
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
     }
 
     #[test]

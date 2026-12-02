@@ -262,6 +262,7 @@ pub struct FakeHttpClient {
     posted_json: Mutex<Vec<(String, String)>>,
     posted_auth: Mutex<Vec<bool>>,
     authed_gets: Mutex<Vec<String>>,
+    gets: Mutex<Vec<String>>,
 }
 
 impl FakeHttpClient {
@@ -317,6 +318,13 @@ impl FakeHttpClient {
     pub fn authed_gets(&self) -> Vec<String> {
         self.authed_gets.lock().unwrap().clone()
     }
+
+    /// The URLs fetched with plain GETs, in order. Tests assert on
+    /// this so a collector that queries the wrong URL cannot pass
+    /// on a canned 404 for the right one; production never calls it.
+    pub fn gets(&self) -> Vec<String> {
+        self.gets.lock().unwrap().clone()
+    }
 }
 
 /// Turn a canned (status, body) pair into the `HttpClient` result:
@@ -361,6 +369,7 @@ impl HttpClient for FakeHttpClient {
     }
 
     fn get(&self, url: &str) -> Result<String, HttpError> {
+        self.gets.lock().unwrap().push(url.to_string());
         canned(&self.responses, url, "no canned response", false)
     }
 
@@ -476,6 +485,22 @@ impl geectl::http::HttpClient for FakeHttpClient {
         }
     }
 
+    fn get_bytes(
+        &self,
+        url: &str,
+        credentials: &geectl::auth::Credentials,
+    ) -> Result<Vec<u8>, geectl::error::GeectlError> {
+        // The canned body as bytes: the dispatch gate reads
+        // `.changes` files through the byte path, so the fake
+        // serves them instead of the trait's refusing default.
+        // The credentials decide the status mapping, like
+        // `get_with` above: a canned 401/403 on a credentialed
+        // call is an auth failure, matching production — a plain
+        // `get` would read it as a network error instead.
+        <Self as geectl::http::HttpClient>::get_with(self, url, credentials)
+            .map(|body| body.into_bytes())
+    }
+
     fn post(
         &self,
         url: &str,
@@ -493,8 +518,8 @@ impl geectl::http::HttpClient for FakeHttpClient {
 
     // The remaining methods are unused by freshcrab's OBS flows (the
     // public reads, the open-SR search, and the filing POST only need
-    // `get`, `get_with`, and `post`): they fail with a clear message
-    // instead of silently succeeding.
+    // `get`, `get_with`, `get_bytes`, and `post`): they fail with a
+    // clear message instead of silently succeeding.
     fn post_json(&self, url: &str, _body: &str) -> Result<String, geectl::error::GeectlError> {
         Err(geectl::error::GeectlError::new(
             geectl::error::ErrorKind::NetworkError,
@@ -899,5 +924,39 @@ mod tests {
             GeectlHttpClient::delete(&http, "https://example.invalid/x", &Credentials::None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn geectl_impl_get_bytes_uses_credentials_for_auth_mapping() {
+        // The byte path carries the credentials through, like
+        // `get_with`: a canned 401 on a credentialed call is an
+        // auth failure, and the same 401 without credentials is a
+        // network error — a plain `get` underneath would map both
+        // to the network error, diverging from production on the
+        // `.changes` path.
+        use geectl::auth::Credentials;
+        use geectl::error::ErrorKind;
+        use geectl::http::HttpClient as GeectlHttpClient;
+        let http = FakeHttpClient::new()
+            .with_status("https://example.invalid/ok", 200, "body")
+            .with_status("https://example.invalid/denied", 401, "unauthorized");
+        let creds = Credentials::Basic {
+            username: "u".to_string(),
+            password: "p".to_string(),
+        };
+        assert_eq!(
+            GeectlHttpClient::get_bytes(&http, "https://example.invalid/ok", &creds).unwrap(),
+            b"body".to_vec()
+        );
+        let err = GeectlHttpClient::get_bytes(&http, "https://example.invalid/denied", &creds)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let err = GeectlHttpClient::get_bytes(
+            &http,
+            "https://example.invalid/denied",
+            &Credentials::None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
 }
