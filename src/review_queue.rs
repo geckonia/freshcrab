@@ -3947,18 +3947,23 @@ pub fn refresh_signals(
     queue: &mut Queue,
     dry_run: &DryRun,
     freshness: &str,
+    now: u64,
 ) -> Result<SignalReport, ReviewQueueError> {
     let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     refresh_with_scan(
-        config, own_sr_ids, http, &mut queue, dry_run, scan, freshness,
+        config, own_sr_ids, http, &mut queue, dry_run, scan, freshness, now,
     )
 }
 
 /// Run the refresh over an already-enumerated scan, so tests drive
 /// the per-arm report construction without touching the real geectl
 /// config or environment.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the clock pushes this one past clippy's argument count.
+#[allow(clippy::too_many_arguments)]
 fn refresh_with_scan(
     config: &Config,
     own_sr_ids: &[(String, u64)],
@@ -3967,6 +3972,7 @@ fn refresh_with_scan(
     dry_run: &DryRun,
     scan: InstanceScan,
     freshness: &str,
+    now: u64,
 ) -> Result<SignalReport, ReviewQueueError> {
     run_arms(
         http,
@@ -3977,7 +3983,7 @@ fn refresh_with_scan(
         dry_run,
         |source, backend, instance, config, own_sr_ids, queue, dry_run| {
             refresh_on(
-                source, backend, instance, config, own_sr_ids, freshness, queue, dry_run,
+                source, backend, instance, config, own_sr_ids, freshness, queue, dry_run, now,
             )
         },
     )
@@ -3991,7 +3997,12 @@ fn refresh_with_scan(
 /// target is out of scope (the submission retargeted) is not
 /// stored: the record keeps its last in-scope signals, so a
 /// retargeted submission never carries fresh signals for a target
-/// the queue no longer watches.
+/// the queue no longer watches. A server-confirmed own filing
+/// starts the 24h self-filed cooldown (`record_self_filed`): the
+/// reviewer does not act on its own submissions for a day. Once
+/// only — re-arming on every refresh would make the cooldown
+/// never expire — and only on a snapshot that actually refreshed,
+/// so a failed read never arms anything.
 //
 // The arm drivers take their inputs flat, like the other drivers
 // here; the freshness token and the budget push this one past
@@ -4005,7 +4016,8 @@ fn refresh_on(
     own_sr_ids: &[(String, u64)],
     freshness: &str,
     queue: &mut ReviewQueue,
-    _dry_run: &DryRun,
+    dry_run: &DryRun,
+    now: u64,
 ) -> SignalInstanceReport {
     let instance_alias = &instance.alias;
     let mut report = SignalInstanceReport {
@@ -4062,6 +4074,17 @@ fn refresh_on(
             report.refreshed += 1;
             if failed {
                 report.failed += 1;
+            }
+            // A server-confirmed own filing starts the 24h
+            // self-filed cooldown, once only: without the guard a
+            // re-arm on every refresh would make the cooldown
+            // never expire. The snapshot read is the authority —
+            // a failed own-filing read leaves `is_own_filing`
+            // unknown, never `true` — so a failed read arms
+            // nothing, and an out-of-scope snapshot never reaches
+            // here at all.
+            if snapshot.author.is_own_filing == Some(true) && !record.self_filed {
+                queue.record_self_filed(instance_alias, &record.reference, now, dry_run);
             }
         }
     }
@@ -9900,6 +9923,7 @@ mod tests {
             "test-token",
             &mut queue,
             &live_run,
+            1000,
         );
         assert_eq!(report.refreshed, 0);
         let record = queue.find("default", "obs:123").unwrap();
@@ -9957,6 +9981,7 @@ mod tests {
             "test-token",
             &mut queue,
             &live_run,
+            1000,
         );
         assert_eq!(report.refreshed, 1);
         assert_eq!(report.failed, 0);
@@ -9967,6 +9992,141 @@ mod tests {
         assert_eq!(snapshot.review.state, "approved");
         assert!(snapshot.diff.version_bump_only);
         assert_eq!(snapshot.freshness, "test-token");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A source serving the full successful signal read for
+    /// obs:123, as `read_signals_obs_record` builds it: the OBS
+    /// request is freshcrab's own filing (id 123 on the filing
+    /// URL), so the snapshot marks the author as own.
+    fn own_filing_source() -> FakeSource {
+        let green = build_matrix(vec![
+            ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+            ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+        ]);
+        FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "alice",
+                    OpinionState::Approved,
+                )])),
+            )
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_build("home:alice", "foo", Ok(green))
+            .with_build(
+                "devel:foo",
+                "foo",
+                Ok(build_matrix(vec![
+                    ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+                ])),
+            )
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]))
+    }
+
+    #[test]
+    fn refresh_on_marks_an_own_filing_self_filed() {
+        let source = own_filing_source();
+        let path = tmp_path("refresh-own");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        let report = refresh_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[(OBS_FILING_URL.to_string(), 123)],
+            "test-token",
+            &mut queue,
+            &live_run,
+            1000,
+        );
+        assert_eq!(report.refreshed, 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        // The server-confirmed own filing starts the 24h cooldown
+        // at the refresh time.
+        assert!(record.self_filed);
+        assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn refresh_on_does_not_rearm_the_self_filed_cooldown() {
+        let source = own_filing_source();
+        let path = tmp_path("refresh-own-rearm");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        // Already self-filed at 1000: the cooldown runs to 87400.
+        assert!(queue.record_self_filed("default", "obs:123", 1000, &live_run));
+        queue.save(&live_run).unwrap();
+        let report = refresh_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[(OBS_FILING_URL.to_string(), 123)],
+            "test-token",
+            &mut queue,
+            &live_run,
+            2000,
+        );
+        assert_eq!(report.refreshed, 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        // A second refresh of the same own filing does not move
+        // the cooldown: re-arming every run would make it never
+        // expire.
+        assert!(record.self_filed);
+        assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn refresh_on_leaves_a_third_party_filing_unmarked() {
+        let source = own_filing_source();
+        let path = tmp_path("refresh-third-party");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        // No own SR ids: the same server read is a third-party
+        // filing, so no cooldown starts.
+        let report = refresh_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            "test-token",
+            &mut queue,
+            &live_run,
+            1000,
+        );
+        assert_eq!(report.refreshed, 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(!record.self_filed);
+        assert_eq!(record.cooldown_until, None);
+        queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -10011,6 +10171,7 @@ mod tests {
             "test-token",
             &mut queue,
             &live_run,
+            1000,
         );
         assert_eq!(report.refreshed, 0);
         assert_eq!(report.skipped_out_of_scope, 1);
