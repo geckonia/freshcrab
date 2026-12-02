@@ -405,6 +405,12 @@ reviewers decline.
 - `inconclusive` means reconciliation could not determine whether a
   mutating act landed; the item parks for manual handling and is
   never auto-retried.
+- Parked records re-open on change: an escalated record stays parked
+  while its snapshot and ruleset version are unchanged. A record
+  parked before it was ever classified carries no stored ruleset
+  version, so its park cannot prove itself — the next classify run
+  re-opens it once; after that it parks under its real fingerprint
+  until the state changes.
 - Idempotency: an action is recorded with the server-side id it
   produced (comment id, review state). A re-run compares current
   server state with the recorded state and acts only on change, never
