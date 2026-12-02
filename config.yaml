@@ -72,3 +72,20 @@ review_accept_stage: false
 #   - devel:languages:python
 #   - home:bob
 
+# The observer budget (token budget and cost, per lab per month).
+# A live run needs a finite budget (token_cap and/or
+# money_cap_micros) and refuses to start without one; unlimited is
+# valid only for report-only and dry-run. The per-action-unit
+# estimate makes the budget cover the work: each dispatched unit
+# reserves it before the worker runs and commits it as the spend
+# when the unit finishes. A nonzero estimate needs action_unit_model
+# set to a model priced under `prices`, or the config fails at load.
+# observer:
+#   token_cap: 1000000
+#   money_cap_micros: 5000000
+#   prices:
+#     - test-model=1.00:2.00
+#   action_unit_model: test-model
+#   action_unit_estimate_input_tokens: 1000
+#   action_unit_estimate_output_tokens: 500
+

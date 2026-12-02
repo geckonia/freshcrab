@@ -23,6 +23,15 @@
 //!    must look, unchanged when the run was a dry-run plan) and saves
 //!    the queue.
 //!
+//! With an observer (`dispatch`'s `observer`, `Some` on the daemon
+//! path, `None` on the one-shot path), each dispatched entry also
+//! reserves observer budget before the worker runs
+//! (`Observer::check_action_unit`) and commits its estimated spend
+//! once the outcome is recorded — so the token budget covers action
+//! units, not just the per-cycle headroom probe. A throttled or
+//! exhausted budget stops the batch; a failed check fails the run
+//! loudly, like an auth rejection.
+//!
 //! The dispatcher itself files nothing: the SR filing happens inside
 //! the worker, gated by the dry-run guard. In dry-run the dispatcher
 //! logs the would-do plan for each entry and changes no queue state.
@@ -59,6 +68,7 @@
 
 use crate::config::Config;
 use crate::dry_run::DryRun;
+use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{now_unix, Queue, QueueError};
 use crate::worker::{Worker, WorkerOutcome};
 use serde::Serialize;
@@ -99,6 +109,16 @@ pub struct DispatchReport {
 /// assignment lock names the executor holding the item.
 const DISPATCHER_EXECUTOR: &str = "dispatcher";
 
+/// Release a reservation without recording spend, when one was
+/// taken and an observer is present (the one-shot path has none):
+/// the unit never started, or its outcome was not recorded, so
+/// its spend is not claimed either.
+fn release_reservation(observer: &mut Option<&mut Observer>, reservation: Option<Reservation>) {
+    if let (Some(obs), Some(res)) = (observer.as_deref_mut(), reservation) {
+        obs.release(res.id);
+    }
+}
+
 /// The dispatcher. Holds the worker (which drives OBS through the gateway),
 /// the config (concurrency, daily SR cap), and the dry-run mode.
 pub struct Dispatcher<'a> {
@@ -134,8 +154,18 @@ impl<'a> Dispatcher<'a> {
     /// (401/403) also fails
     /// the run loudly: the batch stops at once and the error propagates
     /// instead of a report, so bad or rotated credentials yield one
-    /// loud signal rather than one escalation per package.
-    pub fn dispatch(&self, queue: &mut Queue) -> Result<DispatchReport, QueueError> {
+    /// loud signal rather than one escalation per package. With an
+    /// observer (`Some`, the daemon path), each dispatched entry
+    /// reserves budget before the worker runs and commits its
+    /// estimated spend once the outcome is recorded; a throttled or
+    /// exhausted budget stops the batch, and a failed budget check
+    /// fails the run loudly (the observer is fail-closed). `None`
+    /// (the one-shot path) reserves nothing.
+    pub fn dispatch(
+        &self,
+        queue: &mut Queue,
+        observer: Option<&mut Observer>,
+    ) -> Result<DispatchReport, QueueError> {
         // Crash recovery (see the module docs): entries stranded in
         // `in_progress` by a crashed earlier run go back to `pending`
         // before the batch is taken, so this run retries them.
@@ -181,6 +211,7 @@ impl<'a> Dispatcher<'a> {
             cap_remaining: remaining_cap,
             outcomes: Vec::new(),
         };
+        let mut observer = observer;
         for entry in &batch {
             if remaining_cap == 0 {
                 // Cap reached: stop, do not process further entries.
@@ -191,6 +222,35 @@ impl<'a> Dispatcher<'a> {
                     filed_today
                 ));
                 break;
+            }
+            // Reserve the observer budget for this action unit
+            // before the worker runs: the reservation holds the
+            // budget to finish or roll the unit back, and the
+            // commit after the outcome records the spend. A
+            // throttled or exhausted budget stops the batch here
+            // (the next cycle's headroom probe finishes the daemon
+            // when the month is spent). A failed check fails the
+            // run loudly: a degraded observer must not run
+            // unbounded. No observer (the one-shot path) reserves
+            // nothing.
+            let mut reservation: Option<Reservation> = None;
+            if let Some(obs) = observer.as_deref_mut() {
+                match obs.check_action_unit() {
+                    Ok(BudgetDecision::Proceed(res)) => reservation = Some(res),
+                    Ok(BudgetDecision::Throttled { reason }) => {
+                        eprintln!("budget throttled: {reason}; stopping dispatch");
+                        break;
+                    }
+                    Ok(BudgetDecision::BudgetExhausted { reason }) => {
+                        eprintln!("budget exhausted: {reason}; stopping dispatch");
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(QueueError(format!(
+                            "budget check failed ({e}); stopping dispatch"
+                        )));
+                    }
+                }
             }
             // Take the assignment lock before the worker runs: the
             // daemon assigns the item to one executor, and the lock
@@ -210,6 +270,9 @@ impl<'a> Dispatcher<'a> {
                 now_unix(),
                 self.dry_run,
             ) {
+                // The unit never started: release the reservation
+                // without recording spend.
+                release_reservation(&mut observer, reservation);
                 report.skipped += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -223,137 +286,193 @@ impl<'a> Dispatcher<'a> {
             // No pre-mark: the entry stays `pending` while the worker
             // runs (see the module docs — a crash mid-run leaves it
             // pending, so the next run retries it).
-            match self.worker.run(entry) {
-                WorkerOutcome::Skipped { reason } => {
-                    // Already handled (devel already new, or an open SR
-                    // targets it): nothing to file, mark done. The cap
-                    // is not consumed — no SR was filed.
-                    queue.set_status(&entry.package, "done", self.dry_run)?;
-                    report.skipped += 1;
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        outcome: "skipped".to_string(),
-                        reason,
-                        sr_id: None,
-                    });
-                }
-                WorkerOutcome::NoDevelProject => {
-                    queue.escalate(
-                        &entry.package,
-                        "no devel project for this package",
-                        self.dry_run,
-                    )?;
-                    report.escalated += 1;
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        outcome: "escalated".to_string(),
-                        reason: "no devel project for this package".to_string(),
-                        sr_id: None,
-                    });
-                }
-                WorkerOutcome::NotMaintained { reason } => {
-                    queue.escalate(&entry.package, &reason, self.dry_run)?;
-                    report.escalated += 1;
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        outcome: "escalated".to_string(),
-                        reason,
-                        sr_id: None,
-                    });
-                }
-                WorkerOutcome::Planned { .. } => {
-                    // Dry-run: the plan (and the SR payload, when
-                    // built) was logged; the entry stays pending — a
-                    // dry-run changes no queue state.
-                    report.planned += 1;
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        outcome: "planned".to_string(),
-                        reason: "dry-run: plan logged, nothing filed".to_string(),
-                        sr_id: None,
-                    });
-                }
-                WorkerOutcome::Escalated { reason } => {
-                    queue.escalate(&entry.package, &reason, self.dry_run)?;
-                    report.escalated += 1;
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        outcome: "escalated".to_string(),
-                        reason,
-                        sr_id: None,
-                    });
-                }
-                WorkerOutcome::AuthRejected { reason } => {
-                    // Auth rejection is a run-level failure (bad or
-                    // rotated OBS credentials), not a per-package
-                    // problem: stop the batch and fail the run loudly
-                    // instead of escalating package by package. The
-                    // entry stays pending — the next run retries it
-                    // once the credentials are fixed. The queue skips a second save here:
-                    // filings already made are safe
-                    // (each was saved immediately, `mark_filed` + `save`
-                    // per filing), but this entry's still-pending state
-                    // and any earlier in-memory mutations (escalations,
-                    // skips, the stale-reset) are unsaved — all are
-                    // re-derived on the next run, so nothing is lost.
-                    // Release the lock before failing loudly: the
-                    // entry stays pending for the next run, unowned.
-                    queue.unlock_entry(&entry.package, self.dry_run)?;
-                    // The batch stops here with the queue unsaved:
-                    // drop the notifications recorded so far, so
-                    // the next stage's flush cannot send them for
-                    // state that never landed — then flush the
-                    // retries: they report state that already
-                    // landed, and the dispatcher is the last stage,
-                    // so no later flush exists to send them. The
-                    // flush sends retries-only: the recorded events
-                    // were just discarded.
-                    queue.notifier().discard_pending();
-                    queue.notifier().flush(self.dry_run);
-                    return Err(QueueError(format!(
-                        "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
-                    )));
-                }
-                WorkerOutcome::Filed { sr_id, plan } => {
-                    // Record the filed request on the entry (status
-                    // done) and consume one cap. The save is
-                    // immediate, not only at the end of the batch: a
-                    // crash after the POST must not lose the filed id.
-                    queue.mark_filed(&entry.package, &sr_id, self.dry_run)?;
-                    if let Err(e) = queue.save(self.dry_run) {
-                        // The save failed: drop the notifications
-                        // recorded so far, so the next stage's
-                        // flush cannot send them for state that
-                        // never landed (the pending set is shared
-                        // across views of the store) — then flush
-                        // the retries: they report state that
-                        // already landed, and the dispatcher is
-                        // the last stage, so no later flush exists
-                        // to send them. The flush sends
-                        // retries-only: the recorded events were
-                        // just discarded.
+            //
+            // The outcome recording funnels through one cleanup: the
+            // arms below return their error to the same place instead
+            // of propagating it, so a failed `set_status`, `escalate`,
+            // `mark_filed`, or `save` releases the reservation and
+            // unlocks the entry before the error leaves the run —
+            // neither leaks on an early return. The AuthRejected arm
+            // used to do this inline; the shared cleanup is the same
+            // pattern for every arm.
+            let outcome_result: Result<(), QueueError> = (|| {
+                match self.worker.run(entry) {
+                    WorkerOutcome::Skipped { reason } => {
+                        // Already handled (devel already new, or an open SR
+                        // targets it): nothing to file, mark done. The cap
+                        // is not consumed — no SR was filed.
+                        queue.set_status(&entry.package, "done", self.dry_run)?;
+                        report.skipped += 1;
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: entry.package.clone(),
+                            outcome: "skipped".to_string(),
+                            reason,
+                            sr_id: None,
+                        });
+                    }
+                    WorkerOutcome::NoDevelProject => {
+                        queue.escalate(
+                            &entry.package,
+                            "no devel project for this package",
+                            self.dry_run,
+                        )?;
+                        report.escalated += 1;
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: entry.package.clone(),
+                            outcome: "escalated".to_string(),
+                            reason: "no devel project for this package".to_string(),
+                            sr_id: None,
+                        });
+                    }
+                    WorkerOutcome::NotMaintained { reason } => {
+                        queue.escalate(&entry.package, &reason, self.dry_run)?;
+                        report.escalated += 1;
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: entry.package.clone(),
+                            outcome: "escalated".to_string(),
+                            reason,
+                            sr_id: None,
+                        });
+                    }
+                    WorkerOutcome::Planned { .. } => {
+                        // Dry-run: the plan (and the SR payload, when
+                        // built) was logged; the entry stays pending — a
+                        // dry-run changes no queue state.
+                        report.planned += 1;
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: entry.package.clone(),
+                            outcome: "planned".to_string(),
+                            reason: "dry-run: plan logged, nothing filed".to_string(),
+                            sr_id: None,
+                        });
+                    }
+                    WorkerOutcome::Escalated { reason } => {
+                        queue.escalate(&entry.package, &reason, self.dry_run)?;
+                        report.escalated += 1;
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: entry.package.clone(),
+                            outcome: "escalated".to_string(),
+                            reason,
+                            sr_id: None,
+                        });
+                    }
+                    WorkerOutcome::AuthRejected { reason } => {
+                        // Auth rejection is a run-level failure (bad or
+                        // rotated OBS credentials), not a per-package
+                        // problem: stop the batch and fail the run loudly
+                        // instead of escalating package by package. The
+                        // entry stays pending — the next run retries it
+                        // once the credentials are fixed. The queue skips a second save here:
+                        // filings already made are safe
+                        // (each was saved immediately, `mark_filed` + `save`
+                        // per filing), but this entry's still-pending state
+                        // and any earlier in-memory mutations (escalations,
+                        // skips, the stale-reset) are unsaved — all are
+                        // re-derived on the next run, so nothing is lost.
+                        // The unit's outcome was not recorded, so its
+                        // spend is not claimed either: the shared cleanup
+                        // below releases the reservation and the lock.
+                        // The batch stops here with the queue unsaved:
+                        // drop the notifications recorded so far, so
+                        // the next stage's flush cannot send them for
+                        // state that never landed — then flush the
+                        // retries: they report state that already
+                        // landed, and the dispatcher is the last stage,
+                        // so no later flush exists to send them. The
+                        // flush sends retries-only: the recorded events
+                        // were just discarded.
                         queue.notifier().discard_pending();
                         queue.notifier().flush(self.dry_run);
-                        return Err(e);
+                        return Err(QueueError(format!(
+                        "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
+                    )));
                     }
-                    // The save succeeded: send the notifications
-                    // recorded so far (a failed save means nothing
-                    // was sent, so no notification goes out for
-                    // state that did not land).
-                    queue.notifier().flush(self.dry_run);
-                    remaining_cap = remaining_cap.saturating_sub(1);
-                    report.filed += 1;
-                    let reason = if plan.target.is_leap() {
-                        format!("maintenance incident {sr_id} filed")
-                    } else {
-                        format!("submit request {sr_id} filed")
-                    };
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        outcome: "filed".to_string(),
-                        reason,
-                        sr_id: Some(sr_id),
-                    });
+                    WorkerOutcome::Filed { sr_id, plan } => {
+                        // Record the filed request on the entry (status
+                        // done) and consume one cap. The save is
+                        // immediate, not only at the end of the batch: a
+                        // crash after the POST must not lose the filed id.
+                        queue.mark_filed(&entry.package, &sr_id, self.dry_run)?;
+                        if let Err(e) = queue.save(self.dry_run) {
+                            // The save failed: drop the notifications
+                            // recorded so far, so the next stage's
+                            // flush cannot send them for state that
+                            // never landed (the pending set is shared
+                            // across views of the store) — then flush
+                            // the retries: they report state that
+                            // already landed, and the dispatcher is
+                            // the last stage, so no later flush exists
+                            // to send them. The flush sends
+                            // retries-only: the recorded events were
+                            // just discarded.
+                            queue.notifier().discard_pending();
+                            queue.notifier().flush(self.dry_run);
+                            return Err(e);
+                        }
+                        // The save succeeded: send the notifications
+                        // recorded so far (a failed save means nothing
+                        // was sent, so no notification goes out for
+                        // state that did not land).
+                        queue.notifier().flush(self.dry_run);
+                        remaining_cap = remaining_cap.saturating_sub(1);
+                        report.filed += 1;
+                        let reason = if plan.target.is_leap() {
+                            format!("maintenance incident {sr_id} filed")
+                        } else {
+                            format!("submit request {sr_id} filed")
+                        };
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: entry.package.clone(),
+                            outcome: "filed".to_string(),
+                            reason,
+                            sr_id: Some(sr_id),
+                        });
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = outcome_result {
+                // A failed outcome recording leaves the entry's
+                // reservation held and the entry locked: release both
+                // before the error propagates, or the next run finds a
+                // stale lock and the observer holds the spend until the
+                // reservation TTL expires. The unlock is idempotent,
+                // so a mutation that already released the lock
+                // (`set_status`, `escalate`, and `mark_filed` clear it
+                // on success) is a no-op here.
+                release_reservation(&mut observer, reservation);
+                if let Err(unlock_err) = queue.unlock_entry(&entry.package, self.dry_run) {
+                    eprintln!(
+                        "failed to unlock {} after dispatch error ({e}): {unlock_err}",
+                        entry.package
+                    );
+                }
+                return Err(e);
+            }
+            // Commit the reservation: the unit finished and its
+            // outcome is recorded, so its estimated spend is
+            // recorded too (the executor reports no real usage yet
+            // — the estimate is the recorded spend until the live
+            // executor meters it). A failed commit means the
+            // observer can no longer prove the spend: stop the
+            // batch, and the next cycle's headroom probe fails
+            // closed until the process restarts with a readable
+            // ledger.
+            if let Some(res) = reservation {
+                if let Some(obs) = observer.as_deref_mut() {
+                    let actual = obs.action_unit_estimate();
+                    if let Err(e) = obs.commit(res.id, actual, self.dry_run) {
+                        eprintln!("budget commit failed ({e}): stopping dispatch");
+                        // The commit failed with the reservation still
+                        // held (commit records the spend before dropping
+                        // it, so a failed record leaves the hold in
+                        // place): release it without recording spend
+                        // instead of leaking it until the reservation
+                        // TTL expires.
+                        obs.release(res.id);
+                        queue.unlock_entry(&entry.package, self.dry_run)?;
+                        break;
+                    }
                 }
             }
             // Release the lock once the outcome is recorded: the
@@ -583,7 +702,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.planned, 1);
         assert_eq!(report.filed, 0);
@@ -622,7 +741,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.planned, 2);
         // Security first.
@@ -652,7 +771,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(2, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // Concurrency 2: only two of the three entries dispatched.
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.planned, 2);
@@ -691,7 +810,7 @@ mod tests {
         // with the cap reason.
         let cfg = config(4, 1);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 1);
         // The cap-exhausted entry was never attempted, so it has no
         // outcome and is not counted as skipped.
@@ -734,7 +853,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 0);
         assert_eq!(report.cap_remaining, 20);
@@ -776,7 +895,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let err = dispatcher.dispatch(&mut queue).unwrap_err();
+        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(format!("{err}").contains("authentication rejected"));
         // bar was never reached: the batch stopped at foo — the
         // open-SR check ran only for foo, never for bar — so both
@@ -820,7 +939,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let err = dispatcher.dispatch(&mut queue).unwrap_err();
+        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(format!("{err}").contains("authentication rejected"));
         // The retry fired on the abort path; the recorded event
         // did not.
@@ -857,7 +976,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let _err = dispatcher.dispatch(&mut queue).unwrap_err();
+        let _err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         // The retry fired on the abort path; the recorded event
         // did not.
         let posted = client.posted();
@@ -892,7 +1011,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let _err = dispatcher.dispatch(&mut queue).unwrap_err();
+        let _err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         // The retry fired on the abort path; the escalation
         // recorded during this run did not (its save failed).
         let posted = client.posted();
@@ -931,7 +1050,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The stranded entry was reset to pending, dispatched, and
         // filed — not lost.
         assert_eq!(report.dispatched, 1);
@@ -964,7 +1083,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 1);
         // The assignment lock is released once the outcome is
         // recorded: the filed entry carries no lock, and the
@@ -999,7 +1118,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.planned, 1);
         // Dry-run plans the lock and takes none: no lock, no
         // attempt bump.
@@ -1048,7 +1167,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // foo is skipped, not stolen; bar files.
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.skipped, 1);
@@ -1094,7 +1213,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 1);
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "done");
@@ -1135,7 +1254,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The park happens in the reclaim before the batch is
         // taken, so it is not a batch outcome: the report counts
         // nothing, while the entry itself is escalated.
@@ -1177,7 +1296,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(queue.find("foo").unwrap().status, "in_progress");
         assert!(dry
@@ -1214,7 +1333,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         let found = queue.find("foo").unwrap();
@@ -1265,7 +1384,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         let found = queue.find("foo").unwrap();
@@ -1301,7 +1420,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 0);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes.len(), 0);
@@ -1343,7 +1462,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 1);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.outcomes.len(), 0);
         assert_eq!(report.cap_remaining, 0);
@@ -1377,7 +1496,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.filed, 0);
@@ -1418,7 +1537,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(queue.find("föö").unwrap().status, "escalated");
@@ -1455,7 +1574,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes[0].outcome, "escalated");
@@ -1503,7 +1622,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.filed, 1);
         assert_eq!(report.outcomes.len(), 1);
@@ -1541,7 +1660,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let dispatcher = Dispatcher::new(&worker, &cfg, &live);
-        let report = dispatcher.dispatch(&mut queue).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.filed, 0);
@@ -1555,6 +1674,228 @@ mod tests {
             .contains("no maintained instance for foo on leap-15.6"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// An observer over a fresh ledger in `dir`, with the test-model
+    /// price and a per-action-unit estimate of 20 input / 10 output
+    /// tokens (30 tokens, 40 micro-dollars per unit). The numbers are
+    /// test fixtures, not documented defaults. The ledger lives beside
+    /// the queue file in the same temp dir, so parallel tests never
+    /// share one.
+    fn observer_in(
+        dir: &std::path::Path,
+        token_cap: u64,
+        money_cap: u64,
+        estimate_input: u64,
+        estimate_output: u64,
+    ) -> Observer {
+        use crate::config::{ModelPrice, ObserverSettings};
+        use std::collections::BTreeMap;
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "test-model".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        let settings = ObserverSettings {
+            token_cap: Some(token_cap),
+            money_cap_micros: Some(money_cap),
+            model_prices: prices,
+            budget_file: String::new(),
+            action_unit_model: "test-model".to_string(),
+            action_unit_estimate_input_tokens: estimate_input,
+            action_unit_estimate_output_tokens: estimate_output,
+        };
+        let queue = dir.join("queue.json");
+        Observer::initialize(&settings, queue.to_str().unwrap(), &DryRun::new(false)).unwrap()
+    }
+
+    fn observer_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    /// Queue two routine entries in `dir`'s queue file, for the
+    /// observer dispatch tests: the live executor is the
+    /// DryRunExecutor, so live units escalate (no live executor)
+    /// — the reservation still commits after the outcome.
+    fn queue_with_two(dir: &std::path::Path) {
+        let path = dir.join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("bar", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+    }
+
+    #[test]
+    fn dispatch_with_observer_commits_the_unit_estimate() {
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
+        let live = DryRun::new(false);
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let report = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(report.escalated, 2);
+        // Two units at 30 tokens / 40 micros each: the estimate is
+        // the recorded spend, and no reservation is left held.
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today(), (60, 80));
+    }
+
+    #[test]
+    fn dispatch_with_observer_stops_when_the_day_allowance_is_spent() {
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        // One unit fits in the day allowance, two do not: the
+        // estimate is half the allowance plus one token. The caps
+        // are wide on the month (1000 tokens), so the day binds.
+        let observer = observer_in(dir.path(), 1_000, u64::MAX / 2, 0, 0);
+        let allowance = observer.daily_allowance_tokens().unwrap();
+        drop(observer);
+        let estimate = allowance / 2 + 1;
+        let mut observer = observer_in(dir.path(), 1_000, u64::MAX / 2, estimate, 0);
+        let live = DryRun::new(false);
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let report = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(observer.spent_today(), (estimate, estimate));
+        // The second entry was never attempted: still pending.
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+    }
+
+    #[test]
+    fn dispatch_with_observer_in_dry_run_records_spend_in_memory_only() {
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
+        let dry = DryRun::new(true);
+        let path = dir.path().join("queue.json");
+        let path_str = path.to_str().unwrap().to_string();
+        let mut queue = Queue::open(&path_str).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let report = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(report.planned, 2);
+        // The spend is recorded in memory, but the dry-run guard
+        // wrote nothing: a reload from disk sees zero spend.
+        assert_eq!(observer.spent_today(), (60, 80));
+        drop(observer);
+        drop(queue);
+        let settings = {
+            let mut prices = std::collections::BTreeMap::new();
+            prices.insert(
+                "test-model".to_string(),
+                crate::config::ModelPrice {
+                    input_per_million_micros: 1_000_000,
+                    output_per_million_micros: 2_000_000,
+                },
+            );
+            crate::config::ObserverSettings {
+                token_cap: Some(300_000),
+                money_cap_micros: Some(3_000_000_000),
+                model_prices: prices,
+                budget_file: String::new(),
+                action_unit_model: "test-model".to_string(),
+                action_unit_estimate_input_tokens: 20,
+                action_unit_estimate_output_tokens: 10,
+            }
+        };
+        let reloaded = Observer::load(&settings, &path_str, &DryRun::new(false)).unwrap();
+        assert_eq!(reloaded.spent_today(), (0, 0));
+    }
+
+    #[test]
+    fn dispatch_failed_filed_save_releases_reservation_and_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        // The queue lives in its own read-only-able subdir; the
+        // observer ledger stays in the writable temp dir, so only
+        // the queue save can fail.
+        let dir = observer_dir();
+        let qdir = dir.path().join("q");
+        fs::create_dir(&qdir).unwrap();
+        let qpath = qdir.join("queue.json");
+        let qpath_str = qpath.to_str().unwrap().to_string();
+        let mut queue = Queue::open(&qpath_str).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
+        let mut queue = Queue::open(&qpath_str).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        // Disk-full: the queue dir is read-only, so the immediate
+        // save after mark_filed fails.
+        fs::set_permissions(&qdir, fs::Permissions::from_mode(0o555)).unwrap();
+        let err = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap_err();
+        fs::set_permissions(&qdir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            format!("{err}").contains("cannot write queue file"),
+            "unexpected error: {err}"
+        );
+        // The failed save funnels through the shared cleanup, so the
+        // reservation and the lock are released, not leaked: without
+        // the fix the reservation stays held at (30, 40) — the 20/10
+        // token estimate. The entry stays done with its SR id
+        // (mark_filed succeeded in memory before the save failed).
+        assert_eq!(observer.reserved(), (0, 0));
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_none());
+        assert_eq!(found.status, "done");
+        assert_eq!(found.sr_id.as_deref(), Some("1400001"));
     }
 
     /// An executor that takes one second for `slow-a` and panics for

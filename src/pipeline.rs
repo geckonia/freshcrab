@@ -25,6 +25,7 @@ use crate::dispatcher::Dispatcher;
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::http::map_obs_credentials_error;
+use crate::observer::Observer;
 use crate::queue::{now_unix, DedupChecks, Queue, QueueEntry};
 use crate::review_queue::{
     classify_records, discover, effective_obs_url, freshness_token, human_handoff_report,
@@ -59,7 +60,11 @@ pub struct PipelineReport {
 /// The clients (`geectl_http`, `obs`, `factory`, `watcher`) are
 /// built once by the caller and shared across passes; `packages`
 /// scopes the watcher (`None` means the config's packages, or the
-/// broad Factory default). The review stages run before the
+/// broad Factory default). `observer` is the daemon's budget
+/// observer (`Some`) or `None` on the one-shot path: with one, each
+/// dispatched action unit reserves budget before the worker runs and
+/// commits its estimated spend after the outcome (see
+/// `crate::dispatcher`). The review stages run before the
 /// `report_only` return, like the one-shot path: the stage flags
 /// gate the queue's actions, and `dry_run` gates whether they
 /// write — `report_only` only skips the dispatcher (no submit
@@ -76,6 +81,7 @@ pub fn run_pipeline_once(
     packages: Option<&[String]>,
     review_ruleset_path: &str,
     dry_run: &DryRun,
+    observer: Option<&mut Observer>,
 ) -> Result<PipelineReport, String> {
     let entries = match packages {
         Some(list) => {
@@ -506,7 +512,7 @@ pub fn run_pipeline_once(
     );
     let dispatcher = Dispatcher::new(&worker, config, dry_run);
     let report = dispatcher
-        .dispatch(&mut *queue)
+        .dispatch(&mut *queue, observer)
         .map_err(|e| format!("error: dispatch failed: {e}"))?;
     eprintln!(
         "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} escalated",

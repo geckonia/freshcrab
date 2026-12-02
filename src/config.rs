@@ -170,6 +170,23 @@ pub struct ObserverSettings {
     pub model_prices: BTreeMap<String, ModelPrice>,
     /// Ledger path override; empty means `budget.json` beside the queue file.
     pub budget_file: String,
+    /// The model one action unit runs on, for the per-action-unit
+    /// reservation (`Observer::check_action_unit`). Empty means no
+    /// model is configured: reservations are still taken, but with
+    /// a zero estimate they hold nothing. A nonzero estimate needs
+    /// this set to a priced model, or the spend cannot be
+    /// accounted.
+    pub action_unit_model: String,
+    /// The input tokens one action unit is estimated to cost:
+    /// the reservation holds this many tokens before the unit
+    /// starts, and the commit after the unit records them as the
+    /// spend (the executor reports no real usage yet — the
+    /// estimate is the recorded spend until the live executor
+    /// meters it). Zero (absent) means no estimate.
+    pub action_unit_estimate_input_tokens: u64,
+    /// The output tokens one action unit is estimated to cost,
+    /// like `action_unit_estimate_input_tokens`.
+    pub action_unit_estimate_output_tokens: u64,
 }
 
 /// Validated configuration.
@@ -925,7 +942,15 @@ fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, Confi
 }
 
 /// The observer section's subkeys.
-const OBSERVER_KEYS: &[&str] = &["token_cap", "money_cap_micros", "budget_file", "prices"];
+const OBSERVER_KEYS: &[&str] = &[
+    "token_cap",
+    "money_cap_micros",
+    "budget_file",
+    "prices",
+    "action_unit_model",
+    "action_unit_estimate_input_tokens",
+    "action_unit_estimate_output_tokens",
+];
 
 const PLANNER_KEYS: &[&str] = &["poll_interval_seconds"];
 
@@ -1053,11 +1078,62 @@ fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, Co
             }
         }
     }
+    let action_unit_model = match section.get("action_unit_model") {
+        None => String::new(),
+        Some(Value::Str(s)) => s.clone(),
+        Some(_) => {
+            return Err(ConfigError(
+                "observer action_unit_model: expected a string".to_string(),
+            ));
+        }
+    };
+    if !action_unit_model.is_empty()
+        && (action_unit_model.contains(char::is_whitespace)
+            || action_unit_model.contains(':')
+            || action_unit_model.contains('='))
+    {
+        return Err(ConfigError(format!(
+            "observer action_unit_model: invalid model {action_unit_model:?}"
+        )));
+    }
+    let count = |name: &str| -> Result<u64, ConfigError> {
+        match section.get(name) {
+            None => Ok(0),
+            Some(Value::Int(n)) => {
+                if *n < 0 {
+                    return Err(ConfigError(format!("{name}: must be >= 0, got {n}")));
+                }
+                Ok(*n as u64)
+            }
+            Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
+        }
+    };
+    let action_unit_estimate_input_tokens = count("action_unit_estimate_input_tokens")?;
+    let action_unit_estimate_output_tokens = count("action_unit_estimate_output_tokens")?;
+    // A nonzero estimate needs a priced model, or the spend
+    // cannot be accounted: fail at load, not mid-batch when the
+    // dispatcher takes the first reservation.
+    if action_unit_estimate_input_tokens + action_unit_estimate_output_tokens > 0 {
+        if action_unit_model.is_empty() {
+            return Err(ConfigError(
+                "observer action_unit_model: a nonzero action-unit estimate needs a model"
+                    .to_string(),
+            ));
+        }
+        if !model_prices.contains_key(&action_unit_model) {
+            return Err(ConfigError(format!(
+                "observer action_unit_model: no price configured for model {action_unit_model:?}"
+            )));
+        }
+    }
     Ok(ObserverSettings {
         token_cap,
         money_cap_micros,
         model_prices,
         budget_file,
+        action_unit_model,
+        action_unit_estimate_input_tokens,
+        action_unit_estimate_output_tokens,
     })
 }
 
@@ -1554,6 +1630,54 @@ mod tests {
                 input_per_million_micros: 150_000,
                 output_per_million_micros: 600_000,
             }
+        );
+    }
+
+    #[test]
+    fn observer_action_unit_estimate_parses() {
+        // Absent: no model, no estimate.
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.observer.action_unit_model, "");
+        assert_eq!(cfg.observer.action_unit_estimate_input_tokens, 0);
+        assert_eq!(cfg.observer.action_unit_estimate_output_tokens, 0);
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\n  action_unit_model: test-model\n  action_unit_estimate_input_tokens: 1000\n  action_unit_estimate_output_tokens: 500\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.observer.action_unit_model, "test-model");
+        assert_eq!(cfg.observer.action_unit_estimate_input_tokens, 1000);
+        assert_eq!(cfg.observer.action_unit_estimate_output_tokens, 500);
+        // A model with no estimate is fine: reservations are taken
+        // with a zero estimate.
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\n  action_unit_model: test-model\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.observer.action_unit_model, "test-model");
+        assert_eq!(cfg.observer.action_unit_estimate_input_tokens, 0);
+    }
+
+    #[test]
+    fn observer_action_unit_estimate_rejected() {
+        // A nonzero estimate with no model: the spend cannot be
+        // accounted.
+        assert!(
+            load_config_text("observer:\n  action_unit_estimate_input_tokens: 1000\n").is_err()
+        );
+        assert!(
+            load_config_text("observer:\n  action_unit_estimate_output_tokens: 500\n").is_err()
+        );
+        // A nonzero estimate for an unpriced model.
+        assert!(load_config_text(
+            "observer:\n  action_unit_model: unpriced\n  action_unit_estimate_input_tokens: 1000\n"
+        )
+        .is_err());
+        // Wrong types and shapes.
+        assert!(load_config_text("observer:\n  action_unit_model: 42\n").is_err());
+        assert!(load_config_text("observer:\n  action_unit_model: \"has space\"\n").is_err());
+        assert!(load_config_text("observer:\n  action_unit_estimate_input_tokens: -1\n").is_err());
+        assert!(
+            load_config_text("observer:\n  action_unit_estimate_output_tokens: many\n").is_err()
         );
     }
 
