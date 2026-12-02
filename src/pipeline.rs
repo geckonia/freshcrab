@@ -276,6 +276,7 @@ pub fn run_pipeline_once(
         &mut *queue,
         dry_run,
         &freshness,
+        now,
     ) {
         Ok(report) => {
             eprintln!(
