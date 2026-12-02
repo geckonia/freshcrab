@@ -4,12 +4,16 @@
 //!
 //! The dispatcher runs after the watcher has populated the queue. It:
 //!
-//! 1. takes the pending entries in queue order — security (CVE-driven)
-//!    entries first, then routine version bumps
-//!    (`Queue::pending()`; see `docs/leap-and-cve.md`),
-//! 2. takes at most `concurrency` entries per run (the per-run batch;
-//!    the batch is processed sequentially, and the limit bounds how
-//!    much one run does),
+//! 1. takes the pending entries in dispatch order — the config's
+//!    effective priority (overrides win over kind rank), retried
+//!    entries before fresh ones within a rank, not-due waits
+//!    excluded (`Queue::pending_prioritized()`; see
+//!    `docs/leap-and-cve.md`),
+//! 2. takes at most `concurrency` slots of entries per run (the
+//!    per-run batch; the batch is processed sequentially, and the
+//!    limit bounds how much one run does) — an entry counts 2 slots
+//!    when a reviewer stage is enabled in the config, else 1
+//!    (issue #40, component 7),
 //! 3. stops when the daily SR cap is reached (SRs filed today, counted
 //!    from queue entries carrying a filed `sr_id` with today's
 //!    `updated_at`; dry-run filings do not exist, so dry-run never
@@ -72,8 +76,9 @@
 use crate::config::Config;
 use crate::discovery::{dispatch_gate, GateError, GateInput, GateKind};
 use crate::dry_run::DryRun;
+use crate::notify::strip_newlines;
 use crate::observer::{BudgetDecision, Observer, Reservation};
-use crate::queue::{now_unix, Queue, QueueEntry, QueueError};
+use crate::queue::{now_iso, now_unix, DecisionRecord, Queue, QueueEntry, QueueError};
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
 use crate::worker::{Worker, WorkerOutcome};
 use geectl::error::GeectlError;
@@ -202,6 +207,48 @@ impl<'a> Dispatcher<'a> {
         queue.notifier().flush(self.dry_run);
     }
 
+    /// Record one outcome in the decision ledger and save the queue
+    /// immediately (issue #40, component 7): the ledger is the
+    /// record of what the dispatcher decided, so it is written per
+    /// entry — like a filing, which is saved immediately — never
+    /// only at the end of the batch. A batch that aborts mid-way
+    /// (auth rejection, budget failure, save failure) keeps the
+    /// ledger records for the entries it already processed. In
+    /// dry-run both steps are no-ops (`record_decision` is dry-run
+    /// guarded, `save` is a no-op). A failed save drops the
+    /// notifications recorded so far, like the end-of-batch save
+    /// below: the next stage's flush must not send them for state
+    /// that never landed. A successful save flushes them: pending
+    /// never holds landed work when the next entry is processed,
+    /// so a later per-entry save failure discards only the current
+    /// entry's unlanded event, never a landed escalation (the Filed
+    /// arm already flushed this way; every arm now does).
+    fn record_outcome(
+        &self,
+        queue: &mut Queue,
+        outcome: &DispatchEntryOutcome,
+    ) -> Result<(), QueueError> {
+        queue.record_decision(
+            DecisionRecord {
+                package: outcome.package.clone(),
+                decision: outcome.outcome.clone(),
+                landed_id: outcome.sr_id.clone(),
+                at: now_iso(),
+            },
+            self.dry_run,
+        );
+        if let Err(e) = queue.save(self.dry_run) {
+            queue.notifier().discard_pending();
+            queue.notifier().flush(self.dry_run);
+            return Err(e);
+        }
+        // The save succeeded: send the notifications this outcome
+        // recorded, so they cannot be lost to a later entry's failed
+        // save (see the doc comment above).
+        queue.notifier().flush(self.dry_run);
+        Ok(())
+    }
+
     /// Dispatch the pending queue entries. Returns the report. Each run
     /// starts by resetting entries stranded in `in_progress` by a
     /// crashed earlier run (crash recovery), and every status change is
@@ -263,16 +310,65 @@ impl<'a> Dispatcher<'a> {
             eprintln!("recovered {recovered} stranded in_progress queue entries");
         }
         // Dispatch order comes from Queue::pending_prioritized():
-        // security first, then hotfixes, then routine, with the
-        // config's priority overrides applied. Clone the batch up
-        // front: pending_prioritized() borrows the queue, and the
-        // outcomes below mutate it.
+        // the config's effective priority rank — an override for a
+        // package wins over its kind rank — then retried entries
+        // (attempts > 0) before fresh ones within a rank; entries
+        // whose wait is not yet due are excluded.
+        // Concurrency ledger (issue #40, component 7): an entry
+        // counts 2 concurrency slots when a reviewer stage is
+        // enabled, halving the batch for stage-enabled runs. The
+        // stages run before dispatch in the same pipeline run, on
+        // review records — they hold no dispatched item, so the
+        // doubling budgets the stage work in the run, it does not
+        // reserve a slot for a held item. The batch is concurrency
+        // / slots, at least 1. The dispatcher is the single
+        // concurrency control point (dispatch is sequential), so
+        // there is no live slot pool: the batch size is the
+        // accounting.
+        let slots_per_entry: u32 = if self.config.review_comment_stage
+            || self.config.review_request_changes_stage
+            || self.config.review_accept_stage
+        {
+            2
+        } else {
+            1
+        };
+        let batch_size = (self.config.concurrency / slots_per_entry).max(1) as usize;
+        // The batch refills: gated and waiting entries spend no
+        // slot — only entries reaching the worker count toward
+        // `batch_size` (see the `report.dispatched` break at the
+        // top of the loop below). A `take(batch_size)` upfront
+        // would let one gated entry starve the rest of the batch,
+        // and the reviewer-stage halving would compound it: a
+        // concurrency-1 run with one gated entry would dispatch
+        // nothing at all. The scan stops at twice the batch size:
+        // at most `batch_size` entries are evaluated without
+        // dispatching, and the rest stay pending for the next run.
+        // The batch is truncated to that bound up front instead of
+        // cloning the full pending list: every gated/waiting entry
+        // the loop touches costs a `gate_input` + `build_results`
+        // live OBS read and a full-queue save via `record_outcome`
+        // even though it spends no slot, and the loop stops at the
+        // bound anyway.
+        let max_scanned = batch_size.saturating_mul(2);
+        // The scan rotates past the cursor, so a persistent
+        // gated/waiting/lock-skipped prefix cannot starve the tail
+        // forever: each run resumes where the last scan stopped.
         let batch: Vec<_> = queue
-            .pending_prioritized(self.config, now)
+            .pending_prioritized_rotated(self.config, now)
             .into_iter()
-            .take(self.config.concurrency as usize)
+            .take(max_scanned)
             .cloned()
             .collect();
+        // The cursor advances to the last evaluated entry, not
+        // the batch tail: a batch-full / cap-exhausted / budget
+        // break leaves the tail unevaluated, and resuming after
+        // it would skip those entries for a cycle (security
+        // updates included). The cursor is set per entry below,
+        // once the entry has passed the break checks, so the
+        // per-outcome saves persist it as the scan proceeds; the
+        // end-of-run save persists it finally. In dry-run the
+        // save is a no-op, so the cursor never moves.
         let filed_today = queue.srs_filed_today() as u32;
         let mut remaining_cap = self.config.daily_sr_cap.saturating_sub(filed_today);
         let mut report = DispatchReport {
@@ -285,7 +381,17 @@ impl<'a> Dispatcher<'a> {
             outcomes: Vec::new(),
         };
         let mut observer = observer;
-        for entry in &batch {
+        for entry in batch.iter() {
+            if report.dispatched >= batch_size {
+                // Batch full: only entries that reached the worker
+                // count toward `batch_size`, so gated and waiting
+                // entries above never spent a slot — but each cost a
+                // live gate read and a full save, so the scan stops
+                // at twice the batch size (see the `take` above).
+                // The rest stay pending for the next run; no outcome
+                // is recorded for an entry that was never attempted.
+                break;
+            }
             if remaining_cap == 0 {
                 // Cap reached: stop, do not process further entries.
                 // (The entry stays pending for the next run.) No outcome
@@ -296,6 +402,13 @@ impl<'a> Dispatcher<'a> {
                 ));
                 break;
             }
+            // This entry is evaluated from here on: the gate, the
+            // build judge, and the worker all run or record an
+            // outcome for it. Advance the cursor to it now, so a
+            // later break in this iteration leaves the cursor on
+            // the last entry actually evaluated, never on an
+            // unevaluated tail.
+            queue.set_scan_cursor(Some(entry.package.clone()));
             // Dispatch gate (issue #40, component 5): the
             // preflight verdict for this package, before any budget
             // is reserved or lock taken — a gated entry spends
@@ -314,12 +427,20 @@ impl<'a> Dispatcher<'a> {
             {
                 Ok(verdict) => verdict,
                 Err(e) => {
-                    eprintln!("dispatch gate: {} failed: {e}; skipping", entry.package);
+                    eprintln!(
+                        "dispatch gate: {} failed: {}; skipping",
+                        entry.package,
+                        strip_newlines(&e.to_string())
+                    );
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
                         outcome: "skipped".to_string(),
-                        reason: format!("dispatch gate failed for {}: {e}", entry.package),
+                        reason: format!(
+                            "dispatch gate failed for {}: {}",
+                            entry.package,
+                            strip_newlines(&e.to_string())
+                        ),
                         sr_id: None,
                     });
                     self.record_outcome(
@@ -333,26 +454,45 @@ impl<'a> Dispatcher<'a> {
                 GateKind::Proceed => {}
                 kind => {
                     for notice in &verdict.notices {
-                        eprintln!("dispatch gate: {} notice: {notice}", entry.package);
+                        eprintln!(
+                            "dispatch gate: {} notice: {}",
+                            entry.package,
+                            strip_newlines(notice)
+                        );
                     }
-                    eprintln!(
-                        "dispatch gate: {} gated ({}): {}",
-                        strip_newlines(&entry.package),
+                    // The reasons carry forge text (input errors,
+                    // in-flight refs): strip before the reason
+                    // persists in the decision ledger and the log.
+                    let reason = strip_newlines(&format!(
+                        "{}: {}",
                         gate_kind_name(kind),
                         verdict.reasons.join("; ")
+                    ));
+                    eprintln!(
+                        "dispatch gate: {} gated ({}): {reason}",
+                        strip_newlines(&entry.package),
+                        gate_kind_name(kind),
                     );
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
                         outcome: "gated".to_string(),
-                        reason: format!("{}: {}", gate_kind_name(kind), verdict.reasons.join("; ")),
+                        reason,
                         sr_id: None,
                     });
+                    self.record_outcome(
+                        queue,
+                        report.outcomes.last().expect("outcome just pushed"),
+                    )?;
                     continue;
                 }
             }
             for notice in &verdict.notices {
-                eprintln!("dispatch gate: {} notice: {notice}", entry.package);
+                eprintln!(
+                    "dispatch gate: {} notice: {}",
+                    entry.package,
+                    strip_newlines(notice)
+                );
             }
             // Bounded wait (issue #40, component 6): judge the
             // devel build before any budget is reserved or lock
@@ -477,6 +617,10 @@ impl<'a> Dispatcher<'a> {
                         reason: format!("{}: {reason}", verdict.as_str()),
                         sr_id: None,
                     });
+                    self.record_outcome(
+                        queue,
+                        report.outcomes.last().expect("outcome just pushed"),
+                    )?;
                     continue;
                 }
             }
@@ -538,6 +682,7 @@ impl<'a> Dispatcher<'a> {
                     reason: e.to_string(),
                     sr_id: None,
                 });
+                self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
                 continue;
             }
             report.dispatched += 1;
@@ -567,6 +712,10 @@ impl<'a> Dispatcher<'a> {
                             reason,
                             sr_id: None,
                         });
+                        self.record_outcome(
+                            queue,
+                            report.outcomes.last().expect("outcome just pushed"),
+                        )?;
                     }
                     WorkerOutcome::NoDevelProject => {
                         queue.escalate(
@@ -581,6 +730,10 @@ impl<'a> Dispatcher<'a> {
                             reason: "no devel project for this package".to_string(),
                             sr_id: None,
                         });
+                        self.record_outcome(
+                            queue,
+                            report.outcomes.last().expect("outcome just pushed"),
+                        )?;
                     }
                     WorkerOutcome::NotMaintained { reason } => {
                         queue.escalate(&entry.package, &reason, self.dry_run)?;
@@ -591,6 +744,10 @@ impl<'a> Dispatcher<'a> {
                             reason,
                             sr_id: None,
                         });
+                        self.record_outcome(
+                            queue,
+                            report.outcomes.last().expect("outcome just pushed"),
+                        )?;
                     }
                     WorkerOutcome::Planned { .. } => {
                         // Dry-run: the plan (and the SR payload, when
@@ -603,6 +760,10 @@ impl<'a> Dispatcher<'a> {
                             reason: "dry-run: plan logged, nothing filed".to_string(),
                             sr_id: None,
                         });
+                        self.record_outcome(
+                            queue,
+                            report.outcomes.last().expect("outcome just pushed"),
+                        )?;
                     }
                     WorkerOutcome::Escalated { reason } => {
                         queue.escalate(&entry.package, &reason, self.dry_run)?;
@@ -613,6 +774,10 @@ impl<'a> Dispatcher<'a> {
                             reason,
                             sr_id: None,
                         });
+                        self.record_outcome(
+                            queue,
+                            report.outcomes.last().expect("outcome just pushed"),
+                        )?;
                     }
                     WorkerOutcome::AuthRejected { reason } => {
                         // Auth rejection is a run-level failure (bad or
@@ -641,6 +806,18 @@ impl<'a> Dispatcher<'a> {
                         // immediate, not only at the end of the batch: a
                         // crash after the POST must not lose the filed id.
                         queue.mark_filed(&entry.package, &sr_id, self.dry_run)?;
+                        // Record the ledger entry now, so the
+                        // immediate save below persists it with the
+                        // filed id (see record_outcome).
+                        queue.record_decision(
+                            DecisionRecord {
+                                package: entry.package.clone(),
+                                decision: "filed".to_string(),
+                                landed_id: Some(sr_id.clone()),
+                                at: now_iso(),
+                            },
+                            self.dry_run,
+                        );
                         if let Err(e) = queue.save(self.dry_run) {
                             // The save failed: drop the notifications
                             // recorded so far, so the next stage's
@@ -729,6 +906,17 @@ impl<'a> Dispatcher<'a> {
             queue.unlock_entry(&entry.package, self.dry_run)?;
         }
         report.cap_remaining = remaining_cap;
+        // Decision ledger (issue #40, component 7): one record per
+        // outcome, with the landed SR id when the decision filed
+        // one. The ledger is the record of what the dispatcher
+        // decided — and what landed where — so a later run can tell
+        // a filed SR from a skipped package without re-reading the
+        // forge. The records are written when each outcome is
+        // recorded (`record_outcome`, per entry with an immediate
+        // save), never only here: a batch that aborts mid-way keeps
+        // the records for the entries it already processed. In
+        // dry-run the records are not persisted (`record_decision`
+        // is dry-run guarded).
         // Save the queue (a no-op in dry-run); a failed save is an
         // error (see the doc comment above).
         if let Err(e) = queue.save(self.dry_run) {
@@ -883,6 +1071,31 @@ mod tests {
                 ErrorKind::NetworkError,
                 self.error.clone(),
             ))
+        }
+    }
+
+    /// A gate source that STOPs every package: every entry records
+    /// a "gated" outcome and never reaches the worker, so the run
+    /// exercises the scan bound with no dispatch at all.
+    struct StopAllGateSource {
+        inner: FakeGateSource,
+    }
+
+    impl GateSource for StopAllGateSource {
+        fn gate_input(
+            &self,
+            _queue: &Queue,
+            _package: &str,
+            _entry: &QueueEntry,
+        ) -> Result<GateInput, GateError> {
+            Ok(GateInput {
+                outgoing: vec!["obs:1".to_string()],
+                ..self.inner.input.clone()
+            })
+        }
+
+        fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
+            self.inner.build_results(package)
         }
     }
 
@@ -1095,6 +1308,55 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_scan_rotates_past_the_cursor_across_runs() {
+        // Concurrency 1 scans at most 2 entries per run. Without
+        // rotation, a persistent head would occupy both slots every
+        // run and the tail would never be scanned; with the cursor,
+        // the second run resumes after the first run's last
+        // evaluated entry — not after the batch tail, which the
+        // batch-full break left unevaluated. No entry is skipped:
+        // each run evaluates the next entry in order.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["a-pkg", "b-pkg", "c-pkg", "d-pkg", "e-pkg"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("a-pkg", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(1, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let first = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(first.outcomes[0].package, "a-pkg");
+        // "b-pkg" was the batch tail but never evaluated (the batch
+        // was full after "a-pkg"), so the cursor stays on "a-pkg".
+        assert_eq!(queue.scan_cursor(), Some("a-pkg"));
+        let second = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The second run resumes after "a-pkg": it evaluates
+        // "b-pkg" first, not "c-pkg".
+        assert_eq!(second.outcomes[0].package, "b-pkg");
+        assert_eq!(queue.scan_cursor(), Some("b-pkg"));
+        let third = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(third.outcomes[0].package, "c-pkg");
+        assert_eq!(queue.scan_cursor(), Some("c-pkg"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn dispatch_security_first() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -1157,6 +1419,90 @@ mod tests {
         // Concurrency 2: only two of the three entries dispatched.
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.planned, 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reviewer_stage_counts_two_concurrency_slots() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for pkg in ["a", "b", "c"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("a", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        // Concurrency 4 with a reviewer stage on: each entry counts
+        // 2 slots, so the batch is 2, not 4.
+        let cfg = Config {
+            review_comment_stage: true,
+            ..config(4, 20)
+        };
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(report.planned, 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_records_decisions_with_landed_ids() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("bar", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 1);
+        // The filed entry carries its landed SR id; the
+        // cap-exhausted entry was never attempted and has no
+        // decision.
+        let decisions = queue.decisions();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].package, "foo");
+        assert_eq!(decisions[0].decision, "filed");
+        assert_eq!(decisions[0].landed_id.as_deref(), Some("1400001"));
+        assert!(!decisions[0].at.is_empty());
+        // The ledger survives a save/load roundtrip.
+        queue.save(&live).unwrap();
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        assert_eq!(queue.decisions().len(), 1);
+        assert_eq!(queue.decisions()[0].package, "foo");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -1340,6 +1686,58 @@ mod tests {
         assert_eq!(report.outcomes[1].outcome, "filed");
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         assert_eq!(queue.find("bar").unwrap().status, "done");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn gated_entries_do_not_consume_batch_slots() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["foo", "bar", "baz"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        // One slot, three entries, the first gated: a batch that
+        // took its size upfront would dispatch nothing at all —
+        // the refill lets the gated entry spend no slot, so bar
+        // still files in the same run. Baz waits for the next run:
+        // bar spent the one slot.
+        let cfg = config(1, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: Some("foo".to_string()),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.filed, 1);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "gated");
+        assert_eq!(report.outcomes[1].package, "bar");
+        assert_eq!(report.outcomes[1].outcome, "filed");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert_eq!(queue.find("bar").unwrap().status, "done");
+        assert_eq!(queue.find("baz").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -1773,414 +2171,9 @@ mod tests {
         assert_eq!(report.outcomes.len(), 2);
         assert_eq!(report.outcomes[1].package, "bar");
         assert_eq!(report.outcomes[1].outcome, "skipped");
-        // The end-of-run flush posts foo's escalation notification
-        // instead of dying with the process: the parked escalation
-        // never re-notifies on the next run, so this flush is the
-        // only send.
-        let posted = client.posted();
-        assert!(!posted.is_empty());
-        assert!(
-            posted
-                .iter()
-                .any(|(_, body)| body.contains("foo escalated")),
-            "posted was: {posted:?}"
-        );
-        assert_eq!(queue.find("foo").unwrap().status, "escalated");
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn failed_build_records_wait_and_never_files() {
-        let path = tmp_path();
-        let mut queue = Queue::open(&path).unwrap();
-        let live = DryRun::new(false);
-        queue
-            .add(
-                entry("foo", UpdateKind::Routine),
-                DedupChecks::none(),
-                &live,
-            )
-            .unwrap();
-        queue.save(&live).unwrap();
-        drop(queue);
-
-        let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        let cfg = config(4, 20);
-        let gate = FakeGateSource {
-            input: proceed_input("foo"),
-            results: results_for("foo", "failed"),
-            results_package: "foo".to_string(),
-            fail_gate_for: None,
-            stop_for: None,
-        };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
-        let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 0);
-        assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "waiting");
-        assert!(report.outcomes[0].reason.contains("failed"));
-        let entry = queue.find("foo").unwrap();
-        assert_eq!(entry.status, "pending");
-        let wait = entry.wait.as_ref().expect("wait state recorded");
-        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
-        assert!(wait.next_check_at > now_unix());
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn renamed_devel_build_is_judged_on_the_devel_name() {
-        let path = tmp_path();
-        let mut queue = Queue::open(&path).unwrap();
-        let live = DryRun::new(false);
-        queue
-            .add(
-                entry("foo", UpdateKind::Routine),
-                DedupChecks::none(),
-                &live,
-            )
-            .unwrap();
-        queue.save(&live).unwrap();
-        drop(queue);
-
-        let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        let cfg = config(4, 20);
-        // The devel package is renamed: the matrix carries a failed
-        // cell for `foo-renamed`, nothing for the Factory name
-        // `foo`. Judged on the Factory name the matrix would read
-        // NoAnswer and the dispatcher would file on the failed
-        // build; judged on the devel name it waits.
-        let gate = FakeGateSource {
-            input: proceed_input("foo"),
-            results: results_for("foo-renamed", "failed"),
-            results_package: "foo-renamed".to_string(),
-            fail_gate_for: None,
-            stop_for: None,
-        };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
-        let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 0);
-        assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "waiting");
-        assert!(report.outcomes[0].reason.contains("failed"));
-        let entry = queue.find("foo").unwrap();
-        assert_eq!(entry.status, "pending");
-        let wait = entry.wait.as_ref().expect("wait state recorded");
-        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn green_build_clears_stale_wait_and_dispatches() {
-        let path = tmp_path();
-        let mut queue = Queue::open(&path).unwrap();
-        let live = DryRun::new(false);
-        queue
-            .add(
-                entry("foo", UpdateKind::Routine),
-                DedupChecks::none(),
-                &live,
-            )
-            .unwrap();
-        queue
-            .set_wait_state(
-                "foo",
-                WaitState {
-                    verdict: BuildWaitVerdict::Pending,
-                    // Due: the batch only reconsiders entries whose
-                    // next-check time has passed.
-                    next_check_at: now_unix() - 10,
-                    reason: "build in flight".to_string(),
-                    recorded_at: now_unix() - 100,
-                },
-                &live,
-            )
-            .unwrap();
-        queue.save(&live).unwrap();
-        drop(queue);
-
-        let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
-        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        let cfg = config(4, 20);
-        let gate = FakeGateSource {
-            input: proceed_input("foo"),
-            results: results_for("foo", "succeeded"),
-            results_package: "foo".to_string(),
-            fail_gate_for: None,
-            stop_for: None,
-        };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
-        let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
-        assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
-        let entry = queue.find("foo").unwrap();
-        assert_eq!(entry.status, "done");
-        assert!(entry.wait.is_none());
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn no_answer_build_clears_stale_wait_and_dispatches() {
-        // Like the green build: a package with no build cells reads
-        // NoAnswer and proceeds — nothing builds it there, so there
-        // is nothing to wait on, and a wait recorded against an
-        // earlier read must clear instead of lingering for a later
-        // scheduled-only read to escalate off its stale window.
-        let path = tmp_path();
-        let mut queue = Queue::open(&path).unwrap();
-        let live = DryRun::new(false);
-        queue
-            .add(
-                entry("foo", UpdateKind::Routine),
-                DedupChecks::none(),
-                &live,
-            )
-            .unwrap();
-        queue
-            .set_wait_state(
-                "foo",
-                WaitState {
-                    verdict: BuildWaitVerdict::Pending,
-                    // Due: the batch only reconsiders entries whose
-                    // next-check time has passed.
-                    next_check_at: now_unix() - 10,
-                    reason: "build in flight".to_string(),
-                    recorded_at: now_unix() - 100,
-                },
-                &live,
-            )
-            .unwrap();
-        queue.save(&live).unwrap();
-        drop(queue);
-
-        let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
-        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        let cfg = config(4, 20);
-        // No build cells at all: the judge reads NoAnswer.
-        let gate = FakeGateSource {
-            input: proceed_input("foo"),
-            results: empty_results(),
-            results_package: "foo".to_string(),
-            fail_gate_for: None,
-            stop_for: None,
-        };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
-        let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
-        assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
-        let entry = queue.find("foo").unwrap();
-        assert_eq!(entry.status, "done");
-        assert!(entry.wait.is_none());
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    /// A one-cell build-results matrix for `package` with the
-    /// given package code.
-    fn results_for(package: &str, code: &str) -> BuildResults {
-        BuildResults {
-            state: None,
-            results: vec![geectl::obs::BuildResult {
-                project: "devel:languages:python".to_string(),
-                repository: "openSUSE_Factory".to_string(),
-                arch: "x86_64".to_string(),
-                code: "published".to_string(),
-                state: "published".to_string(),
-                dirty: false,
-                details: None,
-                statuses: vec![geectl::obs::PackageBuildStatus {
-                    package: package.to_string(),
-                    code: code.to_string(),
-                    details: None,
-                }],
-            }],
-        }
-    }
-
-    #[test]
-    fn waiting_recheck_keeps_the_window_start() {
-        let path = tmp_path();
-        let mut queue = Queue::open(&path).unwrap();
-        let live = DryRun::new(false);
-        queue
-            .add(
-                entry("foo", UpdateKind::Routine),
-                DedupChecks::none(),
-                &live,
-            )
-            .unwrap();
-        queue.save(&live).unwrap();
-        drop(queue);
-
-        let mut queue = Queue::open(&path).unwrap();
-        // Pending for 1700s already — inside the 1800s STUCK
-        // window — and due for recheck: the re-dispatch must keep
-        // the verdict Pending and the original window start, not
-        // restart the window at the batch clock.
-        let window_start = now_unix() - 1700;
-        queue
-            .set_wait_state(
-                "foo",
-                WaitState {
-                    verdict: BuildWaitVerdict::Pending,
-                    next_check_at: now_unix() - 10,
-                    reason: "build in flight".to_string(),
-                    recorded_at: window_start,
-                },
-                &live,
-            )
-            .unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        let cfg = config(4, 20);
-        let gate = FakeGateSource {
-            input: proceed_input("foo"),
-            results: results_for("foo", "scheduled"),
-            results_package: "foo".to_string(),
-            fail_gate_for: None,
-        };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
-        let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "waiting");
-        let wait = queue
-            .find("foo")
-            .unwrap()
-            .wait
-            .as_ref()
-            .expect("wait state kept");
-        assert_eq!(wait.verdict, BuildWaitVerdict::Pending);
-        assert_eq!(wait.recorded_at, window_start);
-        // The next check moves forward from the fresh per-entry
-        // clock, not the stale window start.
-        assert!(wait.next_check_at > now_unix());
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn waiting_records_a_fresh_timestamp_on_a_slow_batch() {
-        // The build-results read takes two seconds: the wait
-        // state must be stamped with the fresh per-entry clock,
-        // not the batch-start `now` — a batch-start stamp would
-        // read `start` (or `start + 1` across a second
-        // boundary), never `start + 2`.
-        let path = tmp_path();
-        let mut queue = Queue::open(&path).unwrap();
-        let live = DryRun::new(false);
-        queue
-            .add(
-                entry("foo", UpdateKind::Routine),
-                DedupChecks::none(),
-                &live,
-            )
-            .unwrap();
-        queue.save(&live).unwrap();
-        drop(queue);
-
-        let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        let cfg = config(4, 20);
-        let gate = SlowGateSource {
-            inner: FakeGateSource {
-                input: proceed_input("foo"),
-                results: results_for("foo", "scheduled"),
-                results_package: "foo".to_string(),
-                fail_gate_for: None,
-            },
-            delay: std::time::Duration::from_secs(2),
-        };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
-        let start = now_unix();
-        let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "waiting");
-        let wait = queue
-            .find("foo")
-            .unwrap()
-            .wait
-            .as_ref()
-            .expect("wait state recorded");
-        assert_eq!(wait.verdict, BuildWaitVerdict::Pending);
-        assert!(
-            wait.recorded_at > start + 1,
-            "wait stamped with the batch-start clock: recorded_at={} start={}",
-            wait.recorded_at,
-            start
-        );
-        assert_eq!(
-            wait.next_check_at,
-            wait.recorded_at + next_check_delay(BuildWaitVerdict::Pending)
-        );
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn abort_flushes_the_landed_escalation() {
-        let path = tmp_path();
-        let mut queue = Queue::open(&path).unwrap();
-        let live = DryRun::new(false);
-        queue
-            .add(
-                entry("foo", UpdateKind::Routine),
-                DedupChecks::none(),
-                &live,
-            )
-            .unwrap();
-        queue
-            .add(
-                entry("bar", UpdateKind::Routine),
-                DedupChecks::none(),
-                &live,
-            )
-            .unwrap();
-        queue.save(&live).unwrap();
-        drop(queue);
-
-        let mut queue = Queue::open(&path).unwrap();
-        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
-        queue.set_notifier(Notifier::with_urls(
-            Some("https://discord.example/hook".to_string()),
-            None,
-            client.clone(),
-        ));
-        // foo's worker escalates on a devel-version read failure;
-        // bar's gate then aborts the batch.
-        let mut gateway = gateway_for("foo", "1.9", false);
-        gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
-        let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        let cfg = config(2, 20);
-        let gate = FakeGateSource {
-            input: proceed_input("foo"),
-            results: empty_results(),
-            results_package: "foo".to_string(),
-            fail_gate_for: Some("bar".to_string()),
-        };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
-        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
-        assert!(err.to_string().contains("dispatch gate failed for bar"));
-        // The abort flushed foo's escalation notification instead
-        // of dying with the process: the parked escalation never
+        // Foo's escalation posts with foo's outcome (the
+        // per-entry flush after a successful save), not only at
+        // the end of the run: the parked escalation never
         // re-notifies on the next run, so this flush is the only
         // send.
         let posted = client.posted();
@@ -2197,6 +2190,161 @@ mod tests {
     }
 
     #[test]
+    fn scan_bound_stops_after_twice_the_batch_size() {
+        // Six pending entries, all gated, batch size 2: the refill
+        // would walk the whole pending list, each gated entry
+        // costing a live gate read and a full-queue save. The scan
+        // stops at twice the batch size — four gated outcomes —
+        // and the other two entries get no outcome and no decision
+        // record, for the next run.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            queue
+                .add(entry(name, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(2, 20);
+        let gate = StopAllGateSource {
+            inner: allow_gate(),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 4);
+        assert!(
+            report.outcomes.iter().all(|o| o.outcome == "gated"),
+            "outcomes was: {:?}",
+            report.outcomes
+        );
+        assert_eq!(queue.decisions().len(), 4);
+        let decided: std::collections::HashSet<&str> = queue
+            .decisions()
+            .iter()
+            .map(|d| d.package.as_str())
+            .collect();
+        assert_eq!(decided.len(), 4);
+        for outcome in &report.outcomes {
+            assert!(decided.contains(outcome.package.as_str()));
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_outcome_flushes_after_a_successful_save() {
+        // An escalation queued by `escalate` is landed work once
+        // its outcome's save succeeds: the per-entry flush sends
+        // it at once, so a later entry's failed save cannot
+        // discard it — pending never holds landed work.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        queue.escalate("foo", "no devel project", &live).unwrap();
+        assert!(client.posted().is_empty());
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        dispatcher
+            .record_outcome(
+                &mut queue,
+                &DispatchEntryOutcome {
+                    package: "foo".to_string(),
+                    outcome: "escalated".to_string(),
+                    reason: "no devel project".to_string(),
+                    sr_id: None,
+                },
+            )
+            .unwrap();
+        let posted = client.posted();
+        assert!(
+            posted
+                .iter()
+                .any(|(_, body)| body.contains("foo escalated")),
+            "posted was: {posted:?}"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_outcome_drops_the_notification_when_the_save_fails() {
+        // The companion case: the outcome's save fails, so the
+        // queued escalation reports state that never landed — the
+        // save-failure path discards it and nothing posts.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        // The save fails: the queue path becomes a directory after
+        // opening (see `failed_save_cleans_up_its_tmp`).
+        fs::create_dir(&path).unwrap();
+        queue.escalate("foo", "no devel project", &live).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let err = dispatcher
+            .record_outcome(
+                &mut queue,
+                &DispatchEntryOutcome {
+                    package: "foo".to_string(),
+                    outcome: "escalated".to_string(),
+                    reason: "no devel project".to_string(),
+                    sr_id: None,
+                },
+            )
+            .unwrap_err();
+        let _ = format!("{err}");
+        assert!(
+            client.posted().is_empty(),
+            "posted was: {:?}",
+            client.posted()
+        );
+        drop(queue);
+        let _ = fs::remove_dir(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn failed_build_records_wait_and_never_files() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -2221,6 +2369,7 @@ mod tests {
             results: results_for("foo", "failed"),
             results_package: "foo".to_string(),
             fail_gate_for: None,
+            stop_for: None,
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
@@ -2267,6 +2416,7 @@ mod tests {
             results: results_for("foo-renamed", "failed"),
             results_package: "foo-renamed".to_string(),
             fail_gate_for: None,
+            stop_for: None,
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
@@ -2322,6 +2472,7 @@ mod tests {
             results: results_for("foo", "succeeded"),
             results_package: "foo".to_string(),
             fail_gate_for: None,
+            stop_for: None,
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
@@ -2380,6 +2531,7 @@ mod tests {
             results: empty_results(),
             results_package: "foo".to_string(),
             fail_gate_for: None,
+            stop_for: None,
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();

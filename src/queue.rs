@@ -741,6 +741,25 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     order.iter().map(|key| entries[best[key]].clone()).collect()
 }
 
+/// One dispatcher decision (issue #40, component 7): the outcome
+/// for a package in a dispatch run, with the landed submit-request
+/// id when the decision was `filed`. The ledger is the record of
+/// what the dispatcher decided — and what landed where — so a later
+/// run (or a human) can tell a filed SR from a skipped package
+/// without re-reading the forge. Capped at
+/// `DECISION_LEDGER_CAP` entries: the ledger is a record, not an
+/// archive — the oldest entries drop first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub package: String,
+    pub decision: String,
+    pub landed_id: Option<String>,
+    pub at: String,
+}
+
+/// The decision ledger cap: the newest entries are kept.
+pub const DECISION_LEDGER_CAP: usize = 1000;
+
 /// The queue store file: the updater entries plus the review
 /// records, in one file, under one lock, saved atomically together.
 /// A legacy bare-array file (updater entries only, from before the
@@ -771,6 +790,15 @@ struct QueueStoreFile {
     /// established it yet).
     #[serde(default)]
     submission_baseline: Option<SubmissionBaseline>,
+    /// The decision ledger (issue #40): one record per dispatcher
+    /// decision. Queue files without the field load with none.
+    #[serde(default)]
+    decisions: Vec<DecisionRecord>,
+    /// The dispatch scan cursor (issue #40): the package the last
+    /// scan stopped at, or None before the first scan. Queue files
+    /// without the field load with none (scan from the start).
+    #[serde(default)]
+    scan_cursor: Option<String>,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -814,6 +842,13 @@ pub struct Queue {
     /// or None before the first run. Persisted with the store (see
     /// `QueueStoreFile`).
     submission_baseline: Option<SubmissionBaseline>,
+    /// The decision ledger (issue #40): one record per dispatcher
+    /// decision. Persisted with the store (see `QueueStoreFile`).
+    decisions: Vec<DecisionRecord>,
+    /// The dispatch scan cursor: the package the last scan stopped
+    /// at, or None before the first scan. Persisted with the store
+    /// (see `QueueStoreFile`).
+    scan_cursor: Option<String>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -862,6 +897,8 @@ impl Queue {
             cleanup_last_run_unix: None,
             reviewer_discovery: None,
             submission_baseline: None,
+            decisions: Vec::new(),
+            scan_cursor: None,
             lock_file: Some(lock_file),
             notifier: Notifier::disabled(),
         };
@@ -901,6 +938,8 @@ impl Queue {
                 cleanup_last_run_unix: None,
                 reviewer_discovery: None,
                 submission_baseline: None,
+                decisions: Vec::new(),
+                scan_cursor: None,
             }
         } else {
             serde_json::from_str(&text)
@@ -918,6 +957,8 @@ impl Queue {
         self.cleanup_last_run_unix = store.cleanup_last_run_unix;
         self.reviewer_discovery = store.reviewer_discovery;
         self.submission_baseline = store.submission_baseline;
+        self.decisions = store.decisions;
+        self.scan_cursor = store.scan_cursor;
         Ok(())
     }
 
@@ -954,6 +995,8 @@ impl Queue {
             cleanup_last_run_unix: self.cleanup_last_run_unix,
             reviewer_discovery: self.reviewer_discovery.clone(),
             submission_baseline: self.submission_baseline.clone(),
+            decisions: self.decisions.clone(),
+            scan_cursor: self.scan_cursor.clone(),
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -1242,7 +1285,9 @@ impl Queue {
     /// `docs/leap-and-cve.md`). Within a rank, already-attempted
     /// entries come first (they have partial work/state from the
     /// earlier attempt); within that, insertion order is kept (the
-    /// sort is stable).
+    /// sort is stable). This is the full pending set, not the
+    /// dispatch view: it includes entries whose wait is not yet due,
+    /// which `pending_prioritized()` excludes.
     pub fn pending(&self) -> Vec<&QueueEntry> {
         let mut pending: Vec<&QueueEntry> = self
             .entries
@@ -1257,11 +1302,12 @@ impl Queue {
     /// overrides applied: an override for a package wins over its
     /// kind rank (see `Config::effective_priority`). Otherwise the
     /// order is `pending()`'s: kind rank, already-attempted first,
-    /// insertion order.
-    /// Pending entries in dispatch order. `now` is the epoch second
-    /// the dispatch batch started: an entry whose wait state's
+    /// insertion order. `now` is the epoch second the dispatch batch
+    /// started, a snapshot for the batch: an entry whose wait state's
     /// next-check time is in the future is not due and is skipped
-    /// (bounded waits, issue #40).
+    /// (bounded waits, issue #40), and one that becomes due
+    /// mid-batch waits for the next run — the judge, stamps, and
+    /// locks read fresh clocks, the batch view does not.
     pub fn pending_prioritized(
         &self,
         config: &crate::config::Config,
@@ -1287,6 +1333,42 @@ impl Queue {
             )
         });
         pending
+    }
+
+    /// The prioritized pending list, rotated to start after the
+    /// scan cursor: a persistent gated/waiting/lock-skipped prefix
+    /// would otherwise occupy the scan bound every run and starve
+    /// the tail forever, so the scan resumes where the last one
+    /// stopped and wraps around. A cursor naming a package no
+    /// longer in the list starts from the beginning.
+    /// `pending_prioritized()` itself is unrotated.
+    pub fn pending_prioritized_rotated(
+        &self,
+        config: &crate::config::Config,
+        now: u64,
+    ) -> Vec<&QueueEntry> {
+        let pending = self.pending_prioritized(config, now);
+        let Some(cursor) = &self.scan_cursor else {
+            return pending;
+        };
+        let Some(pos) = pending.iter().position(|e| &e.package == cursor) else {
+            return pending;
+        };
+        let mut rotated = pending[pos + 1..].to_vec();
+        rotated.extend_from_slice(&pending[..=pos]);
+        rotated
+    }
+
+    /// The dispatch scan cursor: the package the last scan stopped
+    /// at, or None before the first scan.
+    pub fn scan_cursor(&self) -> Option<&str> {
+        self.scan_cursor.as_deref()
+    }
+
+    /// Record where a scan stopped: the next scan resumes after
+    /// this package. Persisted by the next queue save.
+    pub fn set_scan_cursor(&mut self, package: Option<String>) {
+        self.scan_cursor = package;
     }
 
     /// All entries, in queue order.
@@ -1631,6 +1713,30 @@ impl Queue {
     /// The latest submission baseline, if one has been established.
     pub fn submission_baseline(&self) -> Option<&SubmissionBaseline> {
         self.submission_baseline.as_ref()
+    }
+
+    /// Record a dispatcher decision (issue #40): one ledger entry
+    /// per dispatched package, with the landed SR id when the
+    /// decision filed one. The ledger is capped at
+    /// `DECISION_LEDGER_CAP` entries — the oldest drop first. In
+    /// dry-run the record is not persisted.
+    pub fn record_decision(&mut self, record: DecisionRecord, dry_run: &DryRun) {
+        if !dry_run.allow(&format!(
+            "record decision {} for {}",
+            record.decision, record.package
+        )) {
+            return;
+        }
+        self.decisions.push(record);
+        if self.decisions.len() > DECISION_LEDGER_CAP {
+            let excess = self.decisions.len() - DECISION_LEDGER_CAP;
+            self.decisions.drain(..excess);
+        }
+    }
+
+    /// The decision ledger, oldest first.
+    pub fn decisions(&self) -> &[DecisionRecord] {
+        &self.decisions
     }
 
     /// The last state `source` reported for `package`, or None when
@@ -4046,6 +4152,43 @@ mod tests {
         let wait = q.find("foo").unwrap().wait.as_ref().unwrap();
         assert_eq!(wait.recorded_at, 1700);
         assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_prioritized_rotated_resumes_after_cursor_and_wraps() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "aaa", UpdateKind::Routine);
+        add_entry(&mut q, "bbb", UpdateKind::Routine);
+        add_entry(&mut q, "ccc", UpdateKind::Routine);
+        add_entry(&mut q, "ddd", UpdateKind::Routine);
+        let config = crate::config::Config::default();
+        let order = |q: &Queue, config: &crate::config::Config| {
+            q.pending_prioritized_rotated(config, 0)
+                .iter()
+                .map(|e| e.package.clone())
+                .collect::<Vec<_>>()
+        };
+        // No cursor: unrotated order.
+        assert_eq!(order(&q, &config), vec!["aaa", "bbb", "ccc", "ddd"]);
+        // Cursor at "bbb": resume after it, wrap around.
+        q.set_scan_cursor(Some("bbb".to_string()));
+        assert_eq!(order(&q, &config), vec!["ccc", "ddd", "aaa", "bbb"]);
+        // Cursor at the last entry: the next scan starts at the top.
+        q.set_scan_cursor(Some("ddd".to_string()));
+        assert_eq!(order(&q, &config), vec!["aaa", "bbb", "ccc", "ddd"]);
+        // A cursor naming a package no longer queued starts at the top.
+        q.set_scan_cursor(Some("gone".to_string()));
+        assert_eq!(order(&q, &config), vec!["aaa", "bbb", "ccc", "ddd"]);
+        // The cursor survives a save/load roundtrip.
+        q.set_scan_cursor(Some("ccc".to_string()));
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.scan_cursor(), Some("ccc"));
+        assert_eq!(order(&q, &config), vec!["ddd", "aaa", "bbb", "ccc"]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

@@ -196,7 +196,9 @@ stages (no comments posted, no changes requested): the watcher still
 enqueues, and in live mode `queue.json` is written (use `dry_run` to
 prevent all writes). With `report_only: false` the dispatcher runs after the
 watcher: it picks pending queue entries — security (CVE-driven) first,
-then routine, at most `concurrency` per run, stopping when the daily
+then routine, at most `concurrency` per run — with any reviewer
+stage enabled the batch is `concurrency`/2 (min 1), since a
+reviewer-stage entry counts two slots — stopping when the daily
 SR cap (`daily_sr_cap` SRs filed today) is reached — drives each
 through the worker, and prints the dispatch report as JSON:
 

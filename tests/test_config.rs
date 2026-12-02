@@ -80,3 +80,17 @@ fn exclusions_win_over_package_list() {
     let cfg = load_config_text("packages:\n  - gcc\nexclusions:\n  - gcc\n").unwrap();
     assert!(!cfg.watched("gcc"));
 }
+
+#[test]
+fn int_values_above_u32_max_are_rejected_not_wrapped() {
+    // `require_int` used to check only the lower bound: a value
+    // above u32::MAX wrapped silently through the `as u32` cast
+    // (4294967296 became 0). The upper bound fails the load.
+    assert!(load_config_text("concurrency: 4294967296\n").is_err());
+    assert!(load_config_text("daily_sr_cap: 4294967296\n").is_err());
+    assert!(load_config_text("cleanup_interval_hours: 4294967296\n").is_err());
+    assert!(load_config_text("cleanup_usage_items_threshold: 4294967296\n").is_err());
+    // u32::MAX itself still loads, at the full width.
+    let cfg = load_config_text("concurrency: 4294967295\n").unwrap();
+    assert_eq!(cfg.concurrency, u32::MAX);
+}
