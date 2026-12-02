@@ -264,24 +264,29 @@ impl GateRun {
 /// all — leaves it NOT-PROVEN, naming the checks that are not
 /// proven. Notes and skips on the two never-red checks
 /// (`parse-surface`, `changes-range`) never redden a run and never
-/// prove it. A duplicated (check, outcome) pair is malformed input
-/// — the run records each check once, and the completeness check
-/// below reads the first match, so a duplicated pair would make the
-/// verdict depend on which copy came first — and fails closed to
-/// NOT-PROVEN, naming the duplicated checks, never GREEN.
+/// prove it. A duplicated check is malformed input — the run
+/// records each check once, and the completeness check below reads
+/// the first match, so a duplicated check would make the verdict
+/// depend on which copy came first: divergent copies `[(Target,
+/// Pass), (Target, Unknown)]` would read GREEN on an unproven
+/// tree. The guard keys on the check alone, whatever the outcomes,
+/// and fails closed to NOT-PROVEN, naming the duplicated checks,
+/// never GREEN.
 pub fn evaluate_gate(results: Vec<(GateCheck, CheckOutcome)>) -> GateRun {
-    // A duplicated pair is malformed input, not two recordings:
-    // fail closed before the Fail scan, so a duplicated pair is
-    // NOT-PROVEN even when the duplicated outcome is a Fail.
-    let mut seen: Vec<(GateCheck, CheckOutcome)> = Vec::new();
+    // A duplicated check is malformed input, not two recordings:
+    // fail closed before the Fail scan, so a duplicated check is
+    // NOT-PROVEN even when the duplicated outcome is a Fail. The
+    // guard keys on the check alone: divergent copies with
+    // different outcomes are still one check recorded twice.
+    let mut seen: Vec<GateCheck> = Vec::new();
     let mut duplicated: Vec<GateCheck> = Vec::new();
-    for pair in &results {
-        if seen.contains(pair) {
-            if !duplicated.contains(&pair.0) {
-                duplicated.push(pair.0);
+    for (check, _) in &results {
+        if seen.contains(check) {
+            if !duplicated.contains(check) {
+                duplicated.push(*check);
             }
         } else {
-            seen.push(pair.clone());
+            seen.push(*check);
         }
     }
     if !duplicated.is_empty() {
@@ -480,7 +485,9 @@ pub fn pool_stamp_key(tree: &str, base: &str) -> String {
 /// Route a Leap pool PR through the exact-tree gate: the PR opens
 /// only with a GREEN build + PASS review for HEAD's exact tree and
 /// base; the route opens (no own PR on the base) or updates (one
-/// own open PR on the base) the PR and never merges. A refusal
+/// own open PR on the base) the PR and never merges. An empty tree
+/// or base fails closed to `NotReady`: the stamp key needs both
+/// halves, so no verdict can be read from a stamp for it. A refusal
 /// from the refusal set blocks the route outright. The build and
 /// review verdicts are the ones stored under the input's
 /// [`PoolGateInput::stamp_key`]; the caller persists the stamp,
@@ -491,7 +498,10 @@ pub fn pool_route(input: &PoolGateInput) -> PoolRoute {
             reasons: input.refusals.clone(),
         };
     }
-    if !input.build_green || !input.review_pass {
+    // An empty tree or base proves nothing: the stamp key is
+    // `<tree>-<base>`, so a route on an empty half would open a PR
+    // on verdicts read from no stamp at all. Fail closed.
+    if input.tree.is_empty() || input.base.is_empty() || !input.build_green || !input.review_pass {
         return PoolRoute::NotReady {
             build_green: input.build_green,
             review_pass: input.review_pass,
@@ -535,12 +545,30 @@ mod tests {
 
     #[test]
     fn a_duplicated_pair_is_not_proven_never_green() {
-        // A duplicated (check, outcome) pair is malformed input:
-        // the run records each check once, so the evaluation fails
-        // closed to NOT-PROVEN, naming the duplicated check —
-        // never GREEN, whatever the duplicated outcome is.
+        // A duplicated check is malformed input: the run records
+        // each check once, so the evaluation fails closed to
+        // NOT-PROVEN, naming the duplicated check — never GREEN,
+        // whatever the duplicated outcome is.
         let mut results = all_pass();
         results.push((GateCheck::Target, CheckOutcome::Pass));
+        let run = evaluate_gate(results);
+        assert_eq!(
+            run.verdict,
+            GateVerdict::NotProven {
+                unproven: vec![GateCheck::Target]
+            }
+        );
+        assert!(!run.verdict.is_proven());
+        // A divergent duplicate is malformed input too: the
+        // first-match scan would otherwise read the Pass copy and
+        // report GREEN on an unproven tree.
+        let mut results = all_pass();
+        results.push((
+            GateCheck::Target,
+            CheckOutcome::Unknown {
+                reason: "not proven on this host".to_string(),
+            },
+        ));
         let run = evaluate_gate(results);
         assert_eq!(
             run.verdict,
@@ -864,6 +892,30 @@ mod tests {
             pool_route(&refused),
             PoolRoute::Refused {
                 reasons: vec![PoolRefusal::DirtyWorktree]
+            }
+        );
+        // An empty tree or base proves nothing: the route fails
+        // closed to NotReady even with GREEN build + PASS review.
+        let empty_tree = PoolGateInput {
+            tree: String::new(),
+            ..base.clone()
+        };
+        assert_eq!(
+            pool_route(&empty_tree),
+            PoolRoute::NotReady {
+                build_green: true,
+                review_pass: true
+            }
+        );
+        let empty_base = PoolGateInput {
+            base: String::new(),
+            ..base.clone()
+        };
+        assert_eq!(
+            pool_route(&empty_base),
+            PoolRoute::NotReady {
+                build_green: true,
+                review_pass: true
             }
         );
     }
