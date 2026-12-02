@@ -1612,6 +1612,27 @@ mod tests {
     }
 
     #[test]
+    fn notify_webhook_send_uses_json_path() {
+        // The webhook send must take the `post_json` path: the
+        // real client sends it as `Content-Type:
+        // application/json`, while `post` sends
+        // `application/xml`, which webhooks reject. The fake
+        // records no headers, so taking the JSON path is the
+        // observable proxy — a regression to `post` leaves
+        // `posted_json` empty.
+        let (notifier, client) = test_notifier();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.flush(&live());
+        let json = client.posted_json();
+        assert_eq!(json.len(), 2);
+        for (_, body) in &json {
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert!(parsed.is_object());
+        }
+        assert!(json[0].1.contains("needs human review"));
+    }
+
+    #[test]
     fn notify_dry_run_previews_each_channel_in_its_own_rendering() {
         // A Slack-only deployment previews the Slack rendering,
         // not the Discord one it will never send (and vice versa).

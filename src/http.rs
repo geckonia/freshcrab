@@ -250,11 +250,16 @@ impl HttpClient for UreqClient {
 /// assert on them. `with` / `with_post` mean a 200; `with_status` /
 /// `with_post_status` can any status, so 401/403 (auth rejection),
 /// 404, 429 and 500 are representable instead of only bodies.
+/// JSON POSTs are recorded separately (`posted_json`), so tests can
+/// assert a send took the `post_json` path (`Content-Type:
+/// application/json` on the real client) instead of the XML `post`
+/// path.
 #[derive(Default)]
 pub struct FakeHttpClient {
     responses: HashMap<String, (u16, String)>,
     post_responses: HashMap<String, (u16, String)>,
     posted: Mutex<Vec<(String, String)>>,
+    posted_json: Mutex<Vec<(String, String)>>,
     posted_auth: Mutex<Vec<bool>>,
     authed_gets: Mutex<Vec<String>>,
 }
@@ -291,6 +296,14 @@ impl FakeHttpClient {
     /// order. Tests assert on this; production never calls it.
     pub fn posted(&self) -> Vec<(String, String)> {
         self.posted.lock().unwrap().clone()
+    }
+
+    /// The JSON POSTs made through this client, as (url, body)
+    /// pairs, in order — the `post_json` path, which the real
+    /// client sends as `Content-Type: application/json`. Tests
+    /// assert on this; production never calls it.
+    pub fn posted_json(&self) -> Vec<(String, String)> {
+        self.posted_json.lock().unwrap().clone()
     }
 
     /// Whether each recorded POST carried HTTP Basic auth, in order
@@ -333,6 +346,20 @@ fn canned(
 }
 
 impl HttpClient for FakeHttpClient {
+    fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
+        // The JSON path is recorded apart from `post`: a send that
+        // regresses to the XML `post` (which the real client sends
+        // as `application/xml`, rejected by webhooks) must not pass
+        // a test asserting on the JSON path. The POST is still
+        // recorded in `posted` too, so existing assertions on all
+        // POSTs keep working.
+        self.posted_json
+            .lock()
+            .unwrap()
+            .push((url.to_string(), body.to_string()));
+        self.post(url, body, None)
+    }
+
     fn get(&self, url: &str) -> Result<String, HttpError> {
         canned(&self.responses, url, "no canned response", false)
     }
