@@ -31,6 +31,7 @@ use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::http::map_obs_credentials_error;
+use crate::notify::strip_newlines;
 use crate::observer::Observer;
 use crate::queue::{
     now_iso, now_unix, DedupChecks, Queue, QueueEntry, ReviewerDiscoveryBucketItem,
@@ -454,7 +455,7 @@ pub fn run_pipeline_once(
                 {
                     filing_alias = Some(instance.alias.clone());
                 }
-                let (obs_arm, _, _, _) = instance_clients(geectl_http, instance);
+                let obs_arm = instance_clients(geectl_http, instance).obs;
                 if let Some(obs_arm) = obs_arm {
                     // One OBS client per alias: two scan entries
                     // sharing an alias (the two defaults) must not
@@ -931,6 +932,104 @@ fn discovery_for_gate(fresh: Option<ReviewerDiscoveryRecord>) -> Option<Reviewer
     fresh
 }
 
+/// The queued packages reviewer discovery is scoped to: the
+/// Factory name of every pending or in_progress entry plus its
+/// devel package name, resolved against the default (production)
+/// OBS instance. In_progress entries count because the dispatcher
+/// resets stranded ones back to pending after discovery and
+/// dispatches them in the same run: a scope built from pending()
+/// alone would drop their contributor rows and let the gate
+/// PROCEED over them.
+/// The devel name matters because a contributor item for a queued
+/// package targets the devel package, not the Factory name — a
+/// filter on Factory names alone would drop it and let the gate
+/// file over a contributor's submission. Returns None when the
+/// set cannot be built soundly — no default OBS client, or a
+/// devel lookup failed — and the caller runs unscoped discovery
+/// instead: dropping a row whose devel name is unknown would
+/// silently lose a contributor item for a renamed devel package.
+/// A package with no devel project contributes only its Factory
+/// name (there is no devel name to miss). An empty queue scopes
+/// to the empty set: no queued package matches, so only rows
+/// with no parsable target (kept by design) are classified.
+fn queued_package_set(
+    geectl_http: &dyn geectl::http::HttpClient,
+    queue: &Queue,
+    scan: &crate::review_queue::InstanceScan,
+) -> Option<std::collections::BTreeSet<String>> {
+    // Pending entries plus in_progress ones: the dispatcher
+    // resets stranded in_progress back to pending after discovery
+    // and dispatches them in the same run. The set only widens the
+    // filter, so including in_progress packages drops fewer rows —
+    // the safe direction.
+    let mut packages: std::collections::BTreeSet<String> = queue
+        .entries()
+        .iter()
+        .filter(|entry| entry.status == "pending" || entry.status == "in_progress")
+        .map(|entry| entry.package.clone())
+        .collect();
+    if packages.is_empty() {
+        return Some(packages);
+    }
+    // The default instance is the production OBS: devel projects
+    // are resolved against Factory there, and only there.
+    let default = scan
+        .instances
+        .iter()
+        .find(|instance| instance.alias == "default" && instance.obs_credentials.is_some())?;
+    let clients = instance_clients(geectl_http, default);
+    let obs = clients.obs?;
+    for package in packages.clone() {
+        // A single flaky devel read must not discard the whole
+        // scope set: retry transient errors and only fall back to
+        // unscoped discovery when the retries are exhausted. A
+        // package whose devel name cannot be resolved contributes
+        // only its Factory name if kept — a contributor item
+        // targeting the unknown devel name would be silently
+        // dropped — so a persistent failure still returns None.
+        match devel_project_with_retry(&obs, FACTORY_PROJECT, &package) {
+            Ok(Some((_, devel_package))) => {
+                packages.insert(devel_package);
+            }
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(packages)
+}
+
+/// True when a geectl error is transient: retrying may succeed.
+/// Server errors (5xx), timeouts, and network errors are
+/// transient; auth failures, not-found, and invalid input are
+/// not — retrying those only burns rate limit.
+fn is_transient_geectl_error(error: &GeectlError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
+    )
+}
+
+/// Resolve one package's devel project, retrying transient forge
+/// errors up to three attempts. The successful names are kept as
+/// the loop goes, so a failure late in the set does not discard
+/// the names already resolved — only the fallback to unscoped
+/// discovery discards them, after the retries.
+fn devel_project_with_retry(
+    obs: &geectl::obs::ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<Option<(String, String)>, GeectlError> {
+    let mut last_error = None;
+    for _ in 0..3 {
+        match obs.devel_project(project, package) {
+            Ok(found) => return Ok(found),
+            Err(e) if is_transient_geectl_error(&e) => last_error = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_error.expect("three attempts leave an error"))
+}
+
 fn run_reviewer_discovery_with(
     geectl_http: &dyn geectl::http::HttpClient,
     queue: &mut Queue,
@@ -1056,10 +1155,14 @@ fn run_reviewer_discovery_with(
             meta,
             obs_user.as_deref(),
             gitea_user.as_deref(),
-            50,
-            10,
+            row_limit,
+            max_detail_lookups,
+            packages.as_ref(),
         );
         let complete = discovery.is_complete();
+        // The warnings already carry their own `WARNING: `
+        // prefix — no second one — and the leg reasons are
+        // forge-influenced, so every line is stripped.
         for warning in &discovery.warnings {
             eprintln!("reviewer discovery: {} {}", alias, strip_newlines(warning));
         }
@@ -1098,9 +1201,19 @@ fn run_reviewer_discovery_with(
             unknown_items: discovery
                 .unknown_items
                 .iter()
-                .map(|item| format!("{}: {}", item.handle, item.reason))
+                .map(|item| {
+                    format!(
+                        "{}: {}",
+                        strip_newlines(&item.handle),
+                        strip_newlines(&item.reason)
+                    )
+                })
                 .collect(),
-            warnings: discovery.warnings.clone(),
+            warnings: discovery
+                .warnings
+                .iter()
+                .map(|warning| strip_newlines(warning))
+                .collect(),
             complete,
         };
         instances.push(record);
@@ -1578,8 +1691,9 @@ fn run_delta_watch(
                         maintenance_changed += 1;
                     } else {
                         eprintln!(
-                            "delta watch: NEW {leg} {}: {state}",
-                            baseline_display(handle)
+                            "delta watch: NEW {leg} {}: {}",
+                            strip_newlines(baseline_display(handle)),
+                            strip_newlines(state)
                         );
                     }
                 }
@@ -1588,8 +1702,10 @@ fn run_delta_watch(
                         maintenance_changed += 1;
                     } else {
                         eprintln!(
-                            "delta watch: {leg} {}: {old_state} -> {state}",
-                            baseline_display(handle)
+                            "delta watch: {leg} {}: {} -> {}",
+                            strip_newlines(baseline_display(handle)),
+                            strip_newlines(old_state),
+                            strip_newlines(state)
                         );
                     }
                 }
@@ -1626,10 +1742,13 @@ fn run_delta_watch(
                 // MAINTENANCE closed line), never a per-item
                 // RESOLVE that reads like a review to-do.
                 if leg == "incoming" && baseline_maintenance(&maintenance, handle) {
-                    maintenance_resolved.push(baseline_display(handle).to_string());
+                    maintenance_resolved.push(strip_newlines(baseline_display(handle)));
                     continue;
                 }
-                eprintln!("delta watch: RESOLVE {leg} {}", baseline_display(handle));
+                eprintln!(
+                    "delta watch: RESOLVE {leg} {}",
+                    strip_newlines(baseline_display(handle))
+                );
                 if leg == "outgoing" {
                     // The instance rides in the key: a pre-fix
                     // baseline entry has no separator and yields
@@ -1684,7 +1803,10 @@ fn run_delta_watch(
             };
             let client = PullRequestClient::new(Some(client_obs), None);
             for (id, state) in fetch_final_states(&client, &ids) {
-                eprintln!("delta watch: RESOLVE outgoing obs:{id}: {state}");
+                eprintln!(
+                    "delta watch: RESOLVE outgoing obs:{id}: {}",
+                    strip_newlines(&state)
+                );
             }
         }
     }
@@ -1725,10 +1847,13 @@ fn run_delta_watch(
             new_prs.insert(old_key.to_string(), state.clone());
         }
     }
-    // Deferred instances leave the sets once their leg reads: a
-    // healthy run adopts their keys (silently, above), so they are
-    // dropped here. A leg that fails after establishment never
-    // re-enters the sets — its old entries carry forward instead.
+    // The new deferred sets are the old ones minus the instances
+    // whose leg read this run (OBS: not in `refresh_failed_obs`;
+    // prs: not failed and identity resolved — a healthy run adopts
+    // their keys silently in the diff above, so they drop out
+    // here). A leg that fails after establishment never enters the
+    // sets: its old entries carry forward through the per-instance
+    // merge above instead.
     let new_deferred_obs: std::collections::BTreeSet<String> = old
         .deferred_obs
         .iter()
@@ -3237,6 +3362,275 @@ mod discovery_tests {
         );
         assert!(discovery_for_gate(None).is_none());
     }
+
+    #[test]
+    fn coverage_states_skip_done_entries() {
+        // The SR-cap livelock: recording a sweep's states for a
+        // `done` entry re-dates its filing (`set_source_state`
+        // bumps `updated_at`, and `srs_filed_today` counts a `done`
+        // entry with an `sr_id` whose `updated_at` is today), so
+        // once the total ever filed reaches the daily cap the
+        // dispatcher dispatches nothing, forever. Only `pending`
+        // and `in_progress` entries are the sweep's live work.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "bar",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // foo filed its SR yesterday: `done` with an id and an old
+        // stamp. bar is still pending.
+        queue.mark_filed("foo", "1400001", &dry_run).unwrap();
+        queue.save(&dry_run).unwrap();
+        drop(queue);
+        let yesterday = (now_unix() - 86400).to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for entry in value["entries"].as_array_mut().expect("entries array") {
+            if entry["package"] == "foo" {
+                entry["updated_at"] = serde_json::Value::String(yesterday.clone());
+            }
+        }
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+        let mut queue = Queue::open(&path).unwrap();
+        assert_eq!(queue.find("foo").unwrap().status, "done");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+        // Yesterday's filing counts for yesterday, not today.
+        assert_eq!(queue.srs_filed_today(), 0);
+        let coverage = WatchCoverage {
+            checked: 2,
+            packages: vec![
+                PackageCoverage {
+                    package: "foo".to_string(),
+                    sources: vec![("repology".to_string(), SourceState::Ok)],
+                    lost: Vec::new(),
+                },
+                PackageCoverage {
+                    package: "bar".to_string(),
+                    sources: vec![("repology".to_string(), SourceState::Ok)],
+                    lost: Vec::new(),
+                },
+            ],
+            warnings: Vec::new(),
+            failed: Vec::new(),
+            verdict: CoverageVerdict::Complete,
+        };
+        record_coverage_states(&mut queue, &coverage, &dry_run);
+        // The done entry keeps no states from this sweep and its
+        // filing stays filed yesterday: the sweep never re-dated it.
+        assert!(queue.find("foo").unwrap().source_states.is_empty());
+        assert_eq!(queue.srs_filed_today(), 0);
+        // The pending entry records the sweep's states.
+        assert_eq!(
+            queue.find("bar").unwrap().source_states.get("repology"),
+            Some(&SourceState::Ok)
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queued_package_set_covers_factory_and_devel_names() {
+        // The discovery scope is the Factory name of every pending
+        // entry plus its devel package name: a contributor item
+        // for a renamed devel package targets the devel name, so
+        // a Factory-only set would drop it. `bar` has no devel
+        // project, so it contributes only its Factory name.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "bar",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
+            )
+            .with_status(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/bar/_meta",
+                404,
+                "not found",
+            );
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "default".to_string(),
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: Some(Credentials::Basic {
+                    username: "scarabeusiv".to_string(),
+                    password: "secret".to_string(),
+                }),
+                gitea_credentials: None,
+                obs_error: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let set = queued_package_set(&http, &queue, &scan).expect("set built");
+        assert_eq!(
+            set,
+            [
+                "bar".to_string(),
+                "foo".to_string(),
+                "foo-renamed".to_string()
+            ]
+            .into_iter()
+            .collect()
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queued_package_set_covers_in_progress_entries() {
+        // An entry stranded in in_progress is reset to pending by
+        // the dispatcher after discovery and dispatched in the same
+        // run, so its packages must already be in the scope set:
+        // a scope built from pending() alone would drop its
+        // contributor rows.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue.set_status("foo", "in_progress", &dry_run).unwrap();
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
+        );
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "default".to_string(),
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: Some(Credentials::Basic {
+                    username: "scarabeusiv".to_string(),
+                    password: "secret".to_string(),
+                }),
+                gitea_credentials: None,
+                obs_error: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let set = queued_package_set(&http, &queue, &scan).expect("set built");
+        assert_eq!(
+            set,
+            ["foo".to_string(), "foo-renamed".to_string()]
+                .into_iter()
+                .collect()
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queued_package_set_fails_closed_on_a_devel_read_error() {
+        // A devel lookup that fails (not a 404 — a real error)
+        // leaves the devel name unknown, so the set is not built
+        // at all: the caller runs unscoped discovery instead of
+        // dropping rows whose devel name it cannot prove.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let http = FakeHttpClient::new().with_status(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            500,
+            "boom",
+        );
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "default".to_string(),
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: Some(Credentials::Basic {
+                    username: "scarabeusiv".to_string(),
+                    password: "secret".to_string(),
+                }),
+                gitea_credentials: None,
+                obs_error: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        assert!(queued_package_set(&http, &queue, &scan).is_none());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
 }
 
 #[cfg(test)]
@@ -3316,6 +3710,181 @@ mod gate_tests {
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         Box::leak(Box::new(geectl::obs::ObsClient::new(http)))
+    }
+
+    /// An HTTP client whose `_meta` read fails with a transient
+    /// error for the first `failures` calls, then answers the
+    /// canned devel meta: the devel retry's test double.
+    struct FlakyMetaHttp {
+        calls: std::sync::Mutex<usize>,
+        failures: usize,
+    }
+
+    impl geectl::http::HttpClient for FlakyMetaHttp {
+        fn get(&self, _url: &str) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn get_with(
+            &self,
+            _url: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls <= self.failures {
+                return Err(GeectlError::new(ErrorKind::NetworkError, "flaky 500"));
+            }
+            Ok("<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:foo\" package=\"foo\"/></package>".to_string())
+        }
+
+        // The write methods are never called by the devel read
+        // path; they fail like `get` so a misuse reads as a
+        // network error, never a silent success.
+        fn post(
+            &self,
+            _url: &str,
+            _body: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn post_json(&self, _url: &str, _body: &str) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn post_json_with(
+            &self,
+            _url: &str,
+            _body: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn put_json_with(
+            &self,
+            _url: &str,
+            _body: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn patch_json_with(
+            &self,
+            _url: &str,
+            _body: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn post_text(
+            &self,
+            _url: &str,
+            _body: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn put(
+            &self,
+            _url: &str,
+            _body: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn put_file(
+            &self,
+            _url: &str,
+            _path: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn delete(
+            &self,
+            _url: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+
+        fn delete_json_with(
+            &self,
+            _url: &str,
+            _body: &str,
+            _credentials: &geectl::auth::Credentials,
+        ) -> Result<String, GeectlError> {
+            Err(GeectlError::new(ErrorKind::NetworkError, "flaky"))
+        }
+    }
+
+    #[test]
+    fn devel_lookup_retries_a_transient_failure() {
+        // The first `_meta` read fails with a transient error;
+        // the retry succeeds and the devel pair resolves.
+        let http = FlakyMetaHttp {
+            calls: std::sync::Mutex::new(0),
+            failures: 1,
+        };
+        let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
+        let obs = geectl::obs::ObsClient::new(http);
+        let found = devel_project_with_retry(&obs, "openSUSE:Factory", "foo").unwrap();
+        assert_eq!(found, Some(("devel:foo".to_string(), "foo".to_string())));
+        assert_eq!(*http.calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn devel_lookup_gives_up_after_three_transient_failures() {
+        // Three transient failures exhaust the retries: the
+        // lookup errors and the caller falls back to unscoped
+        // discovery, instead of retrying forever.
+        let http = FlakyMetaHttp {
+            calls: std::sync::Mutex::new(0),
+            failures: 3,
+        };
+        let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
+        let obs = geectl::obs::ObsClient::new(http);
+        assert!(devel_project_with_retry(&obs, "openSUSE:Factory", "foo").is_err());
+        assert_eq!(*http.calls.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn transient_error_classification() {
+        // Server errors, timeouts, and network errors are
+        // transient; auth failures, not-found, and invalid input
+        // are not — retrying those only burns rate limit.
+        assert!(is_transient_geectl_error(&GeectlError::new(
+            ErrorKind::ServerError,
+            "x"
+        )));
+        assert!(is_transient_geectl_error(&GeectlError::new(
+            ErrorKind::Timeout,
+            "x"
+        )));
+        assert!(is_transient_geectl_error(&GeectlError::new(
+            ErrorKind::NetworkError,
+            "x"
+        )));
+        assert!(!is_transient_geectl_error(&GeectlError::new(
+            ErrorKind::AuthFailed,
+            "x"
+        )));
+        assert!(!is_transient_geectl_error(&GeectlError::new(
+            ErrorKind::NotFound,
+            "x"
+        )));
+        assert!(!is_transient_geectl_error(&GeectlError::new(
+            ErrorKind::InvalidInput,
+            "x"
+        )));
     }
 
     fn discovery_record(bucket_c: Vec<ReviewerDiscoveryBucketItem>) -> ReviewerDiscoveryRecord {
@@ -4456,96 +5025,5 @@ mod gate_tests {
             other => panic!("reviewer role read as {other:?}, want Present(martin)"),
         }
         assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
-    }
-
-    #[test]
-    fn coverage_states_skip_done_entries() {
-        // The SR-cap livelock: recording a sweep's states for a
-        // `done` entry re-dates its filing (`set_source_state`
-        // bumps `updated_at`, and `srs_filed_today` counts a `done`
-        // entry with an `sr_id` whose `updated_at` is today), so
-        // once the total ever filed reaches the daily cap the
-        // dispatcher dispatches nothing, forever. Only `pending`
-        // and `in_progress` entries are the sweep's live work.
-        let path = tmp_path();
-        let mut queue = Queue::open(&path).unwrap();
-        let dry_run = DryRun::new(false);
-        queue
-            .add(
-                QueueEntry::new(
-                    "foo",
-                    "1.9",
-                    "2.0",
-                    "repology",
-                    &Target::Factory,
-                    UpdateKind::Routine,
-                ),
-                DedupChecks::none(),
-                &dry_run,
-            )
-            .unwrap();
-        queue
-            .add(
-                QueueEntry::new(
-                    "bar",
-                    "1.9",
-                    "2.0",
-                    "repology",
-                    &Target::Factory,
-                    UpdateKind::Routine,
-                ),
-                DedupChecks::none(),
-                &dry_run,
-            )
-            .unwrap();
-        // foo filed its SR yesterday: `done` with an id and an old
-        // stamp. bar is still pending.
-        queue.mark_filed("foo", "1400001", &dry_run).unwrap();
-        queue.save(&dry_run).unwrap();
-        drop(queue);
-        let yesterday = (now_unix() - 86400).to_string();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        for entry in value["entries"].as_array_mut().expect("entries array") {
-            if entry["package"] == "foo" {
-                entry["updated_at"] = serde_json::Value::String(yesterday.clone());
-            }
-        }
-        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
-        let mut queue = Queue::open(&path).unwrap();
-        assert_eq!(queue.find("foo").unwrap().status, "done");
-        assert_eq!(queue.find("bar").unwrap().status, "pending");
-        // Yesterday's filing counts for yesterday, not today.
-        assert_eq!(queue.srs_filed_today(), 0);
-        let coverage = WatchCoverage {
-            checked: 2,
-            packages: vec![
-                PackageCoverage {
-                    package: "foo".to_string(),
-                    sources: vec![("repology".to_string(), SourceState::Ok)],
-                    lost: Vec::new(),
-                },
-                PackageCoverage {
-                    package: "bar".to_string(),
-                    sources: vec![("repology".to_string(), SourceState::Ok)],
-                    lost: Vec::new(),
-                },
-            ],
-            warnings: Vec::new(),
-            failed: Vec::new(),
-            verdict: CoverageVerdict::Complete,
-        };
-        record_coverage_states(&mut queue, &coverage, &dry_run);
-        // The done entry keeps no states from this sweep and its
-        // filing stays filed yesterday: the sweep never re-dated it.
-        assert!(queue.find("foo").unwrap().source_states.is_empty());
-        assert_eq!(queue.srs_filed_today(), 0);
-        // The pending entry records the sweep's states.
-        assert_eq!(
-            queue.find("bar").unwrap().source_states.get("repology"),
-            Some(&SourceState::Ok)
-        );
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 }

@@ -768,7 +768,16 @@ fn require_targets(map: &serde_yaml::Mapping) -> Result<Vec<Target>, ConfigError
     }
 }
 
-fn require_int(map: &serde_yaml::Mapping, name: &str, minimum: i64) -> Result<i64, ConfigError> {
+/// An integer config value in `[minimum, maximum]`. The upper bound
+/// is load-bearing: callers cast the result to `u32` / `u64`, and
+/// without it a value above the target width wraps silently (`as`
+/// truncates) instead of failing the load.
+fn require_int(
+    map: &serde_yaml::Mapping,
+    name: &str,
+    minimum: i64,
+    maximum: i64,
+) -> Result<i64, ConfigError> {
     match map.get(name) {
         None => Ok(match name {
             "concurrency" => 3,
@@ -782,6 +791,11 @@ fn require_int(map: &serde_yaml::Mapping, name: &str, minimum: i64) -> Result<i6
             if n < minimum {
                 return Err(ConfigError(format!(
                     "{name}: must be >= {minimum}, got {n}"
+                )));
+            }
+            if n > maximum {
+                return Err(ConfigError(format!(
+                    "{name}: must be <= {maximum}, got {n}"
                 )));
             }
             Ok(n)
@@ -824,8 +838,8 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         packages: validate_packages(require_list(map, "packages")?)?,
         exclusions: require_list(map, "exclusions")?,
         targets: require_targets(map)?,
-        concurrency: require_int(map, "concurrency", 1)? as u32,
-        daily_sr_cap: require_int(map, "daily_sr_cap", 0)? as u32,
+        concurrency: require_int(map, "concurrency", 1, u32::MAX as i64)? as u32,
+        daily_sr_cap: require_int(map, "daily_sr_cap", 0, u32::MAX as i64)? as u32,
         kill_switch: require_bool(map, "kill_switch", false)?,
         report_only: require_bool(map, "report_only", true)?,
         dry_run: require_bool(map, "dry_run", true)?,
@@ -839,9 +853,20 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         forges: validate_forges(require_list(map, "forges")?)?,
         bugzilla_search: require_string(map, "bugzilla_search")?,
         bugzilla_assignees: validate_bugzilla_assignees(require_list(map, "bugzilla_assignees")?)?,
-        cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0)? as u32,
-        cleanup_usage_items_threshold: require_int(map, "cleanup_usage_items_threshold", 0)? as u32,
-        cleanup_usage_bytes_threshold: require_int(map, "cleanup_usage_bytes_threshold", 0)? as u64,
+        cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0, u32::MAX as i64)?
+            as u32,
+        cleanup_usage_items_threshold: require_int(
+            map,
+            "cleanup_usage_items_threshold",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        cleanup_usage_bytes_threshold: require_int(
+            map,
+            "cleanup_usage_bytes_threshold",
+            0,
+            i64::MAX,
+        )? as u64,
         priority_overrides: validate_priority_overrides(require_list(map, "priority_overrides")?)?,
     })
 }
@@ -1586,6 +1611,22 @@ mod tests {
         assert!(load_config_text("daily_sr_cap: -1\n").is_err());
         let cfg = load_config_text("daily_sr_cap: 0\n").unwrap();
         assert_eq!(cfg.daily_sr_cap, 0);
+    }
+
+    #[test]
+    fn config_int_upper_bounds_rejected() {
+        // The upper bound is load-bearing: callers cast the result
+        // to u32, so a value above it would wrap silently (`as`
+        // truncates) instead of failing the load. The lower bounds
+        // are pinned by `concurrency_must_be_positive_int` and
+        // `daily_sr_cap_must_be_non_negative_int` above.
+        assert!(load_config_text("concurrency: 4294967296\n").is_err());
+        assert!(load_config_text("daily_sr_cap: 4294967296\n").is_err());
+        assert!(load_config_text("cleanup_interval_hours: 4294967296\n").is_err());
+        assert!(load_config_text("cleanup_usage_items_threshold: 4294967296\n").is_err());
+        // At the bound is fine.
+        let cfg = load_config_text("concurrency: 4294967295\n").unwrap();
+        assert_eq!(cfg.concurrency, u32::MAX);
     }
 
     #[test]
