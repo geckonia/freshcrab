@@ -106,8 +106,9 @@
 //! comment-only stage is off by default and starts only on an
 //! explicit go-ahead (`review_comment_stage` in the config); the
 //! kill switch pauses every stage; dry-run prints what it would
-//! do and writes nothing; `report_only` gates filing (the queue
-//! files nothing). A comment body never carries the ruleset
+//! do and writes nothing; `report_only` only skips filing (no
+//! submit requests filed), it does not stop the acting stages
+//! from posting. A comment body never carries the ruleset
 //! version, and never carries a line starting with `merge ok` or
 //! `@group : approve` (checked before posting, including any
 //! quoted submission text — the body quotes no submission text,
