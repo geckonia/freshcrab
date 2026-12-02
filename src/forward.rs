@@ -84,17 +84,12 @@ impl ForwardVerdict {
     }
 
     /// True when the verdict is a blocking forward state: DUE is
-    /// not reachable while one holds.
+    /// not reachable while one holds. Only DUE files a forward, so
+    /// every other verdict blocks it — the predicate is the
+    /// complement of [`may_file`], by construction, never a
+    /// separate list that can drift from it.
     pub fn blocks_due(&self) -> bool {
-        matches!(
-            self,
-            ForwardVerdict::Forwarded
-                | ForwardVerdict::MineOpen
-                | ForwardVerdict::MineDeclined
-                | ForwardVerdict::Declined
-                | ForwardVerdict::ForeignDeclined
-                | ForwardVerdict::DevelDeclined
-        )
+        !may_file(*self)
     }
 }
 
@@ -594,6 +589,39 @@ mod tests {
         input.forward = ForwardState::DeclinedOwn { fixed: true };
         input.factory_ever_held = None;
         assert_eq!(decide_forward(&input), ForwardVerdict::Unknown);
+    }
+
+    #[test]
+    fn blocks_due_is_the_complement_of_may_file() {
+        // Every verdict except DUE blocks DUE: the predicate is
+        // `may_file`'s complement, so no blocking state is ever
+        // left off the list.
+        for verdict in [
+            ForwardVerdict::Forwarded,
+            ForwardVerdict::MineOpen,
+            ForwardVerdict::InFactory,
+            ForwardVerdict::MineDeclined,
+            ForwardVerdict::Declined,
+            ForwardVerdict::ForeignDeclined,
+            ForwardVerdict::NotLanded,
+            ForwardVerdict::DevelDeclined,
+            ForwardVerdict::Gone,
+            ForwardVerdict::WrongDevel,
+            ForwardVerdict::NewInFactory,
+            ForwardVerdict::Due,
+            ForwardVerdict::Maintainers,
+            ForwardVerdict::Unknown,
+        ] {
+            assert_eq!(verdict.blocks_due(), !may_file(verdict));
+        }
+        assert!(!ForwardVerdict::Due.blocks_due());
+        assert!(ForwardVerdict::NotLanded.blocks_due());
+        assert!(ForwardVerdict::InFactory.blocks_due());
+        assert!(ForwardVerdict::Maintainers.blocks_due());
+        assert!(ForwardVerdict::Unknown.blocks_due());
+        assert!(ForwardVerdict::Gone.blocks_due());
+        assert!(ForwardVerdict::WrongDevel.blocks_due());
+        assert!(ForwardVerdict::NewInFactory.blocks_due());
     }
 
     #[test]
