@@ -176,6 +176,60 @@ pub enum SourceState {
     Lost,
 }
 
+/// One reviewer-discovery bucket item (issue #40): the pull-request
+/// handle plus the package it targets, so the dispatch gate can
+/// match contributor items to queued packages without re-reading
+/// the forge. `package` is empty when the target repository does
+/// not parse as `project/package` — the gate then never matches
+/// it, and the item is only visible in the logged buckets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewerDiscoveryBucketItem {
+    pub reference: String,
+    pub package: String,
+}
+
+/// One instance's reviewer-discovery outcome (issue #40): the leg
+/// outcomes as strings (`known`, `unknown: <reason>`,
+/// `truncated: <shown>`), the three buckets, the unreadable
+/// items, and the loud warnings. Persisted so a partial read is
+/// durable state: a later run never reads "nothing pending" from
+/// a leg that was UNKNOWN or truncated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReviewerDiscoveryInstance {
+    pub alias: String,
+    pub user: String,
+    #[serde(default)]
+    pub obs_leg: String,
+    #[serde(default)]
+    pub gitea_leg: String,
+    #[serde(default)]
+    pub bucket_a: Vec<ReviewerDiscoveryBucketItem>,
+    #[serde(default)]
+    pub bucket_b: Vec<ReviewerDiscoveryBucketItem>,
+    #[serde(default)]
+    pub bucket_c: Vec<ReviewerDiscoveryBucketItem>,
+    /// `"<handle>: <reason>"` per unreadable item.
+    #[serde(default)]
+    pub unknown_items: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// True only when both legs are known and no item is
+    /// unreadable (see `discovery::ReviewerDiscovery::is_complete`).
+    #[serde(default)]
+    pub complete: bool,
+}
+
+/// The latest reviewer-discovery run (issue #40), one outcome per
+/// scanned instance. A run replaces the record wholesale: the
+/// buckets are a snapshot of the forge at `recorded_at`, never an
+/// accumulation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReviewerDiscoveryRecord {
+    pub recorded_at: String,
+    #[serde(default)]
+    pub instances: Vec<ReviewerDiscoveryInstance>,
+}
+
 /// One pool-stamp record: the daemon core's proof that a pool tree
 /// is proven, keyed by `gates::pool_stamp_key(tree, base)`. The pool
 /// route trusts no stamp this store does not hold: `build_green`
@@ -556,7 +610,7 @@ fn changelog_only(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>
             .all(|(name, md5)| name.ends_with(".changes") || new.get(name) == Some(md5))
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     // Seconds since the epoch. The queue is machine-read first, so a
     // plain epoch timestamp is enough for ordering.
     format!("{}", now_epoch())
@@ -667,6 +721,10 @@ struct QueueStoreFile {
     /// load with none (no sweep has run).
     #[serde(default)]
     cleanup_last_run_unix: Option<u64>,
+    /// The latest reviewer-discovery run (issue #40). Queue files
+    /// without the field load with none (no run has recorded yet).
+    #[serde(default)]
+    reviewer_discovery: Option<ReviewerDiscoveryRecord>,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -702,6 +760,10 @@ pub struct Queue {
     /// sweep has run since the store was created. Persisted with
     /// the store (see `QueueStoreFile`).
     cleanup_last_run_unix: Option<u64>,
+    /// The latest reviewer-discovery run (issue #40), or None
+    /// before the first run. Persisted with the store (see
+    /// `QueueStoreFile`).
+    reviewer_discovery: Option<ReviewerDiscoveryRecord>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -748,6 +810,7 @@ impl Queue {
             reviews: Vec::new(),
             pool_stamps: Vec::new(),
             cleanup_last_run_unix: None,
+            reviewer_discovery: None,
             lock_file: Some(lock_file),
             notifier: Notifier::disabled(),
         };
@@ -785,6 +848,7 @@ impl Queue {
                 reviews: Vec::new(),
                 pool_stamps: Vec::new(),
                 cleanup_last_run_unix: None,
+                reviewer_discovery: None,
             }
         } else {
             serde_json::from_str(&text)
@@ -800,6 +864,7 @@ impl Queue {
         self.reviews = repair_review_records(compact_review_records(store.reviews));
         self.pool_stamps = store.pool_stamps;
         self.cleanup_last_run_unix = store.cleanup_last_run_unix;
+        self.reviewer_discovery = store.reviewer_discovery;
         Ok(())
     }
 
@@ -834,6 +899,7 @@ impl Queue {
             reviews,
             pool_stamps: self.pool_stamps.clone(),
             cleanup_last_run_unix: self.cleanup_last_run_unix,
+            reviewer_discovery: self.reviewer_discovery.clone(),
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -1464,6 +1530,21 @@ impl Queue {
         Ok(())
     }
 
+    /// Record a reviewer-discovery run (issue #40), replacing the
+    /// previous record wholesale. In dry-run the record is not
+    /// persisted.
+    pub fn record_reviewer_discovery(&mut self, record: ReviewerDiscoveryRecord, dry_run: &DryRun) {
+        if !dry_run.allow("record reviewer discovery") {
+            return;
+        }
+        self.reviewer_discovery = Some(record);
+    }
+
+    /// The latest reviewer-discovery run, if one has recorded.
+    pub fn reviewer_discovery(&self) -> Option<&ReviewerDiscoveryRecord> {
+        self.reviewer_discovery.as_ref()
+    }
+
     /// The last state `source` reported for `package`, or None when
     /// the package has no entry or the source never reported.
     pub fn source_state(&self, package: &str, source: &str) -> Option<SourceState> {
@@ -1892,6 +1973,45 @@ mod tests {
         assert_eq!(foo.factory_version, "1.9");
         assert_eq!(foo.upstream_version, "2.0");
         assert_eq!(q2.find("bar").unwrap().status, "blocked");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reviewer_discovery_record_roundtrips() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert!(q.reviewer_discovery().is_none());
+        q.record_reviewer_discovery(
+            ReviewerDiscoveryRecord {
+                recorded_at: "2026-12-02T21:00:00Z".to_string(),
+                instances: vec![ReviewerDiscoveryInstance {
+                    alias: "default".to_string(),
+                    user: "carol".to_string(),
+                    obs_leg: "known".to_string(),
+                    gitea_leg: "unknown: search failed".to_string(),
+                    bucket_a: vec![ReviewerDiscoveryBucketItem {
+                        reference: "obs:123".to_string(),
+                        package: "foo".to_string(),
+                    }],
+                    bucket_b: vec![],
+                    bucket_c: vec![],
+                    unknown_items: vec!["obs:124: detail failed".to_string()],
+                    warnings: vec!["gitea leg failed".to_string()],
+                    complete: false,
+                }],
+            },
+            &live(),
+        );
+        q.save(&live()).unwrap();
+        drop(q);
+        let reloaded = Queue::open(&path).unwrap();
+        let record = reloaded
+            .reviewer_discovery()
+            .expect("record survives save/load");
+        assert_eq!(record.instances.len(), 1);
+        assert_eq!(record.instances[0].alias, "default");
+        assert_eq!(record.instances[0].bucket_a[0].package, "foo");
+        assert!(!record.instances[0].complete);
         let _ = fs::remove_file(&path);
     }
 

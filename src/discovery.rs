@@ -30,7 +30,7 @@
 //! reads and returns a verdict the core applies.
 
 use crate::collectors::Collector;
-use crate::review_queue::PullRequestSource;
+use crate::review_queue::{target_package, PullRequestSource};
 use geectl::error::GeectlError;
 use geectl::obs::{NamedRole, ObsClient, RevisionSpec};
 use geectl::pull_request::{
@@ -216,7 +216,10 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// forge reads across both legs — `show`, maintainer, team and
 /// project-maintainer reads all draw from it: past it, items read
 /// UNKNOWN with reason "detail budget reached" while the leg still
-/// counts as known.
+/// counts as known. Unscoped (`packages` None): the search covers
+/// every open request, so the budgets are the only bound — on a
+/// busy instance they guarantee a truncated leg and UNKNOWN items,
+/// and the dispatch gate fails closed on them every run, forever.
 pub fn reviewer_discovery(
     source: &dyn PullRequestSource,
     meta: &dyn ProjectMetaRead,
@@ -224,14 +227,132 @@ pub fn reviewer_discovery(
     row_limit: usize,
     max_detail_lookups: usize,
 ) -> ReviewerDiscovery {
+    reviewer_discovery_split(
+        source,
+        source,
+        meta,
+        Some(user),
+        Some(user),
+        row_limit,
+        max_detail_lookups,
+        None,
+    )
+}
+
+/// Run reviewer discovery with a login per leg: the OBS leg drops
+/// the OBS identity's own items, the Gitea leg the Gitea
+/// identity's. A single login for both legs misattributes split
+/// logins (one login on OBS, another on Gitea): the Gitea leg
+/// would drop the OBS login's items and keep the Gitea login's own
+/// items as if they were someone else's. Each leg runs on its own
+/// source (an OBS-only or Gitea-only client); the detail-lookup
+/// budget is shared across both legs, like the single-user call.
+///
+/// A leg with no identity (`None`) reads UNKNOWN, never "nothing
+/// pending": without an identity its own items cannot be dropped,
+/// so its buckets cannot be trusted. (`LegOutcome` defaults to
+/// `Known`, so the UNKNOWN is set explicitly.)
+///
+/// `packages` scopes the legs to queued packages (the Factory name
+/// plus the devel name of each queued package): a row is in scope
+/// when its target package is in the set, decided on the fetched
+/// detail target — the list entry may predate a retarget, so a
+/// summary target outside the set proves nothing, and only fresh
+/// data drops a row. A row whose detail target names no package
+/// is kept — it cannot be proven irrelevant, so dropping it would
+/// be a silent loss. In scoped mode every open row costs a detail
+/// fetch, so the row cap and detail budget are derived from the
+/// queued set size (see the pipeline's scoped budgets): the queue
+/// bounds which rows are fetched, not just which rows can bucket.
+/// `None` means unscoped: every open request is classified, and
+/// the budgets are the only bound.
+/// The scope filter is the eighth parameter: the legs need the
+/// queued set alongside the budgets, and the codebase carries
+/// this allow for the same shape elsewhere (review_queue.rs).
+#[allow(clippy::too_many_arguments)]
+pub fn reviewer_discovery_split(
+    obs_source: &dyn PullRequestSource,
+    gitea_source: &dyn PullRequestSource,
+    meta: &dyn ProjectMetaRead,
+    obs_user: Option<&str>,
+    gitea_user: Option<&str>,
+    row_limit: usize,
+    max_detail_lookups: usize,
+    packages: Option<&BTreeSet<String>>,
+) -> ReviewerDiscovery {
     let mut discovery = ReviewerDiscovery {
-        user: user.to_string(),
+        user: obs_user.or(gitea_user).unwrap_or_default().to_string(),
         ..ReviewerDiscovery::default()
     };
     let mut lookups = 0usize;
+    discover_obs_leg(
+        obs_source,
+        meta,
+        obs_user,
+        row_limit,
+        &mut lookups,
+        max_detail_lookups,
+        packages,
+        &mut discovery,
+    );
+    discover_gitea_leg(
+        gitea_source,
+        gitea_user,
+        row_limit,
+        &mut lookups,
+        max_detail_lookups,
+        packages,
+        &mut discovery,
+    );
+    discovery
+}
 
-    // OBS leg: one search for the open requests; a failure reads
-    // UNKNOWN, never "nothing pending".
+/// True when a target repository is in scope for a scoped
+/// discovery: its target package is one of the queued packages,
+/// or its target names no package at all (unparsable — it cannot
+/// be proven irrelevant, so it is kept and classified like an
+/// unscoped row). Unscoped (`packages` None) keeps every row.
+/// The check runs on the fetched detail target, not the summary:
+/// the list entry may predate a retarget, so a summary target
+/// outside the queue proves nothing — only the fresh detail
+/// target can drop a row, and only when it names a package
+/// outside the set.
+fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
+    let Some(packages) = packages else {
+        return true;
+    };
+    match target_package(repository) {
+        None => true,
+        Some(package) => packages.contains(package),
+    }
+}
+
+/// The OBS leg of reviewer discovery: one search for the open
+/// requests; a failure reads UNKNOWN, never "nothing pending".
+/// Own items are dropped before the row cap, so the cap covers
+/// foreign rows, not the author's own. Scoped (`packages` Some):
+/// the scope decision is made on the fetched detail target in
+/// `classify_obs`, not on the summary — the list entry may
+/// predate a retarget, so only fresh data can drop a row.
+#[allow(clippy::too_many_arguments)]
+fn discover_obs_leg(
+    source: &dyn PullRequestSource,
+    meta: &dyn ProjectMetaRead,
+    user: Option<&str>,
+    row_limit: usize,
+    lookups: &mut usize,
+    max_detail_lookups: usize,
+    packages: Option<&BTreeSet<String>>,
+    discovery: &mut ReviewerDiscovery,
+) {
+    let Some(user) = user else {
+        let reason = "no acting identity on the OBS arm: own items cannot be dropped".to_string();
+        discovery.warnings.push(format!(
+            "WARNING: OBS reviewer-discovery leg UNKNOWN: {reason}"
+        ));
+        discovery.obs_leg = LegOutcome::Unknown(reason);
+        return;
+    };
     match source.search(&PullRequestSearch {
         backend: Some(PullRequestBackend::Obs),
         states: vec![PullRequestStatus::Open],
@@ -245,19 +366,21 @@ pub fn reviewer_discovery(
             discovery.obs_leg = LegOutcome::Unknown(reason);
         }
         Ok(summaries) => {
-            let (kept, truncated) = cap_leg(summaries, row_limit, "obs", &mut discovery);
+            let summaries: Vec<PullRequestSummary> = summaries
+                .into_iter()
+                .filter(|summary| summary.author != user)
+                .collect();
+            let (kept, truncated) = cap_leg(summaries, row_limit, "obs", discovery);
             for summary in kept {
-                if summary.author == user {
-                    continue;
-                }
                 classify_obs(
                     source,
                     meta,
                     user,
                     &summary,
-                    &mut lookups,
+                    lookups,
                     max_detail_lookups,
-                    &mut discovery,
+                    packages,
+                    discovery,
                 );
             }
             if truncated {
@@ -265,8 +388,29 @@ pub fn reviewer_discovery(
             }
         }
     }
+}
 
-    // Gitea leg: the same shape; a failure reads UNKNOWN.
+/// The Gitea leg of reviewer discovery: the same shape as the OBS
+/// leg; a failure reads UNKNOWN. Own items are dropped before
+/// the row cap, and scope is decided on the fetched detail
+/// target in `classify_gitea`, like the OBS leg.
+fn discover_gitea_leg(
+    source: &dyn PullRequestSource,
+    user: Option<&str>,
+    row_limit: usize,
+    lookups: &mut usize,
+    max_detail_lookups: usize,
+    packages: Option<&BTreeSet<String>>,
+    discovery: &mut ReviewerDiscovery,
+) {
+    let Some(user) = user else {
+        let reason = "no acting identity on the Gitea arm: own items cannot be dropped".to_string();
+        discovery.warnings.push(format!(
+            "WARNING: Gitea reviewer-discovery leg UNKNOWN: {reason}"
+        ));
+        discovery.gitea_leg = LegOutcome::Unknown(reason);
+        return;
+    };
     match source.search(&PullRequestSearch {
         backend: Some(PullRequestBackend::Gitea),
         states: vec![PullRequestStatus::Open],
@@ -280,18 +424,20 @@ pub fn reviewer_discovery(
             discovery.gitea_leg = LegOutcome::Unknown(reason);
         }
         Ok(summaries) => {
-            let (kept, truncated) = cap_leg(summaries, row_limit, "gitea", &mut discovery);
+            let summaries: Vec<PullRequestSummary> = summaries
+                .into_iter()
+                .filter(|summary| summary.author != user)
+                .collect();
+            let (kept, truncated) = cap_leg(summaries, row_limit, "gitea", discovery);
             for summary in kept {
-                if summary.author == user {
-                    continue;
-                }
                 classify_gitea(
                     source,
                     user,
                     &summary,
-                    &mut lookups,
+                    lookups,
                     max_detail_lookups,
-                    &mut discovery,
+                    packages,
+                    discovery,
                 );
             }
             if truncated {
@@ -299,8 +445,6 @@ pub fn reviewer_discovery(
             }
         }
     }
-
-    discovery
 }
 
 /// Cap one leg's rows at `row_limit` (0 = uncapped). A leg over
@@ -401,6 +545,7 @@ fn user_maintains_package(
 }
 
 /// Classify one OBS summary into bucket A or B.
+#[allow(clippy::too_many_arguments)]
 fn classify_obs(
     source: &dyn PullRequestSource,
     meta: &dyn ProjectMetaRead,
@@ -408,6 +553,7 @@ fn classify_obs(
     summary: &PullRequestSummary,
     lookups: &mut usize,
     max_detail_lookups: usize,
+    packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
 ) {
     let handle = summary.reference.to_string();
@@ -416,6 +562,20 @@ fn classify_obs(
     }) else {
         return;
     };
+    // Scope is decided on the fetched detail target, not the
+    // summary: the list entry may predate a retarget, so a
+    // summary target outside the queue proves nothing. A detail
+    // target outside the queue drops the row — proven irrelevant
+    // on fresh data. A detail target naming no package is kept.
+    if !in_scope(&pull_request.target.repository, packages) {
+        return;
+    }
+    // The bucketed summary carries the detail target: membership
+    // was decided from the detail, so the stored package must be
+    // the detail-derived one, not the summary's stale name.
+    let mut summary = summary.clone();
+    summary.target = pull_request.target.clone();
+    let summary = &summary;
     // Bucket A: no reviewer asked, and the user maintains the target.
     // The target comes from the fetched detail, not the summary:
     // the list entry may predate a retarget. A target repository
@@ -582,6 +742,7 @@ fn classify_gitea(
     summary: &PullRequestSummary,
     lookups: &mut usize,
     max_detail_lookups: usize,
+    packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
 ) {
     let handle = summary.reference.to_string();
@@ -590,6 +751,16 @@ fn classify_gitea(
     }) else {
         return;
     };
+    // Scope is decided on the fetched detail target, not the
+    // summary — see `classify_obs`: only fresh data can drop a
+    // row, and the bucketed summary carries the detail target so
+    // the stored package is the detail-derived one.
+    if !in_scope(&pull_request.target.repository, packages) {
+        return;
+    }
+    let mut summary = summary.clone();
+    summary.target = pull_request.target.clone();
+    let summary = &summary;
     // Every ask is evaluated, like the OBS leg: a match buckets
     // the item, an unverifiable ask reads UNKNOWN, and only a full
     // pass with neither buckets it nowhere. An unverifiable ask
@@ -2022,6 +2193,223 @@ mod tests {
     }
 
     #[test]
+    fn scoped_discovery_drops_non_queued_rows_after_the_detail_fetch() {
+        // A busy instance: three open requests, two for the queued
+        // package `foo` and one for `bar`. Scoped to `foo`, both
+        // `foo` rows classify and the leg reads Known — the `bar`
+        // row costs a detail fetch (scope is decided on the fresh
+        // detail target, not the summary) and is dropped there,
+        // bucketing nothing. Unscoped with a row cap of 2, the leg
+        // truncates at the third row.
+        let mut source = FakeSource::new();
+        let foo_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        let foo_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        let mut bar = summary(PullRequestRef::Obs(3), "dave", PullRequestStatus::Open);
+        bar.target.repository = "devel:bar/bar".to_string();
+        source.obs = vec![foo_a.clone(), foo_b.clone(), bar];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.details.insert(
+            "obs:2".to_string(),
+            pull_request(
+                PullRequestRef::Obs(2),
+                "bob",
+                vec![opinion("user carol", None, None)],
+                None,
+            ),
+        );
+        let mut bar_detail = pull_request(PullRequestRef::Obs(3), "dave", vec![], None);
+        bar_detail.target.repository = "devel:bar/bar".to_string();
+        source.details.insert("obs:3".to_string(), bar_detail);
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            Some(&packages),
+        );
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(2));
+        assert!(discovery.unknown_items.is_empty());
+        // The counterfactual: unscoped with a row cap of 2, the
+        // leg truncates at the third row.
+        let unscoped = reviewer_discovery(&source, &source, "carol", 2, 10);
+        assert!(!unscoped.is_complete());
+        assert!(matches!(
+            unscoped.obs_leg,
+            LegOutcome::Truncated { shown: 2 }
+        ));
+    }
+
+    #[test]
+    fn scoped_discovery_keeps_retarget_into_queued_package() {
+        // The named retarget hole: the summary's target predates
+        // a retarget into a queued package, so the summary alone
+        // would drop the row before any detail fetch. Scope is
+        // decided on the detail target, so the row classifies —
+        // and the bucketed summary carries the detail target, so
+        // the stored package is the queued one, not the stale
+        // summary name.
+        let mut source = FakeSource::new();
+        let mut item = summary(PullRequestRef::Obs(13), "alice", PullRequestStatus::Open);
+        item.target.repository = "devel:bar/bar".to_string();
+        source.obs = vec![item];
+        let mut detail = pull_request(PullRequestRef::Obs(13), "alice", vec![], None);
+        detail.target.repository = "devel:foo/foo".to_string();
+        source.details.insert("obs:13".to_string(), detail);
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            Some(&packages),
+        );
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(13));
+        assert_eq!(
+            discovery.bucket_a[0].target.repository,
+            "devel:foo/foo".to_string()
+        );
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn scoped_discovery_drops_retarget_out_of_queued_package() {
+        // The reverse retarget: the summary names a queued package
+        // but the detail retargeted out of it. The row is dropped
+        // on the fresh detail target — proven irrelevant — not
+        // bucketed, and not UNKNOWN: the leg still reads Known.
+        let mut source = FakeSource::new();
+        let item = summary(PullRequestRef::Obs(14), "alice", PullRequestStatus::Open);
+        source.obs = vec![item];
+        let mut detail = pull_request(PullRequestRef::Obs(14), "alice", vec![], None);
+        detail.target.repository = "devel:bar/bar".to_string();
+        source.details.insert("obs:14".to_string(), detail);
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            Some(&packages),
+        );
+        assert!(discovery.is_complete());
+        assert!(discovery.bucket_a.is_empty());
+        assert!(discovery.bucket_b.is_empty());
+        assert!(discovery.bucket_c.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_own_items_drop_before_the_cap() {
+        // A run with many own items must not truncate and fail
+        // closed while foreign rows wait: the author filter runs
+        // before the row cap, like the scope filter, so the cap
+        // covers foreign rows only.
+        let mut source = FakeSource::new();
+        let own_a = summary(PullRequestRef::Obs(21), "carol", PullRequestStatus::Open);
+        let own_b = summary(PullRequestRef::Obs(22), "carol", PullRequestStatus::Open);
+        let foreign_a = summary(PullRequestRef::Obs(23), "alice", PullRequestStatus::Open);
+        let foreign_b = summary(PullRequestRef::Obs(24), "bob", PullRequestStatus::Open);
+        source.obs = vec![own_a, own_b, foreign_a, foreign_b];
+        source.details.insert(
+            "obs:23".to_string(),
+            pull_request(PullRequestRef::Obs(23), "alice", vec![], None),
+        );
+        source.details.insert(
+            "obs:24".to_string(),
+            pull_request(
+                PullRequestRef::Obs(24),
+                "bob",
+                vec![opinion("user carol", None, None)],
+                None,
+            ),
+        );
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        // Unscoped with a row cap of 2: the old order capped the
+        // list first (keeping the two own rows) and dropped both,
+        // leaving nothing classified and the leg Truncated.
+        let discovery = reviewer_discovery(&source, &source, "carol", 2, 10);
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(23));
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(24));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn scoped_discovery_keeps_rows_with_no_parsable_target() {
+        // A row whose target names no package cannot be proven
+        // irrelevant, so the scope filter keeps it: it classifies
+        // (and reads UNKNOWN on its malformed detail target)
+        // instead of being silently dropped.
+        let mut source = FakeSource::new();
+        let mut item = summary(PullRequestRef::Obs(11), "alice", PullRequestStatus::Open);
+        item.target.repository = "devel:foo".to_string();
+        source.obs = vec![item];
+        let mut detail = pull_request(PullRequestRef::Obs(11), "alice", vec![], None);
+        detail.target.repository = "devel:foo".to_string();
+        source.details.insert("obs:11".to_string(), detail);
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            Some(&packages),
+        );
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].handle, "obs:11");
+    }
+
+    #[test]
     fn reviewer_malformed_target_repository_reads_unknown() {
         // The target comes from the fetched detail, not the
         // summary: a malformed detail target reads UNKNOWN even
@@ -2064,6 +2452,94 @@ mod tests {
         assert_eq!(discovery.bucket_a.len(), 1);
         assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(12));
         assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_split_logins_drop_own_items_per_leg() {
+        // Split logins: "carol" on OBS, "dave" on Gitea. Each leg
+        // drops its own login's items only — the Gitea leg must
+        // keep carol's PR (she is not the Gitea login) and drop
+        // dave's own, while the OBS leg drops carol's own item and
+        // keeps alice's.
+        let mut source = FakeSource::new();
+        let obs_alice = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        let obs_carol = summary(PullRequestRef::Obs(2), "carol", PullRequestStatus::Open);
+        source.obs = vec![obs_alice.clone(), obs_carol.clone()];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        let gitea_carol = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "carol",
+            PullRequestStatus::Open,
+        );
+        let gitea_dave = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 2,
+            },
+            "dave",
+            PullRequestStatus::Open,
+        );
+        source.gitea = vec![gitea_carol.clone(), gitea_dave.clone()];
+        source.details.insert(
+            "gitea:openSUSE/foo#1".to_string(),
+            pull_request(
+                gitea_carol.reference.clone(),
+                "carol",
+                vec![opinion("dave", None, None)],
+                None,
+            ),
+        );
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("dave"),
+            0,
+            10,
+            None,
+        );
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.user, "carol");
+        // OBS leg: alice's item buckets (carol maintains the
+        // target); carol's own item is dropped.
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
+        // Gitea leg: carol's PR is asked of dave, so it buckets;
+        // dave's own PR is dropped.
+        assert_eq!(discovery.bucket_c.len(), 1);
+        assert_eq!(
+            discovery.bucket_c[0].reference,
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            }
+        );
+        assert!(discovery.unknown_items.is_empty());
+        // The counterfactual: one login for both legs drops carol's
+        // Gitea PR as "own" (the OBS login) and keeps nobody's —
+        // the Gitea leg reads empty instead of carol's PR.
+        let single = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(single.bucket_a.len(), 1);
+        assert!(single.bucket_c.is_empty());
     }
 
     #[test]

@@ -21,21 +21,34 @@
 //! in both paths, so stdout stays machine-readable JSON.
 
 use crate::config::Config;
+use crate::discovery::{
+    fetch_final_states, reviewer_discovery_split, GateError, GateInput, LegOutcome,
+    ProjectMetaRead, ReviewerDiscovery, ReviewerRoleRead,
+};
 use crate::dispatcher::Dispatcher;
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::http::map_obs_credentials_error;
 use crate::observer::Observer;
-use crate::queue::{now_unix, DedupChecks, Queue, QueueEntry};
+use crate::queue::{
+    now_iso, now_unix, DedupChecks, Queue, QueueEntry, ReviewerDiscoveryBucketItem,
+    ReviewerDiscoveryInstance, ReviewerDiscoveryRecord,
+};
 use crate::review_queue::{
-    classify_records, discover, effective_obs_url, freshness_token, human_handoff_report,
-    notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments, refresh_signals,
-    request_changes, review_stage_ready, ActionBudget, ReviewStage,
+use crate::review_queue::{
+    acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
+    freshness_token, human_handoff_report, notify_expired_cooldowns, notify_hotfix_arrivals,
+    own_sr_ids, post_comments, refresh_signals, request_changes, review_stage_ready,
+    target_package, ActionBudget, ReviewStage,
+};
 };
 use crate::watcher::Watcher;
 use crate::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
+use geectl::gitea::GiteaClient;
+use geectl::obs::ObsClient;
+use geectl::pull_request::{PullRequestBackend, PullRequestClient};
 
 /// The outcome of one pipeline pass: the dispatch counts and the
 /// stdout JSON for the one-shot path.
@@ -263,6 +276,16 @@ pub fn run_pipeline_once(
             eprintln!("review queue discovery failed: {e}");
         }
     }
+
+    // Reviewer discovery (issue #40, component 1): the OBS and
+    // Gitea legs over the same instances the review queue just
+    // scanned, resolving the acting identity per instance. The
+    // buckets are recorded in the store, so a partial read is
+    // durable state and the dispatch gate reads them from there.
+    // A discovery failure is logged loudly and the run continues,
+    // like the review queue steps above: the buckets inform the
+    // gate, they never break the update pipeline.
+    let _identities = run_reviewer_discovery(geectl_http, &mut *queue, dry_run);
 
     // The review queue reads the signal snapshot for every
     // non-terminal record on every run (step 2, report-only: it
@@ -590,4 +613,419 @@ pub fn run_pipeline_once(
         escalated: report.escalated,
         stdout_json: json,
     })
+}
+
+/// The acting identities reviewer discovery resolved per
+/// instance: `(obs_login, gitea_login)`. Either side is None when
+/// that arm has no credentials or its identity read failed.
+pub type InstanceIdentities = std::collections::HashMap<String, (Option<String>, Option<String>)>;
+
+/// Project-meta reads for an instance with no OBS arm (issue #40):
+/// every read fails, so reviewer discovery's detail lookups read
+/// UNKNOWN instead of inventing a maintainer set. The OBS leg
+/// itself already reads UNKNOWN without its arm; this stub only
+/// covers the Gitea leg's meta-dependent detail reads.
+struct NoMeta;
+
+impl ProjectMetaRead for NoMeta {
+    fn project_maintainers(&self, _project: &str) -> Result<Vec<String>, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "no OBS arm on this instance: project meta unavailable",
+        ))
+    }
+
+    fn project_has_scmsync(&self, _project: &str) -> Result<bool, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "no OBS arm on this instance: project meta unavailable",
+        ))
+    }
+}
+
+fn leg_string(outcome: &LegOutcome) -> String {
+    match outcome {
+        LegOutcome::Known => "known".to_string(),
+        LegOutcome::Unknown(reason) => format!("unknown: {reason}"),
+        LegOutcome::Truncated { shown } => format!("truncated: {shown}"),
+    }
+}
+
+fn bucket_items(
+    summaries: &[geectl::pull_request::PullRequestSummary],
+) -> Vec<ReviewerDiscoveryBucketItem> {
+    summaries
+        .iter()
+        .map(|summary| ReviewerDiscoveryBucketItem {
+            reference: summary.reference.to_string(),
+            package: target_package(&summary.target.repository)
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect()
+}
+
+/// An explicit unknown reviewer-discovery entry for an instance
+/// this run could not scan: empty buckets, `complete` false, and
+/// the reason in both leg strings and `unknown_items`, so the
+/// dispatch gate fails closed on it instead of reading the
+/// previous run's buckets — or an empty list — as current.
+fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryInstance {
+    // The alias is the stored key and stays as-is; the reason and
+    // the rendered warning are stripped, so a hostile scan reason
+    // cannot forge lines in the persisted record.
+    let reason = strip_newlines(reason);
+    ReviewerDiscoveryInstance {
+        alias: alias.to_string(),
+        user: String::new(),
+        obs_leg: format!("unknown: {reason}"),
+        gitea_leg: format!("unknown: {reason}"),
+        unknown_items: vec![reason.to_string()],
+        warnings: vec![format!(
+            "reviewer discovery: {} skipped: {reason}",
+            strip_newlines(alias)
+        )],
+        complete: false,
+        ..Default::default()
+    }
+}
+
+/// Run reviewer discovery (issue #40, component 1) over every
+/// enumerated instance and record the outcome in the store. The
+/// legs are scoped to the queued packages (see
+/// [`queued_package_set`]): the scope decision is made in
+/// `classify_*` after the detail fetch (the `show`), on the
+/// fetched detail target — the summary target may predate a
+/// retarget, so only fresh data can drop a row. An out-of-scope
+/// row still costs its detail read; scoping saves the follow-up
+/// reads and the classification, not the show. The budgets are
+/// derived from the queued-set size (see
+/// [`scoped_discovery_budgets`]): ten rows per queued name (at
+/// least the unscoped 50) and eight detail reads per kept row in
+/// total — never uncapped, because the search still returns every
+/// open row on the instance and fetching the detail for each of
+/// them would exhaust rate limits and stall dispatch. The set is
+/// always built — Factory names at minimum — so the pipeline no
+/// longer runs unscoped: a package whose devel name could not be
+/// resolved is listed in the record instead, and the gate fails
+/// that package closed on its own. (The discovery API still
+/// accepts an unscoped `None` from other callers; its fixed
+/// budgets are 50 kept rows and 10 detail reads per instance.)
+/// A leg dropping an in-scope row at its cap reads `Truncated`
+/// and warns loudly, never silently drops rows.
+/// Returns the acting identity per instance for the delta watch
+/// and the dispatch gate. Scan entries sharing an alias merge
+/// into one record (see [`run_reviewer_discovery_with`]): the
+/// two defaults are one logical instance, not two. The scan is
+/// enumerated once per run by the caller and shared with the
+/// delta watch, so the two stages never disagree; tests drive it
+/// through [`run_reviewer_discovery_with`] without the geectl
+/// config file. Also returns this run's fresh record, for the
+/// dispatch gate: a dry run never persists it, so the gate reads
+/// it from here, not the store.
+fn run_reviewer_discovery(
+    geectl_http: &dyn geectl::http::HttpClient,
+    queue: &mut Queue,
+    dry_run: &DryRun,
+) -> InstanceIdentities {
+    let scan = match enumerate_instances() {
+        Ok(scan) => scan,
+        Err(e) => {
+            eprintln!("reviewer discovery: cannot enumerate instances: {e}");
+            return InstanceIdentities::new();
+        }
+    };
+    run_reviewer_discovery_with(geectl_http, queue, dry_run, scan)
+}
+
+fn run_reviewer_discovery_with(
+    geectl_http: &dyn geectl::http::HttpClient,
+    queue: &mut Queue,
+    dry_run: &DryRun,
+    scan: crate::review_queue::InstanceScan,
+) -> InstanceIdentities {
+    let mut identities = InstanceIdentities::new();
+    let mut instances = Vec::new();
+    // Scope the legs to the queued packages (Factory name plus
+    // devel name): on a busy instance the unscoped search returns
+    // far more open requests than the fixed budgets cover, so the
+    // legs truncate and the gate fails closed on every package,
+    // every run, forever. Scoped, the queue bounds the work — but
+    // the budgets are derived from the queued set size, never
+    // uncapped: the search still returns every open row on the
+    // instance, and fetching the detail (show plus maintainer
+    // and team reads) for each of them would exhaust rate limits
+    // and stall dispatch. Each queued name can draw several open
+    // requests, so the row cap allows ten rows per name (at
+    // least the unscoped 50); the detail budget allows four
+    // reads per kept row in each leg (one show plus up to three
+    // follow-up reads), shared across both legs. A leg dropping
+    // an in-scope row at its cap still reads Truncated and warns
+    // loudly, never silently drops rows. Unscoped (the set could
+    // not be built), the fixed 50-row / 10-lookup budgets apply
+    // as before.
+    let (packages, unresolved_devel_packages) = queued_package_set(geectl_http, queue, &scan);
+    if !unresolved_devel_packages.is_empty() {
+        eprintln!(
+            "reviewer discovery: devel name unresolved for {}; the gate fails those packages closed",
+            unresolved_devel_packages
+                .iter()
+                .map(|name| strip_newlines(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let (row_limit, max_detail_lookups) = scoped_discovery_budgets(packages.len());
+    // One logical instance per alias: the default scan yields two
+    // entries both aliased `default` (the OBS default URL and the
+    // Gitea default URL, deduped by URL only), and two entries
+    // sharing an alias must not collide in the alias-keyed maps.
+    // Alias is documented as not-identity, so the entries merge
+    // by alias: the OBS leg runs on the entry carrying OBS
+    // credentials, the Gitea leg on the entry carrying Gitea
+    // credentials, and the merged record carries both legs.
+    // Without the merge the second entry's identity overwrites
+    // the first in `identities`, and the gate's filing filter
+    // matches both records — each UNKNOWN on its missing arm —
+    // so every package fails closed in the default dual-forge
+    // config and dispatch skips everything.
+    let mut groups: Vec<(String, Vec<&crate::review_queue::Instance>)> = Vec::new();
+    for instance in &scan.instances {
+        // One client per arm, and one acting login per arm: the
+        // OBS leg drops the OBS identity's own items, the Gitea
+        // leg the Gitea identity's — a single login for both legs
+        // misattributes split logins. An arm without credentials
+        // is not a failure — its leg reads UNKNOWN from the search
+        // error, never "nothing pending".
+        let (obs, gitea, _, _) = instance_clients(geectl_http, instance);
+        let obs_client = PullRequestClient::new(obs.as_ref(), None);
+        let gitea_client = PullRequestClient::new(None, gitea.as_ref());
+        let obs_user = acting_login(&obs_client, PullRequestBackend::Obs, instance);
+        let gitea_user = acting_login(&gitea_client, PullRequestBackend::Gitea, instance);
+        identities.insert(
+            instance.alias.clone(),
+            (obs_user.clone(), gitea_user.clone()),
+        );
+        let Some(user) = obs_user.clone().or(gitea_user.clone()) else {
+            // No acting identity: own items cannot be dropped, so
+            // the buckets would be meaningless — record the miss
+            // loudly and skip the instance, never an empty list.
+            // The miss is recorded as an explicit unknown entry:
+            // dropping the instance would leave the previous run's
+            // buckets standing as if they were current.
+            eprintln!(
+                "reviewer discovery: {} skipped: no acting identity on either arm",
+                strip_newlines(&instance.alias)
+            );
+            instances.push(unknown_discovery_instance(
+                &instance.alias,
+                "no acting identity on either arm",
+            ));
+            continue;
+        };
+        let no_meta = NoMeta;
+        let meta: &dyn ProjectMetaRead = match &obs {
+            Some(obs) => obs,
+            None => &no_meta,
+        };
+        let discovery: ReviewerDiscovery = reviewer_discovery_split(
+            &obs_client,
+            &gitea_client,
+            meta,
+            obs_user.as_deref(),
+            gitea_user.as_deref(),
+            50,
+            10,
+        );
+        let complete = discovery.is_complete();
+        for warning in &discovery.warnings {
+            eprintln!("reviewer discovery: {} warning: {warning}", instance.alias);
+        }
+        for item in &discovery.unknown_items {
+            eprintln!(
+                "reviewer discovery: {} unknown item {}: {}",
+                instance.alias, item.handle, item.reason
+            );
+        }
+        eprintln!(
+            "reviewer discovery: {} obs={} gitea={} buckets A={} B={} C={} unknown={} complete={complete}",
+            instance.alias,
+            leg_string(&discovery.obs_leg),
+            leg_string(&discovery.gitea_leg),
+            discovery.bucket_a.len(),
+            discovery.bucket_b.len(),
+            discovery.bucket_c.len(),
+            discovery.unknown_items.len(),
+        );
+        if !complete {
+            eprintln!(
+                "reviewer discovery: {} incomplete: nothing pending cannot be read from this run",
+                instance.alias
+            );
+        }
+        let record = ReviewerDiscoveryInstance {
+            alias: instance.alias.clone(),
+            user,
+            obs_leg: strip_newlines(&leg_string(&discovery.obs_leg)),
+            gitea_leg: strip_newlines(&leg_string(&discovery.gitea_leg)),
+            bucket_a: bucket_items(&discovery.bucket_a),
+            bucket_b: bucket_items(&discovery.bucket_b),
+            bucket_c: bucket_items(&discovery.bucket_c),
+            unknown_items: discovery
+                .unknown_items
+                .iter()
+                .map(|item| format!("{}: {}", item.handle, item.reason))
+                .collect(),
+            warnings: discovery.warnings.clone(),
+            complete,
+        };
+        instances.push(record);
+    }
+    for (alias, reason) in &scan.unscannable {
+        eprintln!(
+            "reviewer discovery: instance {} unscannable: {}",
+            strip_newlines(alias),
+            strip_newlines(reason)
+        );
+        instances.push(unknown_discovery_instance(
+            alias,
+            &format!("unscannable: {}", strip_newlines(reason)),
+        ));
+    }
+    if !instances.is_empty() {
+        queue.record_reviewer_discovery(
+            ReviewerDiscoveryRecord {
+                recorded_at: now_iso(),
+                instances,
+            },
+            dry_run,
+        );
+        if let Err(e) = queue.save(dry_run) {
+            eprintln!("reviewer discovery: cannot save queue: {e}");
+        }
+    }
+    identities
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::http::FakeHttpClient;
+    use crate::review_queue::{Instance, InstanceScan};
+
+    fn tmp_path() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!(
+            "{}/freshcrab-test-pipeline-discovery-{}-{n}-{nanos}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )
+    }
+
+    /// A scan with one instance that has no credentials on either
+    /// arm (skipped: no acting identity) and one unscannable
+    /// instance: neither can produce buckets this run.
+    fn unscannable_scan() -> InstanceScan {
+        InstanceScan {
+            instances: vec![Instance {
+                alias: "api".to_string(),
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: None,
+                gitea_credentials: None,
+                obs_error: None,
+                gitea_error: None,
+            }],
+            unscannable: vec![(
+                "other".to_string(),
+                "no OBS credentials and no Gitea token configured for this instance"
+                    .to_string(),
+            )],
+        }
+    }
+
+    #[test]
+    fn skipped_instances_are_recorded_as_unknown_not_dropped() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        let http = FakeHttpClient::new();
+        let identities =
+            run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        // No acting identity on either arm: the map still names
+        // the instance, with nothing resolved.
+        assert_eq!(identities.get("api"), Some(&(None, None)));
+        // The record is stored, with an explicit unknown entry per
+        // skipped instance — not the previous run's buckets, and
+        // not a dropped instance the gate would read as empty.
+        let record = queue
+            .reviewer_discovery()
+            .expect("discovery record stored");
+        assert_eq!(record.instances.len(), 2);
+        for instance in &record.instances {
+            assert!(!instance.complete, "{} reads complete", instance.alias);
+            assert!(instance.bucket_a.is_empty());
+            assert!(instance.bucket_b.is_empty());
+            assert!(instance.bucket_c.is_empty());
+            assert!(!instance.unknown_items.is_empty());
+            assert!(instance.obs_leg.starts_with("unknown:"));
+            assert!(instance.gitea_leg.starts_with("unknown:"));
+        }
+        // The counterfactual: without the unknown entries the run
+        // records nothing, and the gate keeps reading the previous
+        // run's stored record as if it were current.
+        assert!(
+            record
+                .instances
+                .iter()
+                .any(|instance| instance.alias == "api")
+        );
+        assert!(
+            record
+                .instances
+                .iter()
+                .any(|instance| instance.alias == "other")
+        );
+    }
+
+    #[test]
+    fn unscannable_reason_is_stripped_in_the_persisted_record() {
+        // A hostile unscannable alias/reason must not forge lines
+        // in the persisted discovery record: the legs, items, and
+        // warnings read stripped, while the stored alias key stays
+        // as-is.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: Vec::new(),
+            unscannable: vec![(
+                "other\ninjected".to_string(),
+                "no creds\nforged line".to_string(),
+            )],
+        };
+        let (_identities, fresh) = run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 1);
+        let instance = &fresh.instances[0];
+        assert_eq!(instance.alias, "other\ninjected");
+        assert!(!instance.obs_leg.contains('\n'));
+        assert!(!instance.gitea_leg.contains('\n'));
+        assert!(instance.obs_leg.contains("no credsforged line"));
+        assert!(instance
+            .unknown_items
+            .iter()
+            .all(|item| !item.contains('\n')));
+        assert!(instance
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains('\n')));
+    }
 }

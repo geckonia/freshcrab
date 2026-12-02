@@ -2706,7 +2706,7 @@ pub struct DiscoveryReport {
 /// the part after the last `/` in the target repository
 /// (`project/package` on OBS, `owner/repo` on Gitea). None when the
 /// target names no package (a project-only OBS action).
-fn target_package(repository: &str) -> Option<&str> {
+pub(crate) fn target_package(repository: &str) -> Option<&str> {
     repository
         .rsplit_once('/')
         .map(|(_, package)| package)
@@ -2720,7 +2720,7 @@ fn target_package(repository: &str) -> Option<&str> {
 /// (`home:alice:UpdateTools`) is not a maintenance request.
 /// Maintenance requests follow other rules and are never queue
 /// items.
-fn is_maintenance_target(repository: &str) -> bool {
+pub(crate) fn is_maintenance_target(repository: &str) -> bool {
     let project = repository.split('/').next().unwrap_or(repository);
     project
         .split(':')
@@ -5513,7 +5513,7 @@ impl Default for ActionBudget {
 /// owner (`whoami`). None when it cannot be resolved (an OBS
 /// token with no username, a failed `whoami`): the caller fails
 /// closed on any check that needs the identity.
-fn acting_login(
+pub(crate) fn acting_login(
     source: &dyn PullRequestSource,
     backend: PullRequestBackend,
     instance: &Instance,
