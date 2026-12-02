@@ -5271,6 +5271,10 @@ impl ArmSummary<CommentInstanceReport> for CommentReport {
     }
 }
 
+/// The executor id the review stages lock records under: the
+/// assignment lock names the executor holding the item.
+const REVIEWER_EXECUTOR: &str = "reviewer";
+
 /// Post triage comments (step 5, comment-only stage): records
 /// whose decided action is `comment`, on every scannable
 /// instance arm, through geectl's `PullRequestClient::comment`.
@@ -5369,7 +5373,13 @@ fn post_comments_with_scan(
 /// cooldown is never acted on — the cooldown is a timer before
 /// the reviewer acts. Records already actioned still re-scan:
 /// their skip/adopt accounting is re-verification, not a new
-/// action.
+/// action. The stage takes the assignment lock on each record
+/// before the server act (`lock_record`, executor `reviewer`)
+/// and releases it once the outcome is recorded, mirroring the
+/// dispatcher's queue-item locking: a record locked by another
+/// executor is skipped, never stolen. Stale record locks are
+/// reclaimed at the start of the arm, like the dispatcher's
+/// per-run reclaim.
 //
 // The arm drivers take their inputs flat, like the other drivers
 // here; the budget and the freshness token push this one past
@@ -5393,6 +5403,19 @@ pub fn comment_on(
         backend: backend.as_str().to_string(),
         ..CommentInstanceReport::default()
     };
+    // Lock recovery, like the dispatcher's per-run reclaim: locks
+    // a crashed run left behind are reclaimed (requeued, or parked
+    // when they carry an unreconciled action intent) before the arm
+    // acts, so a stale lock never pins a record past a restart.
+    let reclaimed = queue.reclaim_stale_records(now, dry_run);
+    if dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
+        eprintln!(
+            "reclaimed {} stale record locks ({} requeued, {} parked with unreconciled intent)",
+            reclaimed.requeued + reclaimed.parked,
+            reclaimed.requeued,
+            reclaimed.parked
+        );
+    }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     // The acting identity is resolved once per arm, not once per
     // record, so a flaky `whoami` cannot change the adoption
@@ -5585,11 +5608,41 @@ pub fn comment_on(
             report.skipped_adopted += 1;
             continue;
         }
+        // Take the assignment lock before the server act: the
+        // reviewer owns the record while it posts, and a record
+        // locked by another executor is skipped, never stolen
+        // (mirroring the dispatcher's queue-item lock). The
+        // adoption check above needed no lock: it only records
+        // what the server already shows.
+        match queue.lock_record(
+            instance_alias,
+            &record.reference,
+            REVIEWER_EXECUTOR,
+            now,
+            dry_run,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                // No such record (unreachable: the target came
+                // from the queue) or dry-run (no lock taken):
+                // the planned path below records nothing either
+                // way.
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot lock {} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        }
         if !budget.can_spend(queue) {
             eprintln!(
                 "warning: review action budget exhausted; skipping comment on {} on {instance_alias}",
                 record.reference
             );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.skipped_other += 1;
             continue;
         }
@@ -5597,11 +5650,13 @@ pub fn comment_on(
             "comment on {} on {instance_alias}",
             record.reference
         )) {
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
             budget.spend();
             report.planned += 1;
             continue;
         }
         budget.pace();
+        let mut stop_arm = false;
         match source.comment(&reference, &body, &geectl_dry) {
             Ok(Some(comment)) => {
                 queue.record_action(
@@ -5622,7 +5677,7 @@ pub fn comment_on(
                 report.failed += 1;
                 if budget.note_failed() {
                     report.skipped_other += targets.len() - i - 1;
-                    break;
+                    stop_arm = true;
                 }
             }
             Err(e) => {
@@ -5633,9 +5688,16 @@ pub fn comment_on(
                 report.failed += 1;
                 if budget.note_failed() {
                     report.skipped_other += targets.len() - i - 1;
-                    break;
+                    stop_arm = true;
                 }
             }
+        }
+        // Release the lock once the outcome is recorded: the lock
+        // is the assignment marker while the reviewer acts, not a
+        // status — a recorded outcome needs no lock.
+        queue.unlock_record(instance_alias, &record.reference, dry_run);
+        if stop_arm {
+            break;
         }
     }
     report
@@ -5855,7 +5917,13 @@ fn request_changes_with_scan(
 /// cooldown is never acted on — the cooldown is a timer before
 /// the reviewer acts. Records already actioned still re-scan:
 /// their skip/adopt accounting is re-verification, not a new
-/// action.
+/// action. The stage takes the assignment lock on each record
+/// before the server act (`lock_record`, executor `reviewer`)
+/// and releases it once the outcome is recorded, mirroring the
+/// dispatcher's queue-item locking: a record locked by another
+/// executor is skipped, never stolen. Stale record locks are
+/// reclaimed at the start of the arm, like the dispatcher's
+/// per-run reclaim.
 //
 // The arm drivers take their inputs flat, like the other drivers
 // here; the budget and the freshness token push this one past
@@ -5879,6 +5947,19 @@ pub fn request_changes_on(
         backend: backend.as_str().to_string(),
         ..RequestChangesInstanceReport::default()
     };
+    // Lock recovery, like the dispatcher's per-run reclaim: locks
+    // a crashed run left behind are reclaimed (requeued, or parked
+    // when they carry an unreconciled action intent) before the arm
+    // acts, so a stale lock never pins a record past a restart.
+    let reclaimed = queue.reclaim_stale_records(now, dry_run);
+    if dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
+        eprintln!(
+            "reclaimed {} stale record locks ({} requeued, {} parked with unreconciled intent)",
+            reclaimed.requeued + reclaimed.parked,
+            reclaimed.requeued,
+            reclaimed.parked
+        );
+    }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     // The acting identity is resolved once per arm, not once per
     // record, so a flaky `whoami` cannot change the adoption or
@@ -6124,11 +6205,41 @@ pub fn request_changes_on(
                 continue;
             }
         }
+        // Take the assignment lock before the server act: the
+        // reviewer owns the record while it requests changes, and
+        // a record locked by another executor is skipped, never
+        // stolen (mirroring the dispatcher's queue-item lock). The
+        // adoption check above needed no lock: it only records
+        // what the server already shows.
+        match queue.lock_record(
+            instance_alias,
+            &record.reference,
+            REVIEWER_EXECUTOR,
+            now,
+            dry_run,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                // No such record (unreachable: the target came
+                // from the queue) or dry-run (no lock taken):
+                // the planned path below records nothing either
+                // way.
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot lock {} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        }
         if !budget.can_spend(queue) {
             eprintln!(
                 "warning: review action budget exhausted; skipping request-changes on {} on {instance_alias}",
                 record.reference
             );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.skipped_other += 1;
             continue;
         }
@@ -6136,6 +6247,7 @@ pub fn request_changes_on(
             "request changes on {} on {instance_alias}",
             record.reference
         )) {
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
             budget.spend();
             report.planned += 1;
             continue;
@@ -6148,6 +6260,7 @@ pub fn request_changes_on(
             PullRequestBackend::Gitea => fresh.source.commit.as_deref(),
         };
         budget.pace();
+        let mut stop_arm = false;
         match source.request_changes(&reference, Some(&body), commit, &geectl_dry) {
             Ok(Some(opinion)) => {
                 // Post-read verification: the pin is
@@ -6195,7 +6308,7 @@ pub fn request_changes_on(
                             report.failed += 1;
                             if budget.note_failed() {
                                 report.skipped_other += targets.len() - i - 1;
-                                break;
+                                stop_arm = true;
                             }
                         }
                     }
@@ -6207,7 +6320,7 @@ pub fn request_changes_on(
                         report.failed += 1;
                         if budget.note_failed() {
                             report.skipped_other += targets.len() - i - 1;
-                            break;
+                            stop_arm = true;
                         }
                     }
                 }
@@ -6220,7 +6333,7 @@ pub fn request_changes_on(
                 report.failed += 1;
                 if budget.note_failed() {
                     report.skipped_other += targets.len() - i - 1;
-                    break;
+                    stop_arm = true;
                 }
             }
             Err(e) => {
@@ -6231,9 +6344,16 @@ pub fn request_changes_on(
                 report.failed += 1;
                 if budget.note_failed() {
                     report.skipped_other += targets.len() - i - 1;
-                    break;
+                    stop_arm = true;
                 }
             }
+        }
+        // Release the lock once the outcome is recorded: the lock
+        // is the assignment marker while the reviewer acts, not a
+        // status — a recorded outcome needs no lock.
+        queue.unlock_record(instance_alias, &record.reference, dry_run);
+        if stop_arm {
+            break;
         }
     }
     report
@@ -10868,6 +10988,111 @@ mod tests {
     }
 
     #[test]
+    fn comment_on_skips_record_locked_by_another_executor() {
+        let path = tmp_path("comment-locked-other");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // Another executor holds the record: the stage skips it,
+        // never steals the lock, and posts nothing.
+        assert!(queue
+            .lock_record("default", "obs:123", "other", 1000, &live_run)
+            .unwrap());
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.lock.as_ref().unwrap().locked_by, "other");
+        assert_eq!(record.status, "triaged");
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_releases_the_lock_after_posting() {
+        let path = tmp_path("comment-lock-released");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        // The lock is the assignment marker while the reviewer
+        // acts: once the outcome is recorded, nothing holds it.
+        assert!(record.lock.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_reclaims_a_stale_lock_then_posts() {
+        let path = tmp_path("comment-lock-stale");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // A lock taken at 100 with no progress is stale by 5000
+        // (held over an hour, no progress for over half an hour):
+        // the arm reclaims it, then acts on the record.
+        assert!(queue
+            .lock_record("default", "obs:123", "other", 100, &live_run)
+            .unwrap());
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            5000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        assert!(record.lock.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn comment_on_skips_record_in_cooldown_then_posts_after() {
         let path = tmp_path("comment-cooldown");
         let live_run = live();
@@ -11553,6 +11778,50 @@ mod tests {
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_unchanged, 1);
         assert_eq!(source.requested().len(), 1);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_skips_record_locked_by_another_executor() {
+        let path = tmp_path("request-locked-other");
+        let live_run = live();
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        // The review is asked of freshcrab, so freshcrab has the
+        // authority to request changes.
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::Asked,
+            )])),
+        );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // Another executor holds the record: the stage skips it,
+        // never steals the lock, and requests nothing.
+        assert!(queue
+            .lock_record("default", "obs:123", "other", 1000, &live_run)
+            .unwrap());
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.requested().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.lock.as_ref().unwrap().locked_by, "other");
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
