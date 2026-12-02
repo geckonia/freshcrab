@@ -33,6 +33,7 @@ use crate::review_queue::{
 };
 use crate::target::Target;
 use crate::version::is_newer;
+use crate::waits::WaitState;
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use serde::{Deserialize, Serialize};
@@ -325,6 +326,12 @@ pub struct QueueEntry {
     /// with an empty map.
     #[serde(default)]
     pub source_states: BTreeMap<String, SourceState>,
+    /// The bounded-wait state for this entry (issue #40): the last
+    /// build verdict, when to check again, and why. None when the
+    /// entry is not waiting. Queue files without a `wait` field load
+    /// with `None`.
+    #[serde(default)]
+    pub wait: Option<WaitState>,
     /// The OBS submit-request id filed for this entry, if any. Set by
     /// the dispatcher when the SR is filed; used to count SRs filed
     /// today for the daily cap. Queue files without an `sr_id` field load with `None`.
@@ -454,6 +461,7 @@ impl QueueEntry {
             lock: None,
             attempts: 0,
             source_states: BTreeMap::new(),
+            wait: None,
             sr_id: None,
             cves: Vec::new(),
             escalation_reason: None,
@@ -1202,6 +1210,11 @@ impl Queue {
             existing.lock = None;
             existing.attempts = 0;
             existing.source_states = BTreeMap::new();
+            // The old wait belongs to the old version too: a new
+            // update inherits no next-check time, or it would skip
+            // its own update cycle on the old schedule (and corrupt
+            // the QUEUED-STUCK window with the old recorded_at).
+            existing.wait = None;
             // A refresh is a new update, not the old one: the old filed
             // SR id must not survive (it would count toward the daily
             // cap and feed a stale changelog), and the CVEs are the new
@@ -1245,11 +1258,25 @@ impl Queue {
     /// kind rank (see `Config::effective_priority`). Otherwise the
     /// order is `pending()`'s: kind rank, already-attempted first,
     /// insertion order.
-    pub fn pending_prioritized(&self, config: &crate::config::Config) -> Vec<&QueueEntry> {
+    /// Pending entries in dispatch order. `now` is the epoch second
+    /// the dispatch batch started: an entry whose wait state's
+    /// next-check time is in the future is not due and is skipped
+    /// (bounded waits, issue #40).
+    pub fn pending_prioritized(
+        &self,
+        config: &crate::config::Config,
+        now: u64,
+    ) -> Vec<&QueueEntry> {
         let mut pending: Vec<&QueueEntry> = self
             .entries
             .iter()
             .filter(|e| e.status == "pending")
+            .filter(|e| {
+                e.wait
+                    .as_ref()
+                    .map(|wait| wait.next_check_at <= now)
+                    .unwrap_or(true)
+            })
             .collect();
         pending.sort_by_key(|e| {
             (
@@ -1611,6 +1638,60 @@ impl Queue {
     pub fn source_state(&self, package: &str, source: &str) -> Option<SourceState> {
         self.find(package)
             .and_then(|e| e.source_states.get(source).copied())
+    }
+
+    /// Record a bounded-wait state for `package` (issue #40). Errors
+    /// when there is no entry for the package. In dry-run, logs the
+    /// would-do and changes nothing. Re-recording the same verdict
+    /// keeps the original `recorded_at`: the window start is the
+    /// first recheck that saw this verdict, so the STUCK window in
+    /// `judge_build` can elapse across rechecks instead of
+    /// restarting on every one. A changed verdict starts a new
+    /// window from its own `recorded_at`.
+    pub fn set_wait_state(
+        &mut self,
+        package: &str,
+        state: WaitState,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!(
+            "record wait state {:?} for {package}",
+            state.verdict
+        )) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        let mut state = state;
+        if let Some(existing) = &entry.wait {
+            if existing.verdict == state.verdict {
+                state.recorded_at = existing.recorded_at;
+            }
+        }
+        entry.wait = Some(state);
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Clear the bounded-wait state for `package` (issue #40): the
+    /// build recovered, so the entry waits no longer. Errors when
+    /// there is no entry for the package. In dry-run, logs the
+    /// would-do and changes nothing.
+    pub fn clear_wait_state(&mut self, package: &str, dry_run: &DryRun) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("clear wait state for {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        entry.wait = None;
+        entry.updated_at = now_iso();
+        Ok(())
     }
 
     /// Record a pool-stamp verdict (see `PoolStamp`): the daemon
@@ -3018,6 +3099,50 @@ mod tests {
     }
 
     #[test]
+    fn refresh_clears_wait_state() {
+        // A refresh is a new update: the old wait (a QUEUED-STUCK
+        // next check far in the future) must not survive it, or the
+        // new update would skip its own update cycle on the old
+        // schedule.
+        use crate::waits::{BuildWaitVerdict, WaitState};
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_wait_state(
+            "foo",
+            WaitState {
+                verdict: BuildWaitVerdict::QueuedStuck,
+                next_check_at: 999999,
+                reason: "only scheduled cells left for foo for 30+ minutes".to_string(),
+                recorded_at: 1000,
+            },
+            &live(),
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().wait.is_some());
+        q.set_status("foo", "done", &live()).unwrap();
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.wait, None);
+        assert_eq!(refreshed.status, "pending");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn escalate_persists_reason_and_timestamp() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -3852,7 +3977,7 @@ mod tests {
         add_entry(&mut q, "vim", UpdateKind::Routine);
         let config = load_config_text("priority_overrides:\n  - vim:security\n").unwrap();
         let order: Vec<&str> = q
-            .pending_prioritized(&config)
+            .pending_prioritized(&config, 0)
             .iter()
             .map(|e| e.package.as_str())
             .collect();
@@ -3863,11 +3988,113 @@ mod tests {
         // to routine dispatches as routine, behind hotfixes.
         let config = load_config_text("priority_overrides:\n  - kernel:routine\n").unwrap();
         let order: Vec<&str> = q
-            .pending_prioritized(&config)
+            .pending_prioritized(&config, 0)
             .iter()
             .map(|e| e.package.as_str())
             .collect();
         assert_eq!(order, vec!["bar", "foo", "kernel", "vim"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn set_wait_state_keeps_window_start_for_same_verdict() {
+        use crate::waits::{BuildWaitVerdict, WaitState};
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_wait_state(
+            "foo",
+            WaitState {
+                verdict: BuildWaitVerdict::Pending,
+                next_check_at: 1600,
+                reason: "build in flight".to_string(),
+                recorded_at: 1000,
+            },
+            &live(),
+        )
+        .unwrap();
+        // Re-recording the same verdict keeps the window start:
+        // the 30-minute STUCK window must elapse across rechecks,
+        // not restart on every one.
+        q.set_wait_state(
+            "foo",
+            WaitState {
+                verdict: BuildWaitVerdict::Pending,
+                next_check_at: 2200,
+                reason: "build in flight".to_string(),
+                recorded_at: 1600,
+            },
+            &live(),
+        )
+        .unwrap();
+        let wait = q.find("foo").unwrap().wait.as_ref().unwrap();
+        assert_eq!(wait.recorded_at, 1000);
+        assert_eq!(wait.next_check_at, 2200);
+        // A changed verdict starts a new window from its own time.
+        q.set_wait_state(
+            "foo",
+            WaitState {
+                verdict: BuildWaitVerdict::Failed,
+                next_check_at: 2300,
+                reason: "build failed".to_string(),
+                recorded_at: 1700,
+            },
+            &live(),
+        )
+        .unwrap();
+        let wait = q.find("foo").unwrap().wait.as_ref().unwrap();
+        assert_eq!(wait.recorded_at, 1700);
+        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_prioritized_skips_not_due_waits() {
+        use crate::waits::{BuildWaitVerdict, WaitState};
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "waiting-pkg", UpdateKind::Routine);
+        add_entry(&mut q, "due-pkg", UpdateKind::Routine);
+        add_entry(&mut q, "plain-pkg", UpdateKind::Routine);
+        let config = crate::config::Config::default();
+        q.set_wait_state(
+            "waiting-pkg",
+            WaitState {
+                verdict: BuildWaitVerdict::Pending,
+                next_check_at: 2000,
+                reason: "build in flight".to_string(),
+                recorded_at: 1000,
+            },
+            &live(),
+        )
+        .unwrap();
+        q.set_wait_state(
+            "due-pkg",
+            WaitState {
+                verdict: BuildWaitVerdict::Pending,
+                next_check_at: 1000,
+                reason: "build in flight".to_string(),
+                recorded_at: 500,
+            },
+            &live(),
+        )
+        .unwrap();
+        let order: Vec<&str> = q
+            .pending_prioritized(&config, 1500)
+            .iter()
+            .map(|e| e.package.as_str())
+            .collect();
+        assert_eq!(order, vec!["due-pkg", "plain-pkg"]);
+        // Clearing the wait state makes the entry due again.
+        q.clear_wait_state("waiting-pkg", &live()).unwrap();
+        let order: Vec<&str> = q
+            .pending_prioritized(&config, 1500)
+            .iter()
+            .map(|e| e.package.as_str())
+            .collect();
+        assert_eq!(order, vec!["waiting-pkg", "due-pkg", "plain-pkg"]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

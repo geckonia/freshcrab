@@ -47,6 +47,7 @@ use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
+use geectl::obs::BuildResults;
 use geectl::pull_request::{PullRequestBackend, PullRequestClient};
 
 /// The outcome of one pipeline pass: the dispatch counts and the
@@ -2220,6 +2221,31 @@ impl GateSource for PipelineGateSource<'_, '_> {
             input_errors,
         })
     }
+
+    fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
+        let devel = self.obs.devel_project(FACTORY_PROJECT, package)?;
+        let Some((devel_project, devel_package)) = devel else {
+            // No devel project: nothing builds there. An empty
+            // matrix reads NoAnswer, so the dispatcher proceeds to
+            // the worker, which escalates NoDevelProject.
+            return Ok((
+                BuildResults {
+                    state: None,
+                    results: Vec::new(),
+                },
+                package.to_string(),
+            ));
+        };
+        // The matrix is queried by the devel package name, and the
+        // judge runs on it too: the devel name can differ from the
+        // Factory name, and a package-filtered read omits a
+        // never-scheduled name, so querying (or judging) on the
+        // Factory name would read NoAnswer for a renamed devel
+        // package and file on a failed build.
+        let client = PullRequestClient::new(Some(self.obs), None);
+        let results = client.build_results(&devel_project, &devel_package)?;
+        Ok((results, devel_package))
+    }
 }
 
 #[cfg(test)]
@@ -3221,6 +3247,7 @@ mod gate_tests {
     use crate::queue::UpdateKind;
     use crate::review_queue::{ReviewBinding, ReviewRecord};
     use crate::target::Target;
+    use crate::waits::{judge_build, BuildWaitVerdict};
 
     fn tmp_path() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -3685,6 +3712,60 @@ mod gate_tests {
         assert_eq!(verdict.kind, GateKind::Incoming);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// An OBS client over canned reads for Factory package `foo`
+    /// whose devel package is renamed: devel `devel:foo/foo-renamed`
+    /// with a failed build cell for the renamed name. The client
+    /// carries Basic credentials: the build-results read refuses
+    /// unauthenticated calls before any request.
+    fn renamed_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/build/devel:foo/_result?package=foo-renamed",
+                "<resultlist state=\"abc\"><result project=\"devel:foo\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\" dirty=\"false\"><status package=\"foo-renamed\" code=\"failed\"/></result></resultlist>",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        Box::leak(Box::new(
+            geectl::obs::ObsClient::with_credentials(
+                http,
+                Credentials::Basic {
+                    username: "freshcrab".to_string(),
+                    password: "test".to_string(),
+                },
+            )
+            .unwrap(),
+        ))
+    }
+
+    #[test]
+    fn build_results_judges_a_renamed_devel_package() {
+        let source = PipelineGateSource::new(
+            renamed_gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let (results, build_package) = source.build_results("foo").unwrap();
+        assert_eq!(build_package, "foo-renamed");
+        assert_eq!(results.results.len(), 1);
+        assert_eq!(results.results[0].statuses[0].package, "foo-renamed");
+        assert_eq!(results.results[0].statuses[0].code, "failed");
+        // Judged on the devel name the matrix settles Failed: the
+        // dispatcher waits instead of filing.
+        let (verdict, _) = judge_build(&results, &build_package, None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        // The counterfactual: the Factory name finds no cells in
+        // the matrix and reads NoAnswer — the old behaviour, which
+        // proceeded to file on the failed devel build.
+        let (verdict, _) = judge_build(&results, "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::NoAnswer);
     }
 
     /// Landed compares devel against the upstream version: devel

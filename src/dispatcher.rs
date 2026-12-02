@@ -74,14 +74,19 @@ use crate::discovery::{dispatch_gate, GateError, GateInput, GateKind};
 use crate::dry_run::DryRun;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{now_unix, Queue, QueueEntry, QueueError};
+use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
 use crate::worker::{Worker, WorkerOutcome};
+use geectl::error::GeectlError;
+use geectl::obs::BuildResults;
 use serde::Serialize;
 
 /// The forge reads the dispatch gate needs (issue #40, component
-/// 5): the gate inputs for one queued package, built from the
-/// store's review records plus live OBS reads. The production
-/// implementation lives in `crate::pipeline`; tests substitute a
-/// fake returning a canned input.
+/// 5) and the bounded wait needs (component 6): the gate inputs
+/// for one queued package, built from the store's review records
+/// plus live OBS reads, and the devel-package build-results matrix
+/// for the wait judge. The production implementation lives in
+/// `crate::pipeline`; tests substitute a fake returning a canned
+/// input and matrix.
 pub trait GateSource {
     fn gate_input(
         &self,
@@ -89,13 +94,21 @@ pub trait GateSource {
         package: &str,
         entry: &QueueEntry,
     ) -> Result<GateInput, GateError>;
+
+    /// The devel-package build-results matrix for `package`, plus
+    /// the devel package name the cells belong to: the devel name
+    /// can differ from the Factory name, and the wait judge filters
+    /// cells by package name, so the judge must use the returned
+    /// name — judging on the Factory name would read NoAnswer for a
+    /// renamed devel package and file on a failed build.
+    fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError>;
 }
 
 /// One entry's outcome in a dispatch run, for the report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DispatchEntryOutcome {
     pub package: String,
-    /// `filed`, `planned`, `skipped`, `escalated`, or `gated`.
+    /// `filed`, `planned`, `skipped`, `escalated`, `gated`, or `waiting`.
     pub outcome: String,
     /// Why (for skipped/escalated), or the SR id (for filed).
     pub reason: String,
@@ -255,7 +268,7 @@ impl<'a> Dispatcher<'a> {
         // front: pending_prioritized() borrows the queue, and the
         // outcomes below mutate it.
         let batch: Vec<_> = queue
-            .pending_prioritized(self.config)
+            .pending_prioritized(self.config, now)
             .into_iter()
             .take(self.config.concurrency as usize)
             .cloned()
@@ -340,6 +353,132 @@ impl<'a> Dispatcher<'a> {
             }
             for notice in &verdict.notices {
                 eprintln!("dispatch gate: {} notice: {notice}", entry.package);
+            }
+            // Bounded wait (issue #40, component 6): judge the
+            // devel build before any budget is reserved or lock
+            // taken — a waiting entry spends nothing. A non-green
+            // build records a wait state and a "waiting" outcome
+            // and skips the worker: the dispatcher waits instead of
+            // blocking, and never files on a failed build. A build
+            // read that fails records a "skipped" outcome and moves
+            // on, like the gate: one unreadable build must not
+            // abort the whole batch. A package with no build cells
+            // reads NoAnswer and proceeds — nothing builds it there,
+            // so there is nothing to wait on. The judge runs on the
+            // devel package name the gate source returns, never the
+            // Factory name: a renamed devel package judges on its
+            // own cells. A green build clears a stale wait state,
+            // so the entry dispatches again; NoAnswer clears it too
+            // — no cells means nothing to wait on, so a stale wait
+            // must not linger for a later read to escalate off its
+            // stale window.
+            let wait_state = entry.wait.clone();
+            let (verdict, reason, entry_now) = match self.gate_source.build_results(&entry.package)
+            {
+                Ok((results, build_package)) => {
+                    // One clock read per entry, taken after the
+                    // build read: the judge's 30-minute
+                    // escalation window is measured from when
+                    // the build was actually read, not from the
+                    // batch-start `now` — a slow batch would
+                    // otherwise let a stuck build wait past its
+                    // deadline, or a fast batch judge it early —
+                    // and the wait state's stamps below share
+                    // this same read, so the judge and the stamp
+                    // never disagree.
+                    let entry_now = now_unix();
+                    let (verdict, reason) =
+                        judge_build(&results, &build_package, wait_state.as_ref(), entry_now);
+                    (verdict, reason, entry_now)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "bounded wait: cannot read build results for {}: {}; skipping",
+                        strip_newlines(&entry.package),
+                        strip_newlines(&e.to_string())
+                    );
+                    report.skipped += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        outcome: "skipped".to_string(),
+                        reason: format!(
+                            "bounded wait: cannot read build results for {}: {}",
+                            strip_newlines(&entry.package),
+                            strip_newlines(&e.to_string())
+                        ),
+                        sr_id: None,
+                    });
+                    self.record_outcome(
+                        queue,
+                        report.outcomes.last().expect("outcome just pushed"),
+                    )?;
+                    continue;
+                }
+            };
+            // The reason carries forge text (build codes, details):
+            // strip it once here, so the log lines, the persisted
+            // wait state, and the ledger reason below all read it
+            // stripped.
+            let reason = strip_newlines(&reason);
+            match verdict {
+                BuildWaitVerdict::Green => {
+                    if wait_state.is_some() {
+                        if let Err(e) = queue.clear_wait_state(&entry.package, self.dry_run) {
+                            eprintln!(
+                                "bounded wait: cannot clear wait state for {}: {e}",
+                                entry.package
+                            );
+                        }
+                    }
+                }
+                BuildWaitVerdict::NoAnswer => {
+                    // Like Green: no build cells means nothing to
+                    // wait on, so a stale wait state clears instead
+                    // of lingering for a later scheduled-only read
+                    // to escalate off its stale window.
+                    if wait_state.is_some() {
+                        if let Err(e) = queue.clear_wait_state(&entry.package, self.dry_run) {
+                            eprintln!(
+                                "bounded wait: cannot clear wait state for {}: {e}",
+                                entry.package
+                            );
+                        }
+                    }
+                    eprintln!("bounded wait: {}: {reason}; proceeding", entry.package);
+                }
+                verdict => {
+                    // The wait timestamps share the judge's
+                    // per-entry clock read above, not the
+                    // batch-start `now`: a slow batch's late
+                    // entries would otherwise start their window
+                    // in the past (the locks read fresh `now_unix()`
+                    // per entry for the same reason).
+                    let state = WaitState {
+                        verdict,
+                        next_check_at: entry_now + next_check_delay(verdict),
+                        reason: reason.clone(),
+                        recorded_at: entry_now,
+                    };
+                    if let Err(e) = queue.set_wait_state(&entry.package, state, self.dry_run) {
+                        eprintln!(
+                            "bounded wait: cannot record wait state for {}: {e}",
+                            entry.package
+                        );
+                    }
+                    eprintln!(
+                        "bounded wait: {} waiting ({}): {reason}",
+                        entry.package,
+                        verdict.as_str()
+                    );
+                    report.skipped += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        outcome: "waiting".to_string(),
+                        reason: format!("{}: {reason}", verdict.as_str()),
+                        sr_id: None,
+                    });
+                    continue;
+                }
             }
             // Reserve the observer budget for this action unit
             // before the worker runs: the reservation holds the
@@ -650,7 +789,8 @@ mod tests {
         QueueEntry::new(package, "1.9", "2.0", "repology", &Target::Factory, kind)
     }
 
-    /// A gate source returning a canned input for every package.
+    /// A gate source returning a canned input and a canned
+    /// build-results matrix for every package.
     struct FakeGateSource {
         input: GateInput,
         results: BuildResults,
@@ -671,7 +811,7 @@ mod tests {
         fn gate_input(
             &self,
             _queue: &Queue,
-            _package: &str,
+            package: &str,
             _entry: &QueueEntry,
         ) -> Result<GateInput, GateError> {
             if self.fail_gate_for.as_deref() == Some(package) {
@@ -690,6 +830,60 @@ mod tests {
             }
             Ok(self.input.clone())
         }
+
+        fn build_results(&self, _package: &str) -> Result<(BuildResults, String), GeectlError> {
+            Ok((self.results.clone(), self.results_package.clone()))
+        }
+    }
+
+    /// A gate source that sleeps before answering build results,
+    /// so the batch is slow: the wait timestamps must read a
+    /// fresh clock per entry, not the batch-start `now`.
+    struct SlowGateSource {
+        inner: FakeGateSource,
+        delay: std::time::Duration,
+    }
+
+    impl GateSource for SlowGateSource {
+        fn gate_input(
+            &self,
+            queue: &Queue,
+            package: &str,
+            entry: &QueueEntry,
+        ) -> Result<GateInput, GateError> {
+            self.inner.gate_input(queue, package, entry)
+        }
+
+        fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
+            std::thread::sleep(self.delay);
+            self.inner.build_results(package)
+        }
+    }
+
+    /// A gate source whose build-results read fails with a
+    /// forge-flavoured error: the skipped outcome's reason must
+    /// carry the failure stripped.
+    struct FailingBuildResultsGateSource {
+        inner: FakeGateSource,
+        error: String,
+    }
+
+    impl GateSource for FailingBuildResultsGateSource {
+        fn gate_input(
+            &self,
+            queue: &Queue,
+            package: &str,
+            entry: &QueueEntry,
+        ) -> Result<GateInput, GateError> {
+            self.inner.gate_input(queue, package, entry)
+        }
+
+        fn build_results(&self, _package: &str) -> Result<(BuildResults, String), GeectlError> {
+            Err(GeectlError::new(
+                ErrorKind::NetworkError,
+                self.error.clone(),
+            ))
+        }
     }
 
     /// A Proceed-shaped gate input: no devel scmsync, nothing in
@@ -699,6 +893,15 @@ mod tests {
             package: package.to_string(),
             devel_scmsync: Some(false),
             ..GateInput::default()
+        }
+    }
+
+    /// An empty build-results matrix: the wait judge reads
+    /// NoAnswer and the dispatcher proceeds.
+    fn empty_results() -> BuildResults {
+        BuildResults {
+            state: None,
+            results: Vec::new(),
         }
     }
 
@@ -1294,6 +1497,108 @@ mod tests {
     }
 
     #[test]
+    fn failed_build_results_read_records_a_stripped_skipped_reason() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FailingBuildResultsGateSource {
+            inner: allow_gate(),
+            error: "transport error\nforged ledger line".to_string(),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(!report.outcomes[0].reason.contains('\n'));
+        assert!(report.outcomes[0].reason.contains("transport error"));
+        assert!(report.outcomes[0].reason.contains("forged ledger line"));
+        let decisions = queue.decisions();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].decision, "skipped");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn waiting_reason_is_stripped_in_wait_state_and_outcome() {
+        // The judge's reason carries a build-log detail with a
+        // newline: the persisted wait state and the waiting
+        // outcome both read it stripped.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: BuildResults {
+                state: None,
+                results: vec![geectl::obs::BuildResult {
+                    project: "devel:foo".to_string(),
+                    repository: "openSUSE_Factory".to_string(),
+                    arch: "x86_64".to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: false,
+                    details: None,
+                    statuses: vec![geectl::obs::PackageBuildStatus {
+                        package: "foo".to_string(),
+                        code: "failed".to_string(),
+                        details: Some("first line\nforged second line".to_string()),
+                    }],
+                }],
+            },
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        assert!(!report.outcomes[0].reason.contains('\n'));
+        let wait = queue
+            .find("foo")
+            .unwrap()
+            .wait
+            .as_ref()
+            .expect("wait state kept");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        assert!(!wait.reason.contains('\n'));
+        assert!(wait.reason.contains("first lineforged second line"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn waiting_records_a_fresh_timestamp_on_a_slow_batch() {
         // The build-results read takes two seconds: the wait
         // state must be stamped with the fresh per-entry clock,
@@ -1355,7 +1660,71 @@ mod tests {
     }
 
     #[test]
-    fn abort_flushes_the_landed_escalation() {
+    fn judge_uses_a_fresh_clock_on_a_slow_batch() {
+        // The build-results read takes two seconds, and the entry
+        // has already been Pending for 1799 seconds: the judge must
+        // read a fresh clock per entry — the build was read at
+        // start + 2, so 1801 seconds have passed and the verdict is
+        // QueuedStuck. A batch-start clock would read 1799 and stay
+        // Pending, letting a stuck build wait past its deadline.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let start = now_unix();
+        queue
+            .set_wait_state(
+                "foo",
+                WaitState {
+                    verdict: BuildWaitVerdict::Pending,
+                    next_check_at: start - 10,
+                    reason: "build in flight".to_string(),
+                    recorded_at: start - 1799,
+                },
+                &live,
+            )
+            .unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = SlowGateSource {
+            inner: FakeGateSource {
+                input: proceed_input("foo"),
+                results: results_for("foo", "scheduled"),
+                results_package: "foo".to_string(),
+                fail_gate_for: None,
+                stop_for: None,
+            },
+            delay: std::time::Duration::from_secs(2),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        let wait = queue
+            .find("foo")
+            .unwrap()
+            .wait
+            .as_ref()
+            .expect("wait state recorded");
+        assert_eq!(wait.verdict, BuildWaitVerdict::QueuedStuck);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn skipped_package_still_flushes_the_landed_escalation() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -1609,6 +1978,408 @@ mod tests {
             results_package: "foo".to_string(),
             fail_gate_for: None,
             stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 1);
+        assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert!(entry.wait.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A one-cell build-results matrix for `package` with the
+    /// given package code.
+    fn results_for(package: &str, code: &str) -> BuildResults {
+        BuildResults {
+            state: None,
+            results: vec![geectl::obs::BuildResult {
+                project: "devel:languages:python".to_string(),
+                repository: "openSUSE_Factory".to_string(),
+                arch: "x86_64".to_string(),
+                code: "published".to_string(),
+                state: "published".to_string(),
+                dirty: false,
+                details: None,
+                statuses: vec![geectl::obs::PackageBuildStatus {
+                    package: package.to_string(),
+                    code: code.to_string(),
+                    details: None,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn waiting_recheck_keeps_the_window_start() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        // Pending for 1700s already — inside the 1800s STUCK
+        // window — and due for recheck: the re-dispatch must keep
+        // the verdict Pending and the original window start, not
+        // restart the window at the batch clock.
+        let window_start = now_unix() - 1700;
+        queue
+            .set_wait_state(
+                "foo",
+                WaitState {
+                    verdict: BuildWaitVerdict::Pending,
+                    next_check_at: now_unix() - 10,
+                    reason: "build in flight".to_string(),
+                    recorded_at: window_start,
+                },
+                &live,
+            )
+            .unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo", "scheduled"),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        let wait = queue
+            .find("foo")
+            .unwrap()
+            .wait
+            .as_ref()
+            .expect("wait state kept");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Pending);
+        assert_eq!(wait.recorded_at, window_start);
+        // The next check moves forward from the fresh per-entry
+        // clock, not the stale window start.
+        assert!(wait.next_check_at > now_unix());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn waiting_records_a_fresh_timestamp_on_a_slow_batch() {
+        // The build-results read takes two seconds: the wait
+        // state must be stamped with the fresh per-entry clock,
+        // not the batch-start `now` — a batch-start stamp would
+        // read `start` (or `start + 1` across a second
+        // boundary), never `start + 2`.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = SlowGateSource {
+            inner: FakeGateSource {
+                input: proceed_input("foo"),
+                results: results_for("foo", "scheduled"),
+                results_package: "foo".to_string(),
+                fail_gate_for: None,
+            },
+            delay: std::time::Duration::from_secs(2),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let start = now_unix();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        let wait = queue
+            .find("foo")
+            .unwrap()
+            .wait
+            .as_ref()
+            .expect("wait state recorded");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Pending);
+        assert!(
+            wait.recorded_at > start + 1,
+            "wait stamped with the batch-start clock: recorded_at={} start={}",
+            wait.recorded_at,
+            start
+        );
+        assert_eq!(
+            wait.next_check_at,
+            wait.recorded_at + next_check_delay(BuildWaitVerdict::Pending)
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn abort_flushes_the_landed_escalation() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("bar", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        // foo's worker escalates on a devel-version read failure;
+        // bar's gate then aborts the batch.
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(2, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: Some("bar".to_string()),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
+        assert!(err.to_string().contains("dispatch gate failed for bar"));
+        // The abort flushed foo's escalation notification instead
+        // of dying with the process: the parked escalation never
+        // re-notifies on the next run, so this flush is the only
+        // send.
+        let posted = client.posted();
+        assert!(!posted.is_empty());
+        assert!(
+            posted
+                .iter()
+                .any(|(_, body)| body.contains("foo escalated")),
+            "posted was: {posted:?}"
+        );
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn failed_build_records_wait_and_never_files() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo", "failed"),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        assert!(report.outcomes[0].reason.contains("failed"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        let wait = entry.wait.as_ref().expect("wait state recorded");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        assert!(wait.next_check_at > now_unix());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn renamed_devel_build_is_judged_on_the_devel_name() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        // The devel package is renamed: the matrix carries a failed
+        // cell for `foo-renamed`, nothing for the Factory name
+        // `foo`. Judged on the Factory name the matrix would read
+        // NoAnswer and the dispatcher would file on the failed
+        // build; judged on the devel name it waits.
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo-renamed", "failed"),
+            results_package: "foo-renamed".to_string(),
+            fail_gate_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        assert!(report.outcomes[0].reason.contains("failed"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        let wait = entry.wait.as_ref().expect("wait state recorded");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn green_build_clears_stale_wait_and_dispatches() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .set_wait_state(
+                "foo",
+                WaitState {
+                    verdict: BuildWaitVerdict::Pending,
+                    // Due: the batch only reconsiders entries whose
+                    // next-check time has passed.
+                    next_check_at: now_unix() - 10,
+                    reason: "build in flight".to_string(),
+                    recorded_at: now_unix() - 100,
+                },
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo", "succeeded"),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 1);
+        assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert!(entry.wait.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn no_answer_build_clears_stale_wait_and_dispatches() {
+        // Like the green build: a package with no build cells reads
+        // NoAnswer and proceeds — nothing builds it there, so there
+        // is nothing to wait on, and a wait recorded against an
+        // earlier read must clear instead of lingering for a later
+        // scheduled-only read to escalate off its stale window.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .set_wait_state(
+                "foo",
+                WaitState {
+                    verdict: BuildWaitVerdict::Pending,
+                    // Due: the batch only reconsiders entries whose
+                    // next-check time has passed.
+                    next_check_at: now_unix() - 10,
+                    reason: "build in flight".to_string(),
+                    recorded_at: now_unix() - 100,
+                },
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        // No build cells at all: the judge reads NoAnswer.
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
