@@ -106,9 +106,9 @@
 //! comment-only stage is off by default and starts only on an
 //! explicit go-ahead (`review_comment_stage` in the config); the
 //! kill switch pauses every stage; dry-run prints what it would
-//! do and writes nothing; `report_only` only skips filing (no
-//! submit requests filed), it does not stop the acting stages
-//! from posting. A comment body never carries the ruleset
+//! do and writes nothing; `report_only` suppresses all reviewer
+//! writes — comments, review-state changes, and follow-up writes
+//! — as well as filing. A comment body never carries the ruleset
 //! version, and never carries a line starting with `merge ok` or
 //! `@group : approve` (checked before posting, including any
 //! quoted submission text — the body quotes no submission text,
@@ -4835,13 +4835,16 @@ impl ReviewStage {
 }
 
 /// True when a review stage is ready to run: its config flag is
-/// on, and every earlier stage is on too (stages start in order:
-/// comment, then request-changes, then accept). Off is the
-/// normal state, not an error: it returns `Ok(false)` and the
-/// caller runs nothing. A later stage on while an earlier one is
-/// off is a misconfiguration: it refuses the run with an error.
-/// The kill switch is the caller's gate (main returns before the
-/// stages); the stage flags are the per-stage go-ahead.
+/// on, every earlier stage is on too (stages start in order:
+/// comment, then request-changes, then accept), and `report_only`
+/// is off. Off is the normal state, not an error: it returns
+/// `Ok(false)` and the caller runs nothing. A later stage on
+/// while an earlier one is off is a misconfiguration: it refuses
+/// the run with an error — and the ordering check runs before the
+/// `report_only` check, so a misordered config still errors in
+/// report-only mode. The kill switch is the caller's gate (main
+/// returns before the stages); the stage flags are the per-stage
+/// go-ahead, and `report_only` suppresses all reviewer writes.
 pub fn review_stage_ready(config: &Config, stage: ReviewStage) -> Result<bool, ReviewQueueError> {
     let (on, earlier_on, earlier) = match stage {
         ReviewStage::Comment => (config.review_comment_stage, true, ""),
@@ -4868,6 +4871,11 @@ pub fn review_stage_ready(config: &Config, stage: ReviewStage) -> Result<bool, R
             "review {} stage is on but the {earlier} stage is off: stages start in order (comment, then request-changes, then accept); switch the {earlier} stage on first",
             stage.name()
         )));
+    }
+    // `report_only` suppresses all reviewer writes: a stage
+    // whose flag is on still does not act while it is on.
+    if config.report_only {
+        return Ok(false);
     }
     Ok(true)
 }
@@ -10984,7 +10992,10 @@ mod tests {
 
     #[test]
     fn review_stage_ready_off_on_misordered() {
-        let mut config = Config::default();
+        let mut config = Config {
+            report_only: false,
+            ..Config::default()
+        };
         assert!(!review_stage_ready(&config, ReviewStage::Comment).unwrap());
         config.review_comment_stage = true;
         assert!(review_stage_ready(&config, ReviewStage::Comment).unwrap());
@@ -11006,6 +11017,32 @@ mod tests {
         config.review_accept_stage = true;
         let err = review_stage_ready(&config, ReviewStage::Accept).unwrap_err();
         assert!(err.0.contains("comment stage is off"), "{}", err.0);
+    }
+
+    #[test]
+    fn review_stage_ready_suppressed_by_report_only() {
+        // `report_only` suppresses all reviewer writes: every
+        // stage reads as not ready while it is on, even with its
+        // flag on.
+        let mut config = Config {
+            review_comment_stage: true,
+            review_request_changes_stage: true,
+            review_accept_stage: true,
+            ..Config::default()
+        };
+        assert!(config.report_only);
+        assert!(!review_stage_ready(&config, ReviewStage::Comment).unwrap());
+        assert!(!review_stage_ready(&config, ReviewStage::RequestChanges).unwrap());
+        assert!(!review_stage_ready(&config, ReviewStage::Accept).unwrap());
+        // The misorder check still fires under `report_only`:
+        // the ordering error is about the config, not the run.
+        config.review_comment_stage = false;
+        assert!(review_stage_ready(&config, ReviewStage::RequestChanges).is_err());
+        // With `report_only` off the flags decide again.
+        config.report_only = false;
+        config.review_comment_stage = true;
+        assert!(review_stage_ready(&config, ReviewStage::Comment).unwrap());
+        assert!(review_stage_ready(&config, ReviewStage::RequestChanges).unwrap());
     }
 
     #[test]
