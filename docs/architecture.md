@@ -275,7 +275,9 @@ flowchart TD
   adjustable at runtime: a human can tell the daemon to prioritise
   CVEs, or cleanups, as they see fit, by config file or command,
   stored as an override in app config — the daemon picks it up
-  without a full restart. The daemon runs until the token
+  without a full restart. `freshcrab prioritize` requires an
+  existing config.yaml; it never creates one. The daemon runs until
+  the token
   budget is exhausted, so the order items are processed in — what
   goes first within the budget — is a human decision. Items are
   locked on assignment to one executor. Locks carry timestamps and

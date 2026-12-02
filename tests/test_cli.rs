@@ -327,3 +327,63 @@ fn hygiene_config_missing_value_is_an_error() {
         "{stderr}"
     );
 }
+
+#[test]
+fn prioritize_missing_config_is_refused_and_creates_nothing() {
+    // `prioritize` requires an existing config.yaml: a missing
+    // file is an error, never an auto-created one.
+    let config_path = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-prioritize-missing-{}.yaml",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&config_path);
+    let out = freshcrab()
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "prioritize",
+            "foo",
+            "security",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("cannot read config file"),
+        "stderr was: {stderr}"
+    );
+    assert!(!config_path.exists(), "prioritize created the config file");
+}
+
+#[test]
+fn prioritize_existing_config_stores_the_override() {
+    // Positive control for the missing-config refusal: with an
+    // existing config, the override is stored and printed.
+    let config_path = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-prioritize-present-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&config_path, "").unwrap();
+    let out = freshcrab()
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "prioritize",
+            "foo",
+            "security",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    let _ = std::fs::remove_file(&config_path);
+    assert!(out.status.success(), "stdout was: {stdout}");
+    assert_eq!(stdout.trim(), "foo: security");
+    assert!(text.contains("priority_overrides:"), "config was: {text}");
+    assert!(text.contains("foo:security"), "config was: {text}");
+}
