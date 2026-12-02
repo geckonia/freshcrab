@@ -187,7 +187,7 @@
 
 use crate::config::{Config, Priority};
 use crate::dry_run::DryRun;
-use crate::notify::{Notifier, NotifyEvent};
+use crate::notify::{strip_newlines, Notifier, NotifyEvent};
 use crate::queue::{ItemLock, Queue, QueueEntry, ReclaimReport};
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
@@ -2310,17 +2310,18 @@ pub fn own_sr_ids(entries: &[QueueEntry], filing_url: &str) -> Vec<(String, u64)
         .collect()
 }
 
-/// The OBS URL the update pipeline files submit requests to: the
-/// effective geectl `obs_url`, or the API default. Used to key
-/// freshcrab's own filings by filing instance (see `own_sr_ids`).
+/// The OBS URL the update pipeline files submit requests to.
+/// That is always the production API base: the pipeline builds
+/// its `ObsClient` with no base override (`ObsClient::new` /
+/// `with_credentials` hardcode `OBS_API_BASE`), so a custom
+/// `obs_url` in the geectl config is NOT where the pipeline
+/// files — keying filings, or the filing alias, by the configured
+/// URL points them at the wrong instance while the SRs land on
+/// production, and the gate then scopes to the wrong alias.
+/// Used to key freshcrab's own filings by filing instance (see
+/// `own_sr_ids`).
 pub fn effective_obs_url() -> Result<String, GeectlError> {
-    let file_config = geectl_config::load_config()?;
-    let effective = geectl_config::effective_config(&file_config)?;
-    Ok(effective
-        .config
-        .obs_url
-        .clone()
-        .unwrap_or_else(|| OBS_API_BASE.to_string()))
+    Ok(OBS_API_BASE.to_string())
 }
 
 /// One scannable instance: a geectl config instance (alias + URL)
@@ -3112,6 +3113,59 @@ impl ArmSummary<SignalInstanceReport> for SignalReport {
         self.failed += report.failed;
         self.skipped_out_of_scope += report.skipped_out_of_scope;
     }
+}
+
+/// The per-arm clients for one instance (issue #40): the OBS
+/// and Gitea clients from whatever arms have credentials,
+/// mirroring `run_arms`. An arm without credentials yields None —
+/// its leg reads UNKNOWN from the search error, never "nothing
+/// pending". A client that fails to build logs loudly and yields
+/// None, so the caller still sees the other arm.
+/// Build the OBS and Gitea clients for an instance. A client that
+/// fails to build is None, and the build error is returned alongside
+/// (not just logged): the status view warns in the view itself when
+/// credentials are present but no client could be built, so a bad
+/// instance URL never renders as a bare `0 row(s)` with no warning.
+pub(crate) fn instance_clients<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    instance: &Instance,
+) -> (
+    Option<ObsClient<'a>>,
+    Option<GiteaClient<'a>>,
+    Option<String>,
+    Option<String>,
+) {
+    let (obs, obs_error) = match &instance.obs_credentials {
+        Some(creds) => {
+            match ObsClient::with_base_and_credentials(http, &instance.url, creds.clone()) {
+                Ok(obs) => (Some(obs), None),
+                Err(e) => {
+                    eprintln!(
+                        "instance {}: obs client failed: {}",
+                        strip_newlines(&instance.alias),
+                        strip_newlines(&e.to_string())
+                    );
+                    (None, Some(e.to_string()))
+                }
+            }
+        }
+        None => (None, None),
+    };
+    let (gitea, gitea_error) = match &instance.gitea_credentials {
+        Some(creds) => match GiteaClient::with_base(http, &instance.url, creds.clone()) {
+            Ok(gitea) => (Some(gitea), None),
+            Err(e) => {
+                eprintln!(
+                    "instance {}: gitea client failed: {}",
+                    strip_newlines(&instance.alias),
+                    strip_newlines(&e.to_string())
+                );
+                (None, Some(e.to_string()))
+            }
+        },
+        None => (None, None),
+    };
+    (obs, gitea, obs_error, gitea_error)
 }
 
 /// Run one per-arm function over every instance arm: build the

@@ -37,7 +37,7 @@ use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -228,6 +228,39 @@ pub struct ReviewerDiscoveryRecord {
     pub recorded_at: String,
     #[serde(default)]
     pub instances: Vec<ReviewerDiscoveryInstance>,
+}
+
+/// The submission baseline for the delta watch (issue #40): the
+/// last-seen state per handle, per leg — outgoing devel→Factory
+/// submit requests, incoming requests into devel projects, and
+/// the acting identity's own Gitea pull requests. The daemon diffs
+/// the review records against this baseline on every run; the
+/// baseline is a snapshot, replaced wholesale per run, never an
+/// accumulation. States are the review-record statuses
+/// (`open` | `triaged` | `actioned` | `escalated`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubmissionBaseline {
+    #[serde(default)]
+    pub outgoing: BTreeMap<String, String>,
+    #[serde(default)]
+    pub incoming: BTreeMap<String, String>,
+    #[serde(default)]
+    pub prs: BTreeMap<String, String>,
+    /// Instances whose legs were deferred when this baseline was
+    /// established: their OBS (outgoing/incoming) or pull-request
+    /// leg was unreadable that run, so their entries were never
+    /// adopted — the first run that can read them adopts them
+    /// silently instead of logging every pre-existing item as NEW.
+    /// An instance leaves the set once its leg reads; a leg that
+    /// fails after establishment keeps its old entries through
+    /// the per-instance carry-forward instead, never re-entering
+    /// the set. Queue files without these fields load with empty
+    /// sets: a pre-fix baseline established every leg.
+    #[serde(default)]
+    pub deferred_obs: BTreeSet<String>,
+    #[serde(default)]
+    pub deferred_prs: BTreeSet<String>,
+    pub updated_at: String,
 }
 
 /// One pool-stamp record: the daemon core's proof that a pool tree
@@ -725,6 +758,11 @@ struct QueueStoreFile {
     /// without the field load with none (no run has recorded yet).
     #[serde(default)]
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
+    /// The submission baseline for the delta watch (issue #40).
+    /// Queue files without the field load with none (no run has
+    /// established it yet).
+    #[serde(default)]
+    submission_baseline: Option<SubmissionBaseline>,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -764,6 +802,10 @@ pub struct Queue {
     /// before the first run. Persisted with the store (see
     /// `QueueStoreFile`).
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
+    /// The submission baseline for the delta watch (issue #40),
+    /// or None before the first run. Persisted with the store (see
+    /// `QueueStoreFile`).
+    submission_baseline: Option<SubmissionBaseline>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -811,6 +853,7 @@ impl Queue {
             pool_stamps: Vec::new(),
             cleanup_last_run_unix: None,
             reviewer_discovery: None,
+            submission_baseline: None,
             lock_file: Some(lock_file),
             notifier: Notifier::disabled(),
         };
@@ -849,6 +892,7 @@ impl Queue {
                 pool_stamps: Vec::new(),
                 cleanup_last_run_unix: None,
                 reviewer_discovery: None,
+                submission_baseline: None,
             }
         } else {
             serde_json::from_str(&text)
@@ -865,6 +909,7 @@ impl Queue {
         self.pool_stamps = store.pool_stamps;
         self.cleanup_last_run_unix = store.cleanup_last_run_unix;
         self.reviewer_discovery = store.reviewer_discovery;
+        self.submission_baseline = store.submission_baseline;
         Ok(())
     }
 
@@ -900,6 +945,7 @@ impl Queue {
             pool_stamps: self.pool_stamps.clone(),
             cleanup_last_run_unix: self.cleanup_last_run_unix,
             reviewer_discovery: self.reviewer_discovery.clone(),
+            submission_baseline: self.submission_baseline.clone(),
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -1545,6 +1591,21 @@ impl Queue {
         self.reviewer_discovery.as_ref()
     }
 
+    /// Record a submission baseline (issue #40), replacing the
+    /// previous baseline wholesale. In dry-run the baseline is not
+    /// persisted.
+    pub fn set_submission_baseline(&mut self, baseline: SubmissionBaseline, dry_run: &DryRun) {
+        if !dry_run.allow("record submission baseline") {
+            return;
+        }
+        self.submission_baseline = Some(baseline);
+    }
+
+    /// The latest submission baseline, if one has been established.
+    pub fn submission_baseline(&self) -> Option<&SubmissionBaseline> {
+        self.submission_baseline.as_ref()
+    }
+
     /// The last state `source` reported for `package`, or None when
     /// the package has no entry or the source never reported.
     pub fn source_state(&self, package: &str, source: &str) -> Option<SourceState> {
@@ -2012,6 +2073,36 @@ mod tests {
         assert_eq!(record.instances[0].alias, "default");
         assert_eq!(record.instances[0].bucket_a[0].package, "foo");
         assert!(!record.instances[0].complete);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn submission_baseline_roundtrips() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert!(q.submission_baseline().is_none());
+        let mut outgoing = BTreeMap::new();
+        outgoing.insert("obs:123".to_string(), "open".to_string());
+        q.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing,
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T21:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &live(),
+        );
+        q.save(&live()).unwrap();
+        drop(q);
+        let reloaded = Queue::open(&path).unwrap();
+        let baseline = reloaded
+            .submission_baseline()
+            .expect("baseline survives save/load");
+        assert_eq!(
+            baseline.outgoing.get("obs:123").map(String::as_str),
+            Some("open")
+        );
         let _ = fs::remove_file(&path);
     }
 

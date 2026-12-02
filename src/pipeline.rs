@@ -28,18 +28,22 @@ use crate::discovery::{
 use crate::dispatcher::Dispatcher;
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
+use crate::factory::FACTORY_PROJECT;
 use crate::http::map_obs_credentials_error;
 use crate::observer::Observer;
 use crate::queue::{
     now_iso, now_unix, DedupChecks, Queue, QueueEntry, ReviewerDiscoveryBucketItem,
-    ReviewerDiscoveryInstance, ReviewerDiscoveryRecord,
+    ReviewerDiscoveryInstance, ReviewerDiscoveryRecord, SubmissionBaseline,
 };
 use crate::review_queue::{
 use crate::review_queue::{
     acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
-    freshness_token, human_handoff_report, notify_expired_cooldowns, notify_hotfix_arrivals,
-    own_sr_ids, post_comments, refresh_signals, request_changes, review_stage_ready,
-    target_package, ActionBudget, ReviewStage,
+use crate::review_queue::{
+    acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
+    freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
+    notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments,
+    refresh_signals, request_changes, review_stage_ready, target_package, ActionBudget,
+    ReviewStage,
 };
 };
 use crate::watcher::{WatchCoverage, Watcher};
@@ -354,7 +358,7 @@ pub fn run_pipeline_once(
     // A discovery failure is logged loudly and the run continues,
     // like the review queue steps above: the buckets inform the
     // gate, they never break the update pipeline.
-    let _identities = run_reviewer_discovery(geectl_http, &mut *queue, dry_run);
+    let identities = run_reviewer_discovery(geectl_http, &mut *queue, dry_run);
 
     // The review queue reads the signal snapshot for every
     // non-terminal record on every run (step 2, report-only: it
@@ -363,6 +367,15 @@ pub fn run_pipeline_once(
     // is logged loudly and the run continues, like discovery: the
     // review records share the update queue's store and must not
     // break the update pipeline or its stdout JSON.
+    // Which refresh legs failed, for the delta watch: a failure
+    // skips only that instance's leg, per instance — the healthy
+    // instances' entries still refresh, the failed instance's old
+    // entries carry forward, and no RESOLVE line is fabricated for
+    // what the run could not read.
+    let mut refresh_failed_obs: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut refresh_failed_gitea: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     match refresh_signals(
         config,
         &sr_ids,
@@ -377,6 +390,19 @@ pub fn run_pipeline_once(
                 "review queue: signals refreshed for {} records, {} with failed reads, {} skipped (out of scope)",
                 report.refreshed, report.failed, report.skipped_out_of_scope
             );
+            for instance in &report.instances {
+                if instance.error.is_some() && !instance.skipped {
+                    match instance.backend.as_str() {
+                        "obs" => {
+                            refresh_failed_obs.insert(instance.alias.clone());
+                        }
+                        "gitea" => {
+                            refresh_failed_gitea.insert(instance.alias.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
                     if instance.skipped {
@@ -397,6 +423,37 @@ pub fn run_pipeline_once(
             eprintln!("review queue signal refresh failed: {e}");
         }
     }
+
+    // Delta watch (issue #40, component 3): diff the review
+    // records against the stored submission baseline and log NEW,
+    // state-change and RESOLVE lines. A failure is logged loudly
+    // and the run continues, like the review queue steps above.
+    // Per-instance OBS clients for the watch's final-state reads:
+    // an outgoing SR's final state is read on the instance it
+    // lives on, never on the filing instance's client.
+    let mut delta_obs: std::collections::HashMap<String, geectl::obs::ObsClient<'_>> =
+        std::collections::HashMap::new();
+    match enumerate_instances() {
+        Ok(scan) => {
+            for instance in &scan.instances {
+                let (obs_arm, _, _, _) = instance_clients(geectl_http, instance);
+                if let Some(obs_arm) = obs_arm {
+                    delta_obs.insert(instance.alias.clone(), obs_arm);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("delta watch: cannot enumerate instances for final-state reads: {e}");
+        }
+    }
+    run_delta_watch(
+        &mut *queue,
+        &identities,
+        &refresh_failed_obs,
+        &refresh_failed_gitea,
+        &delta_obs,
+        dry_run,
+    );
 
     // The review queue classifies every snapshot against the
     // ruleset (step 3, report-only: it records the tier and the
@@ -974,6 +1031,1245 @@ fn run_reviewer_discovery_with(
         }
     }
     identities
+}
+
+/// The project half of a `project/package` (OBS) or `owner/repo`
+/// (Gitea) target repository.
+fn target_project(repository: &str) -> &str {
+    repository.split('/').next().unwrap_or("")
+}
+
+/// The submission-baseline key for a review record: the instance
+/// plus the handle (`<alias>::<reference>`), so the same `obs:<id>`
+/// on two instances is two entries, never one colliding row — the
+/// handle carries no host. The separator is `::`, so neither an
+/// instance alias nor a handle may contain it: the invariant is
+/// checked here — a `::` in either half would misparse in
+/// `baseline_instance` / `baseline_display` and attribute the
+/// entry to the wrong instance.
+fn baseline_key(instance: &str, reference: &str) -> String {
+    // A real assert, not debug-only: in release a "::" in either
+    // half would misparse silently in `baseline_instance` /
+    // `baseline_display` and attribute the entry to the wrong
+    // instance. Enumeration rejects "::" aliases, so this can
+    // only fire on a stale stored record — and then it must fail
+    // loudly, never miskey.
+    assert!(
+        !instance.contains("::") && !reference.contains("::"),
+        "baseline key parts must not contain '::': {instance:?} / {reference:?}"
+    );
+    format!("{instance}::{reference}")
+}
+
+/// The handle a baseline key displays as: the reference half. A
+/// key without the separator is a pre-fix baseline entry and
+/// displays as-is.
+fn baseline_display(key: &str) -> &str {
+    key.split_once("::")
+        .map(|(_, reference)| reference)
+        .unwrap_or(key)
+}
+
+/// The instance a baseline handle belongs to: the `::` prefix.
+/// A bare key (a pre-fix baseline entry) has none.
+fn baseline_instance(handle: &str) -> Option<&str> {
+    handle.split_once("::").map(|(instance, _)| instance)
+}
+
+/// Whether a prs-leg key is unknown this run: its instance's
+/// refresh failed or its Gitea identity is unresolved. A bare key
+/// counts as unknown whenever any instance is unknown — it may
+/// belong to one of them, so it is kept, never resolved away.
+fn prs_key_unknown(
+    handle: &str,
+    refresh_failed_gitea: &std::collections::HashSet<String>,
+    prs_identity_unknown: &std::collections::HashSet<String>,
+) -> bool {
+    match baseline_instance(handle) {
+        Some(instance) => {
+            refresh_failed_gitea.contains(instance) || prs_identity_unknown.contains(instance)
+        }
+        None => !refresh_failed_gitea.is_empty() || !prs_identity_unknown.is_empty(),
+    }
+}
+
+/// Whether an OBS-leg key is unknown this run: its instance's
+/// refresh failed. A bare key counts as unknown whenever any
+/// instance is unknown — it may belong to one of them, so it is
+/// kept, never resolved away.
+fn obs_key_unknown(handle: &str, refresh_failed_obs: &std::collections::HashSet<String>) -> bool {
+    match baseline_instance(handle) {
+        Some(instance) => refresh_failed_obs.contains(instance),
+        None => !refresh_failed_obs.is_empty(),
+    }
+}
+
+/// Whether a baseline key belongs to a deferred instance: the
+/// instance's leg was unreadable when the baseline was
+/// established, so its keys were never adopted and the first run
+/// that can read them takes them as the baseline, silently. A
+/// bare key counts as deferred whenever any instance is
+/// deferred — it may belong to one of them, so it is adopted,
+/// never logged as NEW.
+fn key_deferred(handle: &str, deferred: &std::collections::BTreeSet<String>) -> bool {
+    match baseline_instance(handle) {
+        Some(instance) => deferred.contains(instance),
+        None => !deferred.is_empty(),
+    }
+}
+
+// Whether a previous baseline key belongs to an open record
+// skipped for lack of a binding: its old entry carries forward
+// at the save, so the diff must skip it like an unknown or
+// deferred key — never read as RESOLVE. A bare previous key
+// matches a skipped key by its reference half (it may belong to
+// that instance, so it is kept, never resolved away); a keyed
+// previous key matches only its own instance.
+fn key_skipped(handle: &str, skipped_keys: &[String]) -> bool {
+    let (handle_instance, handle_reference) = match handle.split_once("::") {
+        Some((instance, reference)) => (Some(instance), reference),
+        None => (None, handle),
+    };
+    skipped_keys.iter().any(|key| {
+        let (skipped_instance, skipped_reference) = match key.split_once("::") {
+            Some((instance, reference)) => (instance, reference),
+            None => ("", key.as_str()),
+        };
+        skipped_reference == handle_reference
+            && (handle_instance.is_none() || handle_instance == Some(skipped_instance))
+    })
+}
+
+/// Look a current handle up in a previous baseline: a keyed
+/// lookup first, else the bare reference half (a pre-fix baseline
+/// stored bare keys, and the first run after the fix must not log
+/// them as NEW).
+fn baseline_previous<'a>(
+    previous: &'a std::collections::BTreeMap<String, String>,
+    handle: &str,
+) -> Option<&'a String> {
+    baseline_previous_entry(previous, handle).map(|(_, state)| state)
+}
+
+/// The same lookup, keeping the previous key: the caller re-inserts
+/// under the old key, so a bare entry survives verbatim.
+fn baseline_previous_entry<'a>(
+    previous: &'a std::collections::BTreeMap<String, String>,
+    handle: &str,
+) -> Option<(&'a String, &'a String)> {
+    previous.get_key_value(handle).or_else(|| {
+        handle
+            .split_once("::")
+            .and_then(|(_, reference)| previous.get_key_value(reference))
+    })
+}
+
+/// Whether a previous key is still present in the current map: an
+/// exact match, else a bare previous key matches any current key
+/// with the same reference half.
+fn baseline_still_present(
+    current: &std::collections::BTreeMap<String, String>,
+    previous_key: &str,
+) -> bool {
+    if current.contains_key(previous_key) {
+        return true;
+    }
+    current
+        .keys()
+        .any(|key| key.split_once("::").map(|(_, reference)| reference) == Some(previous_key))
+}
+
+/// Whether a baseline handle targets a maintenance project: the
+/// exact key first, else — for a bare previous key only — any key
+/// with the same reference half.
+fn baseline_maintenance(
+    maintenance: &std::collections::HashMap<String, bool>,
+    handle: &str,
+) -> bool {
+    if let Some(maintenance) = maintenance.get(handle) {
+        return *maintenance;
+    }
+    if baseline_instance(handle).is_some() {
+        return false;
+    }
+    maintenance.iter().any(|(key, maintenance)| {
+        *maintenance && key.split_once("::").map(|(_, reference)| reference) == Some(handle)
+    })
+}
+
+/// Diff the review records against the stored submission baseline
+/// and log NEW, state-change and RESOLVE lines (issue #40,
+/// component 3, from `watch-submissions.sh`).
+///
+/// The legs are the stored record states, not the forge: the
+/// daemon diffs queue-item states in the store on its loop. A
+/// failed refresh skips only that instance's leg, per instance:
+/// the healthy instances' entries still refresh, the failed
+/// instance's old entries carry forward, and no RESOLVE line is
+/// fabricated for what the run could not read. The Gitea leg
+/// skips the same way for an unresolved identity. A first run
+/// establishes the healthy legs and records the unreadable
+/// instances as deferred, instead of refusing entirely: the
+/// first run that can read them adopts their keys silently.
+/// Maintenance items aggregate into one counted log line; the
+/// baseline itself stays per-handle, so a state change in one
+/// maintenance item still resolves it. A first run establishes
+/// the baseline without emitting NEW lines for everything it
+/// already holds.
+fn run_delta_watch(
+    queue: &mut Queue,
+    identities: &InstanceIdentities,
+    refresh_failed_obs: &std::collections::HashSet<String>,
+    refresh_failed_gitea: &std::collections::HashSet<String>,
+    instance_obs: &std::collections::HashMap<String, geectl::obs::ObsClient<'_>>,
+    dry_run: &DryRun,
+) {
+    let mut outgoing: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut incoming: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut prs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    // Whether each incoming handle targets a maintenance project,
+    // for the aggregated log line.
+    let mut maintenance: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    // The instances whose Gitea identity is unresolved this run:
+    // the prs leg is unknown for those instances, never empty —
+    // see the gitea arm below.
+    let mut prs_identity_unknown: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut skipped_no_binding = 0usize;
+    // The baseline keys of open records skipped for lack of a
+    // binding: their old entries carry forward at the save, so a
+    // record the run could not classify is not resolved away.
+    let mut skipped_keys: Vec<String> = Vec::new();
+    for record in queue.reviews() {
+        // Maintenance-ness is recorded for terminal records too:
+        // a RESOLVE for a maintenance item aggregates into the
+        // counted line instead of printing per-item, and the
+        // record is still in the store when it resolves
+        // (terminal records prune only after 90 days).
+        if let Some(binding) = &record.binding {
+            if record.backend.as_str() == "obs"
+                && target_project(&binding.target_repository) != FACTORY_PROJECT
+            {
+                maintenance.insert(
+                    baseline_key(&record.instance, &record.reference),
+                    is_maintenance_target(&binding.target_repository),
+                );
+            }
+        }
+        if record.status == "terminal" {
+            continue;
+        }
+        let Some(binding) = &record.binding else {
+            skipped_no_binding += 1;
+            skipped_keys.push(baseline_key(&record.instance, &record.reference));
+            continue;
+        };
+        match record.backend.as_str() {
+            "obs" => {
+                // A failed refresh for this instance skips only
+                // its records: the healthy instances' requests
+                // still refresh, and the failed instance's old
+                // entries are kept at the save.
+                if refresh_failed_obs.contains(&record.instance) {
+                    continue;
+                }
+                if target_project(&binding.target_repository) == FACTORY_PROJECT {
+                    outgoing.insert(
+                        baseline_key(&record.instance, &record.reference),
+                        record.status.clone(),
+                    );
+                } else {
+                    incoming.insert(
+                        baseline_key(&record.instance, &record.reference),
+                        record.status.clone(),
+                    );
+                }
+            }
+            "gitea" => {
+                // A failed refresh for this instance skips only
+                // its records: the healthy instances' pull
+                // requests still refresh, and the failed
+                // instance's old entries are kept at the save.
+                if refresh_failed_gitea.contains(&record.instance) {
+                    continue;
+                }
+                // No resolved Gitea identity for this instance:
+                // the prs leg is unknown for it, never empty.
+                // Treating it as empty would fabricate a RESOLVE
+                // line for every previously seen pull request
+                // from the instance and overwrite the baseline
+                // with the empty set — the same loss the
+                // refresh-failure guard exists to prevent.
+                let Some((_, gitea_user)) = identities.get(&record.instance) else {
+                    prs_identity_unknown.insert(record.instance.clone());
+                    continue;
+                };
+                if gitea_user.is_none() {
+                    prs_identity_unknown.insert(record.instance.clone());
+                    continue;
+                }
+                if gitea_user.as_deref() == Some(record.author.as_str()) {
+                    prs.insert(
+                        baseline_key(&record.instance, &record.reference),
+                        record.status.clone(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if skipped_no_binding > 0 {
+        eprintln!(
+            "delta watch: {skipped_no_binding} open record(s) without a binding skipped (no target to classify)"
+        );
+    }
+    if !refresh_failed_obs.is_empty() {
+        let mut failed: Vec<&str> = refresh_failed_obs.iter().map(String::as_str).collect();
+        failed.sort_unstable();
+        eprintln!(
+            "delta watch: OBS leg failed on {} this run; submission baseline kept for those instances",
+            failed.join(", ")
+        );
+    }
+    if !refresh_failed_gitea.is_empty() {
+        let mut failed: Vec<&str> = refresh_failed_gitea.iter().map(String::as_str).collect();
+        failed.sort_unstable();
+        eprintln!(
+            "delta watch: Gitea leg failed on {} this run; pull-request baseline kept for those instances",
+            failed.join(", ")
+        );
+    }
+    if !prs_identity_unknown.is_empty() {
+        let mut unknown: Vec<&str> = prs_identity_unknown.iter().map(String::as_str).collect();
+        unknown.sort_unstable();
+        eprintln!(
+            "delta watch: Gitea identity unresolved on {} this run; pull-request baseline kept for those instances",
+            unknown.join(", ")
+        );
+    }
+    let Some(old) = queue.submission_baseline().cloned() else {
+        // Establish the healthy legs now; the unreadable ones are
+        // recorded as deferred, not refused: their keys were never
+        // adopted, so the first run that can read them adopts them
+        // silently instead of logging every pre-existing item as
+        // NEW. A leg that fails after establishment keeps its old
+        // entries through the per-instance carry-forward below,
+        // never by re-entering the deferred sets.
+        let deferred_obs: std::collections::BTreeSet<String> =
+            refresh_failed_obs.iter().cloned().collect();
+        let mut deferred_prs: std::collections::BTreeSet<String> =
+            refresh_failed_gitea.iter().cloned().collect();
+        deferred_prs.extend(prs_identity_unknown.iter().cloned());
+        let mut detail = format!(
+            "{} outgoing, {} incoming, {} prs",
+            outgoing.len(),
+            incoming.len(),
+            prs.len()
+        );
+        if !deferred_obs.is_empty() {
+            let mut deferred: Vec<&str> = deferred_obs.iter().map(String::as_str).collect();
+            deferred.sort_unstable();
+            detail.push_str(&format!("; OBS deferred on {}", deferred.join(", ")));
+        }
+        if !deferred_prs.is_empty() {
+            let mut deferred: Vec<&str> = deferred_prs.iter().map(String::as_str).collect();
+            deferred.sort_unstable();
+            detail.push_str(&format!("; prs deferred on {}", deferred.join(", ")));
+        }
+        if dry_run.live() {
+            eprintln!("delta watch: baseline established: {detail}");
+        } else {
+            dry_run.note(&format!("would establish delta-watch baseline: {detail}"));
+        }
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing,
+                incoming,
+                prs,
+                deferred_obs,
+                deferred_prs,
+                updated_at: now_iso(),
+            },
+            dry_run,
+        );
+        if let Err(e) = queue.save(dry_run) {
+            eprintln!("delta watch: cannot save queue: {e}");
+        }
+        return;
+    };
+    // NEW and state changes per leg; maintenance items count into
+    // one line instead of one line each.
+    let mut maintenance_changed = 0usize;
+    let mut maintenance_resolved: Vec<String> = Vec::new();
+    let mut resolve_outgoing: Vec<(String, u64)> = Vec::new();
+    for (leg, current, previous) in [
+        ("outgoing", &outgoing, &old.outgoing),
+        ("incoming", &incoming, &old.incoming),
+        ("prs", &prs, &old.prs),
+    ] {
+        for (handle, state) in current {
+            // A failed, identity-unknown or deferred instance
+            // keeps its old entries: its keys skip the diff,
+            // never read as NEW or as a state change.
+            let unknown = match leg {
+                "prs" => {
+                    prs_key_unknown(handle, refresh_failed_gitea, &prs_identity_unknown)
+                        || key_deferred(handle, &old.deferred_prs)
+                }
+                _ => {
+                    obs_key_unknown(handle, refresh_failed_obs)
+                        || key_deferred(handle, &old.deferred_obs)
+                }
+            };
+            if unknown {
+                continue;
+            }
+            match baseline_previous(previous, handle) {
+                None => {
+                    if leg == "incoming" && baseline_maintenance(&maintenance, handle) {
+                        maintenance_changed += 1;
+                    } else {
+                        eprintln!(
+                            "delta watch: NEW {leg} {}: {state}",
+                            baseline_display(handle)
+                        );
+                    }
+                }
+                Some(old_state) if old_state != state => {
+                    if leg == "incoming" && baseline_maintenance(&maintenance, handle) {
+                        maintenance_changed += 1;
+                    } else {
+                        eprintln!(
+                            "delta watch: {leg} {}: {old_state} -> {state}",
+                            baseline_display(handle)
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        for handle in previous.keys() {
+            // A failed, identity-unknown or deferred instance
+            // keeps its old entries: its keys skip the diff,
+            // never read as RESOLVE.
+            let unknown = match leg {
+                "prs" => {
+                    prs_key_unknown(handle, refresh_failed_gitea, &prs_identity_unknown)
+                        || key_deferred(handle, &old.deferred_prs)
+                }
+                _ => {
+                    obs_key_unknown(handle, refresh_failed_obs)
+                        || key_deferred(handle, &old.deferred_obs)
+                }
+            };
+            if unknown {
+                continue;
+            }
+            // An open record skipped for lack of a binding keeps
+            // its old entry at the save: the diff skips it like an
+            // unknown or deferred key, never a false RESOLVE (and
+            // never a bogus outgoing final-state read).
+            if key_skipped(handle, &skipped_keys) {
+                continue;
+            }
+            if !baseline_still_present(current, handle) {
+                // A resolved maintenance item aggregates into the
+                // counted line (the skill protocol's INCOMING
+                // MAINTENANCE closed line), never a per-item
+                // RESOLVE that reads like a review to-do.
+                if leg == "incoming" && baseline_maintenance(&maintenance, handle) {
+                    maintenance_resolved.push(baseline_display(handle).to_string());
+                    continue;
+                }
+                eprintln!("delta watch: RESOLVE {leg} {}", baseline_display(handle));
+                if leg == "outgoing" {
+                    // The instance rides in the key: a pre-fix
+                    // baseline entry has no separator and yields
+                    // no final-state read (its plain RESOLVE line
+                    // above still prints).
+                    if let Some((instance, rest)) = handle.split_once("::") {
+                        if let Some(id) = rest
+                            .strip_prefix("obs:")
+                            .and_then(|rest| rest.parse::<u64>().ok())
+                        {
+                            resolve_outgoing.push((instance.to_string(), id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if maintenance_changed > 0 {
+        eprintln!("delta watch: incoming maintenance: {maintenance_changed} new/changed item(s)");
+    }
+    if !maintenance_resolved.is_empty() {
+        eprintln!(
+            "delta watch: incoming maintenance: {} closed ({})",
+            maintenance_resolved.len(),
+            maintenance_resolved.join(", ")
+        );
+    }
+    // Outgoing RESOLVE lines carry the final state, read live: an
+    // accepted request names its acceptor, a declined one its
+    // decliner, so the log says what happened, not just that the
+    // request left the open list. Each id is read on the instance
+    // it lives on: the same number on another instance is another
+    // request, and reading it on the filing instance's client
+    // would report the wrong request's outcome. An instance with
+    // no OBS client this run gets no final-state read — its plain
+    // RESOLVE line above already printed.
+    if !resolve_outgoing.is_empty() {
+        let mut by_instance: Vec<(String, Vec<u64>)> = Vec::new();
+        for (instance, id) in &resolve_outgoing {
+            match by_instance.iter_mut().find(|(alias, _)| alias == instance) {
+                Some((_, ids)) => ids.push(*id),
+                None => by_instance.push((instance.clone(), vec![*id])),
+            }
+        }
+        for (instance, ids) in by_instance {
+            let Some(client_obs) = instance_obs.get(&instance) else {
+                eprintln!(
+                    "delta watch: no OBS client for instance {}; final states unread",
+                    strip_newlines(&instance)
+                );
+                continue;
+            };
+            let client = PullRequestClient::new(Some(client_obs), None);
+            for (id, state) in fetch_final_states(&client, &ids) {
+                eprintln!("delta watch: RESOLVE outgoing obs:{id}: {state}");
+            }
+        }
+    }
+    // The baseline save merges per instance: a failed or
+    // identity-unknown Gitea instance keeps its old pull-request
+    // entries (under their original keys, bare or keyed), a
+    // failed OBS instance keeps its old outgoing and incoming
+    // entries the same way, and records skipped for lack of a
+    // binding keep theirs on every leg — the fresh maps hold only
+    // what this run could read, never an empty set for what it
+    // could not.
+    let mut new_prs = prs;
+    for (handle, state) in &old.prs {
+        if prs_key_unknown(handle, refresh_failed_gitea, &prs_identity_unknown) {
+            new_prs.insert(handle.clone(), state.clone());
+        }
+    }
+    let mut new_outgoing = outgoing;
+    let mut new_incoming = incoming;
+    for (handle, state) in &old.outgoing {
+        if obs_key_unknown(handle, refresh_failed_obs) {
+            new_outgoing.insert(handle.clone(), state.clone());
+        }
+    }
+    for (handle, state) in &old.incoming {
+        if obs_key_unknown(handle, refresh_failed_obs) {
+            new_incoming.insert(handle.clone(), state.clone());
+        }
+    }
+    for key in &skipped_keys {
+        if let Some((old_key, state)) = baseline_previous_entry(&old.outgoing, key) {
+            new_outgoing.insert(old_key.to_string(), state.clone());
+        }
+        if let Some((old_key, state)) = baseline_previous_entry(&old.incoming, key) {
+            new_incoming.insert(old_key.to_string(), state.clone());
+        }
+        if let Some((old_key, state)) = baseline_previous_entry(&old.prs, key) {
+            new_prs.insert(old_key.to_string(), state.clone());
+        }
+    }
+    // Deferred instances leave the sets once their leg reads: a
+    // healthy run adopts their keys (silently, above), so they are
+    // dropped here. A leg that fails after establishment never
+    // re-enters the sets — its old entries carry forward instead.
+    let new_deferred_obs: std::collections::BTreeSet<String> = old
+        .deferred_obs
+        .iter()
+        .filter(|instance| refresh_failed_obs.contains(*instance))
+        .cloned()
+        .collect();
+    let new_deferred_prs: std::collections::BTreeSet<String> = old
+        .deferred_prs
+        .iter()
+        .filter(|instance| {
+            refresh_failed_gitea.contains(*instance) || prs_identity_unknown.contains(*instance)
+        })
+        .cloned()
+        .collect();
+    queue.set_submission_baseline(
+        SubmissionBaseline {
+            outgoing: new_outgoing,
+            incoming: new_incoming,
+            prs: new_prs,
+            deferred_obs: new_deferred_obs,
+            deferred_prs: new_deferred_prs,
+            updated_at: now_iso(),
+        },
+        dry_run,
+    );
+    if let Err(e) = queue.save(dry_run) {
+        eprintln!("delta watch: cannot save queue: {e}");
+    }
+}
+
+#[cfg(test)]
+mod delta_watch_tests {
+    use super::*;
+    use crate::http::FakeHttpClient;
+    use crate::review_queue::{ReviewBinding, ReviewRecord};
+    use std::collections::BTreeMap;
+
+    fn tmp_path() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!(
+            "{}/freshcrab-test-pipeline-delta-{}-{n}-{nanos}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )
+    }
+
+    #[test]
+    fn key_skipped_matches_keyed_and_bare_handles() {
+        let skipped = vec!["default::obs:123".to_string()];
+        assert!(key_skipped("default::obs:123", &skipped));
+        // A bare previous key matches by reference half: it may
+        // belong to the skipped instance, so it is kept.
+        assert!(key_skipped("obs:123", &skipped));
+        // A keyed handle for another instance does not match.
+        assert!(!key_skipped("other::obs:123", &skipped));
+        // A different reference does not match.
+        assert!(!key_skipped("default::obs:124", &skipped));
+        assert!(!key_skipped("obs:124", &skipped));
+        assert!(!key_skipped("default::obs:123", &[]));
+    }
+
+    #[test]
+    #[should_panic(expected = "must not contain '::'")]
+    fn baseline_key_rejects_separator_in_parts() {
+        // A "::" in either half would misparse in
+        // `baseline_instance` / `baseline_display` and attribute
+        // the entry to the wrong instance: fail loudly, never
+        // miskey — enumeration rejects "::" aliases, so this can
+        // only fire on a stale stored record.
+        let _ = baseline_key("foo::bar", "obs:1");
+    }
+
+    #[test]
+    fn delta_watch_keeps_prs_baseline_without_a_gitea_identity() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue.reviews_mut().push(ReviewRecord::new(
+            "gitea:devel/foo#1",
+            "api",
+            "gitea",
+            "contributor fix",
+            "alice",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                target_repository: "devel:foo/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        let mut prs = BTreeMap::new();
+        prs.insert("gitea:devel/foo#1".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs,
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        // Reviewer discovery skipped instance "api": no acting
+        // identity on either arm, so the map holds (None, None).
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (None, None));
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        // The kept baseline is verbatim: the pre-fix bare key is
+        // still there, and the prs leg was skipped, not emptied.
+        assert!(baseline.prs.contains_key("gitea:devel/foo#1"));
+    }
+
+    /// A queue holding one open Gitea review record for `alice`,
+    /// with no submission baseline yet.
+    fn gitea_record_queue() -> (String, Queue) {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(ReviewRecord::new(
+            "gitea:devel/foo#1",
+            "api",
+            "gitea",
+            "contributor fix",
+            "alice",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                target_repository: "devel:foo/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        (path, queue)
+    }
+
+    #[test]
+    fn delta_watch_first_run_with_failed_gitea_refresh_defers_only_that_leg() {
+        let (_path, mut queue) = gitea_record_queue();
+        let dry_run = DryRun::new(false);
+        // Reviewer discovery resolved the acting identity, but the
+        // Gitea refresh leg failed: the pull-request leg is unknown,
+        // never empty — the first run establishes the baseline
+        // with that leg deferred, not refused entirely.
+        let mut identities = InstanceIdentities::new();
+        identities.insert(
+            "api".to_string(),
+            (Some("scarabeusiv".to_string()), Some("alice".to_string())),
+        );
+        let instance_obs = std::collections::HashMap::new();
+        let mut failed_gitea = std::collections::HashSet::new();
+        failed_gitea.insert("api".to_string());
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &failed_gitea,
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert!(baseline.prs.is_empty());
+        assert!(baseline.deferred_prs.contains("api"));
+        // The next successful run adopts the pre-existing PR
+        // silently: it is in the baseline, not logged as NEW, and
+        // the instance leaves the deferred set.
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert!(baseline.prs.contains_key("api::gitea:devel/foo#1"));
+        assert!(baseline.deferred_prs.is_empty());
+    }
+
+    #[test]
+    fn delta_watch_first_run_without_a_gitea_identity_defers_only_that_leg() {
+        let (_path, mut queue) = gitea_record_queue();
+        let dry_run = DryRun::new(false);
+        // Reviewer discovery skipped instance "api": no acting
+        // identity on either arm, so the pull-request leg is
+        // unknown, never empty — the first run establishes the
+        // baseline with that leg deferred.
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (None, None));
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert!(baseline.prs.is_empty());
+        assert!(baseline.deferred_prs.contains("api"));
+        // The next run, with the identity resolved, adopts the
+        // pre-existing PR silently into the baseline.
+        identities.insert(
+            "api".to_string(),
+            (Some("scarabeusiv".to_string()), Some("alice".to_string())),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert!(baseline.prs.contains_key("api::gitea:devel/foo#1"));
+        assert!(baseline.deferred_prs.is_empty());
+    }
+
+    /// A queue holding one open OBS review record for `alice`,
+    /// with no submission baseline yet.
+    fn obs_record_queue() -> (String, Queue) {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:42",
+            "api",
+            "obs",
+            "update foo",
+            "alice",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                target_repository: "openSUSE:Factory/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        queue.reviews_mut().last_mut().unwrap().status = "open".to_string();
+        (path, queue)
+    }
+
+    #[test]
+    fn delta_watch_first_run_with_failed_obs_refresh_defers_only_that_leg() {
+        let (_path, mut queue) = obs_record_queue();
+        let dry_run = DryRun::new(false);
+        // The OBS refresh leg failed for "api": the outgoing leg
+        // is unknown, never empty — the first run establishes the
+        // baseline with that leg deferred, not refused entirely.
+        let mut failed_obs = std::collections::HashSet::new();
+        failed_obs.insert("api".to_string());
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert!(baseline.outgoing.is_empty());
+        assert!(baseline.deferred_obs.contains("api"));
+        // The next successful run adopts the pre-existing SR
+        // silently: it is in the baseline, not logged as NEW, and
+        // the instance leaves the deferred set.
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert_eq!(
+            baseline.outgoing.get("api::obs:42").map(String::as_str),
+            Some("open")
+        );
+        assert!(baseline.deferred_obs.is_empty());
+    }
+
+    #[test]
+    fn delta_watch_failed_obs_refresh_keeps_only_that_instances_entries() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        for (instance, status) in [("api", "open"), ("other", "triaged")] {
+            queue.reviews_mut().push(ReviewRecord::new(
+                "obs:42",
+                instance,
+                "obs",
+                "update foo",
+                "alice",
+                Some(ReviewBinding {
+                    source_repository: "home:alice/foo".to_string(),
+                    target_repository: "openSUSE:Factory/foo".to_string(),
+                    ..Default::default()
+                }),
+            ));
+            queue.reviews_mut().last_mut().unwrap().status = status.to_string();
+        }
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // The "api" request moves on while the "other" refresh
+        // fails: only the failed instance's entries carry forward.
+        queue.reviews_mut().first_mut().unwrap().status = "accepted".to_string();
+        let mut failed_obs = std::collections::HashSet::new();
+        failed_obs.insert("other".to_string());
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert_eq!(
+            baseline.outgoing.get("api::obs:42").map(String::as_str),
+            Some("accepted")
+        );
+        assert_eq!(
+            baseline.outgoing.get("other::obs:42").map(String::as_str),
+            Some("triaged")
+        );
+        // A leg that fails after establishment never re-enters
+        // the deferred sets: its old entries carry forward.
+        assert!(baseline.deferred_obs.is_empty());
+    }
+
+    /// The same `obs:<id>` on two instances is two records, and
+    /// the baseline must hold both: keying by the reference alone
+    /// collapses them into one row and the second instance's state
+    /// is lost.
+    #[test]
+    fn delta_watch_baseline_keys_same_reference_per_instance() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        for (instance, status) in [("api", "open"), ("other", "triaged")] {
+            queue.reviews_mut().push(ReviewRecord::new(
+                "obs:42",
+                instance,
+                "obs",
+                "update foo",
+                "alice",
+                Some(ReviewBinding {
+                    source_repository: "home:alice/foo".to_string(),
+                    target_repository: "openSUSE:Factory/foo".to_string(),
+                    ..Default::default()
+                }),
+            ));
+            queue.reviews_mut().last_mut().unwrap().status = status.to_string();
+        }
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert_eq!(baseline.outgoing.len(), 2);
+        assert_eq!(
+            baseline.outgoing.get("api::obs:42").map(String::as_str),
+            Some("open")
+        );
+        assert_eq!(
+            baseline.outgoing.get("other::obs:42").map(String::as_str),
+            Some("triaged")
+        );
+    }
+
+    /// A resolved outgoing SR's final state is read on the
+    /// instance it lives on: the same number on two instances is
+    /// two requests, and the single-client read reports the wrong
+    /// server's outcome for the second.
+    #[test]
+    fn delta_watch_resolves_final_states_per_instance() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        let mut outgoing = BTreeMap::new();
+        outgoing.insert("api::obs:42".to_string(), "open".to_string());
+        outgoing.insert("other::obs:42".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing,
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let http_api: &'static FakeHttpClient = Box::leak(Box::new(
+            FakeHttpClient::new().with(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                "<request id=\"42\" creator=\"alice\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"accepted\" when=\"2010-12-27T01:36:29\" who=\"bob\" /></request>",
+            ),
+        ));
+        let http_other: &'static FakeHttpClient = Box::leak(Box::new(
+            FakeHttpClient::new().with(
+                "https://api.example.org/request/42?withhistory=1",
+                "<request id=\"42\" creator=\"alice\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\" /></request>",
+            ),
+        ));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "test".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http_api,
+            "https://api.opensuse.org",
+            creds.clone(),
+        )
+        .unwrap();
+        let obs_other = geectl::obs::ObsClient::with_base_and_credentials(
+            http_other,
+            "https://api.example.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert("api".to_string(), obs_api);
+        instance_obs.insert("other".to_string(), obs_other);
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http_api.authed_gets(),
+            vec!["https://api.opensuse.org/request/42?withhistory=1".to_string()]
+        );
+        assert_eq!(
+            http_other.authed_gets(),
+            vec!["https://api.example.org/request/42?withhistory=1".to_string()]
+        );
+    }
+
+    /// One bad Gitea instance keeps only its own pull-request
+    /// entries: the healthy instance's leg still refreshes and
+    /// resolves, instead of the whole prs leg freezing.
+    #[test]
+    fn delta_watch_one_bad_gitea_instance_keeps_only_its_prs_entries() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        for (instance, reference) in [("api", "gitea:devel/foo#1"), ("other", "gitea:devel/foo#2")]
+        {
+            queue.reviews_mut().push(ReviewRecord::new(
+                reference,
+                instance,
+                "gitea",
+                "contributor fix",
+                "alice",
+                Some(ReviewBinding {
+                    source_repository: "home:alice/foo".to_string(),
+                    target_repository: "devel:foo/foo".to_string(),
+                    ..Default::default()
+                }),
+            ));
+        }
+        let mut prs = BTreeMap::new();
+        prs.insert("api::gitea:devel/foo#1".to_string(), "open".to_string());
+        prs.insert("other::gitea:devel/foo#2".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs,
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        // The healthy instance's PR resolves (its record went
+        // terminal); the failed instance's stays.
+        queue.reviews_mut()[0].status = "terminal".to_string();
+        let mut identities = InstanceIdentities::new();
+        identities.insert(
+            "api".to_string(),
+            (Some("scarabeusiv".to_string()), Some("alice".to_string())),
+        );
+        identities.insert(
+            "other".to_string(),
+            (Some("mallory".to_string()), Some("alice".to_string())),
+        );
+        let mut failed_gitea = std::collections::HashSet::new();
+        failed_gitea.insert("other".to_string());
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &failed_gitea,
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.prs.contains_key("api::gitea:devel/foo#1"));
+        assert_eq!(
+            baseline
+                .prs
+                .get("other::gitea:devel/foo#2")
+                .map(String::as_str),
+            Some("open")
+        );
+    }
+
+    /// An open record without a binding keeps its baseline entry:
+    /// the run could not classify it, so it must not resolve away.
+    #[test]
+    fn delta_watch_no_binding_record_keeps_its_baseline_entry() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:42",
+            "api",
+            "obs",
+            "update foo",
+            "alice",
+            None,
+        ));
+        let mut outgoing = BTreeMap::new();
+        outgoing.insert("api::obs:42".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing,
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert_eq!(
+            baseline.outgoing.get("api::obs:42").map(String::as_str),
+            Some("open")
+        );
+    }
+
+    /// A dry run never prints the live baseline log: establishing
+    /// the baseline is a would-do, recorded on the dry-run plan.
+    #[test]
+    fn delta_watch_dry_run_notes_the_baseline_instead_of_logging_it() {
+        let (_path, mut queue) = gitea_record_queue();
+        let dry_run = DryRun::new(true);
+        let mut identities = InstanceIdentities::new();
+        identities.insert(
+            "api".to_string(),
+            (Some("scarabeusiv".to_string()), Some("alice".to_string())),
+        );
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert!(queue.submission_baseline().is_none());
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("would establish delta-watch baseline")),
+            "plan was: {:?}",
+            dry_run.plan()
+        );
+    }
+
+    /// The bare-key migration helpers: a pre-fix baseline stores
+    /// bare keys, and the first run after the fix must match them
+    /// to the keyed handles instead of logging NEW + RESOLVE.
+    #[test]
+    fn baseline_helpers_match_bare_previous_keys() {
+        let mut previous = BTreeMap::new();
+        previous.insert("obs:42".to_string(), "open".to_string());
+        assert_eq!(
+            baseline_previous(&previous, "api::obs:42").map(String::as_str),
+            Some("open")
+        );
+        assert_eq!(
+            baseline_previous(&previous, "other::obs:42").map(String::as_str),
+            Some("open")
+        );
+        assert!(baseline_previous(&previous, "api::obs:43").is_none());
+        let mut current = BTreeMap::new();
+        current.insert("api::obs:42".to_string(), "open".to_string());
+        assert!(baseline_still_present(&current, "obs:42"));
+        assert!(baseline_still_present(&current, "api::obs:42"));
+        assert!(!baseline_still_present(&current, "obs:43"));
+    }
+
+    /// A bare-key old baseline migrates to keyed entries in the new
+    /// baseline: the pre-existing PR is not NEW, and its bare key
+    /// does not RESOLVE.
+    #[test]
+    fn delta_watch_bare_key_baseline_migrates_to_keyed_entries() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue.reviews_mut().push(ReviewRecord::new(
+            "gitea:devel/foo#1",
+            "api",
+            "gitea",
+            "contributor fix",
+            "alice",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                target_repository: "devel:foo/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        let mut prs = BTreeMap::new();
+        prs.insert("gitea:devel/foo#1".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs,
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert(
+            "api".to_string(),
+            (Some("scarabeusiv".to_string()), Some("alice".to_string())),
+        );
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert_eq!(
+            baseline
+                .prs
+                .get("api::gitea:devel/foo#1")
+                .map(String::as_str),
+            Some("open")
+        );
+        assert!(!baseline.prs.contains_key("gitea:devel/foo#1"));
+    }
 }
 
 #[cfg(test)]
