@@ -13438,6 +13438,33 @@ mod tests {
     }
 
     #[test]
+    fn hotfix_sighting_sticks_across_later_sightings() {
+        // A hotfix sighting sticks: once an item is a hotfix,
+        // later sightings with the same binding that do not say
+        // so never un-hotfix it, so the bypass holds as long as
+        // the item stays a hotfix.
+        let path = tmp_path("hotfix-sticks");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = review_record("obs:123");
+        record.hotfix = true;
+        q.upsert(record);
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        // Re-discovery sights the same ref without the hotfix
+        // flag: the record stays a hotfix.
+        let mut fresh = review_record("obs:123");
+        fresh.hotfix = false;
+        q.upsert(fresh);
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.hotfix);
+        assert!(!ReviewQueue::cooldown_active(record, 1000));
+        assert!(!ReviewQueue::cooldown_active(record, 1000 + 86_400));
+        assert_eq!(q.actionable(1000).len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn actionable_orders_hotfix_first_and_skips_cooldown() {
         let path = tmp_path("actionable");
         let mut store = Queue::open(&path).unwrap();
