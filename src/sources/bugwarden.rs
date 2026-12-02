@@ -19,10 +19,13 @@
 //!
 //! Selection (issue #74): a bug becomes a queue item when it
 //! matches the operator's quicksearch and one of the pinned open
-//! statuses (`OPEN_STATUSES`), within the repositories the daemon
-//! core puts in the `PollScope`. No severity, priority, or keyword
-//! selection — the queue does not triage by them, and keywords are
-//! empty on most bugs.
+//! statuses (`OPEN_STATUSES`), is assigned to one of the
+//! configured assignee emails (Bugzilla `assigned_to`), and falls
+//! within the repositories the daemon core puts in the
+//! `PollScope`. Assignee-only: unassigned bugs do not enter, and
+//! every matching bug enters the queue for overview and triage.
+//! No severity, priority, or keyword selection — the queue does
+//! not triage by them, and keywords are empty on most bugs.
 
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
@@ -52,13 +55,13 @@ const MAX_POLL_PAGES: u32 = 10;
 const OPEN_STATUSES: &str = "UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED";
 
 /// The bug fields one poll reads: exactly the fields a queue item
-/// carries — the identity, the title, the state, the reporter, and
-/// the product/component routing hint. Nothing else is requested:
-/// `assigned_to` and `last_change_time` were dropped (issue #74) —
-/// no queue item carries an assignee or a last-change time, and the
-/// queue does not triage by severity, priority, or keywords, so
-/// those fields stay unread.
-const INCLUDE_FIELDS: &str = "id,summary,status,creator,product,component";
+/// carries — the identity, the title, the state, the reporter, the
+/// assignee, and the product/component routing hint. `assigned_to`
+/// is read: the poll selects bugs assigned to a configured email
+/// (issue #74). `last_change_time` stays unread — no queue item
+/// carries a last-change time, and the queue does not triage by
+/// severity, priority, or keywords, so that field stays unread.
+const INCLUDE_FIELDS: &str = "id,summary,status,creator,assigned_to,product,component";
 
 /// Percent-encode a query value (RFC 3986 unreserved set kept
 /// bare). The standard library has no URL encoder; the search text
@@ -82,11 +85,21 @@ fn percent_encode(value: &str) -> String {
 /// [`BugwardenSource::poll`] at request time. `limit` is the most
 /// bugs the URL asks for — the poll asks for one more than it
 /// returns, so it can tell a truncated leg from a complete one.
-fn search_url(search: &str, limit: u32) -> String {
-    format!(
+/// `assignees` narrows the search server-side: one `assigned_to`
+/// parameter per email (Bugzilla ANDs criteria and ORs repeated
+/// parameters), so pages arrive dense in matches instead of
+/// filling the page cap with non-matches. The poll still filters
+/// client-side — the authoritative backstop — but the server-side
+/// filter is what keeps sparse matches reachable under the cap.
+fn search_url(search: &str, assignees: &[String], limit: u32) -> String {
+    let mut url = format!(
         "{BUGZILLA_BASE}/rest/bug?quicksearch={}&include_fields={INCLUDE_FIELDS}&bug_status={OPEN_STATUSES}&limit={limit}",
         percent_encode(search)
-    )
+    );
+    for assignee in assignees {
+        url.push_str(&format!("&assigned_to={}", percent_encode(assignee)));
+    }
+    url
 }
 
 /// One bug from the search answer. Unknown fields are ignored; the
@@ -100,6 +113,8 @@ struct BugzillaBug {
     status: String,
     #[serde(default)]
     creator: String,
+    #[serde(default)]
+    assigned_to: String,
     #[serde(default)]
     product: String,
     #[serde(default)]
@@ -118,6 +133,9 @@ struct BugzillaSearchResponse {
 pub struct BugwardenSource<'a> {
     http: &'a dyn HttpClient,
     search: String,
+    /// The assignee emails the poll selects for (issue #74):
+    /// only bugs assigned to one of these enter the queue.
+    assignees: Vec<String>,
     /// The Bugzilla API key, when configured. Held, never logged;
     /// sent only as the `Bugzilla_api_key` query parameter.
     api_key: Option<String>,
@@ -125,21 +143,31 @@ pub struct BugwardenSource<'a> {
 
 impl<'a> BugwardenSource<'a> {
     /// A bugwarden source polling `search` (the configured
-    /// `bugzilla_search` quicksearch text). `api_key` is the
-    /// Bugzilla API key when one is configured (None for public
-    /// reads); the caller reads it from the environment or a
-    /// mounted secret, never from the repo.
-    pub fn new(http: &'a dyn HttpClient, search: &str, api_key: Option<String>) -> Self {
+    /// `bugzilla_search` quicksearch text) for bugs assigned to
+    /// one of `assignees` (the configured `bugzilla_assignees`
+    /// emails, issue #74). `api_key` is the Bugzilla API key
+    /// when one is configured (None for public reads); the caller
+    /// reads it from the environment or a mounted secret, never
+    /// from the repo.
+    pub fn new(
+        http: &'a dyn HttpClient,
+        search: &str,
+        assignees: &[String],
+        api_key: Option<String>,
+    ) -> Self {
         BugwardenSource {
             http,
             search: search.to_string(),
+            assignees: assignees.to_vec(),
             api_key,
         }
     }
 
-    /// True when the source is configured to poll (a non-empty search).
+    /// True when the source is configured to poll: a non-empty
+    /// search and at least one assignee email. A search without
+    /// assignees selects nobody, so it polls nothing (issue #74).
     pub fn is_configured(&self) -> bool {
-        !self.search.trim().is_empty()
+        !self.search.trim().is_empty() && !self.assignees.is_empty()
     }
 
     /// One page of the search answer: the bugs at `offset`, at most
@@ -152,7 +180,7 @@ impl<'a> BugwardenSource<'a> {
     /// and the key with it. Without a key there is nothing to leak,
     /// so the diagnostic text is kept.
     fn fetch_page(&self, offset: u32, limit: u32) -> Result<Vec<BugzillaBug>, SourceError> {
-        let mut url = search_url(&self.search, limit);
+        let mut url = search_url(&self.search, &self.assignees, limit);
         if offset > 0 {
             url.push_str(&format!("&offset={offset}"));
         }
@@ -201,19 +229,28 @@ impl ForgeSource for BugwardenSource<'_> {
     }
 
     fn health(&self) -> SourceHealth {
-        if self.is_configured() {
-            SourceHealth::Up
-        } else {
+        if self.search.trim().is_empty() {
             SourceHealth::NotConfigured {
                 reason: "no bugzilla_search configured".to_string(),
             }
+        } else if self.assignees.is_empty() {
+            SourceHealth::NotConfigured {
+                reason: "no bugzilla_assignees configured".to_string(),
+            }
+        } else {
+            SourceHealth::Up
         }
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
-        if !self.is_configured() {
+        if self.search.trim().is_empty() {
             return Err(SourceError::NotConfigured(
                 "no bugzilla_search configured".to_string(),
+            ));
+        }
+        if self.assignees.is_empty() {
+            return Err(SourceError::NotConfigured(
+                "no bugzilla_assignees configured".to_string(),
             ));
         }
         // The poll asks for one more than the limit per page and
@@ -221,9 +258,13 @@ impl ForgeSource for BugwardenSource<'_> {
         // limit takes, so a count of exactly the limit is a complete
         // list, never a silent truncation. Pages are fetched until
         // the limit's worth of in-scope items is found or the server
-        // is exhausted: the scope filter runs before the truncation,
-        // so in-scope items past the first window are found instead
-        // of hidden by it. The sweep is capped at MAX_POLL_PAGES
+        // is exhausted: the assignee filter runs server-side (the
+        // search URL carries one `assigned_to` per configured
+        // email), so pages arrive dense in matches, and the scope
+        // filter runs client-side before the truncation, so in-scope
+        // items past the first window are found instead of hidden
+        // by it. The sweep is capped at
+        // MAX_POLL_PAGES
         // pages: a narrow scope over a huge result set must not turn
         // one poll into an unbounded sweep, and hitting the cap
         // reports truncated (more may exist).
@@ -247,6 +288,19 @@ impl ForgeSource for BugwardenSource<'_> {
                     (product, component) => format!("{product}/{component}"),
                 };
                 if !scope.admits(&target) {
+                    continue;
+                }
+                // Assignee-only (issue #74): only bugs assigned
+                // to a configured email enter the queue.
+                // Unassigned bugs carry an empty `assigned_to`
+                // and never match; the match is case-insensitive
+                // — Bugzilla emails are matched as addresses,
+                // not as exact strings.
+                if !self
+                    .assignees
+                    .iter()
+                    .any(|email| email.eq_ignore_ascii_case(&bug.assigned_to))
+                {
                     continue;
                 }
                 items.push(SourceItem {
@@ -285,16 +339,26 @@ mod tests {
 
     fn bugs_json() -> &'static str {
         r#"{"bugs": [
-            {"id": 1285892, "summary": "package fails to build", "status": "CONFIRMED", "creator": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"},
-            {"id": 914908, "summary": "outdated version", "status": "UNCONFIRMED", "creator": "bob@example.com", "product": "openSUSE Tumbleweed", "component": "bar"}
+            {"id": 1285892, "summary": "package fails to build", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"},
+            {"id": 914908, "summary": "outdated version", "status": "UNCONFIRMED", "creator": "bob@example.com", "assigned_to": "bob@example.com", "product": "openSUSE Tumbleweed", "component": "bar"}
         ]}"#
+    }
+
+    fn assignees() -> Vec<String> {
+        vec![
+            "alice@example.com".to_string(),
+            "bob@example.com".to_string(),
+        ]
     }
 
     #[test]
     fn poll_maps_bugs_to_items() {
         let search = "product:openSUSE Tumbleweed";
-        let http = FakeHttpClient::new().with(&search_url(search, POLL_LIMIT + 1), bugs_json());
-        let source = BugwardenSource::new(&http, search, None);
+        let http = FakeHttpClient::new().with(
+            &search_url(search, &assignees(), POLL_LIMIT + 1),
+            bugs_json(),
+        );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(!page.truncated);
         let items = page.items;
@@ -318,11 +382,11 @@ mod tests {
         let key = "secret-key-9";
         let url = format!(
             "{}&Bugzilla_api_key={}",
-            search_url(search, POLL_LIMIT + 1),
+            search_url(search, &assignees(), POLL_LIMIT + 1),
             percent_encode(key)
         );
         let http = FakeHttpClient::new().with(&url, bugs_json());
-        let source = BugwardenSource::new(&http, search, Some(key.to_string()));
+        let source = BugwardenSource::new(&http, search, &assignees(), Some(key.to_string()));
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 2);
         assert!(!page.truncated);
@@ -331,7 +395,7 @@ mod tests {
     #[test]
     fn empty_search_is_not_configured() {
         let http = FakeHttpClient::new();
-        let source = BugwardenSource::new(&http, "   ", None);
+        let source = BugwardenSource::new(&http, "   ", &assignees(), None);
         assert!(!source.is_configured());
         assert!(matches!(
             source.health(),
@@ -346,8 +410,11 @@ mod tests {
     #[test]
     fn malformed_response_is_wrong_response() {
         let search = "foo";
-        let http = FakeHttpClient::new().with(&search_url(search, POLL_LIMIT + 1), "{not json");
-        let source = BugwardenSource::new(&http, search, None);
+        let http = FakeHttpClient::new().with(
+            &search_url(search, &assignees(), POLL_LIMIT + 1),
+            "{not json",
+        );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::WrongResponse(_)));
         // The trace carries what the forge sent.
@@ -362,7 +429,7 @@ mod tests {
             500,
             "internal error",
         );
-        let source = BugwardenSource::new(&http, search, None);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         assert!(matches!(
             source.poll(&PollScope::default()),
             Err(SourceError::Down(_))
@@ -373,7 +440,7 @@ mod tests {
         let bugs: Vec<String> = (0..count)
             .map(|id| {
                 format!(
-                    r#"{{"id": {id}, "summary": "bug {id}", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "c"}}"#
+                    r#"{{"id": {id}, "summary": "bug {id}", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"}}"#
                 )
             })
             .collect();
@@ -386,19 +453,19 @@ mod tests {
         // limit's worth of items come back.
         let search = "foo";
         let http = FakeHttpClient::new().with(
-            &search_url(search, POLL_LIMIT + 1),
+            &search_url(search, &assignees(), POLL_LIMIT + 1),
             &many_bugs_json(POLL_LIMIT as u64 + 1),
         );
-        let source = BugwardenSource::new(&http, search, None);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.truncated);
         assert_eq!(page.items.len(), POLL_LIMIT as usize);
         // Exactly the limit: complete, never truncated.
         let http = FakeHttpClient::new().with(
-            &search_url(search, POLL_LIMIT + 1),
+            &search_url(search, &assignees(), POLL_LIMIT + 1),
             &many_bugs_json(POLL_LIMIT as u64),
         );
-        let source = BugwardenSource::new(&http, search, None);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(!page.truncated);
         assert_eq!(page.items.len(), POLL_LIMIT as usize);
@@ -412,12 +479,12 @@ mod tests {
         // in-scope items exist: that page is empty, so the poll is
         // complete, not truncated.
         let http = FakeHttpClient::new()
-            .with(&search_url(search, 2), bugs_json())
+            .with(&search_url(search, &assignees(), 2), bugs_json())
             .with(
-                &format!("{}&offset=2", search_url(search, 2)),
+                &format!("{}&offset=2", search_url(search, &assignees(), 2)),
                 r#"{"bugs": []}"#,
             );
-        let source = BugwardenSource::new(&http, search, None);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let scope = PollScope {
             repositories: vec!["openSUSE Tumbleweed/foo".to_string()],
             limit: Some(1),
@@ -434,11 +501,12 @@ mod tests {
     fn empty_component_renders_no_trailing_slash() {
         let search = "foo";
         let body = r#"{"bugs": [
-            {"id": 1, "summary": "no component", "status": "CONFIRMED", "creator": "a", "product": "p", "component": ""},
-            {"id": 2, "summary": "no product", "status": "CONFIRMED", "creator": "a", "product": "", "component": "c"}
+            {"id": 1, "summary": "no component", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": ""},
+            {"id": 2, "summary": "no product", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "", "component": "c"}
         ]}"#;
-        let http = FakeHttpClient::new().with(&search_url(search, POLL_LIMIT + 1), body);
-        let source = BugwardenSource::new(&http, search, None);
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), body);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items[0].target, "p");
         assert_eq!(page.items[1].target, "");
@@ -464,11 +532,11 @@ mod tests {
         let key = "secret-key-9";
         let url = format!(
             "{}&Bugzilla_api_key={}",
-            search_url(search, POLL_LIMIT + 1),
+            search_url(search, &assignees(), POLL_LIMIT + 1),
             percent_encode(key)
         );
         let http = FakeHttpClient::new().with_status(&url, 401, "unauthorized");
-        let source = BugwardenSource::new(&http, search, Some(key.to_string()));
+        let source = BugwardenSource::new(&http, search, &assignees(), Some(key.to_string()));
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::Down(_)));
         let text = err.to_string();
@@ -492,11 +560,11 @@ mod tests {
         let key = "secret-key-9";
         let url = format!(
             "{}&Bugzilla_api_key={}",
-            search_url(search, POLL_LIMIT + 1),
+            search_url(search, &assignees(), POLL_LIMIT + 1),
             percent_encode(key)
         );
         let http = FakeHttpClient::new().with_status(&url, 500, "internal error");
-        let source = BugwardenSource::new(&http, search, Some(key.to_string()));
+        let source = BugwardenSource::new(&http, search, &assignees(), Some(key.to_string()));
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::Down(_)));
         let text = err.to_string();
@@ -514,11 +582,11 @@ mod tests {
         // the status and URL, so a down forge stays debuggable.
         let search = "foo";
         let http = FakeHttpClient::new().with_status(
-            &search_url(search, POLL_LIMIT + 1),
+            &search_url(search, &assignees(), POLL_LIMIT + 1),
             500,
             "internal error",
         );
-        let source = BugwardenSource::new(&http, search, None);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::Down(_)));
         assert!(err.to_string().contains("http status: 500"));
@@ -531,16 +599,19 @@ mod tests {
         // list: the field is required, so a shape change fails
         // loudly instead of polling nothing.
         let search = "foo";
-        let http = FakeHttpClient::new().with(&search_url(search, POLL_LIMIT + 1), "{}");
-        let source = BugwardenSource::new(&http, search, None);
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), "{}");
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::WrongResponse(_)));
         assert!(err.to_string().contains("missing field `bugs`"));
         // An empty list, by contrast, is a real answer: no bugs,
         // no truncation.
-        let http =
-            FakeHttpClient::new().with(&search_url(search, POLL_LIMIT + 1), r#"{"bugs": []}"#);
-        let source = BugwardenSource::new(&http, search, None);
+        let http = FakeHttpClient::new().with(
+            &search_url(search, &assignees(), POLL_LIMIT + 1),
+            r#"{"bugs": []}"#,
+        );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.items.is_empty());
         assert!(!page.truncated);
@@ -556,16 +627,19 @@ mod tests {
         // is found or the server is exhausted.
         let search = "foo";
         let first = r#"{"bugs": [
-            {"id": 1, "summary": "out of scope", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "bar"},
-            {"id": 2, "summary": "also out of scope", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "bar"}
+            {"id": 1, "summary": "out of scope", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "bar"},
+            {"id": 2, "summary": "also out of scope", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "bar"}
         ]}"#;
         let second = r#"{"bugs": [
-            {"id": 3, "summary": "in scope", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "foo"}
+            {"id": 3, "summary": "in scope", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "foo"}
         ]}"#;
         let http = FakeHttpClient::new()
-            .with(&search_url(search, 2), first)
-            .with(&format!("{}&offset=2", search_url(search, 2)), second);
-        let source = BugwardenSource::new(&http, search, None);
+            .with(&search_url(search, &assignees(), 2), first)
+            .with(
+                &format!("{}&offset=2", search_url(search, &assignees(), 2)),
+                second,
+            );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let scope = PollScope {
             repositories: vec!["p/foo".to_string()],
             limit: Some(1),
@@ -583,16 +657,19 @@ mod tests {
         // truncated, even though no single page overflowed.
         let search = "foo";
         let first = r#"{"bugs": [
-            {"id": 1, "summary": "in scope", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "foo"},
-            {"id": 2, "summary": "out of scope", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "bar"}
+            {"id": 1, "summary": "in scope", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "foo"},
+            {"id": 2, "summary": "out of scope", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "bar"}
         ]}"#;
         let second = r#"{"bugs": [
-            {"id": 3, "summary": "in scope too", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "foo"}
+            {"id": 3, "summary": "in scope too", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "foo"}
         ]}"#;
         let http = FakeHttpClient::new()
-            .with(&search_url(search, 2), first)
-            .with(&format!("{}&offset=2", search_url(search, 2)), second);
-        let source = BugwardenSource::new(&http, search, None);
+            .with(&search_url(search, &assignees(), 2), first)
+            .with(
+                &format!("{}&offset=2", search_url(search, &assignees(), 2)),
+                second,
+            );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let scope = PollScope {
             repositories: vec!["p/foo".to_string()],
             limit: Some(1),
@@ -613,13 +690,13 @@ mod tests {
         for page in 0..MAX_POLL_PAGES {
             let offset = page * 2;
             let url = if offset == 0 {
-                search_url(search, 2)
+                search_url(search, &assignees(), 2)
             } else {
-                format!("{}&offset={offset}", search_url(search, 2))
+                format!("{}&offset={offset}", search_url(search, &assignees(), 2))
             };
             http = http.with(&url, &many_bugs_json(2));
         }
-        let source = BugwardenSource::new(&http, search, None);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
         let scope = PollScope {
             repositories: vec!["p/foo".to_string()],
             limit: Some(1),
@@ -627,5 +704,77 @@ mod tests {
         let page = source.poll(&scope).unwrap();
         assert!(page.truncated);
         assert!(page.items.is_empty());
+    }
+
+    #[test]
+    fn poll_selects_only_bugs_assigned_to_configured_emails() {
+        // Assignee-only (issue #74): a bug assigned to someone
+        // else, and an unassigned bug, never enter the queue —
+        // only the configured assignees' bugs do.
+        let search = "foo";
+        let body = r#"{"bugs": [
+            {"id": 1, "summary": "mine", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 2, "summary": "someone else's", "status": "CONFIRMED", "creator": "a", "assigned_to": "carol@example.com", "product": "p", "component": "c"},
+            {"id": 3, "summary": "unassigned", "status": "CONFIRMED", "creator": "a", "assigned_to": "", "product": "p", "component": "c"},
+            {"id": 4, "summary": "also mine", "status": "CONFIRMED", "creator": "a", "assigned_to": "bob@example.com", "product": "p", "component": "c"}
+        ]}"#;
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), body);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "bugzilla:bugzilla.opensuse.org:1");
+        assert_eq!(page.items[1].handle, "bugzilla:bugzilla.opensuse.org:4");
+    }
+
+    #[test]
+    fn poll_without_assignees_is_not_configured() {
+        // A search without assignees selects nobody: the source
+        // reports NotConfigured and polls nothing.
+        let search = "foo";
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &[], POLL_LIMIT + 1), bugs_json());
+        let source = BugwardenSource::new(&http, search, &[], None);
+        assert!(!source.is_configured());
+        assert!(matches!(
+            source.health(),
+            SourceHealth::NotConfigured { .. }
+        ));
+        assert!(matches!(
+            source.poll(&PollScope::default()),
+            Err(SourceError::NotConfigured(_))
+        ));
+    }
+
+    #[test]
+    fn assignee_match_is_case_insensitive() {
+        let search = "foo";
+        let body = r#"{"bugs": [
+            {"id": 1, "summary": "mine", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"}
+        ]}"#;
+        let http = FakeHttpClient::new().with(
+            &search_url(search, &["Alice@Example.com".to_string()], POLL_LIMIT + 1),
+            body,
+        );
+        let source = BugwardenSource::new(&http, search, &["Alice@Example.com".to_string()], None);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+    }
+
+    #[test]
+    fn search_url_requests_assigned_to() {
+        // The poll reads `assigned_to`: the field list pins it,
+        // so a drop is caught here, not by a silent empty poll.
+        // The assignees travel server-side too: one `assigned_to`
+        // per email, percent-encoded, so pages arrive dense in
+        // matches instead of filling the cap with non-matches.
+        let url = search_url("foo", &assignees(), POLL_LIMIT + 1);
+        assert!(
+            url.contains("include_fields=id,summary,status,creator,assigned_to,product,component")
+        );
+        assert!(url.contains("&assigned_to=alice%40example.com"));
+        assert!(url.contains("&assigned_to=bob%40example.com"));
+        assert!(!search_url("foo", &[], POLL_LIMIT + 1).contains("&assigned_to="));
     }
 }

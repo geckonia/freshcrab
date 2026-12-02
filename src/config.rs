@@ -56,6 +56,7 @@ const KNOWN_KEYS: &[&str] = &[
     "planner",
     "forges",
     "bugzilla_search",
+    "bugzilla_assignees",
     "cleanup_interval_hours",
     "cleanup_usage_items_threshold",
     "cleanup_usage_bytes_threshold",
@@ -258,6 +259,14 @@ pub struct Config {
     /// Empty (the default) leaves the bugwarden source
     /// unconfigured: it reports NotConfigured and polls nothing.
     pub bugzilla_search: String,
+    /// The assignee emails the bugwarden source polls for
+    /// (issue #74): the poll selects bugs assigned to one of
+    /// these emails (Bugzilla `assigned_to`), and every matching
+    /// bug enters the queue for overview and triage.
+    /// Assignee-only: unassigned bugs do not enter, and an empty
+    /// list (the default) leaves the source unconfigured with
+    /// the search, so a search without assignees polls nothing.
+    pub bugzilla_assignees: Vec<String>,
     /// The cleanup timer interval in hours (`src/cleanup.rs`): the
     /// planner runs a cleanup when this long has passed since the
     /// last run. 0 (the default) disables the timer trigger; the
@@ -295,6 +304,7 @@ impl Default for Config {
             planner: PlannerSettings::default(),
             forges: Vec::new(),
             bugzilla_search: String::new(),
+            bugzilla_assignees: Vec::new(),
             cleanup_interval_hours: 0,
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
@@ -684,6 +694,7 @@ fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
         planner: require_planner(&map)?,
         forges: validate_forges(require_list(&map, "forges")?)?,
         bugzilla_search: require_string(&map, "bugzilla_search")?,
+        bugzilla_assignees: validate_bugzilla_assignees(require_list(&map, "bugzilla_assignees")?)?,
         cleanup_interval_hours: require_int(&map, "cleanup_interval_hours", 0)? as u32,
         cleanup_usage_items_threshold: require_int(&map, "cleanup_usage_items_threshold", 0)?
             as u32,
@@ -1192,6 +1203,39 @@ pub struct ForgeEntry {
     pub instance: String,
 }
 
+/// Validate the `bugzilla_assignees` value at config load: every
+/// entry is an assignee email the bugwarden poll selects for
+/// (issue #74). An entry that is not an email address can never
+/// match a Bugzilla `assigned_to`, so it fails here, not as a
+/// poll that silently selects nothing. Entries are trimmed — a
+/// padded address never matches either — and a bare `@`, an
+/// empty entry, or an entry with more than one `@` (`a@b@c`,
+/// `a@@b`) is rejected the same way: the poll matches with
+/// `eq_ignore_ascii_case`, so a double-`@` entry would poll
+/// silently-empty instead of failing here.
+fn validate_bugzilla_assignees(assignees: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    let mut entries = Vec::new();
+    for assignee in &assignees {
+        let trimmed = assignee.trim();
+        let valid = match trimmed.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && !domain.is_empty()
+                    && !domain.contains('@')
+                    && !trimmed.contains(char::is_whitespace)
+            }
+            None => false,
+        };
+        if !valid {
+            return Err(ConfigError(format!(
+                "invalid bugzilla_assignees entry {assignee:?}: expected an email address"
+            )));
+        }
+        entries.push(trimmed.to_string());
+    }
+    Ok(entries)
+}
+
 /// Validate the `forges` value at config load: every entry must
 /// name a forge the source registry knows (`src/sources/`):
 /// `obs`, `gitea`, `bugwarden`, `github`, `gitlab`, `jira`, with
@@ -1459,6 +1503,7 @@ mod tests {
         let cfg = load_config_text("").unwrap();
         assert!(cfg.forges.is_empty());
         assert_eq!(cfg.bugzilla_search, "");
+        assert_eq!(cfg.bugzilla_assignees, Vec::<String>::new());
         assert_eq!(cfg.cleanup_interval_hours, 0);
         assert_eq!(cfg.cleanup_usage_items_threshold, 0);
         assert_eq!(cfg.cleanup_usage_bytes_threshold, 0);
@@ -1467,7 +1512,7 @@ mod tests {
     #[test]
     fn forge_keys_parse() {
         let cfg = load_config_text(
-            "forges:\n  - obs\n  - gitea\n  - bugwarden\n  - github\n  - gitlab\n  - jira\nbugzilla_search: product:openSUSE Tumbleweed\ncleanup_interval_hours: 168\ncleanup_usage_items_threshold: 5000\ncleanup_usage_bytes_threshold: 104857600\n",
+            "forges:\n  - obs\n  - gitea\n  - bugwarden\n  - github\n  - gitlab\n  - jira\nbugzilla_search: product:openSUSE Tumbleweed\nbugzilla_assignees:\n  - alice@example.com\n  - bob@example.com\ncleanup_interval_hours: 168\ncleanup_usage_items_threshold: 5000\ncleanup_usage_bytes_threshold: 104857600\n",
         )
         .unwrap();
         assert_eq!(
@@ -1500,6 +1545,13 @@ mod tests {
             ]
         );
         assert_eq!(cfg.bugzilla_search, "product:openSUSE Tumbleweed");
+        assert_eq!(
+            cfg.bugzilla_assignees,
+            vec![
+                "alice@example.com".to_string(),
+                "bob@example.com".to_string()
+            ]
+        );
         assert_eq!(cfg.cleanup_interval_hours, 168);
         assert_eq!(cfg.cleanup_usage_items_threshold, 5000);
         assert_eq!(cfg.cleanup_usage_bytes_threshold, 104857600);
@@ -1510,10 +1562,28 @@ mod tests {
         assert!(load_config_text("forges:\n  - bitbucket\n").is_err());
         assert!(load_config_text("forges: obs\n").is_err());
         assert!(load_config_text("bugzilla_search: 42\n").is_err());
+        assert!(load_config_text("bugzilla_assignees: alice@example.com\n").is_err());
+        assert!(load_config_text("bugzilla_assignees:\n  - not-an-email\n").is_err());
         assert!(load_config_text("cleanup_interval_hours: -1\n").is_err());
         assert!(load_config_text("cleanup_usage_items_threshold: -1\n").is_err());
         assert!(load_config_text("cleanup_usage_bytes_threshold: -1\n").is_err());
         assert!(load_config_text("cleanup_interval_hours: three\n").is_err());
+    }
+
+    #[test]
+    fn bugzilla_assignees_trimmed_and_rejected() {
+        // A padded entry is stored trimmed: the poll matches
+        // `assigned_to` case-insensitively with no trim of its own.
+        let cfg = load_config_text("bugzilla_assignees:\n  - ' alice@example.com '\n").unwrap();
+        assert_eq!(
+            cfg.bugzilla_assignees,
+            vec!["alice@example.com".to_string()]
+        );
+        assert!(load_config_text("bugzilla_assignees:\n  - '@'\n").is_err());
+        assert!(load_config_text("bugzilla_assignees:\n  - 'a@b@c'\n").is_err());
+        assert!(load_config_text("bugzilla_assignees:\n  - 'a@@b'\n").is_err());
+        assert!(load_config_text("bugzilla_assignees:\n  - '   '\n").is_err());
+        assert!(load_config_text("bugzilla_assignees:\n  - alice\n").is_err());
     }
 
     #[test]

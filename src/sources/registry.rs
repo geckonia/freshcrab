@@ -457,6 +457,7 @@ pub fn build_registry<'a>(
                 sources.push(Box::new(BugwardenSource::new(
                     http,
                     &config.bugzilla_search,
+                    &config.bugzilla_assignees,
                     bugzilla_api_key.clone(),
                 )));
             }
@@ -497,12 +498,12 @@ mod tests {
     #[test]
     fn registry_polls_bugwarden_and_skips_inert_forges() {
         let config = load_config_text(
-            "forges:\n  - bugwarden\n  - github\n  - gitlab\n  - jira\nbugzilla_search: foo\n",
+            "forges:\n  - bugwarden\n  - github\n  - gitlab\n  - jira\nbugzilla_search: foo\nbugzilla_assignees:\n  - a@example.com\n",
         )
         .unwrap();
         let http = FakeHttpClient::new().with(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
-            r#"{"bugs": [{"id": 1, "summary": "a bug", "status": "CONFIRMED", "creator": "a", "product": "p", "component": "c"}]}"#,
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            r#"{"bugs": [{"id": 1, "summary": "a bug", "status": "CONFIRMED", "creator": "a", "assigned_to": "a@example.com", "product": "p", "component": "c"}]}"#,
         );
         let registry = build_registry(&config, &[], &[], &http, None);
         assert_eq!(
@@ -552,9 +553,9 @@ mod tests {
     #[test]
     fn down_forge_is_skipped_and_polling_continues() {
         let config =
-            load_config_text("forges:\n  - bugwarden\n  - github\nbugzilla_search: foo\n").unwrap();
+            load_config_text("forges:\n  - bugwarden\n  - github\nbugzilla_search: foo\nbugzilla_assignees:\n  - a@example.com\n").unwrap();
         let http = FakeHttpClient::new().with_status(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
             500,
             "internal error",
         );
@@ -577,11 +578,11 @@ mod tests {
         // failed cycle: the forge is named, its items wait, and
         // the forges after it still poll.
         let config = load_config_text(
-            "forges:\n  - bugwarden\n  - github\n  - gitlab\n  - jira\nbugzilla_search: foo\n",
+            "forges:\n  - bugwarden\n  - github\n  - gitlab\n  - jira\nbugzilla_search: foo\nbugzilla_assignees:\n  - a@example.com\n",
         )
         .unwrap();
         let http = FakeHttpClient::new().with(
-            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101",
             "{not json",
         );
         let registry = build_registry(&config, &[], &[], &http, None);
