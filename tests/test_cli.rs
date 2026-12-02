@@ -387,3 +387,294 @@ fn prioritize_existing_config_stores_the_override() {
     assert!(text.contains("priority_overrides:"), "config was: {text}");
     assert!(text.contains("foo:security"), "config was: {text}");
 }
+
+#[test]
+fn status_ignores_missing_config() {
+    // Status is live and read-only: it runs before the config
+    // load, so a missing config file must not block the view.
+    // (Before the move, the load failed first with exit 1.)
+    // The run is cwd-based: a top-level --config before status is
+    // refused, so the missing file is the default config.yaml in
+    // an empty directory.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-status-missing-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!dir.join("config.yaml").exists());
+    let out = freshcrab()
+        .arg("status")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(
+        !stderr.contains("cannot read config file"),
+        "stderr was: {stderr}"
+    );
+    // Either header form: "N row(s)" untruncated, "N of M shown"
+    // at the row cap — or the explicit empty-view line on a
+    // machine with no scannable instance (the CI environment).
+    assert!(
+        stdout.contains("row(s)")
+            || stdout.contains("shown")
+            || stdout.contains("no scannable instances"),
+        "stdout was: {stdout}"
+    );
+}
+
+#[test]
+fn status_own_config_is_refused() {
+    // Status takes no --config of its own: the view reads no
+    // config file, so the flag is unknown to the subcommand
+    // (a clap usage error, exit 2).
+    let out = freshcrab()
+        .args(["status", "--config", "c.yaml"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("unexpected argument '--config'"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn status_top_level_config_is_refused() {
+    // The top-level --config is refused the same way: status
+    // reads no config file, so silently accepting the flag
+    // would mislead — the file the user named is never read.
+    let config_path = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-status-top-config-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&config_path, "").unwrap();
+    let out = freshcrab()
+        .args(["--config", config_path.to_str().unwrap(), "status"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&config_path);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--config has no effect on status"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn status_ignores_kill_switch() {
+    // Status runs before the kill switch: a paused pipeline must
+    // not block the read-only view. The run is cwd-based: a
+    // top-level --config before status is refused, so the paused
+    // config is the default config.yaml in the run directory.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-status-kill-switch-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
+    let out = freshcrab()
+        .arg("status")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(
+        stdout.contains("row(s)")
+            || stdout.contains("shown")
+            || stdout.contains("no scannable instances"),
+        "stdout was: {stdout}"
+    );
+}
+
+#[test]
+fn prioritize_non_utf8_config_equals_form_reads_the_config() {
+    // A non-UTF8 `--config=` value still resolves to the config
+    // path: the run fails reading that (missing) file with exit 1
+    // instead of falling through to the usage error (exit 2).
+    use std::os::unix::ffi::OsStrExt;
+    let out = freshcrab()
+        .arg("prioritize")
+        .arg(std::ffi::OsStr::from_bytes(b"--config=/tmp/\xff.yaml"))
+        .arg("foo")
+        .arg("security")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot read config file"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn status_ignores_unimplemented_leap_target() {
+    // Status runs before the Leap gate too: a config naming a
+    // Leap target (which the pipeline refuses) still renders the
+    // read-only view. (Before the move, the gate failed first
+    // with exit 1.) The run is cwd-based: a top-level --config
+    // before status is refused, so the Leap config is the default
+    // config.yaml in the run directory.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-status-leap-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "targets:\n  - leap-16.0\n").unwrap();
+    let out = freshcrab()
+        .arg("status")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(
+        !stderr.contains("not yet implemented"),
+        "stderr was: {stderr}"
+    );
+    // Either header form: "N row(s)" untruncated, "N of M shown"
+    // at the row cap — or the explicit empty-view line on a
+    // machine with no scannable instance (the CI environment).
+    assert!(
+        stdout.contains("row(s)")
+            || stdout.contains("shown")
+            || stdout.contains("no scannable instances"),
+        "stdout was: {stdout}"
+    );
+}
+
+#[test]
+fn status_validates_packages_before_the_view() {
+    // Status scopes its rows to --packages, so an invalid entry
+    // is refused before any forge is searched.
+    let out = freshcrab()
+        .args(["--packages", "bad/name", "status"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("invalid --packages entry \"bad/name\""),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn review_decide_ignores_invalid_packages() {
+    // --review-decide records a human decision on local state:
+    // it never reads --packages, so an invalid entry must not
+    // block it. The run is cwd-based (a minimal config, no queue
+    // file), so the decision itself fails opening the queue —
+    // what matters is that the failure is the queue open, never
+    // the --packages validation.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-review-decide-packages-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    let out = freshcrab()
+        .args([
+            "--packages",
+            "bad/name",
+            "--review-decide",
+            "api",
+            "obs:42",
+            "approve",
+        ])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("invalid --packages entry"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn paused_pipeline_ignores_invalid_packages() {
+    // The kill switch pauses the pipeline before --packages is
+    // ever read: an invalid entry must not block the paused
+    // empty-report exit.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-paused-packages-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
+    let out = freshcrab()
+        .args(["--packages", "bad/name"])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert_eq!(stdout.trim(), "[]");
+    assert!(
+        !stderr.contains("invalid --packages entry"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn non_utf8_argument_is_a_usage_error_not_a_panic() {
+    // `std::env::args()` panics on a non-UTF8 argument before clap
+    // ever sees it; `args_os()` falls through to clap, which
+    // refuses it with a usage error (exit 2).
+    use std::os::unix::ffi::OsStrExt;
+    let out = freshcrab()
+        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "stderr was: {stderr}");
+}

@@ -38,11 +38,17 @@ fn main() -> ExitCode {
     // before parsing so it keeps its hand-rolled parsing. It is the
     // first positional argument: a preceding --config (either form)
     // is forwarded to it.
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // `args_os`, never `args`: `args()` panics on a non-UTF8
+    // argument before clap ever sees it, so a single stray byte in
+    // argv would crash the process instead of erroring cleanly.
+    // The prioritize intercept and clap both take the raw
+    // `OsString` arguments; a non-UTF8 value falls through to
+    // clap, which refuses it with a usage error.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some((config, rest)) = split_prioritize_args(&argv) {
         let mut args = rest.to_vec();
         if let Some(config) = config {
-            args.insert(0, "--config".to_string());
+            args.insert(0, std::ffi::OsString::from("--config"));
             args.insert(1, config);
         }
         return run_prioritize_cli(&args);
@@ -84,6 +90,41 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         daemon_config = Some(config.clone());
+    }
+    // The status subcommand is detected before the hygiene branch
+    // (which moves `cli.command`): status is live and read-only, so
+    // `--live` changes nothing and the queue and ruleset are never
+    // read — the view searches the forges, never the store.
+    // `--packages` scopes the view to those packages.
+    let mut status_config: Option<usize> = None;
+    if let Some(freshcrab::cli::Commands::Status { limit }) = &cli.command {
+        if matches.value_source("config") == Some(ValueSource::CommandLine) {
+            eprintln!("--config has no effect on status: the view reads no freshcrab config file (instances and credentials come from the geectl config and GEECTL_* environment)");
+            return ExitCode::from(2);
+        }
+        if cli.live {
+            eprintln!("--live has no effect on status: the view is read-only");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("dry_run") == Some(ValueSource::CommandLine) {
+            eprintln!("--dry-run has no effect on status: the view is read-only");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("queue") == Some(ValueSource::CommandLine) {
+            eprintln!("--queue has no effect on status: the view is live, never store-read");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
+            eprintln!("--review-ruleset has no effect on status: the view takes no review ruleset");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-decide has no effect on status: record decisions with the one-shot path"
+            );
+            return ExitCode::from(2);
+        }
+        status_config = Some(*limit);
     }
     if let Some(freshcrab::cli::Commands::Hygiene { config, project }) = cli.command {
         // A `--config` before `hygiene` is the top-level one: it
@@ -143,6 +184,39 @@ fn main() -> ExitCode {
     } else {
         None
     };
+
+    if let Some(limit) = status_config {
+        // The status view is live and read-only: it searches the
+        // forges and prints the view, touching no state — so it runs
+        // here, before the config load and the rest of the pipeline
+        // setup. A broken config, an unimplemented target, a
+        // missing credential, or the kill switch must not block a
+        // read-only view: the switch pauses queueing and filing,
+        // and status does neither. The kill-switch check below is
+        // never reached for status (this return runs first); its
+        // `status_config` clause is belt-and-braces.
+        if let Err(e) = check_packages(&packages) {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+        let geectl_http = match build_geectl_http() {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("cannot build the OBS HTTP client: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        return match freshcrab::status::run_status(&geectl_http, packages.as_deref(), limit) {
+            Ok(view) => {
+                print!("{view}");
+                ExitCode::from(0)
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     let config = match load_config(&config_path) {
         Ok(config) => config,
@@ -232,7 +306,10 @@ fn main() -> ExitCode {
         }
     }
 
-    if config.kill_switch && daemon_config.is_none() {
+    // Status never reaches this check: it returns above, before
+    // the config load. The `status_config` clause below is
+    // belt-and-braces for that exemption, not a live branch.
+    if config.kill_switch && daemon_config.is_none() && status_config.is_none() {
         // The human message goes to stderr; stdout stays valid JSON
         // (an empty report) so `freshcrab | jq` keeps working when the
         // pipeline is paused. The daemon does not exit here: its
@@ -241,6 +318,17 @@ fn main() -> ExitCode {
         eprintln!("kill switch is on: pipeline paused, nothing queued.");
         println!("[]");
         return ExitCode::from(0);
+    }
+
+    // `--packages` is validated here, not at startup: it scopes
+    // only the watcher run below, so an invalid entry must not
+    // block the paths that return before this point — a human
+    // decision (`--review-decide`) or a paused pipeline (the kill
+    // switch above). Status validates its own copy before its
+    // return, above.
+    if let Err(e) = check_packages(&packages) {
+        eprintln!("{e}");
+        return ExitCode::from(1);
     }
 
     // The OBS client carries the credentials for the authenticated
@@ -253,18 +341,21 @@ fn main() -> ExitCode {
     // the Factory reads (spec, package list) are geectl public reads
     // through this same client, so they inherit the same transport:
     // bounded timeouts with retries, and a 10 MiB body cap (far above
-    // any spec or listing).
-    let geectl_http = match geectl::http::UreqClient::new(geectl::http::Timeout::default()) {
-        Ok(client) => client,
-        Err(e) => {
-            eprintln!("cannot build the OBS HTTP client: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    // any spec or listing). The HTTP client is built here, after the
+    // kill-switch check above: a construction failure must not break
+    // the paused pipeline's empty report, or the human-decision
+    // return above it.
     let credentials = match obs_credentials_from_env() {
         Ok(credentials) => credentials,
         Err(e) => {
             eprintln!("invalid OBS credentials (OSC_USERNAME/OSC_PASSWORD): {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let geectl_http = match build_geectl_http() {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("cannot build the OBS HTTP client: {e}");
             return ExitCode::from(1);
         }
     };
@@ -279,16 +370,6 @@ fn main() -> ExitCode {
     let factory = FactoryClient::new(&obs);
     let watcher = Watcher::new(&http, factory, None, &dry_run);
 
-    if let Some(list) = &packages {
-        for package in list {
-            if !valid_obs_name(package) {
-                eprintln!(
-                    "invalid --packages entry {package:?}: expected a valid OBS package name (a qualified project/package belongs in config `packages`, not `--packages`)"
-                );
-                return ExitCode::from(1);
-            }
-        }
-    }
     if let Some(_daemon_config) = daemon_config {
         // The config path was resolved above (the subcommand
         // --config wins); the daemon owns the config from here
@@ -344,6 +425,35 @@ fn main() -> ExitCode {
     }
 }
 
+/// Build the geectl HTTP client for the OBS reads. Built lazily
+/// at the two use sites (the status view, the pipeline) instead of
+/// at startup: a construction failure must not break the paths that
+/// return before any OBS read — a human decision (`--review-decide`)
+/// or a paused pipeline (the kill switch prints an empty report).
+/// Status needs only this client; the pipeline builds it after the
+/// kill-switch check.
+fn build_geectl_http() -> Result<geectl::http::UreqClient, geectl::error::GeectlError> {
+    geectl::http::UreqClient::new(geectl::http::Timeout::default())
+}
+
+/// Validate `--packages` entries: each must be a bare OBS
+/// package name — a qualified `project/package` belongs in config
+/// `packages`, not `--packages`. Returns the message to print on
+/// the first invalid entry.
+fn check_packages(packages: &Option<Vec<String>>) -> Result<(), String> {
+    let Some(list) = packages else {
+        return Ok(());
+    };
+    for package in list {
+        if !valid_obs_name(package) {
+            return Err(format!(
+                "invalid --packages entry {package:?}: expected a valid OBS package name (a qualified project/package belongs in config `packages`, not `--packages`)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Build the OBS client on the given HTTP client: authenticated
 /// when credentials are present, anonymous otherwise. One
 /// construction path for the pipeline and the hygiene subcommand.
@@ -363,21 +473,46 @@ fn obs_client<'a>(
 /// `prioritize` (the `--config <path>` or `--config=<path>` form,
 /// last one wins), and `rest` is the arguments after `prioritize`.
 /// Any other argument before `prioritize` means this is not a
-/// prioritize invocation.
-fn split_prioritize_args(argv: &[String]) -> Option<(Option<String>, &[String])> {
+/// prioritize invocation. Arguments are `OsString`: a non-UTF8
+/// argument is never a prioritize invocation — it falls through to
+/// clap, which refuses it with a usage error instead of panicking.
+/// The `--config=<value>` form, matched on raw bytes: a non-UTF8
+/// value still resolves to the config path instead of falling
+/// through to clap/positional handling when `to_str()` returns
+/// None. The byte view exists only on unix; elsewhere the same
+/// match runs on the UTF-8 form, so a non-UTF8 value falls
+/// through to clap there instead of failing the build.
+fn config_equals_value(arg: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        arg.as_bytes()
+            .strip_prefix(b"--config=")
+            .map(|value| std::ffi::OsString::from_vec(value.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_str()
+            .and_then(|arg| arg.strip_prefix("--config="))
+            .map(std::ffi::OsString::from)
+    }
+}
+
+fn split_prioritize_args(
+    argv: &[std::ffi::OsString],
+) -> Option<(Option<std::ffi::OsString>, &[std::ffi::OsString])> {
     let mut i = 0;
-    let mut config: Option<String> = None;
+    let mut config: Option<std::ffi::OsString> = None;
     while i < argv.len() {
         let arg = &argv[i];
-        if arg == "prioritize" {
+        if arg == std::ffi::OsStr::new("prioritize") {
             return Some((config, &argv[i + 1..]));
         }
-        if arg == "--config" {
+        if arg == std::ffi::OsStr::new("--config") {
             i += 1;
             config = Some(argv.get(i)?.clone());
         } else {
-            let path = arg.strip_prefix("--config=")?;
-            config = Some(path.to_string());
+            config = Some(config_equals_value(arg)?);
         }
         i += 1;
     }
@@ -416,7 +551,7 @@ fn print_prioritize_usage(to_stdout: bool) {
 /// prioritize update; the rename makes the replacement one atomic
 /// step. Any failure removes the tmp file instead of leaving an
 /// orphan behind.
-fn write_file_atomic(path: &str, text: &str) -> Result<(), String> {
+fn write_file_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     use std::fs::OpenOptions;
     use std::io::Write;
     let nanos = std::time::SystemTime::now()
@@ -424,43 +559,50 @@ fn write_file_atomic(path: &str, text: &str) -> Result<(), String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let mut tmp = String::new();
+    // The tmp path is built from the target as a PathBuf, never
+    // through `display()`: a non-UTF8 target keeps its exact bytes
+    // in the tmp name instead of a lossy replacement. The base is
+    // cloned per attempt — pushing onto one buffer would grow the
+    // suffix on every retry.
+    let mut tmp = std::path::PathBuf::new();
     let mut file = None;
     for attempt in 0..10 {
-        tmp = format!("{path}.{pid}.{nanos}.{attempt}.tmp");
+        tmp = path.to_path_buf();
+        tmp.as_mut_os_string()
+            .push(format!(".{pid}.{nanos}.{attempt}.tmp"));
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(f) => {
                 file = Some(f);
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("cannot write config file {tmp}: {e}")),
+            Err(e) => return Err(format!("cannot write config file {tmp:?}: {e}")),
         }
     }
     let mut file = match file {
         Some(f) => f,
         None => {
             return Err(format!(
-                "cannot allocate a unique tmp config file for {path}"
+                "cannot allocate a unique tmp config file for {path:?}"
             ));
         }
     };
     if let Err(e) = file.write_all(text.as_bytes()) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write config file {tmp}: {e}"));
+        return Err(format!("cannot write config file {tmp:?}: {e}"));
     }
     if let Err(e) = file.sync_all() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot fsync config file {tmp}: {e}"));
+        return Err(format!("cannot fsync config file {tmp:?}: {e}"));
     }
     drop(file);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot replace config file {path}: {e}"));
+        return Err(format!("cannot replace config file {path:?}: {e}"));
     }
     // The rename already landed: a directory-fsync failure leaves
     // the config written but the rename's durability unconfirmed.
-    let parent = std::path::Path::new(path)
+    let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
@@ -468,9 +610,7 @@ fn write_file_atomic(path: &str, text: &str) -> Result<(), String> {
         .and_then(|dir| dir.sync_all())
         .map_err(|e| {
             format!(
-                "cannot fsync config directory {} after replacing {}: {e} (config written, durability of the rename not confirmed)",
-                parent.display(),
-                path
+                "cannot fsync config directory {parent:?} after replacing {path:?}: {e} (config written, durability of the rename not confirmed)"
             )
         })?;
     Ok(())
@@ -481,31 +621,29 @@ fn write_file_atomic(path: &str, text: &str) -> Result<(), String> {
 /// the result, so a malformed edit fails here instead of at the
 /// next run. Prints the stored override. Writes only the config
 /// file; the queue is untouched.
-fn run_prioritize_cli(args: &[String]) -> ExitCode {
-    let mut config_path = "config.yaml".to_string();
-    let mut positional: Vec<String> = Vec::new();
+fn run_prioritize_cli(args: &[std::ffi::OsString]) -> ExitCode {
+    let mut config_path = std::path::PathBuf::from("config.yaml");
+    let mut positional: Vec<std::ffi::OsString> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--config" => {
-                i += 1;
-                match args.get(i) {
-                    Some(path) => config_path = path.clone(),
-                    None => {
-                        eprintln!("--config needs a path");
-                        print_prioritize_usage(false);
-                        return ExitCode::from(2);
-                    }
+        let arg = &args[i];
+        if arg == std::ffi::OsStr::new("--config") {
+            i += 1;
+            match args.get(i) {
+                Some(path) => config_path = std::path::PathBuf::from(path),
+                None => {
+                    eprintln!("--config needs a path");
+                    print_prioritize_usage(false);
+                    return ExitCode::from(2);
                 }
             }
-            arg if arg.starts_with("--config=") => {
-                config_path = arg["--config=".len()..].to_string();
-            }
-            "--help" | "-h" => {
-                print_prioritize_usage(true);
-                return ExitCode::from(0);
-            }
-            other => positional.push(other.to_string()),
+        } else if let Some(value) = config_equals_value(arg) {
+            config_path = std::path::PathBuf::from(value);
+        } else if arg == std::ffi::OsStr::new("--help") || arg == std::ffi::OsStr::new("-h") {
+            print_prioritize_usage(true);
+            return ExitCode::from(0);
+        } else {
+            positional.push(arg.clone());
         }
         i += 1;
     }
@@ -514,8 +652,22 @@ fn run_prioritize_cli(args: &[String]) -> ExitCode {
         print_prioritize_usage(false);
         return ExitCode::from(2);
     }
-    let handle = positional[0].clone();
-    let priority = match freshcrab::config::Priority::parse(&positional[1]) {
+    // The handle and the priority word are matched as text: a
+    // non-UTF8 value is invalid, never silently lossy — the usage
+    // error names the value instead of guessing at it.
+    let Some(handle) = positional[0].to_str() else {
+        eprintln!(
+            "invalid handle {:?}: must be UTF-8 with no whitespace",
+            positional[0]
+        );
+        print_prioritize_usage(false);
+        return ExitCode::from(2);
+    };
+    let handle = handle.to_string();
+    let priority = match positional[1]
+        .to_str()
+        .and_then(freshcrab::config::Priority::parse)
+    {
         Some(priority) => priority,
         None => {
             eprintln!(
@@ -534,7 +686,7 @@ fn run_prioritize_cli(args: &[String]) -> ExitCode {
     let text = match std::fs::read_to_string(&config_path) {
         Ok(text) => text,
         Err(e) => {
-            eprintln!("cannot read config file {config_path}: {e}");
+            eprintln!("cannot read config file {config_path:?}: {e}");
             return ExitCode::from(1);
         }
     };
@@ -552,7 +704,7 @@ fn run_prioritize_cli(args: &[String]) -> ExitCode {
         }
     }
     if let Err(e) = write_file_atomic(&config_path, &updated) {
-        eprintln!("cannot write config file {config_path}: {e}");
+        eprintln!("cannot write config file {config_path:?}: {e}");
         return ExitCode::from(1);
     }
     println!("{handle}: {}", priority.as_str());
@@ -708,18 +860,74 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("config.yaml");
         let path = path.to_str().unwrap();
-        write_file_atomic(path, "kill_switch: true\n").unwrap();
+        write_file_atomic(std::path::Path::new(path), "kill_switch: true\n").unwrap();
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             "kill_switch: true\n"
         );
-        write_file_atomic(path, "kill_switch: false\n").unwrap();
+        write_file_atomic(std::path::Path::new(path), "kill_switch: false\n").unwrap();
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             "kill_switch: false\n"
         );
         // No orphan tmp files left behind.
         assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    // Non-UTF8 filenames cannot exist on macOS: APFS rejects
+    // them with EILSEQ, so the roundtrip only runs where such
+    // names exist (Linux CI).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn write_file_atomic_roundtrip_with_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"config-\xff.yaml"));
+        write_file_atomic(&path, "kill_switch: true\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "kill_switch: true\n"
+        );
+        // No orphan tmp files left behind.
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_file_atomic_error_names_non_utf8_path_exactly() {
+        // The tmp path is built from the target's exact bytes, so a
+        // failure names the path exactly (debug-escaped), never a
+        // lossy replacement-character rendering of it.
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir
+            .path()
+            .join("nope")
+            .join(std::ffi::OsStr::from_bytes(b"config-\xff.yaml"));
+        let err = write_file_atomic(&path, "kill_switch: true\n").unwrap_err();
+        assert!(err.contains(r#"config-\xFF.yaml"#), "error was: {err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn split_prioritize_args_keeps_non_utf8_config_value() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let argv = [
+            std::ffi::OsStr::from_bytes(b"--config=/tmp/\xff.yaml").to_os_string(),
+            std::ffi::OsString::from("prioritize"),
+            std::ffi::OsString::from("foo"),
+            std::ffi::OsString::from("security"),
+        ];
+        let (config, rest) = split_prioritize_args(&argv).expect("prioritize found");
+        assert_eq!(
+            config,
+            Some(std::ffi::OsString::from_vec(b"/tmp/\xff.yaml".to_vec()))
+        );
+        assert_eq!(rest.len(), 2);
+        assert_eq!(rest[0].to_str(), Some("foo"));
+        assert_eq!(rest[1].to_str(), Some("security"));
     }
 
     #[test]
@@ -730,7 +938,7 @@ mod tests {
         let subdir = dir.path().join("subdir");
         std::fs::create_dir(&subdir).unwrap();
         let path = subdir.to_str().unwrap();
-        assert!(write_file_atomic(path, "kill_switch: true\n").is_err());
+        assert!(write_file_atomic(std::path::Path::new(path), "kill_switch: true\n").is_err());
         assert!(tmp_files(dir.path()).is_empty());
     }
 }

@@ -25,7 +25,7 @@ function __fish_freshcrab_using_subcommand
 end
 
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l config -d 'path to config.yaml' -r
-complete -c freshcrab -n "__fish_freshcrab_needs_command" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package' -r
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l queue -d 'path to the queue state file' -r
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-ruleset -d 'path to the review ruleset file' -r
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-decide -d 'record a human decision (approved | declined | dismissed) on a review item and exit' -r
@@ -35,12 +35,19 @@ complete -c freshcrab -n "__fish_freshcrab_needs_command" -s h -l help -d 'Print
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -s V -l version -d 'Print version'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "hygiene" -d 'run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "daemon" -d 'run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "status" -d 'print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l config -d 'path to config.yaml (default: config.yaml, or the top-level --config when given before hygiene)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l project -d 'sweep this OBS project (repeatable; overrides hygiene_projects in the config)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -s h -l help -d 'Print help'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand daemon" -l config -d 'path to config.yaml (default: config.yaml, or the top-level --config when given before daemon)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand daemon" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand daemon" -s h -l help -d 'Print help'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon help" -f -a "hygiene" -d 'run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon help" -f -a "daemon" -d 'run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand status" -l limit -d 'rows shown per instance (default 40; 0 = uncapped). Declines take at most half the rows so open rows always get a share; when open rows are short, the leftover slots backfill from declines. The cut is announced' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand status" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand status" -s h -l help -d 'Print help'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon status help" -f -a "hygiene" -d 'run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon status help" -f -a "daemon" -d 'run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon status help" -f -a "status" -d 'print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand help; and not __fish_seen_subcommand_from hygiene daemon status help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'

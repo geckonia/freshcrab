@@ -29,7 +29,8 @@ pub struct Cli {
     pub config: String,
 
     /// check only these packages (overrides the config list). Repeatable; each use takes one package.
-    #[arg(long, value_name = "pkg", action = clap::ArgAction::Append)]
+    /// Global: available after a subcommand too (`status --packages foo`).
+    #[arg(long, value_name = "pkg", action = clap::ArgAction::Append, global = true)]
     pub packages: Option<Vec<String>>,
 
     /// path to the queue state file
@@ -88,6 +89,17 @@ pub enum Commands {
         /// path to config.yaml (default: config.yaml, or the top-level --config when given before daemon)
         #[arg(long, value_name = "path")]
         config: Option<String>,
+    },
+
+    /// print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows
+    // Repeated here even though the root setting propagates to
+    // subcommands: a repeated status --limit must stay last-wins
+    // if the root ever drops it.
+    #[command(args_override_self = true)]
+    Status {
+        /// rows shown per instance (default 40; 0 = uncapped). Declines take at most half the rows so open rows always get a share; when open rows are short, the leftover slots backfill from declines. The cut is announced.
+        #[arg(long, value_name = "n", default_value_t = 40)]
+        limit: usize,
     },
 }
 
@@ -198,6 +210,15 @@ mod tests {
             }
             _ => panic!("expected the hygiene subcommand"),
         }
+    }
+
+    #[test]
+    fn packages_after_status_subcommand() {
+        // `--packages` is global: `status --packages foo` parses
+        // like the top-level form.
+        let cli = Cli::try_parse_from(["freshcrab", "status", "--packages", "foo"]).unwrap();
+        assert_eq!(cli.packages, Some(vec!["foo".to_string()]));
+        assert!(matches!(cli.command, Some(Commands::Status { .. })));
     }
 
     #[test]
@@ -344,6 +365,52 @@ mod tests {
     fn help_lists_the_hygiene_subcommand() {
         let help = Cli::command().render_long_help().to_string();
         assert!(help.contains("hygiene"), "{help}");
+    }
+
+    #[test]
+    fn help_lists_the_status_subcommand() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("status"), "{help}");
+    }
+
+    #[test]
+    fn status_config_is_rejected() {
+        // Status takes no --config of its own: the view reads no
+        // config file, so the flag is unknown to the subcommand.
+        let err = Cli::try_parse_from(["freshcrab", "status", "--config", "c.yaml"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn status_subcommand_args_parse() {
+        let cli = Cli::try_parse_from(["freshcrab", "status", "--limit", "5"]).unwrap();
+        match cli.command {
+            Some(Commands::Status { limit }) => {
+                assert_eq!(limit, 5);
+            }
+            _ => panic!("expected the status subcommand"),
+        }
+    }
+
+    #[test]
+    fn status_repeated_limit_last_wins() {
+        // `args_override_self` on Status, like Hygiene and Daemon:
+        // a repeated --limit is last-wins, never a duplicate error.
+        let cli =
+            Cli::try_parse_from(["freshcrab", "status", "--limit", "5", "--limit", "20"]).unwrap();
+        match cli.command {
+            Some(Commands::Status { limit }) => {
+                assert_eq!(limit, 20);
+            }
+            _ => panic!("expected the status subcommand"),
+        }
+    }
+
+    #[test]
+    fn status_help_is_a_display_help_error() {
+        let err = Cli::try_parse_from(["freshcrab", "status", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(err.to_string().contains("status"));
     }
 
     #[test]
