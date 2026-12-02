@@ -102,23 +102,82 @@ pub trait Collector {
 }
 
 /// Query all collectors in priority order and return the candidates found.
-/// A collector that errors is skipped (its error is logged here, so an
-/// outage reads differently from "no updates"); the run goes on.
-pub fn collect(package: &str, collectors: &[Box<dyn Collector + '_>]) -> Vec<Candidate> {
+/// A collector that errors is skipped; the failure is recorded in the
+/// outcomes (see `collect_outcomes`) and reported once, deduped, by the
+/// caller — so an outage reads differently from "no updates" without
+/// one warning line per package.
+/// One source's read outcome for a package (issue #40): the
+/// per-source state the daemon records on queue items, never
+/// text-only. `NotFound` is an answer with no version (a Repology
+/// or PyPI 404, an empty Anitya list, a Distrowatch miss). Only a
+/// failed read is `Lost`, with the reason — a 404 from any other
+/// collector is a failed read, not a fact about the package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectorOutcome {
+    pub name: &'static str,
+    pub read: CollectorRead,
+}
+
+/// Whether one source answered for a package. `NotFound` means
+/// the source answered with no version for this package (an empty
+/// Anitya items list, a Distrowatch miss, a Repology or PyPI
+/// 404 — the two map their own 404 to `Ok(None)`); it is not a
+/// version: only `Ok` (a version returned) determines the package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectorRead {
+    /// The source returned a version.
+    Ok,
+    /// The source answered with no version.
+    NotFound,
+    /// The source did not answer: the item degrades, never silently.
+    /// Carries the HTTP error, variant and all: a 404 stays
+    /// `NotFound`, so downstream can tell a miss from an outage
+    /// without re-parsing the message.
+    Lost(HttpError),
+}
+
+/// Collect with per-source outcomes (issue #40): the candidates
+/// plus one outcome per source, so the watcher can record the
+/// per-source state on queue items and name lost sources in the
+/// coverage verdict instead of swallowing the failure in a
+/// warning line.
+pub fn collect_outcomes(
+    package: &str,
+    collectors: &[Box<dyn Collector + '_>],
+) -> (Vec<Candidate>, Vec<CollectorOutcome>) {
     let mut out = Vec::new();
+    let mut outcomes = Vec::new();
     for collector in collectors {
         match collector.latest_version(package) {
-            Ok(Some(candidate)) => out.push(candidate),
-            Ok(None) => {}
+            Ok(Some(candidate)) => {
+                out.push(candidate);
+                outcomes.push(CollectorOutcome {
+                    name: collector.name(),
+                    read: CollectorRead::Ok,
+                });
+            }
+            Ok(None) => outcomes.push(CollectorOutcome {
+                name: collector.name(),
+                read: CollectorRead::NotFound,
+            }),
+            // Every error reads Lost — including a 404. A 404 is a
+            // fact about the source only where the collector says
+            // so: Repology and PyPI map their own 404 to `Ok(None)`
+            // above, so a 404 reaching here (Anitya, Distrowatch)
+            // means the endpoint or table is gone, and the sweep
+            // must read Partial, never Complete.
+            // No warning line here: the caller reports lost sources
+            // once per source (the watcher's deduped WARNING), so N
+            // packages with one source down emit one line, not N+1.
             Err(e) => {
-                eprintln!(
-                    "warning: collector {} failed for {package}: {e}",
-                    collector.name()
-                );
+                outcomes.push(CollectorOutcome {
+                    name: collector.name(),
+                    read: CollectorRead::Lost(e),
+                });
             }
         }
     }
-    out
+    (out, outcomes)
 }
 
 /// The confirmed candidate, if any. Returns the full candidate (with the
@@ -126,19 +185,23 @@ pub fn collect(package: &str, collectors: &[Box<dyn Collector + '_>]) -> Vec<Can
 ///
 /// `candidates` are in priority order (first = highest priority).
 /// `upstream` is an optional direct upstream checker; when present and it
-/// confirms the primary candidate, that also confirms it.
+/// confirms the primary candidate, that also confirms it. An upstream
+/// check that errors fails the confirmation (the caller logs it): a
+/// garbage upstream response never reads as "no release".
 pub fn confirmed_candidate(
     candidates: &[Candidate],
     upstream: Option<&dyn upstream::UpstreamChecker>,
     package: &str,
-) -> Option<Candidate> {
-    let primary = candidates.first()?.clone();
+) -> Result<Option<Candidate>, HttpError> {
+    let Some(primary) = candidates.first().cloned() else {
+        return Ok(None);
+    };
     let version = primary.version.clone();
 
     // A multi-source candidate (e.g. Repology `newest` in at least two
     // distinct repos) confirms on its own.
     if primary.multi_source {
-        return Some(primary);
+        return Ok(Some(primary));
     }
 
     // At least two collectors agree on the same version.
@@ -147,17 +210,19 @@ pub fn confirmed_candidate(
         .skip(1)
         .any(|c| rpmvercmp(&c.version, &version) == Ordering::Equal);
     if agreeing {
-        return Some(primary);
+        return Ok(Some(primary));
     }
 
-    // Direct upstream check.
+    // Direct upstream check: an error fails the confirmation
+    // instead of defaulting to false — a garbage upstream
+    // response must not read as "no release".
     if let Some(checker) = upstream {
-        if checker.confirm(package, &version).unwrap_or(false) {
-            return Some(primary);
+        if checker.confirm(package, &version)? {
+            return Ok(Some(primary));
         }
     }
 
-    None
+    Ok(None)
 }
 
 /// True when the package name denotes a Python package (for the PyPI
@@ -238,7 +303,9 @@ mod tests {
     #[test]
     fn repology_newest_confirms_on_its_own() {
         let candidates = vec![candidate("repology", "2.0", true)];
-        let confirmed = confirmed_candidate(&candidates, None, "foo").unwrap();
+        let confirmed = confirmed_candidate(&candidates, None, "foo")
+            .unwrap()
+            .unwrap();
         assert_eq!(confirmed.version, "2.0");
         assert_eq!(confirmed.collector, "repology");
     }
@@ -249,7 +316,9 @@ mod tests {
             candidate("anitya", "2.0", false),
             candidate("distrowatch", "2.0", false),
         ];
-        let confirmed = confirmed_candidate(&candidates, None, "foo").unwrap();
+        let confirmed = confirmed_candidate(&candidates, None, "foo")
+            .unwrap()
+            .unwrap();
         assert_eq!(confirmed.version, "2.0");
         // The primary (highest-priority) collector is the source.
         assert_eq!(confirmed.collector, "anitya");
@@ -258,13 +327,31 @@ mod tests {
     #[test]
     fn single_non_multi_source_collector_does_not_confirm() {
         let candidates = vec![candidate("distrowatch", "2.0", false)];
-        assert_eq!(confirmed_candidate(&candidates, None, "foo"), None);
+        assert_eq!(confirmed_candidate(&candidates, None, "foo"), Ok(None));
     }
 
     #[test]
     fn no_candidates_means_none() {
         let candidates: Vec<Candidate> = vec![];
-        assert_eq!(confirmed_candidate(&candidates, None, "foo"), None);
+        assert_eq!(confirmed_candidate(&candidates, None, "foo"), Ok(None));
+    }
+
+    struct FailingUpstream;
+
+    impl upstream::UpstreamChecker for FailingUpstream {
+        fn confirm(&self, _package: &str, _version: &str) -> Result<bool, HttpError> {
+            Err(HttpError::Other("garbage upstream body".to_string()))
+        }
+    }
+
+    #[test]
+    fn upstream_confirm_error_fails_the_confirmation() {
+        // A garbage upstream response is an error, never a
+        // "no release" — the caller logs it and treats the
+        // candidate as unconfirmed.
+        let candidates = vec![candidate("distrowatch", "2.0", false)];
+        let err = confirmed_candidate(&candidates, Some(&FailingUpstream), "foo").unwrap_err();
+        assert!(matches!(err, HttpError::Other(_)));
     }
 
     #[test]
@@ -276,5 +363,216 @@ mod tests {
         // A bare prefix is an empty PyPI name.
         assert_eq!(pypi_name("python-"), None);
         assert_eq!(pypi_name("python3-"), None);
+    }
+
+    // A fake collector that fails with a canned HTTP error, so
+    // collect_outcomes' error mapping is pinned without network.
+    struct FailingCollector {
+        name: &'static str,
+        not_found: bool,
+    }
+
+    impl Collector for FailingCollector {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn latest_version(&self, _package: &str) -> Result<Option<Candidate>, HttpError> {
+            if self.not_found {
+                Err(HttpError::NotFound("http status: 404".to_string()))
+            } else {
+                Err(HttpError::Other("http status: 500".to_string()))
+            }
+        }
+    }
+
+    #[test]
+    fn collect_outcomes_maps_404_to_not_found_not_lost() {
+        // A 404 is a fact about the source, not a loss: an unknown
+        // package reads NotFound, with no lost-source warning.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_status(
+            "https://repology.org/api/v1/project/unknown-pkg",
+            404,
+            "not found",
+        );
+        let collectors: Vec<Box<dyn Collector + '_>> =
+            vec![Box::new(repology::RepologyCollector::new(&http))];
+        let (candidates, outcomes) = collect_outcomes("unknown-pkg", &collectors);
+        assert!(candidates.is_empty());
+        assert_eq!(
+            outcomes,
+            vec![CollectorOutcome {
+                name: "repology",
+                read: CollectorRead::NotFound,
+            }]
+        );
+    }
+
+    #[test]
+    fn collect_outcomes_maps_other_errors_to_lost() {
+        // Any other failure is still a loss: the arm above must
+        // not swallow real outages into NotFound.
+        let failing: Vec<Box<dyn Collector + '_>> = vec![Box::new(FailingCollector {
+            name: "repology",
+            not_found: false,
+        })];
+        let (candidates, outcomes) = collect_outcomes("foo", &failing);
+        assert!(candidates.is_empty());
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].read, CollectorRead::Lost(_)));
+    }
+
+    #[test]
+    fn collect_outcomes_maps_404_to_lost_for_other_collectors() {
+        // A 404 is a fact only where the collector says so
+        // (Repology, PyPI): a 404 from Anitya means its endpoint
+        // is gone, so the sweep reads Partial, never Complete.
+        let failing: Vec<Box<dyn Collector + '_>> = vec![Box::new(FailingCollector {
+            name: "anitya",
+            not_found: true,
+        })];
+        let (candidates, outcomes) = collect_outcomes("foo", &failing);
+        assert!(candidates.is_empty());
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].read, CollectorRead::Lost(_)),
+            "anitya 404 read as {:?}, not Lost",
+            outcomes[0].read
+        );
+    }
+
+    #[test]
+    fn collect_outcomes_maps_pypi_404_to_not_found() {
+        // PyPI maps its own 404 to None, like Repology: an
+        // unknown Python package reads NotFound, not Lost.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_status(
+            "https://pypi.org/pypi/requests/json",
+            404,
+            "not found",
+        );
+        let collectors: Vec<Box<dyn Collector + '_>> =
+            vec![Box::new(pypi::PypiCollector::new(&http))];
+        let (candidates, outcomes) = collect_outcomes("requests", &collectors);
+        assert!(candidates.is_empty());
+        assert_eq!(
+            outcomes,
+            vec![CollectorOutcome {
+                name: "pypi",
+                read: CollectorRead::NotFound,
+            }]
+        );
+    }
+
+    #[test]
+    fn collect_outcomes_maps_garbage_body_to_lost() {
+        // A 200-with-garbage is a failed read, not a miss: the
+        // source answered nothing usable, so the sweep reads
+        // Partial, never Complete.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://release-monitoring.org/api/v2/projects/?name=foo",
+            "not json",
+        );
+        let collectors: Vec<Box<dyn Collector + '_>> =
+            vec![Box::new(anitya::AnityaCollector::new(&http))];
+        let (candidates, outcomes) = collect_outcomes("foo", &collectors);
+        // The URL actually fetched: a canned garbage body for the
+        // right URL must not mask a collector querying the wrong one.
+        assert_eq!(
+            http.gets(),
+            vec!["https://release-monitoring.org/api/v2/projects/?name=foo".to_string()]
+        );
+        assert!(candidates.is_empty());
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].read, CollectorRead::Lost(_)),
+            "garbage Anitya body read as {:?}, not Lost",
+            outcomes[0].read
+        );
+    }
+
+    #[test]
+    fn collect_outcomes_maps_repology_garbage_body_to_lost() {
+        // Same, through Repology: its parse failure is an error,
+        // never a miss.
+        use crate::http::FakeHttpClient;
+        let http =
+            FakeHttpClient::new().with("https://repology.org/api/v1/project/foo", "not json");
+        let collectors: Vec<Box<dyn Collector + '_>> = vec![Box::new(
+            repology::RepologyCollector::with_interval(&http, std::time::Duration::from_secs(0)),
+        )];
+        let (candidates, outcomes) = collect_outcomes("foo", &collectors);
+        // The URL actually fetched: a canned garbage body for the
+        // right URL must not mask a collector querying the wrong one.
+        assert_eq!(
+            http.gets(),
+            vec!["https://repology.org/api/v1/project/foo".to_string()]
+        );
+        assert!(candidates.is_empty());
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].read, CollectorRead::Lost(_)),
+            "garbage Repology body read as {:?}, not Lost",
+            outcomes[0].read
+        );
+    }
+
+    #[test]
+    fn collect_outcomes_maps_anitya_404_to_lost_via_real_collector() {
+        // The 404→Lost pin above runs through a fake; this one
+        // drives the real Anitya collector, so a regression in its
+        // own mapping (or URL) is caught too.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_status(
+            "https://release-monitoring.org/api/v2/projects/?name=foo",
+            404,
+            "not found",
+        );
+        let collectors: Vec<Box<dyn Collector + '_>> =
+            vec![Box::new(anitya::AnityaCollector::new(&http))];
+        let (candidates, outcomes) = collect_outcomes("foo", &collectors);
+        // The URL actually fetched: a canned 404 for the right URL
+        // must not mask a collector querying the wrong one.
+        assert_eq!(
+            http.gets(),
+            vec!["https://release-monitoring.org/api/v2/projects/?name=foo".to_string()]
+        );
+        assert!(candidates.is_empty());
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].read, CollectorRead::Lost(_)),
+            "Anitya 404 read as {:?}, not Lost",
+            outcomes[0].read
+        );
+    }
+
+    #[test]
+    fn collect_outcomes_maps_distrowatch_404_to_lost_via_real_collector() {
+        // Same, through the real Distrowatch collector: a 404 on
+        // its table means the table is gone, so it reads Lost.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_status(
+            "https://distrowatch.com/table.php?distribution=opensuse",
+            404,
+            "not found",
+        );
+        let collectors: Vec<Box<dyn Collector + '_>> =
+            vec![Box::new(distrowatch::DistrowatchCollector::new(&http))];
+        let (candidates, outcomes) = collect_outcomes("foo", &collectors);
+        // The URL actually fetched: a canned 404 for the right URL
+        // must not mask a collector querying the wrong one.
+        assert_eq!(
+            http.gets(),
+            vec!["https://distrowatch.com/table.php?distribution=opensuse".to_string()]
+        );
+        assert!(candidates.is_empty());
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].read, CollectorRead::Lost(_)),
+            "Distrowatch 404 read as {:?}, not Lost",
+            outcomes[0].read
+        );
     }
 }

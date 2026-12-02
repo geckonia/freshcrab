@@ -14,12 +14,15 @@
 //! nothing to the queue.
 
 use crate::collectors::upstream::UpstreamChecker;
-use crate::collectors::{confirmed_candidate, pypi_name, Candidate, Collector};
+use crate::collectors::{
+    confirmed_candidate, pypi_name, Candidate, Collector, CollectorOutcome, CollectorRead,
+};
 use crate::cve::CveValidator;
+use crate::discovery::{CoverageVerdict, PackageCoverage};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::http::{HttpClient, HttpError};
-use crate::queue::UpdateKind;
+use crate::queue::{SourceState, UpdateKind};
 use crate::target::{FactoryPolicy, Target, UpdatePolicy};
 use geectl::error::GeectlError;
 use serde::Serialize;
@@ -101,6 +104,52 @@ impl QueueEntry {
 /// comparison, and there is no CVE validator. The target, policy, and
 /// validator are settable via `with_target` / `with_policy` /
 /// `with_cve_validator`.
+/// The outcome of checking one package (issue #40): the queue
+/// entry, if the package needs an update, plus the per-source
+/// read outcomes — so the sweep's coverage names lost sources and
+/// undetermined packages even when no entry is produced (a
+/// package no source determined never silently exits 0).
+/// `probed` is true when the collectors ran for the package: a
+/// spec with no Version field returns early with no outcomes and
+/// `probed` false, so the sweep can tell "not probed" from
+/// "probed but no collector answered" instead of inferring it
+/// from an empty outcomes list.
+#[derive(Debug)]
+pub struct PackageCheck {
+    pub entry: Option<QueueEntry>,
+    pub outcomes: Vec<CollectorOutcome>,
+    pub probed: bool,
+    /// The upstream confirm error, when the confirm step errored:
+    /// the candidate stays unconfirmed, and the sweep records the
+    /// failure in coverage instead of reading Complete.
+    pub confirm_error: Option<String>,
+}
+
+/// The updater-discovery coverage of one watcher sweep (issue
+/// #40): the per-package per-source states for the daemon core to
+/// apply to the store, the deduped loud warnings, and the sweep
+/// verdict. `checked` counts packages actually probed: a package
+/// whose check errored before probing (Leap refusal, Factory spec
+/// 404) is skipped, not counted as covered or undetermined.
+/// `failed` names those errored packages. A package whose spec
+/// carries no Version field runs no collector — skipped, not
+/// failed, and not counted as checked. The verdict folds `failed` into
+/// `undetermined` (a failed package was determined by no source)
+/// and reads Complete when nothing was checked and nothing failed:
+/// an empty sweep — or one where every package was simply not
+/// probed — has nothing to report (see `check_packages`).
+#[derive(Debug, Clone)]
+pub struct WatchCoverage {
+    pub checked: usize,
+    pub packages: Vec<PackageCoverage>,
+    pub warnings: Vec<String>,
+    /// Packages whose check errored before probing: skipped, not
+    /// covered. Named here so a sweep that checked nothing still
+    /// says what failed instead of reporting a clean sweep.
+    pub failed: Vec<String>,
+    pub verdict: CoverageVerdict,
+}
+
 pub struct Watcher<'a> {
     http: &'a dyn HttpClient,
     factory: FactoryClient<'a>,
@@ -160,7 +209,7 @@ impl<'a> Watcher<'a> {
     /// date, unconfirmed, or when a version is unavailable. In dry-run,
     /// prints what it WOULD queue and returns the entry (the caller
     /// decides whether to persist it; the queue also consults dry-run).
-    pub fn check_package(&self, package: &str) -> Result<Option<QueueEntry>, WatchError> {
+    pub fn check_package(&self, package: &str) -> Result<PackageCheck, WatchError> {
         // Leap targets are planned: fail loudly before any
         // network I/O, so no rate-limited collector requests are burned
         // (and no package names disclosed) for a refused target.
@@ -174,15 +223,43 @@ impl<'a> Watcher<'a> {
         // (404), the collector calls below are wasted work.
         let factory_version = match self.factory.get_version(package)? {
             Some(version) => version,
-            None => return Ok(None),
+            None => {
+                return Ok(PackageCheck {
+                    entry: None,
+                    outcomes: Vec::new(),
+                    probed: false,
+                    confirm_error: None,
+                });
+            }
         };
 
         let collectors = collectors_for(self.http, package);
-        let candidates = crate::collectors::collect(package, &collectors);
+        let (candidates, outcomes) = crate::collectors::collect_outcomes(package, &collectors);
         let upstream_ref = self.upstream.as_deref();
+        // An upstream confirm that errors fails the confirmation:
+        // the candidate stays unconfirmed (never queued on a garbage
+        // upstream response), and the failure is logged.
         let candidate = match confirmed_candidate(&candidates, upstream_ref, package) {
-            Some(candidate) => candidate,
-            None => return Ok(None),
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => {
+                return Ok(PackageCheck {
+                    entry: None,
+                    outcomes,
+                    probed: true,
+                    confirm_error: None,
+                });
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: upstream confirm failed for {package}: {e}; treating as unconfirmed"
+                );
+                return Ok(PackageCheck {
+                    entry: None,
+                    outcomes,
+                    probed: true,
+                    confirm_error: Some(e.to_string()),
+                });
+            }
         };
         let upstream_version = candidate.version.clone();
 
@@ -204,7 +281,12 @@ impl<'a> Watcher<'a> {
                         self.dry_run.note(&format!(
                             "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
                         ));
-                        return Ok(None);
+                        return Ok(PackageCheck {
+                            entry: None,
+                            outcomes,
+                            probed: true,
+                            confirm_error: None,
+                        });
                     }
                     Ok(Some(true)) | Ok(None) => {}
                     Err(e) => {
@@ -234,27 +316,162 @@ impl<'a> Watcher<'a> {
                 entry.source,
                 kind_suffix
             ));
-            Ok(Some(entry))
+            Ok(PackageCheck {
+                entry: Some(entry),
+                outcomes,
+                probed: true,
+                confirm_error: None,
+            })
         } else {
-            Ok(None)
+            Ok(PackageCheck {
+                entry: None,
+                outcomes,
+                probed: true,
+                confirm_error: None,
+            })
         }
     }
 
-    /// Check a list of packages. Returns the queue entries found. A
-    /// package whose check fails (e.g. the Factory spec 404s) is logged
-    /// and skipped; one bad package leaves the run going.
-    pub fn check_packages(&self, packages: &[&str]) -> Vec<QueueEntry> {
+    /// Check a list of packages. Returns the queue entries found
+    /// plus the sweep's coverage: per-package per-source states, the
+    /// deduped lost-source warnings, and the verdict. A package whose
+    /// check fails (e.g. the Factory spec 404s) is logged and skipped;
+    /// one bad package leaves the run going.
+    pub fn check_packages(&self, packages: &[&str]) -> (Vec<QueueEntry>, WatchCoverage) {
         let mut entries = Vec::new();
+        let mut checked = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut covered = Vec::new();
+        let mut lost_sources: Vec<String> = Vec::new();
+        let mut undetermined: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        // One warning per lost source, naming every package it was
+        // lost for (up to five, then a count): deduping on first
+        // sight named only the first package, so a source down for
+        // twenty packages read as down for one. Built after the
+        // sweep, once every affected package is known.
+        let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
         for package in packages {
             match self.check_package(package) {
-                Ok(Some(entry)) => entries.push(entry),
-                Ok(None) => {}
+                Ok(check) => {
+                    if let Some(entry) = check.entry {
+                        entries.push(entry);
+                    }
+                    if !check.probed {
+                        // Not probed: the spec carries no Version
+                        // field, so no collector ran for this
+                        // package. Skipped, not covered — and not
+                        // failed either, never conflated with
+                        // a check that errored. (A missing spec
+                        // 404s and takes the Err arm below, never
+                        // this branch.) The date veto returns after
+                        // probing, so a vetoed package counts as
+                        // checked.
+                        continue;
+                    }
+                    checked += 1;
+                    // An upstream confirm that errored is a coverage
+                    // failure, not a clean unconfirmed read: the
+                    // candidate could not be confirmed, so the sweep
+                    // reports Partial with the failure named — a run
+                    // where single-source candidates cannot confirm
+                    // never reads Complete with zero entries.
+                    let confirm_failed = check.confirm_error.is_some();
+                    if let Some(error) = &check.confirm_error {
+                        warnings.push(format!(
+                            "WARNING: upstream confirm failed for {package}: {error}"
+                        ));
+                    }
+                    let mut sources = Vec::new();
+                    let mut lost = Vec::new();
+                    let mut determined = false;
+                    for outcome in &check.outcomes {
+                        match &outcome.read {
+                            CollectorRead::Ok => {
+                                sources.push((outcome.name.to_string(), SourceState::Ok));
+                                determined = true;
+                            }
+                            // A 404 is a fact about the source, not a
+                            // loss — and not a version: it records Ok
+                            // without determining the package.
+                            CollectorRead::NotFound => {
+                                sources.push((outcome.name.to_string(), SourceState::Ok));
+                            }
+                            CollectorRead::Lost(error) => {
+                                sources.push((outcome.name.to_string(), SourceState::Lost));
+                                lost.push(outcome.name.to_string());
+                                if !lost_sources.iter().any(|name| name == outcome.name) {
+                                    lost_sources.push(outcome.name.to_string());
+                                }
+                                match lost_warnings.iter_mut().find(|(name, reason, _)| {
+                                    name == outcome.name && reason == &error.to_string()
+                                }) {
+                                    Some((_, _, packages)) => {
+                                        packages.push(package.to_string());
+                                    }
+                                    None => lost_warnings.push((
+                                        outcome.name.to_string(),
+                                        error.to_string(),
+                                        vec![package.to_string()],
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    if !determined || confirm_failed {
+                        undetermined.push(package.to_string());
+                    }
+                    covered.push(PackageCoverage {
+                        package: package.to_string(),
+                        sources,
+                        lost,
+                    });
+                }
                 Err(e) => {
                     eprintln!("warning: check failed for {package}: {e}; skipping");
+                    failed.push(package.to_string());
                 }
             }
         }
-        entries
+        // A sweep that checked nothing and failed nothing has
+        // nothing to report: an empty package list, or specs with
+        // no Version field throughout, reads Complete — never a
+        // Partial naming nobody. A failed package was determined
+        // by no source, so it folds into undetermined whether or
+        // not other packages checked: a Factory 404 hiding behind
+        // a clean verdict is the silent-complete the gate must
+        // never see.
+        for (name, error, packages) in &lost_warnings {
+            let mut named = packages
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if packages.len() > 5 {
+                named.push_str(&format!(" (+{} more)", packages.len() - 5));
+            }
+            warnings.push(format!("WARNING: source {name} lost for {named}: {error}"));
+        }
+        undetermined.extend(failed.iter().cloned());
+        let verdict = if lost_sources.is_empty() && undetermined.is_empty() {
+            CoverageVerdict::Complete
+        } else {
+            CoverageVerdict::Partial {
+                lost: lost_sources,
+                undetermined,
+            }
+        };
+        (
+            entries,
+            WatchCoverage {
+                checked,
+                packages: covered,
+                warnings,
+                failed,
+                verdict,
+            },
+        )
     }
 }
 
@@ -330,7 +547,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -338,7 +555,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        let entry = watcher.check_package("foo").unwrap().unwrap();
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.package, "foo");
         assert_eq!(entry.factory_version, "1.9");
         assert_eq!(entry.upstream_version, "2.0");
@@ -377,7 +594,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/libdbus-c%2B%2B/libdbus-c%2B%2B.spec",
@@ -385,7 +602,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        let entry = watcher.check_package("libdbus-c++").unwrap().unwrap();
+        let entry = watcher.check_package("libdbus-c++").unwrap().entry.unwrap();
         assert_eq!(entry.package, "libdbus-c++");
         assert_eq!(entry.factory_version, "1.9");
         assert_eq!(entry.upstream_version, "2.0");
@@ -404,7 +621,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -412,7 +629,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        assert!(watcher.check_package("foo").unwrap().is_none());
+        assert!(watcher.check_package("foo").unwrap().entry.is_none());
     }
 
     #[test]
@@ -435,7 +652,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        assert!(watcher.check_package("foo").unwrap().is_none());
+        assert!(watcher.check_package("foo").unwrap().entry.is_none());
     }
 
     #[test]
@@ -451,7 +668,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -459,7 +676,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        assert!(watcher.check_package("foo").unwrap().is_none());
+        assert!(watcher.check_package("foo").unwrap().entry.is_none());
     }
 
     #[test]
@@ -478,7 +695,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -486,7 +703,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, dry_run);
-        let entry = watcher.check_package("foo").unwrap().unwrap();
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.source, "repology");
         assert_eq!(
             dry_run.plan(),
@@ -508,7 +725,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -516,7 +733,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, dry_run);
-        assert!(watcher.check_package("foo").unwrap().is_some());
+        assert!(watcher.check_package("foo").unwrap().entry.is_some());
         assert!(dry_run.plan().is_empty());
     }
 
@@ -533,7 +750,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -541,7 +758,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        let entry = watcher.check_package("foo").unwrap().unwrap();
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.target, Target::Factory);
         assert_eq!(entry.kind, UpdateKind::Routine);
     }
@@ -589,7 +806,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -597,9 +814,9 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_policy(http, live(), Box::new(AlwaysUpdate));
-        assert!(watcher.check_package("foo").unwrap().is_some());
+        assert!(watcher.check_package("foo").unwrap().entry.is_some());
         let watcher = watcher_with_policy(http, live(), Box::new(NeverUpdate));
-        assert!(watcher.check_package("foo").unwrap().is_none());
+        assert!(watcher.check_package("foo").unwrap().entry.is_none());
     }
 
     /// A validator that panics if called: the Factory path must never
@@ -640,7 +857,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -650,7 +867,7 @@ mod tests {
         let watcher =
             watcher_with_http(http, live()).with_cve_validator(Box::new(PanickingValidator));
         // Would panic if the Factory path consulted the validator.
-        let entry = watcher.check_package("foo").unwrap().unwrap();
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.package, "foo");
     }
 
@@ -667,7 +884,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -693,7 +910,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -701,7 +918,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        assert!(watcher.check_package("foo").unwrap().is_none());
+        assert!(watcher.check_package("foo").unwrap().entry.is_none());
     }
 
     #[test]
@@ -721,7 +938,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/good/good.spec",
@@ -729,9 +946,198 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        let entries = watcher.check_packages(&["bad", "good"]);
+        let (entries, coverage) = watcher.check_packages(&["bad", "good"]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].package, "good");
+        // "bad" errored before probing, so only "good" counts as
+        // checked — but the failed package still folds into the
+        // verdict's undetermined: no source determined it, so the
+        // sweep reads Partial naming it instead of a clean Complete
+        // that would hide the Factory 404.
+        assert_eq!(coverage.checked, 1);
+        assert_eq!(coverage.packages.len(), 1);
+        assert_eq!(coverage.packages[0].package, "good");
+        assert_eq!(coverage.failed, vec!["bad".to_string()]);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec![],
+                undetermined: vec!["bad".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn spec_without_version_is_not_probed() {
+        // A spec with no Version field: the Factory read gives no
+        // version, so no collector runs — the check is explicitly
+        // not probed (and the sweep skips it, never counts it as
+        // checked). A missing spec is different: it 404s and takes
+        // the Err arm, never this branch.
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "Name: foo\nRelease: 1\n",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let check = watcher.check_package("foo").unwrap();
+        assert!(check.entry.is_none());
+        assert!(!check.probed);
+        assert!(check.outcomes.is_empty());
+        let (entries, coverage) = watcher.check_packages(&["foo"]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 0);
+        assert!(coverage.failed.is_empty());
+        // Not probed, not failed: the sweep reads Complete —
+        // there is nothing to report, never an empty Partial.
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+    }
+
+    #[test]
+    fn empty_sweep_reads_complete() {
+        // Nothing to check, nothing failed, nothing lost: the
+        // verdict is Complete, never a Partial naming nobody.
+        let http = FakeHttpClient::new();
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&[]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 0);
+        assert!(coverage.failed.is_empty());
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+    }
+
+    struct FailingUpstream;
+
+    impl crate::collectors::upstream::UpstreamChecker for FailingUpstream {
+        fn confirm(&self, _package: &str, _version: &str) -> Result<bool, HttpError> {
+            Err(HttpError::Other("garbage upstream body".to_string()))
+        }
+    }
+
+    #[test]
+    fn upstream_confirm_error_is_partial_coverage_not_complete() {
+        // A single-source candidate whose upstream confirm errors
+        // is not a clean unconfirmed read: the sweep reports
+        // Partial with the failure named, never Complete with zero
+        // entries.
+        let http = FakeHttpClient::new()
+            .with("https://repology.org/api/v1/project/foo", r#"[]"#)
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": [{"name": "foo", "version": "2.0"}]}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let watcher = Watcher::new(
+            http,
+            FactoryClient::new(obs),
+            Some(Box::new(FailingUpstream)),
+            live(),
+        );
+        let (entries, coverage) = watcher.check_packages(&["foo"]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 1);
+        assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
+        assert!(coverage
+            .warnings
+            .iter()
+            .any(|w| w.contains("upstream confirm failed for foo")));
+    }
+
+    #[test]
+    fn probed_package_counts_as_checked() {
+        // The positive side of the flag: a package whose collectors
+        // ran is probed even when no candidate confirms.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let check = watcher.check_package("foo").unwrap();
+        assert!(check.probed);
+        assert!(!check.outcomes.is_empty());
+    }
+
+    #[test]
+    fn all_error_sweep_reads_partial_not_complete() {
+        // Every package errors before probing (no canned spec
+        // URL): the sweep checked nothing, so it never reads
+        // Complete — and the failed package is named, not just
+        // logged.
+        let http = FakeHttpClient::new();
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["bad"]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 0);
+        assert_eq!(coverage.failed, vec!["bad".to_string()]);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec![],
+                undetermined: vec!["bad".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn lost_source_reads_partial_not_silent() {
+        // The silent loss #40 closes: Anitya fails (no canned
+        // response — the retry-then-swallow path in the skill), but
+        // Repology determines the package, so the entry is still
+        // queued — and the sweep reads Partial with the lost source
+        // named, never a clean Complete.
+        let http = FakeHttpClient::new()
+        .with(
+            "https://repology.org/api/v1/project/good",
+            r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+        )
+        .with(
+            "https://distrowatch.com/table.php?distribution=opensuse",
+            "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+        )
+        .with(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/good/good.spec",
+            "Name: good\nVersion: 1.9\n",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["good"]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(coverage.checked, 1);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["anitya".to_string()],
+                undetermined: vec![],
+            }
+        );
+        assert_eq!(coverage.packages[0].lost, vec!["anitya".to_string()]);
+        assert_eq!(coverage.warnings.len(), 1);
+        assert!(coverage.warnings[0].contains("anitya"));
     }
 
     fn watcher_with_upstream(
@@ -765,7 +1171,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/flowgrind/flowgrind.spec",
@@ -777,7 +1183,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/flowgrind");
-        assert!(watcher.check_package("flowgrind").unwrap().is_none());
+        assert!(watcher.check_package("flowgrind").unwrap().entry.is_none());
     }
 
     #[test]
@@ -794,7 +1200,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/flowgrind/flowgrind.spec",
@@ -806,7 +1212,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, dry_run, "owner/flowgrind");
-        assert!(watcher.check_package("flowgrind").unwrap().is_none());
+        assert!(watcher.check_package("flowgrind").unwrap().entry.is_none());
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would-skip flowgrind: 0.12 is older by release date than 0.8.2"]
@@ -827,7 +1233,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -839,7 +1245,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/foo");
-        let entry = watcher.check_package("foo").unwrap().unwrap();
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.upstream_version, "2.0");
     }
 
@@ -858,7 +1264,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -870,7 +1276,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/foo");
-        assert!(watcher.check_package("foo").unwrap().is_none());
+        assert!(watcher.check_package("foo").unwrap().entry.is_none());
     }
 
     #[test]
@@ -888,7 +1294,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -900,7 +1306,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/foo");
-        let entry = watcher.check_package("foo").unwrap().unwrap();
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.upstream_version, "2.0");
     }
 
@@ -919,7 +1325,7 @@ mod tests {
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
-                "<html></html>",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
@@ -927,7 +1333,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/foo");
-        let entry = watcher.check_package("foo").unwrap().unwrap();
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.upstream_version, "2.0");
     }
 }

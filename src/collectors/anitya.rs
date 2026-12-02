@@ -24,21 +24,28 @@ struct AnityaProject {
 }
 
 /// Parse an Anitya `/api/v2/projects/?name=<name>` response. Returns the
-/// latest version of the first matching project, or None.
-pub fn parse_anitya_response(body: &str) -> Option<Candidate> {
-    let response: AnityaResponse = serde_json::from_str(body).ok()?;
-    let version = response
+/// latest version of the first matching project, or None for a genuine
+/// miss (no items, or no version on the first item). A body that fails
+/// to parse is an error, never a miss: a 200-with-garbage must read
+/// Lost, not NotFound (see `collect_outcomes`).
+pub fn parse_anitya_response(body: &str) -> Result<Option<Candidate>, HttpError> {
+    let response: AnityaResponse = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid Anitya response: {e}")))?;
+    let Some(version) = response
         .items
         .first()
-        .and_then(|project| project.version.clone())?;
-    if version.is_empty() {
-        return None;
+        .and_then(|project| project.version.clone())
+    else {
+        return Ok(None);
+    };
+    if version.trim().is_empty() {
+        return Ok(None);
     }
-    Some(Candidate {
+    Ok(Some(Candidate {
         collector: "anitya",
-        version,
+        version: version.trim().to_string(),
         multi_source: false,
-    })
+    }))
 }
 
 pub struct AnityaCollector<'a> {
@@ -62,7 +69,7 @@ impl<'a> Collector for AnityaCollector<'a> {
         // path encoder (which keeps `+` raw).
         let url = format!("{ANITYA_API}/projects/?name={}", encode_query(package));
         let body = self.http.get(&url)?;
-        Ok(parse_anitya_response(&body))
+        parse_anitya_response(&body)
     }
 }
 
@@ -79,7 +86,7 @@ mod tests {
             ],
             "items_per_page": 25, "page": 1, "total_items": 2
         }"#;
-        let candidate = parse_anitya_response(body).unwrap();
+        let candidate = parse_anitya_response(body).unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
         assert_eq!(candidate.collector, "anitya");
         assert!(!candidate.multi_source);
@@ -88,18 +95,18 @@ mod tests {
     #[test]
     fn no_items_is_none() {
         let body = r#"{"items": [], "items_per_page": 25, "page": 1, "total_items": 0}"#;
-        assert!(parse_anitya_response(body).is_none());
+        assert_eq!(parse_anitya_response(body).unwrap(), None);
     }
 
     #[test]
     fn missing_version_is_none() {
         let body = r#"{"items": [{"name": "foo"}]}"#;
-        assert!(parse_anitya_response(body).is_none());
+        assert_eq!(parse_anitya_response(body).unwrap(), None);
     }
 
     #[test]
-    fn invalid_json_is_none() {
-        assert!(parse_anitya_response("not json").is_none());
+    fn invalid_json_is_err() {
+        assert!(parse_anitya_response("not json").is_err());
     }
 
     #[test]

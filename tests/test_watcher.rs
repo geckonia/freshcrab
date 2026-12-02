@@ -40,7 +40,7 @@ fn watcher_for(foo_spec_version: &str, distrowatch_html: &str) -> Watcher<'stati
 fn behind_on_factory_is_queued() {
     let distrowatch = fixture("distrowatch-opensuse.html");
     let watcher = watcher_for("1.9", &distrowatch);
-    let entry = watcher.check_package("foo").unwrap().unwrap();
+    let entry = watcher.check_package("foo").unwrap().entry.unwrap();
     assert_eq!(entry.package, "foo");
     assert_eq!(entry.factory_version, "1.9");
     assert_eq!(entry.upstream_version, "2.0");
@@ -54,23 +54,30 @@ fn behind_on_factory_is_queued() {
 fn up_to_date_is_not_queued() {
     let distrowatch = fixture("distrowatch-opensuse.html");
     let watcher = watcher_for("2.0", &distrowatch);
-    assert!(watcher.check_package("foo").unwrap().is_none());
+    assert!(watcher.check_package("foo").unwrap().entry.is_none());
 }
 
 #[test]
 fn distrowatch_fixture_parses() {
     // The fixture lists foo 2.0, bar 1.0, baz 3.0~rc1.
     let html = fixture("distrowatch-opensuse.html");
-    let candidate =
-        freshcrab::collectors::distrowatch::parse_distrowatch_page(&html, "foo").unwrap();
+    let candidate = freshcrab::collectors::distrowatch::parse_distrowatch_page(&html, "foo")
+        .unwrap()
+        .unwrap();
     assert_eq!(candidate.version, "2.0");
-    assert!(freshcrab::collectors::distrowatch::parse_distrowatch_page(&html, "qux").is_none());
+    assert!(
+        freshcrab::collectors::distrowatch::parse_distrowatch_page(&html, "qux")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
 fn repology_fixture_newest_wins() {
     let body = fixture("repology-foo.json");
-    let candidate = freshcrab::collectors::repology::parse_repology_response(&body).unwrap();
+    let candidate = freshcrab::collectors::repology::parse_repology_response(&body)
+        .unwrap()
+        .unwrap();
     assert_eq!(candidate.version, "2.0");
     assert!(candidate.multi_source);
 }
@@ -78,14 +85,18 @@ fn repology_fixture_newest_wins() {
 #[test]
 fn anitya_fixture_version() {
     let body = fixture("anitya-foo.json");
-    let candidate = freshcrab::collectors::anitya::parse_anitya_response(&body).unwrap();
+    let candidate = freshcrab::collectors::anitya::parse_anitya_response(&body)
+        .unwrap()
+        .unwrap();
     assert_eq!(candidate.version, "2.0");
 }
 
 #[test]
 fn pypi_fixture_version() {
     let body = fixture("pypi-requests.json");
-    let candidate = freshcrab::collectors::pypi::parse_pypi_response(&body).unwrap();
+    let candidate = freshcrab::collectors::pypi::parse_pypi_response(&body)
+        .unwrap()
+        .unwrap();
     assert_eq!(candidate.version, "2.32.3");
 }
 
@@ -115,7 +126,7 @@ fn dry_run_watcher_prints_would_queue_and_writes_nothing() {
         Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
     let dry_run: &'static DryRun = Box::leak(Box::new(dry_run));
     let watcher = Watcher::new(http, FactoryClient::new(obs), None, dry_run);
-    let entry = watcher.check_package("foo").unwrap().unwrap();
+    let entry = watcher.check_package("foo").unwrap().entry.unwrap();
     assert_eq!(entry.source, "repology");
     assert_eq!(
         dry_run.plan(),

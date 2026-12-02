@@ -42,7 +42,7 @@ use crate::review_queue::{
     target_package, ActionBudget, ReviewStage,
 };
 };
-use crate::watcher::Watcher;
+use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
@@ -67,6 +67,45 @@ pub struct PipelineReport {
     /// The stdout JSON: the dispatch report, or the watcher
     /// entries in report-only mode.
     pub stdout_json: String,
+}
+
+/// Apply a sweep's per-source states to the store, for entries the
+/// sweep is still working on only. `Queue::add` above refreshes
+/// entries in place and resets their states, so the states land
+/// here, after the add — not on the watcher entries. A package with
+/// no entry (up to date, or skipped by dedup) carries no state: the
+/// coverage verdict still names it when no source determined it.
+///
+/// A `done` entry is never re-dated: `set_source_state` bumps
+/// `updated_at` unconditionally, and `srs_filed_today` counts a
+/// `done` entry with an `sr_id` whose `updated_at` is today — so
+/// recording states for `done` entries re-dates every historical
+/// filing on every sweep, and once the total ever filed reaches the
+/// daily SR cap the dispatcher dispatches nothing, forever (the
+/// cap counts ever-filed `done` entries, never just today's).
+/// `pending` and `in_progress` entries are the sweep's live work;
+/// anything else (`done`, `escalated`, `blocked`) keeps its states
+/// from when it was live. Failures to record one package's states
+/// warn and move on, never fail the run.
+fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: &DryRun) {
+    for package_coverage in &coverage.packages {
+        let Some(entry) = queue.find(&package_coverage.package) else {
+            continue;
+        };
+        if !matches!(entry.status.as_str(), "pending" | "in_progress") {
+            continue;
+        }
+        for (source, state) in &package_coverage.sources {
+            if let Err(e) =
+                queue.set_source_state(&package_coverage.package, source, *state, dry_run)
+            {
+                eprintln!(
+                    "updater discovery: cannot record source {source} state for {}: {e}",
+                    package_coverage.package
+                );
+            }
+        }
+    }
 }
 
 /// Run one full pipeline pass over `queue` with `config`.
@@ -98,7 +137,7 @@ pub fn run_pipeline_once(
     dry_run: &DryRun,
     observer: Option<&mut Observer>,
 ) -> Result<PipelineReport, String> {
-    let entries = match packages {
+    let (entries, coverage) = match packages {
         Some(list) => {
             let in_scope: Vec<&str> = list
                 .iter()
@@ -205,6 +244,36 @@ pub fn run_pipeline_once(
     }
     if let Err(e) = queue.save(dry_run) {
         return Err(e.to_string());
+    }
+
+    // Updater discovery (issue #40, component 2): apply the
+    // sweep's per-source states to the store. A partial sweep
+    // degrades with warnings and the verdict, never a silent exit 0.
+    record_coverage_states(queue, &coverage, dry_run);
+    for warning in &coverage.warnings {
+        eprintln!("updater discovery: {warning}");
+    }
+    match &coverage.verdict {
+        crate::discovery::CoverageVerdict::Complete => {
+            eprintln!(
+                "updater discovery: coverage Complete, {} package(s) checked",
+                coverage.checked
+            );
+        }
+        crate::discovery::CoverageVerdict::CompleteExceptDeliberate(skips) => {
+            eprintln!(
+                "updater discovery: coverage Complete except deliberate skips: {}",
+                skips.join(", ")
+            );
+        }
+        crate::discovery::CoverageVerdict::Partial { lost, undetermined } => {
+            eprintln!(
+                "updater discovery: coverage Partial, {} package(s) checked, lost sources: {}, undetermined packages: {}",
+                coverage.checked,
+                lost.join(", "),
+                undetermined.join(", ")
+            );
+        }
     }
 
     // The review queue discovers submissions across all configured
@@ -910,8 +979,11 @@ fn run_reviewer_discovery_with(
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
+    use crate::discovery::{CoverageVerdict, PackageCoverage, SourceState};
     use crate::http::FakeHttpClient;
+    use crate::queue::UpdateKind;
     use crate::review_queue::{Instance, InstanceScan};
+    use crate::target::Target;
 
     fn tmp_path() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1027,5 +1099,96 @@ mod discovery_tests {
             .warnings
             .iter()
             .all(|warning| !warning.contains('\n')));
+    }
+
+    #[test]
+    fn coverage_states_skip_done_entries() {
+        // The SR-cap livelock: recording a sweep's states for a
+        // `done` entry re-dates its filing (`set_source_state`
+        // bumps `updated_at`, and `srs_filed_today` counts a `done`
+        // entry with an `sr_id` whose `updated_at` is today), so
+        // once the total ever filed reaches the daily cap the
+        // dispatcher dispatches nothing, forever. Only `pending`
+        // and `in_progress` entries are the sweep's live work.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "bar",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // foo filed its SR yesterday: `done` with an id and an old
+        // stamp. bar is still pending.
+        queue.mark_filed("foo", "1400001", &dry_run).unwrap();
+        queue.save(&dry_run).unwrap();
+        drop(queue);
+        let yesterday = (now_unix() - 86400).to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for entry in value["entries"].as_array_mut().expect("entries array") {
+            if entry["package"] == "foo" {
+                entry["updated_at"] = serde_json::Value::String(yesterday.clone());
+            }
+        }
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+        let mut queue = Queue::open(&path).unwrap();
+        assert_eq!(queue.find("foo").unwrap().status, "done");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+        // Yesterday's filing counts for yesterday, not today.
+        assert_eq!(queue.srs_filed_today(), 0);
+        let coverage = WatchCoverage {
+            checked: 2,
+            packages: vec![
+                PackageCoverage {
+                    package: "foo".to_string(),
+                    sources: vec![("repology".to_string(), SourceState::Ok)],
+                    lost: Vec::new(),
+                },
+                PackageCoverage {
+                    package: "bar".to_string(),
+                    sources: vec![("repology".to_string(), SourceState::Ok)],
+                    lost: Vec::new(),
+                },
+            ],
+            warnings: Vec::new(),
+            failed: Vec::new(),
+            verdict: CoverageVerdict::Complete,
+        };
+        record_coverage_states(&mut queue, &coverage, &dry_run);
+        // The done entry keeps no states from this sweep and its
+        // filing stays filed yesterday: the sweep never re-dated it.
+        assert!(queue.find("foo").unwrap().source_states.is_empty());
+        assert_eq!(queue.srs_filed_today(), 0);
+        // The pending entry records the sweep's states.
+        assert_eq!(
+            queue.find("bar").unwrap().source_states.get("repology"),
+            Some(&SourceState::Ok)
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 }
