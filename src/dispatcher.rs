@@ -36,11 +36,14 @@
 //! the worker, gated by the dry-run guard. In dry-run the dispatcher
 //! logs the would-do plan for each entry and changes no queue state.
 //!
-//! Crash recovery: entries stranded in `in_progress` (`Queue::pending`
-//! only matches `pending`) are reset to `pending` at the start of every
-//! run, and locks a crashed run left behind are reclaimed
-//! (`Queue::reclaim_stale`: no intent requeues, an unreconciled action
-//! intent parks the entry for manual handling). The dispatcher takes the
+//! Crash recovery: locks a crashed run left behind are reclaimed
+//! first (`Queue::reclaim_stale`: no intent requeues, an unreconciled action
+//! intent parks the entry for manual handling), and entries stranded
+//! in `in_progress` (`Queue::pending` only matches `pending`) are
+//! reset to `pending` after it. The order matters: the reset drops
+//! the lock (`Queue::set_status` releases the assignment on leaving
+//! `in_progress`), so resetting first would strip the locks reclaim
+//! needs to see, and intent-carrying locks would never park. The dispatcher takes the
 //! assignment lock on each entry before the worker runs
 //! (`Queue::lock_entry`, executor `dispatcher`) and releases it once the
 //! outcome is recorded; the status still stays `pending` while the worker
@@ -67,17 +70,32 @@
 //! the cap is a local guard.
 
 use crate::config::Config;
+use crate::discovery::{dispatch_gate, GateError, GateInput, GateKind};
 use crate::dry_run::DryRun;
 use crate::observer::{BudgetDecision, Observer, Reservation};
-use crate::queue::{now_unix, Queue, QueueError};
+use crate::queue::{now_unix, Queue, QueueEntry, QueueError};
 use crate::worker::{Worker, WorkerOutcome};
 use serde::Serialize;
+
+/// The forge reads the dispatch gate needs (issue #40, component
+/// 5): the gate inputs for one queued package, built from the
+/// store's review records plus live OBS reads. The production
+/// implementation lives in `crate::pipeline`; tests substitute a
+/// fake returning a canned input.
+pub trait GateSource {
+    fn gate_input(
+        &self,
+        queue: &Queue,
+        package: &str,
+        entry: &QueueEntry,
+    ) -> Result<GateInput, GateError>;
+}
 
 /// One entry's outcome in a dispatch run, for the report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DispatchEntryOutcome {
     pub package: String,
-    /// `filed`, `planned`, `skipped`, or `escalated`.
+    /// `filed`, `planned`, `skipped`, `escalated`, or `gated`.
     pub outcome: String,
     /// Why (for skipped/escalated), or the SR id (for filed).
     pub reason: String,
@@ -121,19 +139,54 @@ fn release_reservation(observer: &mut Option<&mut Observer>, reservation: Option
 
 /// The dispatcher. Holds the worker (which drives OBS through the gateway),
 /// the config (concurrency, daily SR cap), and the dry-run mode.
+/// The verdict kind as the operator reads it in the log and
+/// the gated outcome's reason.
+fn gate_kind_name(kind: GateKind) -> &'static str {
+    match kind {
+        GateKind::Stop => "STOP",
+        GateKind::Incoming => "INCOMING",
+        GateKind::LandedStop => "landed-STOP",
+        GateKind::Forward => "FORWARD",
+        GateKind::Proceed => "PROCEED",
+        GateKind::CheckFailed => "CHECK-FAILED",
+    }
+}
+
 pub struct Dispatcher<'a> {
     worker: &'a Worker<'a>,
     config: &'a Config,
     dry_run: &'a DryRun,
+    gate_source: &'a dyn GateSource,
 }
 
 impl<'a> Dispatcher<'a> {
-    pub fn new(worker: &'a Worker<'a>, config: &'a Config, dry_run: &'a DryRun) -> Self {
+    pub fn new(
+        worker: &'a Worker<'a>,
+        config: &'a Config,
+        dry_run: &'a DryRun,
+        gate_source: &'a dyn GateSource,
+    ) -> Self {
         Dispatcher {
             worker,
             config,
             dry_run,
+            gate_source,
         }
+    }
+
+    /// Best-effort flush for abort paths: save the queue first so
+    /// batch-start reclaim/park state lands, then flush the pending
+    /// notifications so landed outcomes are not lost with the
+    /// process. A failed save discards the pending notifications
+    /// instead of flushing state that never landed (the
+    /// `record_outcome` save-failure pattern); the flush still
+    /// sends retries, which report state that already landed.
+    fn flush_on_abort(&self, queue: &mut Queue) {
+        if let Err(e) = queue.save(self.dry_run) {
+            eprintln!("abort flush: cannot save queue: {e}; discarding pending notifications");
+            queue.notifier().discard_pending();
+        }
+        queue.notifier().flush(self.dry_run);
     }
 
     /// Dispatch the pending queue entries. Returns the report. Each run
@@ -166,19 +219,17 @@ impl<'a> Dispatcher<'a> {
         queue: &mut Queue,
         observer: Option<&mut Observer>,
     ) -> Result<DispatchReport, QueueError> {
-        // Crash recovery (see the module docs): entries stranded in
-        // `in_progress` by a crashed earlier run go back to `pending`
-        // before the batch is taken, so this run retries them.
-        let recovered = queue.reset_stale_in_progress(self.dry_run)?;
-        if recovered > 0 && self.dry_run.live() {
-            eprintln!("recovered {recovered} stranded in_progress queue entries");
-        }
-        // Lock recovery, same crash story one level down: locks a
-        // crashed run left behind are reclaimed (requeued, or parked
-        // when they carry an unreconciled action intent) before the
-        // batch is taken. The daemon's run start does the same
-        // reclaim; doing it here too keeps the one-shot path from
-        // tripping over a stale lock a crashed daemon left behind.
+        // Lock recovery first, crash recovery second (see the module
+        // docs): locks a crashed run left behind are reclaimed
+        // (requeued, or parked when they carry an unreconciled
+        // action intent) before the batch is taken. The reset below
+        // clears `in_progress` entries back to `pending` through
+        // `set_status` — which drops the lock — so resetting first
+        // would strip the locks reclaim needs to see, and
+        // intent-carrying locks would never park. The daemon's run
+        // start does the same reclaim; doing it here too keeps the
+        // one-shot path from tripping over a stale lock a crashed
+        // daemon left behind.
         let now = now_unix();
         let reclaimed = queue.reclaim_stale(now, self.dry_run)?;
         if self.dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
@@ -188,6 +239,15 @@ impl<'a> Dispatcher<'a> {
                 reclaimed.requeued,
                 reclaimed.parked
             );
+        }
+        // Crash recovery: entries stranded in `in_progress` by a
+        // crashed earlier run go back to `pending` before the batch
+        // is taken, so this run retries them. Runs after reclaim,
+        // so entries reclaim already handled (requeued or parked)
+        // are not reset again.
+        let recovered = queue.reset_stale_in_progress(self.dry_run)?;
+        if recovered > 0 && self.dry_run.live() {
+            eprintln!("recovered {recovered} stranded in_progress queue entries");
         }
         // Dispatch order comes from Queue::pending_prioritized():
         // security first, then hotfixes, then routine, with the
@@ -223,6 +283,64 @@ impl<'a> Dispatcher<'a> {
                 ));
                 break;
             }
+            // Dispatch gate (issue #40, component 5): the
+            // preflight verdict for this package, before any budget
+            // is reserved or lock taken — a gated entry spends
+            // nothing. A non-Proceed verdict records a "gated"
+            // outcome and skips the worker, including CheckFailed:
+            // the gate could not read this package's inputs, so the
+            // package waits for the next run — one unreadable
+            // package must not abort the whole batch. A gate that
+            // errors (a usage error, an unreadable input) records a
+            // "skipped" outcome the same way. Systemic failures —
+            // auth, budget, save — still abort the run below.
+            let verdict = match self
+                .gate_source
+                .gate_input(queue, &entry.package, entry)
+                .and_then(dispatch_gate)
+            {
+                Ok(verdict) => verdict,
+                Err(e) => {
+                    eprintln!("dispatch gate: {} failed: {e}; skipping", entry.package);
+                    report.skipped += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        outcome: "skipped".to_string(),
+                        reason: format!("dispatch gate failed for {}: {e}", entry.package),
+                        sr_id: None,
+                    });
+                    self.record_outcome(
+                        queue,
+                        report.outcomes.last().expect("outcome just pushed"),
+                    )?;
+                    continue;
+                }
+            };
+            match verdict.kind {
+                GateKind::Proceed => {}
+                kind => {
+                    for notice in &verdict.notices {
+                        eprintln!("dispatch gate: {} notice: {notice}", entry.package);
+                    }
+                    eprintln!(
+                        "dispatch gate: {} gated ({}): {}",
+                        strip_newlines(&entry.package),
+                        gate_kind_name(kind),
+                        verdict.reasons.join("; ")
+                    );
+                    report.skipped += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        outcome: "gated".to_string(),
+                        reason: format!("{}: {}", gate_kind_name(kind), verdict.reasons.join("; ")),
+                        sr_id: None,
+                    });
+                    continue;
+                }
+            }
+            for notice in &verdict.notices {
+                eprintln!("dispatch gate: {} notice: {notice}", entry.package);
+            }
             // Reserve the observer budget for this action unit
             // before the worker runs: the reservation holds the
             // budget to finish or roll the unit back, and the
@@ -246,6 +364,7 @@ impl<'a> Dispatcher<'a> {
                         break;
                     }
                     Err(e) => {
+                        self.flush_on_abort(queue);
                         return Err(QueueError(format!(
                             "budget check failed ({e}); stopping dispatch"
                         )));
@@ -362,27 +481,17 @@ impl<'a> Dispatcher<'a> {
                         // problem: stop the batch and fail the run loudly
                         // instead of escalating package by package. The
                         // entry stays pending — the next run retries it
-                        // once the credentials are fixed. The queue skips a second save here:
-                        // filings already made are safe
-                        // (each was saved immediately, `mark_filed` + `save`
-                        // per filing), but this entry's still-pending state
-                        // and any earlier in-memory mutations (escalations,
-                        // skips, the stale-reset) are unsaved — all are
-                        // re-derived on the next run, so nothing is lost.
-                        // The unit's outcome was not recorded, so its
-                        // spend is not claimed either: the shared cleanup
-                        // below releases the reservation and the lock.
-                        // The batch stops here with the queue unsaved:
-                        // drop the notifications recorded so far, so
-                        // the next stage's flush cannot send them for
-                        // state that never landed — then flush the
-                        // retries: they report state that already
-                        // landed, and the dispatcher is the last stage,
-                        // so no later flush exists to send them. The
-                        // flush sends retries-only: the recorded events
-                        // were just discarded.
-                        queue.notifier().discard_pending();
-                        queue.notifier().flush(self.dry_run);
+                        // once the credentials are fixed. The queue saves
+                        // first, like every other abort path: filings
+                        // already made were saved immediately, and
+                        // per-entry saves landed the earlier outcomes,
+                        // so the pending notifications report state that
+                        // landed — discarding them would lose the landed
+                        // notifications. The unit's outcome was not
+                        // recorded, so its spend is not claimed either:
+                        // the shared cleanup below releases the
+                        // reservation and the lock.
+                        self.flush_on_abort(queue);
                         return Err(QueueError(format!(
                         "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
                     )));
@@ -509,7 +618,7 @@ impl<'a> Dispatcher<'a> {
 mod tests {
     use super::*;
     use crate::dry_run::DryRun;
-    use crate::http::{HttpClient, HttpError};
+    use crate::http::{FakeHttpClient, HttpClient, HttpError};
     use crate::notify::{Notifier, NotifyEvent};
     use crate::obs_gateway::{FakeObsGateway, ObsGateway};
     use crate::queue::{DedupChecks, QueueEntry, UpdateKind};
@@ -539,6 +648,68 @@ mod tests {
 
     fn entry(package: &str, kind: UpdateKind) -> QueueEntry {
         QueueEntry::new(package, "1.9", "2.0", "repology", &Target::Factory, kind)
+    }
+
+    /// A gate source returning a canned input for every package.
+    struct FakeGateSource {
+        input: GateInput,
+        results: BuildResults,
+        /// The devel package name the canned matrix belongs to:
+        /// the judge runs on this name, not the entry's Factory
+        /// name.
+        results_package: String,
+        /// Fail the gate for this package (a test-injected abort);
+        /// `None` gates every package normally.
+        fail_gate_for: Option<String>,
+        /// Return a STOP verdict for this package only (a
+        /// test-injected gate); `None` gates every package from the
+        /// canned input.
+        stop_for: Option<String>,
+    }
+
+    impl GateSource for FakeGateSource {
+        fn gate_input(
+            &self,
+            _queue: &Queue,
+            _package: &str,
+            _entry: &QueueEntry,
+        ) -> Result<GateInput, GateError> {
+            if self.fail_gate_for.as_deref() == Some(package) {
+                return Err(GateError(format!(
+                    "gate input unreadable for {package} (test-injected failure)"
+                )));
+            }
+            if self.stop_for.as_deref() == Some(package) {
+                // A STOP verdict for this package only: an
+                // outgoing request already in flight — the batch
+                // must still process later packages.
+                return Ok(GateInput {
+                    outgoing: vec!["obs:1".to_string()],
+                    ..self.input.clone()
+                });
+            }
+            Ok(self.input.clone())
+        }
+    }
+
+    /// A Proceed-shaped gate input: no devel scmsync, nothing in
+    /// flight, nothing landed — the worker runs.
+    fn proceed_input(package: &str) -> GateInput {
+        GateInput {
+            package: package.to_string(),
+            devel_scmsync: Some(false),
+            ..GateInput::default()
+        }
+    }
+
+    fn allow_gate() -> FakeGateSource {
+        FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        }
     }
 
     /// A canned gateway for Factory packages: a devel project, a
@@ -706,7 +877,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.planned, 1);
@@ -745,7 +917,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.planned, 2);
@@ -775,11 +948,726 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(2, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // Concurrency 2: only two of the three entries dispatched.
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.planned, 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn gate_stop_skips_worker_and_records_gated() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: GateInput {
+                outgoing: vec!["obs:1".to_string()],
+                ..proceed_input("foo")
+            },
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "gated");
+        assert!(report.outcomes[0].reason.contains("STOP"));
+        assert!(report.outcomes[0].reason.contains("obs:1"));
+        // A gated entry takes no lock and changes no queue state.
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn gate_incoming_records_gated() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: GateInput {
+                contributor_incoming: vec!["obs:2".to_string()],
+                ..proceed_input("foo")
+            },
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.outcomes[0].outcome, "gated");
+        assert!(report.outcomes[0].reason.contains("INCOMING"));
+        assert!(report.outcomes[0].reason.contains("obs:2"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn gate_check_failed_skips_the_package() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: GateInput {
+                devel_scmsync: None,
+                ..proceed_input("foo")
+            },
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        // CheckFailed is a "gated" outcome for this package, not a
+        // run failure: the gate could not read foo's inputs, so foo
+        // waits for the next run — one unreadable package must not
+        // abort the whole batch.
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "gated");
+        assert!(report.outcomes[0].reason.contains("CHECK-FAILED"));
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn gate_error_skips_the_package_and_later_packages_file() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("bar", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(2, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: Some("foo".to_string()),
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        // A gate that errors skips this package, never the batch:
+        // foo's unreadable input records "skipped" and bar files.
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(report.outcomes[1].package, "bar");
+        assert_eq!(report.outcomes[1].outcome, "filed");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert_eq!(queue.find("bar").unwrap().status, "done");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn auth_rejected_flushes_landed_state_and_saves_the_filing() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["foo", "bar", "baz"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        // A landed event whose send failed (queued for retry) plus
+        // a pending event recorded since: the auth abort must flush
+        // both, not discard them — the queue saves first, so both
+        // report state that landed.
+        let client = seed_retry(&mut queue);
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        gateway.auth_reject_for = Some("bar".to_string());
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(2, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
+        assert!(
+            err.to_string().contains("authentication rejected"),
+            "error was: {err}"
+        );
+        // foo filed before bar hit the bad credentials, and the
+        // filing is saved — in memory and on disk.
+        assert_eq!(queue.find("foo").unwrap().status, "done");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+        // The batch stops at the first auth rejection: baz is never
+        // checked, let alone dispatched.
+        assert_eq!(queue.find("baz").unwrap().status, "pending");
+        assert_eq!(gateway.has_open_sr_calls(), vec!["foo", "bar"]);
+        // The abort flushed the landed notifications instead of
+        // discarding them: the retry and the pending event both post.
+        let posted = client.posted();
+        assert!(
+            posted.iter().any(|(_, body)| body.contains("seed reason")),
+            "posted was: {posted:?}"
+        );
+        assert!(
+            posted.iter().any(|(_, body)| body.contains("other reason")),
+            "posted was: {posted:?}"
+        );
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        assert_eq!(queue.find("foo").unwrap().status, "done");
+        let decisions = queue.decisions();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].package, "foo");
+        assert_eq!(decisions[0].decision, "filed");
+        assert_eq!(decisions[0].landed_id.as_deref(), Some("1400001"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A one-cell build-results matrix for `package` with the
+    /// given package code.
+    fn results_for(package: &str, code: &str) -> BuildResults {
+        BuildResults {
+            state: None,
+            results: vec![geectl::obs::BuildResult {
+                project: "devel:languages:python".to_string(),
+                repository: "openSUSE_Factory".to_string(),
+                arch: "x86_64".to_string(),
+                code: "published".to_string(),
+                state: "published".to_string(),
+                dirty: false,
+                details: None,
+                statuses: vec![geectl::obs::PackageBuildStatus {
+                    package: package.to_string(),
+                    code: code.to_string(),
+                    details: None,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn waiting_recheck_keeps_the_window_start() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        // Pending for 1700s already — inside the 1800s STUCK
+        // window — and due for recheck: the re-dispatch must keep
+        // the verdict Pending and the original window start, not
+        // restart the window at the batch clock.
+        let window_start = now_unix() - 1700;
+        queue
+            .set_wait_state(
+                "foo",
+                WaitState {
+                    verdict: BuildWaitVerdict::Pending,
+                    next_check_at: now_unix() - 10,
+                    reason: "build in flight".to_string(),
+                    recorded_at: window_start,
+                },
+                &live,
+            )
+            .unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo", "scheduled"),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        let wait = queue
+            .find("foo")
+            .unwrap()
+            .wait
+            .as_ref()
+            .expect("wait state kept");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Pending);
+        assert_eq!(wait.recorded_at, window_start);
+        // The next check moves forward from the fresh per-entry
+        // clock, not the stale window start.
+        assert!(wait.next_check_at > now_unix());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn waiting_records_a_fresh_timestamp_on_a_slow_batch() {
+        // The build-results read takes two seconds: the wait
+        // state must be stamped with the fresh per-entry clock,
+        // not the batch-start `now` — a batch-start stamp would
+        // read `start` (or `start + 1` across a second
+        // boundary), never `start + 2`.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = SlowGateSource {
+            inner: FakeGateSource {
+                input: proceed_input("foo"),
+                results: results_for("foo", "scheduled"),
+                results_package: "foo".to_string(),
+                fail_gate_for: None,
+                stop_for: None,
+            },
+            delay: std::time::Duration::from_secs(2),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let start = now_unix();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        let wait = queue
+            .find("foo")
+            .unwrap()
+            .wait
+            .as_ref()
+            .expect("wait state recorded");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Pending);
+        assert!(
+            wait.recorded_at > start + 1,
+            "wait stamped with the batch-start clock: recorded_at={} start={}",
+            wait.recorded_at,
+            start
+        );
+        assert_eq!(
+            wait.next_check_at,
+            wait.recorded_at + next_check_delay(BuildWaitVerdict::Pending)
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn abort_flushes_the_landed_escalation() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("bar", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        // foo's worker escalates on a devel-version read failure;
+        // bar's gate then skips bar, and the run completes.
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(2, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: Some("bar".to_string()),
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[1].package, "bar");
+        assert_eq!(report.outcomes[1].outcome, "skipped");
+        // The end-of-run flush posts foo's escalation notification
+        // instead of dying with the process: the parked escalation
+        // never re-notifies on the next run, so this flush is the
+        // only send.
+        let posted = client.posted();
+        assert!(!posted.is_empty());
+        assert!(
+            posted
+                .iter()
+                .any(|(_, body)| body.contains("foo escalated")),
+            "posted was: {posted:?}"
+        );
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn failed_build_records_wait_and_never_files() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo", "failed"),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        assert!(report.outcomes[0].reason.contains("failed"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        let wait = entry.wait.as_ref().expect("wait state recorded");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        assert!(wait.next_check_at > now_unix());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn renamed_devel_build_is_judged_on_the_devel_name() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        // The devel package is renamed: the matrix carries a failed
+        // cell for `foo-renamed`, nothing for the Factory name
+        // `foo`. Judged on the Factory name the matrix would read
+        // NoAnswer and the dispatcher would file on the failed
+        // build; judged on the devel name it waits.
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo-renamed", "failed"),
+            results_package: "foo-renamed".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        assert!(report.outcomes[0].reason.contains("failed"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        let wait = entry.wait.as_ref().expect("wait state recorded");
+        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn green_build_clears_stale_wait_and_dispatches() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .set_wait_state(
+                "foo",
+                WaitState {
+                    verdict: BuildWaitVerdict::Pending,
+                    // Due: the batch only reconsiders entries whose
+                    // next-check time has passed.
+                    next_check_at: now_unix() - 10,
+                    reason: "build in flight".to_string(),
+                    recorded_at: now_unix() - 100,
+                },
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo", "succeeded"),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 1);
+        assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert!(entry.wait.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn no_answer_build_clears_stale_wait_and_dispatches() {
+        // Like the green build: a package with no build cells reads
+        // NoAnswer and proceeds — nothing builds it there, so there
+        // is nothing to wait on, and a wait recorded against an
+        // earlier read must clear instead of lingering for a later
+        // scheduled-only read to escalate off its stale window.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .set_wait_state(
+                "foo",
+                WaitState {
+                    verdict: BuildWaitVerdict::Pending,
+                    // Due: the batch only reconsiders entries whose
+                    // next-check time has passed.
+                    next_check_at: now_unix() - 10,
+                    reason: "build in flight".to_string(),
+                    recorded_at: now_unix() - 100,
+                },
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        // No build cells at all: the judge reads NoAnswer.
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 1);
+        assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert!(entry.wait.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_reclaims_intent_lock_before_resetting_in_progress() {
+        // Crash-recovery order: reclaim runs before the
+        // `in_progress` reset, so a stale lock carrying an
+        // unreconciled action intent parks (escalates) instead of
+        // being stripped by the reset and requeued. Before the
+        // swap the reset cleared the lock first, reclaim saw
+        // nothing, and the entry dispatched again.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.set_status("foo", "in_progress", &live).unwrap();
+        // Locked long ago: the lock is reclaimable at dispatch
+        // time (`now_unix()` is far past 1000 + 1h).
+        queue.lock_entry("foo", "worker-1", 1000, &live).unwrap();
+        queue
+            .record_action_intent("foo", "file SR 1401757 for foo", &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 0);
+        assert!(report.outcomes.is_empty());
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("file SR 1401757 for foo"));
+        assert!(entry.lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -814,7 +1702,8 @@ mod tests {
         // Daily cap 1: only the first entry files; the second is skipped
         // with the cap reason.
         let cfg = config(4, 1);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 1);
         // The cap-exhausted entry was never attempted, so it has no
@@ -857,7 +1746,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 0);
@@ -899,7 +1789,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(format!("{err}").contains("authentication rejected"));
         // bar was never reached: the batch stopped at foo — the
@@ -917,8 +1808,9 @@ mod tests {
         // The dispatcher is the last stage: an auth rejection
         // aborts the run, so a retry from an earlier transient
         // webhook failure would die here if the abort dropped
-        // it — the abort flushes retries-only after discarding
-        // the recorded events.
+        // it — the abort saves the queue first, then flushes, so
+        // the retry and the recorded event both post: both report
+        // state that landed.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -943,15 +1835,16 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(format!("{err}").contains("authentication rejected"));
-        // The retry fired on the abort path; the recorded event
-        // did not.
+        // The retry fired on the abort path — and the recorded
+        // event fired too, because the abort saved first.
         let posted = client.posted();
-        assert_eq!(posted.len(), 2);
-        assert!(posted.iter().all(|(_, body)| body.contains("seed-pkg")));
-        assert!(posted.iter().all(|(_, body)| !body.contains("other-pkg")));
+        assert_eq!(posted.len(), 4);
+        assert!(posted.iter().any(|(_, body)| body.contains("seed-pkg")));
+        assert!(posted.iter().any(|(_, body)| body.contains("other-pkg")));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -980,7 +1873,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let _err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         // The retry fired on the abort path; the recorded event
         // did not.
@@ -1015,7 +1909,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let _err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         // The retry fired on the abort path; the escalation
         // recorded during this run did not (its save failed).
@@ -1054,7 +1949,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The stranded entry was reset to pending, dispatched, and
         // filed — not lost.
@@ -1087,7 +1983,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 1);
         // The assignment lock is released once the outcome is
@@ -1122,7 +2019,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.planned, 1);
         // Dry-run plans the lock and takes none: no lock, no
@@ -1171,7 +2069,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // foo is skipped, not stolen; bar files.
         assert_eq!(report.dispatched, 1);
@@ -1217,7 +2116,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 1);
         let found = queue.find("foo").unwrap();
@@ -1258,7 +2158,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The park happens in the reclaim before the batch is
         // taken, so it is not a batch outcome: the report counts
@@ -1300,7 +2201,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(queue.find("foo").unwrap().status, "in_progress");
@@ -1337,7 +2239,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -1388,7 +2291,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -1424,7 +2328,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 0);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.filed, 0);
@@ -1466,7 +2371,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 1);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.outcomes.len(), 0);
@@ -1500,7 +2406,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -1541,7 +2448,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -1578,7 +2486,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -1626,7 +2535,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.filed, 1);
@@ -1664,7 +2574,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -1760,7 +2671,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
@@ -1790,7 +2702,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
@@ -1826,7 +2739,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
@@ -1850,7 +2764,8 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
@@ -1914,7 +2829,8 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         // Disk-full: the queue dir is read-only, so the immediate
         // save after mark_filed fails.
         fs::set_permissions(&qdir, fs::Permissions::from_mode(0o555)).unwrap();
@@ -1986,7 +2902,8 @@ mod tests {
         let executor = SlowThenCrashExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         // The batch takes a second before slow-b locks: slow-a's
         // worker run sleeps, then slow-b's worker panics, stranding
         // slow-b's lock like a crash mid-batch. The panic is caught
@@ -2012,6 +2929,68 @@ mod tests {
         // its stranded lock for the next run's reclaim.
         assert_eq!(queue.find("slow-a").unwrap().status, "done");
         assert_eq!(queue.find("slow-b").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn skipped_package_keeps_ledger_records_for_filed_entries() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("bar", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        // Two slots: foo files, then bar's gate fails and skips
+        // bar — the run completes.
+        let cfg = config(2, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: Some("bar".to_string()),
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 1);
+        assert_eq!(report.skipped, 1);
+        // Foo's filed decision and bar's skipped decision are both
+        // in the ledger — in memory and on disk.
+        let decisions = queue.decisions();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].package, "foo");
+        assert_eq!(decisions[0].decision, "filed");
+        assert_eq!(decisions[0].landed_id.as_deref(), Some("1400001"));
+        assert_eq!(decisions[1].package, "bar");
+        assert_eq!(decisions[1].decision, "skipped");
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        let decisions = queue.decisions();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].package, "foo");
+        assert_eq!(decisions[0].decision, "filed");
+        assert_eq!(decisions[1].package, "bar");
+        assert_eq!(decisions[1].decision, "skipped");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

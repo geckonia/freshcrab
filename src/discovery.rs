@@ -187,6 +187,15 @@ pub trait ProjectMetaRead {
     fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError>;
     /// Whether the project meta carries a `<scmsync>` value.
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError>;
+    /// Logins holding role `reviewer` on `package` in `project`,
+    /// from the package meta's persons plus the project meta's
+    /// persons (the preflight check 5 read: a reviewer role on
+    /// either). Sorted, deduped. A failed read is an error: the
+    /// caller fails closed, never "no reviewer role" — except a
+    /// missing package meta (404), which reads as no package
+    /// persons: a package that does not exist yet has no reviewers
+    /// of its own, and the project reviewers still count.
+    fn reviewers(&self, project: &str, package: &str) -> Result<Vec<String>, GeectlError>;
 }
 
 impl ProjectMetaRead for ObsClient<'_> {
@@ -203,6 +212,32 @@ impl ProjectMetaRead for ObsClient<'_> {
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError> {
         let meta = self.project_meta(project)?;
         Ok(meta.scmsync.is_some_and(|value| !value.trim().is_empty()))
+    }
+
+    fn reviewers(&self, project: &str, package: &str) -> Result<Vec<String>, GeectlError> {
+        let mut holders: Vec<String> = Vec::new();
+        for person in self.project_meta(project)?.persons {
+            if person.role == "reviewer" && !holders.contains(&person.name) {
+                holders.push(person.name);
+            }
+        }
+        // A package that does not exist yet has no package meta
+        // (404): that is an empty package-person list, not a failed
+        // read — the project reviewers still count, and a new
+        // package does not force Unknown/CheckFailed. Any other
+        // failure still errors (fail closed).
+        let package_persons = match self.package_meta(project, package) {
+            Ok(meta) => meta.persons,
+            Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for person in package_persons {
+            if person.role == "reviewer" && !holders.contains(&person.name) {
+                holders.push(person.name);
+            }
+        }
+        holders.sort();
+        Ok(holders)
     }
 }
 
@@ -920,7 +955,12 @@ impl UpdaterDiscovery {
             ));
         }
         let mut warnings = Vec::new();
-        let mut warned: Vec<String> = Vec::new();
+        // One warning per lost (source, reason), naming every
+        // package it was lost for with that reason (up to five,
+        // then a count): grouping on the source alone attributed
+        // the first reason to every package. Built after the
+        // sweep, once every affected package is known.
+        let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
         let mut lost_sources: Vec<String> = Vec::new();
         let mut undetermined: Vec<String> = Vec::new();
         let mut covered = Vec::new();
@@ -944,14 +984,21 @@ impl UpdaterDiscovery {
                     SourceRead::Lost(reason) => {
                         sources.push((name.clone(), SourceState::Lost));
                         lost.push(name.clone());
-                        if !warned.contains(&name) {
-                            warned.push(name.clone());
-                            warnings.push(format!(
-                                "WARNING: source {name} lost for {package}: {reason}"
-                            ));
-                        }
                         if !lost_sources.contains(&name) {
-                            lost_sources.push(name);
+                            lost_sources.push(name.clone());
+                        }
+                        match lost_warnings
+                            .iter_mut()
+                            .find(|(lost, lost_reason, _)| lost == &name && lost_reason == &reason)
+                        {
+                            Some((_, _, packages)) => {
+                                packages.push(package.clone());
+                            }
+                            None => lost_warnings.push((
+                                name.clone(),
+                                reason.clone(),
+                                vec![package.clone()],
+                            )),
                         }
                     }
                 }
@@ -964,6 +1011,18 @@ impl UpdaterDiscovery {
                 sources,
                 lost,
             });
+        }
+        for (name, reason, packages) in &lost_warnings {
+            let mut named = packages
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if packages.len() > 5 {
+                named.push_str(&format!(" (+{} more)", packages.len() - 5));
+            }
+            warnings.push(format!("WARNING: source {name} lost for {named}: {reason}"));
         }
         let verdict = if !lost_sources.is_empty() || !undetermined.is_empty() {
             CoverageVerdict::Partial {
@@ -1839,7 +1898,9 @@ pub struct GateInput {
     pub foreign_in_flight: Vec<String>,
     /// Devel and target already at the same version.
     pub landed: bool,
-    /// A stranded devel update (a forward is due).
+    /// A stranded devel update (a forward is due). Forward-state
+    /// evaluation lands with #43 (submitter forward rules): until
+    /// then the gate never returns FORWARD.
     pub stranded_forward: bool,
     /// Whether the devel project has `<scmsync>`. `None` means
     /// the read failed: the gate fails closed.
@@ -1960,6 +2021,7 @@ pub fn dispatch_gate(input: GateInput) -> Result<GateVerdict, GateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::FakeHttpClient;
     use geectl::gitea::GiteaUser;
     use geectl::obs::{BuildResults, DryRun as GeectlDryRun, Request};
     use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewComment, ReviewOpinion};
@@ -2039,6 +2101,7 @@ mod tests {
         details: BTreeMap<String, PullRequest>,
         maintainers: BTreeMap<String, Vec<NamedRole>>,
         project_maintainers: BTreeMap<String, Vec<String>>,
+        reviewers: BTreeMap<(String, String), Vec<String>>,
         team_members: BTreeMap<i64, Vec<String>>,
         obs_error: Option<String>,
         gitea_error: Option<String>,
@@ -2054,6 +2117,7 @@ mod tests {
                 details: BTreeMap::new(),
                 maintainers: BTreeMap::new(),
                 project_maintainers: BTreeMap::new(),
+                reviewers: BTreeMap::new(),
                 team_members: BTreeMap::new(),
                 obs_error: None,
                 gitea_error: None,
@@ -2174,6 +2238,14 @@ mod tests {
         fn project_has_scmsync(&self, _project: &str) -> Result<bool, GeectlError> {
             Ok(true)
         }
+
+        fn reviewers(&self, project: &str, package: &str) -> Result<Vec<String>, GeectlError> {
+            Ok(self
+                .reviewers
+                .get(&(project.to_string(), package.to_string()))
+                .cloned()
+                .unwrap_or_default())
+        }
     }
 
     struct FakeHeads {
@@ -2224,6 +2296,44 @@ mod tests {
         fn probe(&self, _package: &str) -> SourceRead {
             self.read.clone()
         }
+    }
+
+    #[test]
+    fn reviewers_missing_package_meta_keeps_project_reviewers() {
+        // A new package has no package meta yet (404): the project
+        // reviewers still count, instead of the whole read failing
+        // (which forced Unknown/CheckFailed and blocked the package).
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "<project name=\"devel:foo\"><person userid=\"alice\" role=\"reviewer\"/></project>",
+            )
+            .with_status(
+                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                404,
+                "not found",
+            );
+        let obs = ObsClient::new(&http);
+        let holders = obs.reviewers("devel:foo", "foo").unwrap();
+        assert_eq!(holders, vec!["alice".to_string()]);
+    }
+
+    #[test]
+    fn reviewers_package_meta_error_still_fails() {
+        // Only a 404 reads as empty: any other package-meta failure
+        // still fails loudly, never "no reviewer role".
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "<project name=\"devel:foo\"><person userid=\"alice\" role=\"reviewer\"/></project>",
+            )
+            .with_status(
+                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                500,
+                "boom",
+            );
+        let obs = ObsClient::new(&http);
+        assert!(obs.reviewers("devel:foo", "foo").is_err());
     }
 
     // -- Reviewer discovery ------------------------------------------

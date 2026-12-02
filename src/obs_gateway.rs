@@ -201,6 +201,10 @@ pub struct FakeObsGateway {
     /// (test pin: the executor's Leap branch step must request the
     /// branch for the plan's package).
     pub maintenance_branch_calls: std::cell::RefCell<Vec<String>>,
+    /// Reject the credentials for this package only (a
+    /// test-injected auth failure); `None` answers every package
+    /// from `has_open_sr`.
+    pub auth_reject_for: Option<String>,
     /// Packages `has_open_sr` was called for, in call order (test
     /// pin: the dispatcher must stop at the first auth rejection,
     /// so a later package is never checked).
@@ -220,6 +224,7 @@ impl FakeObsGateway {
             maintenance_branch: Ok(None),
             file_change_devel: Ok(None),
             file_delete_request: Ok(None),
+            auth_reject_for: None,
             has_open_sr_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
         }
@@ -264,6 +269,14 @@ impl ObsGateway for FakeObsGateway {
         self.has_open_sr_calls
             .borrow_mut()
             .push(package.to_string());
+        if self.auth_reject_for.as_deref() == Some(package) {
+            // A test-injected auth rejection for this package only:
+            // the dispatcher must stop at the first one.
+            return Err(GeectlError::new(
+                geectl::error::ErrorKind::AuthFailed,
+                "unauthorized",
+            ));
+        }
         self.has_open_sr.clone()
     }
 
