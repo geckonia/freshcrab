@@ -13375,6 +13375,13 @@ mod tests {
         assert!(!ReviewQueue::cooldown_active(record, 1000 + 86_400));
         assert!(!q.cooldown_expired("default", "obs:123", 1000 + 86_399));
         assert!(q.cooldown_expired("default", "obs:123", 1000 + 86_400));
+        // A re-call restarts the cooldown from the new call: the
+        // old expiry no longer ends it.
+        assert!(q.record_self_filed("default", "obs:123", 2000, &live()));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.cooldown_until.as_deref(), Some("88400"));
+        assert!(ReviewQueue::cooldown_active(record, 1000 + 86_400));
+        assert!(!ReviewQueue::cooldown_active(record, 2000 + 86_400));
         assert!(!q.record_self_filed("default", "obs:999", 1000, &live()));
         assert!(!q.cooldown_expired("default", "obs:999", 1000 + 86_400));
         let _ = fs::remove_file(&path);
