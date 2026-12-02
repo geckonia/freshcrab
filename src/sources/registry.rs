@@ -23,7 +23,8 @@
 //! polling continues on the other forges — until it returns. A
 //! malformed forge response is recorded the same way, as a
 //! per-forge outcome naming the forge (`WrongResponse`, carrying
-//! the trace): its items wait, but the other forges still poll
+//! only a fixed description — never the forge's own text): its items
+//! wait, but the other forges still poll
 //! and their items stand — one malformed answer never discards
 //! the cycle's progress, and is never read as an empty list. A
 //! transient HTTP 5xx is not malformed: it is the forge down for
@@ -45,15 +46,24 @@ use geectl::pull_request::{
 use std::collections::HashSet;
 
 /// Map a geectl search error to a source error: a malformed forge
-/// response is a wrong response (the trace is the geectl error,
-/// which carries what the forge sent); a transient failure —
-/// auth, network, timeout, config, or a transient HTTP 5xx — is
-/// the forge down for this cycle, skipped until it returns.
+/// response is a wrong response; a transient failure — auth,
+/// network, timeout, config, or a transient HTTP 5xx — is the
+/// forge down for this cycle, skipped until it returns. Neither
+/// carries the geectl error's text: it quotes what the forge sent,
+/// so a proxy-echoed body would land in the outcome — and in the
+/// daemon's stderr report — verbatim. Both carry only a fixed
+/// string naming the failure kind.
 fn map_search_error(e: GeectlError) -> SourceError {
     if e.kind() == ErrorKind::ServerError && !is_transient_server_error(&e) {
-        SourceError::WrongResponse(e.to_string())
+        SourceError::WrongResponse(format!(
+            "geectl search failed with a malformed forge response ({:?})",
+            e.kind()
+        ))
     } else {
-        SourceError::Down(e.to_string())
+        SourceError::Down(format!(
+            "geectl search failed ({:?}): the forge is down for this cycle",
+            e.kind()
+        ))
     }
 }
 
