@@ -89,6 +89,14 @@ forges:
 # nothing.
 bugzilla_search: product:openSUSE Tumbleweed
 
+# The assignee emails the bugwarden poll selects for (issue #74):
+# only bugs assigned to one of these enter the queue; unassigned
+# bugs never enter. Empty (the default) leaves the source
+# unconfigured with the search, so a search without assignees
+# polls nothing.
+bugzilla_assignees:
+  - someone@example.com
+
 # The cleanup timer interval in hours. 0 (the default) disables the
 # timer; the threshold and manual triggers still work.
 cleanup_interval_hours: 168
