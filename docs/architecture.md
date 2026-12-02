@@ -135,23 +135,17 @@ flowchart TD
 - A hotfix queue carries agent-found small fixes:
   quick commit and forward, processed and reviewed as priority,
   ordered first — ahead of the normal queue, behind security work.
-  It bypasses the cooldown on self-owned submissions — the priority
+  A small fix is an OCR/review-graded low or nit: the grade comes
+  from the independent OCR or review, never self-graded by the
+  fixing agent; the fix is confined to the item under review, with
+  no behaviour change beyond the finding itself; anything touching
+  secrets, auth, or the secrecy rule is never a hotfix. It
+  bypasses the cooldown on self-owned submissions — the priority
   exception to the re-discovery/cooldown rule. Priority is
   scheduling only: a hotfix never changes authorization, accept,
   or direct-commit rules — a self-authored submission still
   requires an independent human approval bound to the exact reviewed
-  revision. Membership is the live FIXABLE verdict: a contributor
-  verdict of FIXABLE means the reviewer found a concentrated nit
-  (trivial: changelog wording/format only), and the record carrying
-  it is the hotfix queue's record — processed first, ahead of the
-  normal queue and behind security, bypassing the cooldown. A
-  superseding PASS/BLOCK, or a moved stamp key, ends the
-  membership. The self-filed half — a freshcrab-filed fix marked
-  hotfix at filing time so it bypasses its own cooldown — has no
-  producer yet: no Hotfix queue entry is produced, and the filing
-  path does not call `record_self_filed`. That wiring belongs to the
-  daemon core (issue #21 follow-up), not to the membership
-  decision.
+  revision.
 - The dispatch gate decides whether a package takes a new worker:
   in-flight STOP beats INCOMING beats landed-STOP beats FORWARD
   beats PROCEED. A gate that cannot read its inputs fails closed
@@ -269,13 +263,12 @@ flowchart TD
   nothing. A bugwarden item is a queue item like any other: one entry
   per package behind in the queue store, with the same states
   (pending / in_progress / done / blocked / escalated) and the same
-  locking; its forge is bugwarden, discovered by polling.
-  A bug becomes an item when it matches the operator's quicksearch
-  and a pinned open status (UNCONFIRMED, CONFIRMED, IN_PROGRESS,
-  REOPENED), within the repositories the daemon core puts in the poll
-  scope; the poll reads exactly the fields a queue item carries (id,
-  summary, status, creator, product, component), with no severity,
-  priority, or keyword selection.
+  locking; its forge is bugwarden, discovered by polling. Each forge
+  instance configures assignee email(s); the poll selects items
+  assigned to those emails (Bugzilla `assigned_to`, Jira/GitHub/GitLab
+  assignee). Every matching item enters the queue for overview and
+  triage; the planner decides what gets worked. Assignee-only:
+  unassigned items do not enter.
   Jira is a queue source. Priorities are
   adjustable at runtime: a human can tell the daemon to prioritise
   CVEs, or cleanups, as they see fit, by config file or command,
