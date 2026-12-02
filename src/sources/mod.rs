@@ -181,9 +181,10 @@ pub struct SourceItem {
 
 /// A poll failure. A down forge is a skip (the registry records it
 /// and keeps polling the other forges); a malformed forge response
-/// is a wrong response carrying the trace — the registry records
-/// it as a per-forge outcome and keeps polling the other forges,
-/// instead of reading it as an empty list or failing the cycle.
+/// is a wrong response carrying only a fixed description — the
+/// registry records it as a per-forge outcome and keeps polling
+/// the other forges, instead of reading it as an empty list or
+/// failing the cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
     /// The source is not configured (no client, no search). The
@@ -193,9 +194,10 @@ pub enum SourceError {
     /// keeps working on the other forges until it returns.
     Down(String),
     /// The forge answered with something unusable (a malformed
-    /// response). Carries the trace, so the failure names what the
-    /// forge sent. The registry records it as a per-forge outcome;
-    /// it never fails the cycle.
+    /// response). Carries only a fixed description of the failure,
+    /// never the forge's own text, so no proxy-echoed body can land
+    /// in the outcome or the daemon's stderr report. The registry
+    /// records it as a per-forge outcome; it never fails the cycle.
     WrongResponse(String),
 }
 

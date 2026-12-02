@@ -141,6 +141,23 @@ pub struct BugwardenSource<'a> {
     api_key: Option<String>,
 }
 
+/// A fixed description of a JSON parse failure, classified by
+/// kind: syntax, data (a mistyped or missing value), or a truncated
+/// response. The serde error's own text is never used: a data error
+/// quotes the offending value, which is the forge's own text and
+/// must not land in the outcome or the daemon's report.
+fn parse_failure_description(e: &serde_json::Error) -> String {
+    if e.is_syntax() {
+        "invalid JSON syntax in bugzilla search response".to_string()
+    } else if e.is_data() {
+        "unexpected value in bugzilla search response".to_string()
+    } else if e.is_eof() {
+        "truncated bugzilla search response".to_string()
+    } else {
+        "unreadable bugzilla search response".to_string()
+    }
+}
+
 impl<'a> BugwardenSource<'a> {
     /// A bugwarden source polling `search` (the configured
     /// `bugzilla_search` quicksearch text) for bugs assigned to
@@ -205,11 +222,14 @@ impl<'a> BugwardenSource<'a> {
         })?;
         let response: BugzillaSearchResponse = serde_json::from_str(&body).map_err(|e| {
             // A malformed response bails with a wrong-response error
-            // carrying the trace: the first 200 chars of what the
-            // forge sent, so the failure names the body, not just
-            // the parse error.
-            let trace: String = body.chars().take(200).collect();
-            SourceError::WrongResponse(format!("{e}: {trace}"))
+            // carrying only a fixed description of the parse failure:
+            // the error's own text is never carried, because a serde
+            // data error quotes the offending value (e.g. a mistyped
+            // field), which is the forge's own text and the
+            // WrongResponse contract forbids it. The kind is kept
+            // (syntax vs data vs truncated) so the failure stays
+            // diagnosable without quoting anything the forge sent.
+            SourceError::WrongResponse(parse_failure_description(&e))
         })?;
         Ok(response.bugs)
     }
@@ -417,15 +437,36 @@ mod tests {
         let source = BugwardenSource::new(&http, search, &assignees(), None);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::WrongResponse(_)));
-        // The trace carries what the forge sent.
-        assert!(err.to_string().contains("{not json"));
+        // The error carries only a fixed description of the
+        // parse failure, never the body: no proxy-echoed text
+        // can land in it.
+        assert!(!err.to_string().contains("{not json"));
+    }
+
+    #[test]
+    fn malformed_response_data_error_carries_no_forge_text() {
+        // A serde data error quotes the offending value, so the
+        // error carries only a fixed description of the failure:
+        // neither the mistyped value nor any other field lands in
+        // the diagnostic. The WrongResponse contract forbids the
+        // forge's own text, whatever the parse failure kind.
+        let search = "foo";
+        let body = r#"{"bugs": [{"id": "not-a-number", "summary": "s", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"}]}"#;
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), body);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::WrongResponse(_)));
+        assert!(!err.to_string().contains("not-a-number"));
+        assert!(!err.to_string().contains("CONFIRMED"));
+        assert!(err.to_string().contains("unexpected value"));
     }
 
     #[test]
     fn transport_failure_is_down_not_wrong_response() {
         let search = "foo";
         let http = FakeHttpClient::new().with_status(
-            &search_url(search, POLL_LIMIT + 1),
+            &search_url(search, &assignees(), POLL_LIMIT + 1),
             500,
             "internal error",
         );
@@ -604,7 +645,9 @@ mod tests {
         let source = BugwardenSource::new(&http, search, &assignees(), None);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::WrongResponse(_)));
-        assert!(err.to_string().contains("missing field `bugs`"));
+        // A missing field is a data error, so the failure carries
+        // the fixed data-error description, never the serde text.
+        assert!(err.to_string().contains("unexpected value"));
         // An empty list, by contrast, is a real answer: no bugs,
         // no truncation.
         let http = FakeHttpClient::new().with(
