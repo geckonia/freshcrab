@@ -13777,6 +13777,64 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_park_of_never_classified_record_reopens_once() {
+        // A record parked by reclaim before it was ever classified
+        // carries no stored ruleset version, so its park fingerprint
+        // cannot match the loaded ruleset: the next classify run
+        // re-opens it. Once classified, a second park carries the
+        // real fingerprint and survives classify — it re-opens once.
+        let path = tmp_path("reclaim-park-unclassified");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        {
+            let mut q = ReviewQueue::new(&mut store);
+            q.upsert(review_record("obs:123"));
+            q.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
+                .unwrap();
+            q.record_action_intent("default", "obs:123", "file SR 1 for obs:123", &live_run);
+            let report = q.reclaim_stale_records(1000 + 3600, &live_run);
+            assert_eq!(report.parked, 1);
+            assert_eq!(q.find("default", "obs:123").unwrap().status, "escalated");
+            q.save(&live_run).unwrap();
+        }
+        // Never classified: the park cannot prove itself, so the
+        // record re-opens and classifies.
+        let report = classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        assert_eq!(report.skipped_escalated, 0);
+        assert_eq!(report.classified, 1);
+        {
+            let mut q = ReviewQueue::new(&mut store);
+            assert_eq!(
+                q.find("default", "obs:123")
+                    .unwrap()
+                    .ruleset_version
+                    .as_deref(),
+                Some("1")
+            );
+            // Park it again, now classified: the park carries the
+            // real fingerprint and survives the next classify.
+            q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
+                .unwrap();
+            q.record_action_intent("default", "obs:123", "file SR 1 for obs:123", &live_run);
+            let report = q.reclaim_stale_records(1000 + 3600, &live_run);
+            assert_eq!(report.parked, 1);
+            q.save(&live_run).unwrap();
+        }
+        let report = classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        assert_eq!(report.skipped_escalated, 1);
+        assert_eq!(report.classified, 0);
+        let q = ReviewQueue::new(&mut store);
+        assert_eq!(q.find("default", "obs:123").unwrap().status, "escalated");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn review_lock_reclaim_and_cooldown_do_nothing_in_dry_run() {
         let path = tmp_path("review-dry-run");
         let mut store = Queue::open(&path).unwrap();
