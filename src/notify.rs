@@ -251,10 +251,11 @@ fn is_http_base(url: &str) -> bool {
 /// `same_api_url` equivalence — so a config respelling (`:443` vs
 /// a bare host, case) of the same instance keys the same. The path
 /// is kept, so distinct API roots stay distinct (unlike
-/// `same_api_url`, which ignores it); spellings it rejects
-/// (non-numeric ports, userinfo, a query or fragment) key as
-/// written instead. An unparsable URL keys as written, with only
-/// trailing slashes trimmed, like today.
+/// `same_api_url`, which ignores it); a query or fragment rides
+/// in the path and a non-numeric port rides in the host.
+/// Spellings it cannot parse — no `://`, a non-http(s) scheme, an
+/// empty authority, userinfo — key in trailing-slash-trimmed form,
+/// without canonicalization.
 fn canonical_url(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     let Some((scheme, rest)) = trimmed.split_once("://") else {
