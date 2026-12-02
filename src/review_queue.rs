@@ -13667,6 +13667,10 @@ mod tests {
         record.instance_url = "https://api.opensuse.org".to_string();
         q.upsert(record);
         q.record_self_filed("default", "obs:123", 1000, &live());
+        // A human decision is on the record too: the rebind drops
+        // it with the record — only the cooldown carries across.
+        q.record_human_decision("default", "obs:123", "approved")
+            .unwrap();
         // The alias now points at another instance: the record is
         // reset, but the self-filed cooldown carries across.
         let mut rebound = review_record("obs:123");
@@ -13680,6 +13684,8 @@ mod tests {
             .audit_log
             .iter()
             .any(|l| l.contains("cooldown carried across the rebind")));
+        assert!(record.human_decision.is_none());
+        assert_eq!(record.status, "open");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
