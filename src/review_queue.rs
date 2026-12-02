@@ -11420,6 +11420,90 @@ mod tests {
     }
 
     #[test]
+    fn comment_on_uses_config_priority_overrides() {
+        // The acting stage dispatches from actionable_prioritized
+        // with the run's real config, not the default-config
+        // actionable(): demoting the hotfix to routine flips the
+        // posting order.
+        use crate::config::{Priority, PriorityOverride};
+        let path = tmp_path("comment-order-override");
+        let live_run = live();
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            let mut hotfix = ReviewRecord::new(
+                "obs:124",
+                "default",
+                "obs",
+                "fix typo",
+                "someone",
+                Some(fake_pr_binding()),
+            );
+            hotfix.hotfix = true;
+            queue.upsert(hotfix);
+            for reference in ["obs:123", "obs:124"] {
+                queue.set_signal_snapshot(
+                    "default",
+                    reference,
+                    serde_json::to_value(base_snapshot()).unwrap(),
+                );
+            }
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_show(
+                "obs:124",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(124),
+                    PullRequestStatus::Open,
+                    "devel:foo/foo",
+                    None,
+                )),
+            );
+        let mut config = test_config();
+        config.priority_overrides = vec![PriorityOverride {
+            handle: "obs:124".to_string(),
+            priority: Priority::Routine,
+        }];
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 2);
+        let posted = source.posted();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[0].0, "obs:123");
+        assert_eq!(posted[1].0, "obs:124");
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn comment_on_adopts_server_comment() {
         let path = tmp_path("comment-adopt");
         let live_run = live();
@@ -11977,6 +12061,100 @@ mod tests {
         assert_eq!(report.requested, 0);
         assert_eq!(report.skipped_unchanged, 1);
         assert_eq!(source.requested().len(), 1);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_uses_config_priority_overrides() {
+        // The acting stage dispatches from actionable_prioritized
+        // with the run's real config, not the default-config
+        // actionable(): demoting the hotfix to routine flips the
+        // requesting order.
+        use crate::config::{Priority, PriorityOverride};
+        let path = tmp_path("request-order-override");
+        let live_run = live();
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            let mut hotfix = ReviewRecord::new(
+                "obs:124",
+                "default",
+                "obs",
+                "fix typo",
+                "someone",
+                Some(fake_pr_binding()),
+            );
+            hotfix.hotfix = true;
+            queue.upsert(hotfix);
+            for reference in ["obs:123", "obs:124"] {
+                queue.set_signal_snapshot(
+                    "default",
+                    reference,
+                    serde_json::to_value(base_snapshot()).unwrap(),
+                );
+                assert!(queue.set_classification(
+                    "default",
+                    reference,
+                    "auto",
+                    "request-changes",
+                    Some("test-reject"),
+                    "9"
+                ));
+            }
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = test_reject_ruleset();
+        // The review is asked of freshcrab, so freshcrab has the
+        // authority to request changes on both.
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user freshcrab",
+                    OpinionState::Asked,
+                )])),
+            )
+            .with_show(
+                "obs:124",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user freshcrab",
+                    OpinionState::Asked,
+                )])),
+            );
+        let mut config = test_config();
+        config.priority_overrides = vec![PriorityOverride {
+            handle: "obs:124".to_string(),
+            priority: Priority::Routine,
+        }];
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 2);
+        let requested = source.requested();
+        assert_eq!(requested.len(), 2);
+        assert_eq!(requested[0].0, "obs:123");
+        assert_eq!(requested[1].0, "obs:124");
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

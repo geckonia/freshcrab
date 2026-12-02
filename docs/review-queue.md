@@ -524,6 +524,9 @@ reviewers decline.
 - Each run caps its actions (per-action caps and canaries). The
   daily SR cap does not throttle comments, rejects, or follow-up
   commits — those carry their own caps.
+- The acting stages dispatch from the actionable list with the run's
+  real config: a priority override reorders which records the stage
+  acts on first, like it reorders the update dispatch.
 
 ## Reviewer capabilities and geectl dependencies
 
