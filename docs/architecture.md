@@ -141,7 +141,9 @@ flowchart TD
   no behaviour change beyond the finding itself; anything touching
   secrets, auth, or the secrecy rule is never a hotfix. It
   bypasses the cooldown on self-owned submissions — the priority
-  exception to the re-discovery/cooldown rule. Priority is
+  exception to the re-discovery/cooldown rule. A hotfix sighting
+  sticks: once an item is a hotfix, later sightings with the same binding that do not say
+  so never un-hotfix it, so the bypass holds as long as the item stays a hotfix. Priority is
   scheduling only: a hotfix never changes authorization, accept,
   or direct-commit rules — a self-authored submission still
   requires an independent human approval bound to the exact reviewed
