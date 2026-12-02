@@ -182,7 +182,9 @@ pub enum SourceState {
 /// and `review_pass` are verdicts read from this record, and a
 /// `true` not read from it is caller misuse (see
 /// `crate::gates::PoolGateInput`). One record per key; recording
-/// again replaces the verdicts.
+/// again replaces the verdicts. `recorded_at` is audit-only: no gate
+/// or reclaim decision reads it — a stamp is trusted until replaced,
+/// however old.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoolStamp {
     pub key: String,
@@ -3683,6 +3685,32 @@ mod tests {
         let stamp = q.pool_stamp("abc-leap-16.0").unwrap();
         assert!(!stamp.build_green);
         assert!(stamp.review_pass);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pool_stamp_recorded_at_is_audit_only() {
+        // `recorded_at` is audit-only: a stamp recorded long ago is
+        // still trusted — no decision reads the timestamp, so a
+        // stamp holds until it is replaced, however old.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.record_pool_stamp("abc-leap-16.0", true, true, &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        let text = fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let stamps = value["pool_stamps"].as_array_mut().unwrap();
+        assert_eq!(stamps.len(), 1);
+        stamps[0]["recorded_at"] = serde_json::Value::String("0".to_string());
+        fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let q = Queue::open(&path).unwrap();
+        let stamp = q.pool_stamp("abc-leap-16.0").unwrap();
+        assert!(stamp.build_green);
+        assert!(stamp.review_pass);
+        assert_eq!(stamp.recorded_at, "0");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
