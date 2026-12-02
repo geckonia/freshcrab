@@ -20,7 +20,11 @@
 //!   unit before starting it (`Observer::check`); spend is recorded
 //!   against the reservation when the unit finishes
 //!   (`Observer::commit`) or the reservation is released
-//!   (`Observer::release`).
+//!   (`Observer::release`). The dispatcher takes one reservation
+//!   per dispatched unit through `Observer::check_action_unit`,
+//!   with the model and estimate from the `observer:` config, so
+//!   the budget covers action units, not just the per-cycle
+//!   headroom probe.
 //! - Fail-closed: if the observer cannot read budget state — a
 //!   missing or unreadable ledger, a failed save — the queues stop
 //!   new mutations, never run unbounded. A missing ledger is never
@@ -196,6 +200,15 @@ pub enum BudgetDecision {
     BudgetExhausted { reason: String },
 }
 
+/// How long a reservation lives: one hour. An action unit holds
+/// its reservation from `check` until `commit` or `release`; a
+/// unit that runs longer than this has leaked the reservation
+/// (or the dispatcher lost it on an early return), and the hold
+/// expires instead of shrinking the allowance forever. The
+/// expiry is the backstop for the dispatcher's release on every
+/// return; it never replaces it.
+pub const RESERVATION_TTL_SECS: u64 = 3600;
+
 /// A granted reservation: budget held to finish or roll back one
 /// action unit. The hold is released by `commit` (which records
 /// the actual spend) or by `release`.
@@ -206,6 +219,16 @@ pub struct Reservation {
     pub model: String,
     pub estimate: TokenUsage,
     pub estimate_micros: u64,
+    /// Seconds since the Unix epoch when the reservation was
+    /// granted: the lease start for the expiry above.
+    pub created_secs: u64,
+}
+
+impl Reservation {
+    /// True when the lease has run out at `now_secs`.
+    fn is_expired(&self, now_secs: u64) -> bool {
+        now_secs.saturating_sub(self.created_secs) >= RESERVATION_TTL_SECS
+    }
 }
 
 /// One client's spend, as the ledger records it.
@@ -363,6 +386,14 @@ fn day_key(year: u32, month: u32, day: u32) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The current Unix time in seconds, for reservation leases.
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// The central observer: the budget settings, the persisted ledger,
 /// and the in-memory reservations.
 #[derive(Debug)]
@@ -488,6 +519,15 @@ impl Observer {
         self.settings = settings;
     }
 
+    /// Drop reservations whose lease has run out. The live paths
+    /// prune first, so a leaked hold stops counting against the
+    /// caps; `reserved` also filters expired holds without
+    /// mutating.
+    fn prune_expired_reservations(&mut self) {
+        let now = now_unix_secs();
+        self.reservations.retain(|r| !r.is_expired(now));
+    }
+
     /// First-run bootstrap: create an empty ledger for the current
     /// month when none exists, through the dry-run guard (in
     /// dry-run nothing is written and the observer runs in-memory
@@ -579,9 +619,13 @@ impl Observer {
     }
 
     /// Reserved but not yet spent: (raw tokens, micro-dollars).
+    /// Expired holds are not counted: a leaked reservation stops
+    /// shrinking the allowance at the end of its lease.
     pub fn reserved(&self) -> (u64, u64) {
+        let now = now_unix_secs();
         self.reservations
             .iter()
+            .filter(|r| !r.is_expired(now))
             .fold((0, 0), |(tokens, micros), r| {
                 (
                     tokens.saturating_add(r.estimate.total()),
@@ -653,6 +697,7 @@ impl Observer {
             return Err(error.clone());
         }
         self.maybe_rollover()?;
+        self.prune_expired_reservations();
         let estimate_micros = self.cost_of(model, estimate)?;
         let (spent_tokens, spent_micros) = self.spent_this_month();
         let (reserved_tokens, reserved_micros) = self.reserved();
@@ -711,18 +756,49 @@ impl Observer {
             model: model.to_string(),
             estimate,
             estimate_micros,
+            created_secs: now_unix_secs(),
         };
         self.next_reservation += 1;
         self.reservations.push(reservation.clone());
         Ok(BudgetDecision::Proceed(reservation))
     }
 
-    /// Finish a reserved action unit: release the reservation and
-    /// record the actual spend in today's ledger. The actual spend
-    /// is recorded even when it exceeds the estimate — the tokens
-    /// are already spent, and the ledger must say so. A degraded
-    /// observer refuses before touching the reservation, like
-    /// `check` and `record_spend`.
+    /// The token estimate for one action unit, from the settings:
+    /// the configured input/output tokens, or zero when the lab
+    /// configures no estimate. The dispatcher commits this estimate
+    /// as the unit's spend (the executor reports no real usage yet
+    /// — the estimate is the recorded spend until the live executor
+    /// meters it).
+    pub fn action_unit_estimate(&self) -> TokenUsage {
+        TokenUsage {
+            input: self.settings.action_unit_estimate_input_tokens,
+            output: self.settings.action_unit_estimate_output_tokens,
+        }
+    }
+
+    /// Check whether one action unit may start, and reserve the
+    /// budget to finish or roll it back when it may: the per-unit
+    /// entry point over `check`, with the configured model and
+    /// estimate, billed to the OBS client (the worker files through
+    /// OBS). A zero estimate needs no model price and holds
+    /// nothing; a nonzero estimate for an unpriced model fails
+    /// closed (the config refuses that combination at load, so
+    /// this is the backstop for settings built without it).
+    pub fn check_action_unit(&mut self) -> Result<BudgetDecision, BudgetError> {
+        let model = self.settings.action_unit_model.clone();
+        let estimate = self.action_unit_estimate();
+        self.check(BudgetClient::Obs, &model, estimate)
+    }
+
+    /// Finish a reserved action unit: record the actual spend in
+    /// today's ledger, then release the reservation. The actual
+    /// spend is recorded even when it exceeds the estimate — the
+    /// tokens are already spent, and the ledger must say so. The
+    /// spend is accounted before the reservation is dropped, so a
+    /// failed record leaves the reservation held — its estimate
+    /// still counted — instead of losing both the reservation and
+    /// the spend. A degraded observer refuses before touching the
+    /// reservation, like `check` and `record_spend`.
     pub fn commit(
         &mut self,
         reservation_id: u64,
@@ -732,17 +808,25 @@ impl Observer {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
-        let Some(position) = self
+        self.prune_expired_reservations();
+        let Some(reservation) = self
             .reservations
             .iter()
-            .position(|r| r.id == reservation_id)
+            .find(|r| r.id == reservation_id)
+            .cloned()
         else {
             return Err(BudgetError(format!(
                 "no such reservation: {reservation_id}"
             )));
         };
-        let reservation = self.reservations.remove(position);
         let cost = self.record_spend_inner(reservation.client, &reservation.model, actual)?;
+        if let Some(position) = self
+            .reservations
+            .iter()
+            .position(|r| r.id == reservation_id)
+        {
+            self.reservations.remove(position);
+        }
         self.save(dry_run)?;
         Ok(cost)
     }
@@ -750,6 +834,7 @@ impl Observer {
     /// Release a reservation without recording spend (the action
     /// unit never started, or rolled back without spending).
     pub fn release(&mut self, reservation_id: u64) -> bool {
+        self.prune_expired_reservations();
         let Some(position) = self
             .reservations
             .iter()
@@ -776,6 +861,7 @@ impl Observer {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
+        self.prune_expired_reservations();
         let cost = self.record_spend_inner(client, model, tokens)?;
         self.save(dry_run)?;
         Ok(cost)
@@ -942,6 +1028,9 @@ mod tests {
             money_cap_micros: Some(money_cap),
             model_prices: prices,
             budget_file: String::new(),
+            action_unit_model: String::new(),
+            action_unit_estimate_input_tokens: 0,
+            action_unit_estimate_output_tokens: 0,
         }
     }
 
@@ -1041,6 +1130,93 @@ mod tests {
         assert_eq!(cost, 2_000);
         assert_eq!(observer.reserved(), (0, 0));
         assert_eq!(observer.spent_today(), (1_500, 2_000));
+    }
+
+    #[test]
+    fn check_action_unit_reserves_the_configured_estimate() {
+        let dir = tmpdir();
+        let mut settings = settings(300_000, 3_000_000_000);
+        settings.action_unit_model = "test-model".to_string();
+        settings.action_unit_estimate_input_tokens = 1_000;
+        settings.action_unit_estimate_output_tokens = 500;
+        let mut observer = observer_in(dir.path(), settings);
+        let dry = DryRun::new(false);
+        assert_eq!(
+            observer.action_unit_estimate(),
+            TokenUsage {
+                input: 1_000,
+                output: 500
+            }
+        );
+        let decision = observer.check_action_unit().unwrap();
+        let reservation = match decision {
+            BudgetDecision::Proceed(reservation) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        assert_eq!(reservation.client, BudgetClient::Obs);
+        assert_eq!(observer.reserved(), (1_500, 2_000));
+        observer
+            .commit(reservation.id, observer.action_unit_estimate(), &dry)
+            .unwrap();
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today(), (1_500, 2_000));
+    }
+
+    #[test]
+    fn check_action_unit_without_estimate_holds_nothing() {
+        // No model, no estimate: the reservation is taken but
+        // holds nothing, and committing it records no spend.
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let dry = DryRun::new(false);
+        let decision = observer.check_action_unit().unwrap();
+        let reservation = match decision {
+            BudgetDecision::Proceed(reservation) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        assert_eq!(observer.reserved(), (0, 0));
+        observer
+            .commit(reservation.id, observer.action_unit_estimate(), &dry)
+            .unwrap();
+        assert_eq!(observer.spent_today(), (0, 0));
+    }
+
+    #[test]
+    fn check_action_unit_fails_closed_for_an_unpriced_model() {
+        // A nonzero estimate for a model with no price cannot be
+        // accounted: the check errors instead of reserving
+        // unpriced spend. (The config refuses this combination
+        // at load; settings built without it hit the same wall
+        // here.)
+        let dir = tmpdir();
+        let mut settings = settings(300_000, 3_000_000_000);
+        settings.action_unit_model = "unpriced".to_string();
+        settings.action_unit_estimate_input_tokens = 100;
+        let mut observer = observer_in(dir.path(), settings);
+        assert!(observer.check_action_unit().is_err());
+    }
+
+    #[test]
+    fn check_action_unit_exhausted_when_month_spent() {
+        // The month cap is checked first: spend past it reads as
+        // exhaustion even with a zero estimate, before the day
+        // allowance is consulted.
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(100, 1_000_000_000));
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 200,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer.check_action_unit().unwrap();
+        assert!(matches!(decision, BudgetDecision::BudgetExhausted { .. }));
     }
 
     #[test]
@@ -1406,6 +1582,118 @@ mod tests {
     }
 
     #[test]
+    fn commit_keeps_the_reservation_when_accounting_fails() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        assert_eq!(observer.reserved(), (10, 10));
+        // Drop the model's price: the commit can no longer account
+        // the actual spend, so it must fail without dropping the hold.
+        let mut unpriced = settings(1_000_000, 1_000_000_000);
+        unpriced.model_prices.clear();
+        observer.update_settings(unpriced);
+        assert!(observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 5,
+                    output: 0,
+                },
+                &dry,
+            )
+            .is_err());
+        assert_eq!(observer.reserved(), (10, 10));
+        // The price returns: the same reservation still commits.
+        observer.update_settings(settings(1_000_000, 1_000_000_000));
+        let cost = observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 5,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cost, 5);
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_this_month(), (5, 5));
+    }
+
+    #[test]
+    fn expired_reservations_stop_counting_and_are_pruned() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let now = now_unix_secs();
+        // A hold granted over an hour ago: leaked, expired.
+        observer.reservations.push(Reservation {
+            id: 99,
+            client: BudgetClient::Obs,
+            model: "test-model".to_string(),
+            estimate: TokenUsage {
+                input: 40,
+                output: 0,
+            },
+            estimate_micros: 40,
+            created_secs: now - RESERVATION_TTL_SECS - 1,
+        });
+        // A live hold still counts; the expired one is pruned by
+        // the check and no longer counted.
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(live) = decision else {
+            panic!("expected a reservation");
+        };
+        assert_eq!(observer.reserved(), (10, 10));
+        assert_eq!(observer.reservations.len(), 1);
+        assert_eq!(observer.reservations[0].id, live.id);
+        // The expired hold is gone: committing it fails, the live
+        // one still commits.
+        assert!(observer
+            .commit(
+                99,
+                TokenUsage {
+                    input: 40,
+                    output: 0,
+                },
+                &dry,
+            )
+            .is_err());
+        assert!(observer
+            .commit(
+                live.id,
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .is_ok());
+    }
+
+    #[test]
     fn update_settings_reloads_caps_and_keeps_ledger_and_reservations() {
         let dir = tmpdir();
         let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
@@ -1536,6 +1824,9 @@ mod tests {
             money_cap_micros: Some(u64::MAX / 2),
             model_prices: prices,
             budget_file: String::new(),
+            action_unit_model: String::new(),
+            action_unit_estimate_input_tokens: 0,
+            action_unit_estimate_output_tokens: 0,
         };
         let mut observer = observer_in(dir.path(), settings);
         let dry = DryRun::new(false);
@@ -1595,6 +1886,9 @@ mod tests {
             money_cap_micros: Some(u64::MAX / 2),
             model_prices: prices,
             budget_file: String::new(),
+            action_unit_model: String::new(),
+            action_unit_estimate_input_tokens: 0,
+            action_unit_estimate_output_tokens: 0,
         };
         let dry = DryRun::new(false);
         let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap();
@@ -1640,6 +1934,9 @@ mod tests {
             money_cap_micros: Some(u64::MAX / 2),
             model_prices: prices,
             budget_file: String::new(),
+            action_unit_model: String::new(),
+            action_unit_estimate_input_tokens: 0,
+            action_unit_estimate_output_tokens: 0,
         };
         let dry = DryRun::new(false);
         // A ledger whose carry predates today: half a micro-dollar

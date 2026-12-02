@@ -123,6 +123,19 @@ The daemon reads its config from `--config` (`freshcrab daemon --config d.yaml`,
 
 Dry-run is the default, like the one-shot path: the daemon polls and plans but files nothing until `--live` (or `dry_run: false` in the config). A live run needs a finite observer budget — `token_cap` and/or `money_cap_micros` in the `observer:` section — and refuses to start without one. The kill switch (`kill_switch: true`) pauses the loop: nothing is polled or filed, and the daemon sleeps and re-checks each cycle until it is lifted. Changing the observer budget caps (`token_cap`, `money_cap_micros`), prices, or the action-unit estimate is picked up on the next cycle, like other config changes. Only `budget_file` needs a restart: the ledger file is fixed at startup, so switching files mid-run would split the month's spend across two ledgers. Other config changes — forges, priorities, kill switch, poll interval — are picked up on the next cycle.
 
+Each dispatched action unit also reserves observer budget before the worker runs, and commits its estimated spend when the unit finishes — so the budget covers the work, not just the per-cycle headroom probe. The estimate comes from the `observer:` section: `action_unit_model` (the model the unit runs on, priced under `prices`) plus `action_unit_estimate_input_tokens` / `action_unit_estimate_output_tokens` (the tokens one unit is estimated to cost). A nonzero estimate needs a priced model, or the config fails at load. With no estimate configured the reservations are still taken, but hold nothing and record no spend.
+
+```yaml
+observer:
+  token_cap: 1000000
+  money_cap_micros: 5000000
+  prices:
+    - test-model=1.00:2.00
+  action_unit_model: test-model
+  action_unit_estimate_input_tokens: 1000
+  action_unit_estimate_output_tokens: 500
+```
+
 ## Dry-run
 
 Dry-run is the default, and it is global: one mode governs the

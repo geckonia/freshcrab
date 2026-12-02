@@ -331,6 +331,7 @@ fn main() -> ExitCode {
         packages.as_deref(),
         &review_ruleset_path,
         &dry_run,
+        None,
     ) {
         Ok(report) => {
             println!("{}", report.stdout_json);
