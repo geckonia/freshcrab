@@ -68,20 +68,23 @@ fn matching_release<'a>(releases: &'a [GithubRelease], version: &str) -> Option<
 
 /// Parse a GitHub releases list and check whether any tag matches
 /// `version` (leading `v` stripped, compared with RPM comparison).
-pub fn github_has_release(body: &str, version: &str) -> bool {
-    let releases: Vec<GithubRelease> = match serde_json::from_str(body) {
-        Ok(releases) => releases,
-        Err(_) => return false,
-    };
-    matching_release(&releases, version).is_some()
+/// A body that fails to parse is an error, never a non-match: a
+/// 200-with-garbage must fail the confirm, not read as "no release".
+pub fn github_has_release(body: &str, version: &str) -> Result<bool, HttpError> {
+    let releases: Vec<GithubRelease> = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid GitHub releases response: {e}")))?;
+    Ok(matching_release(&releases, version).is_some())
 }
 
 /// The release date (`published_at`) of the release whose tag matches
 /// `version`, or None when there is no such release or it carries no
-/// date.
-pub fn github_release_date(body: &str, version: &str) -> Option<String> {
-    let releases: Vec<GithubRelease> = serde_json::from_str(body).ok()?;
-    matching_release(&releases, version)?.published_at.clone()
+/// date. A body that fails to parse is an error, never a missing
+/// date: a 200-with-garbage must fail the date check, not degrade
+/// both dates to None and fall back to the string verdict.
+pub fn github_release_date(body: &str, version: &str) -> Result<Option<String>, HttpError> {
+    let releases: Vec<GithubRelease> = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid GitHub releases response: {e}")))?;
+    Ok(matching_release(&releases, version).and_then(|release| release.published_at.clone()))
 }
 
 pub struct GithubReleasesChecker<'a> {
@@ -132,7 +135,7 @@ impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
     fn confirm(&self, _package: &str, version: &str) -> Result<bool, HttpError> {
         let url = self.releases_url()?;
         let body = self.http.get(&url)?;
-        Ok(github_has_release(&body, version))
+        github_has_release(&body, version)
     }
 
     fn newer_by_date(
@@ -145,8 +148,8 @@ impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
         // with its tag and publication date.
         let url = self.releases_url()?;
         let body = self.http.get(&url)?;
-        let candidate_date = github_release_date(&body, candidate);
-        let current_date = github_release_date(&body, current);
+        let candidate_date = github_release_date(&body, candidate)?;
+        let current_date = github_release_date(&body, current)?;
         match (candidate_date, current_date) {
             (Some(candidate), Some(current)) => {
                 match (
@@ -177,7 +180,7 @@ mod tests {
 
     #[test]
     fn tag_with_v_prefix_matches() {
-        assert!(github_has_release(FIXTURE, "2.0"));
+        assert!(github_has_release(FIXTURE, "2.0").unwrap());
     }
 
     #[test]
@@ -205,17 +208,17 @@ mod tests {
 
     #[test]
     fn tag_without_v_prefix_matches() {
-        assert!(github_has_release(FIXTURE, "2.0.1"));
+        assert!(github_has_release(FIXTURE, "2.0.1").unwrap());
     }
 
     #[test]
     fn missing_version_does_not_match() {
-        assert!(!github_has_release(FIXTURE, "3.0"));
+        assert!(!github_has_release(FIXTURE, "3.0").unwrap());
     }
 
     #[test]
-    fn invalid_json_does_not_match() {
-        assert!(!github_has_release("not json", "2.0"));
+    fn invalid_json_is_an_error() {
+        assert!(github_has_release("not json", "2.0").is_err());
     }
 
     const DATED_FIXTURE: &str = r#"[
@@ -227,21 +230,23 @@ mod tests {
     #[test]
     fn release_date_returns_published_at_for_matching_tag() {
         assert_eq!(
-            github_release_date(DATED_FIXTURE, "2.0"),
+            github_release_date(DATED_FIXTURE, "2.0").unwrap(),
             Some("2024-01-15T10:30:00Z".to_string())
         );
         assert_eq!(
-            github_release_date(DATED_FIXTURE, "1.9"),
+            github_release_date(DATED_FIXTURE, "1.9").unwrap(),
             Some("2023-05-01T00:00:00Z".to_string())
         );
     }
 
     #[test]
     fn release_date_missing_version_or_date_is_none() {
-        assert_eq!(github_release_date(DATED_FIXTURE, "3.0"), None);
+        assert_eq!(github_release_date(DATED_FIXTURE, "3.0").unwrap(), None);
         // 2.0.1 exists as a tag but carries no published_at.
-        assert_eq!(github_release_date(DATED_FIXTURE, "2.0.1"), None);
-        assert_eq!(github_release_date("not json", "2.0"), None);
+        assert_eq!(github_release_date(DATED_FIXTURE, "2.0.1").unwrap(), None);
+        // A body that fails to parse is an error, never a
+        // missing date (same class as github_has_release).
+        assert!(github_release_date("not json", "2.0").is_err());
     }
 
     #[test]
@@ -317,5 +322,24 @@ mod tests {
         );
         let checker = GithubReleasesChecker::new(&http, "owner/foo");
         assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
+    }
+
+    #[test]
+    fn newer_by_date_garbage_body_is_an_error() {
+        // A garbage releases list fails the date check instead of
+        // degrading both dates to None.
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            "not json",
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        let result = checker.newer_by_date("foo", "2.0", "1.9");
+        // The URL actually fetched: a canned garbage body for the
+        // right URL must not mask a checker querying the wrong one.
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.github.com/repos/owner/foo/releases?per_page=100".to_string()]
+        );
+        assert!(result.is_err());
     }
 }

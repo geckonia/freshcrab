@@ -21,18 +21,22 @@ struct PypiInfo {
     version: String,
 }
 
-/// Parse a PyPI JSON response. Returns the version, or None.
-pub fn parse_pypi_response(body: &str) -> Option<Candidate> {
-    let response: PypiResponse = serde_json::from_str(body).ok()?;
+/// Parse a PyPI JSON response. Returns the version, or None for a
+/// genuine miss (an empty version). A body that fails to parse is an
+/// error, never a miss: a 200-with-garbage must read Lost, not
+/// NotFound (see `collect_outcomes`).
+pub fn parse_pypi_response(body: &str) -> Result<Option<Candidate>, HttpError> {
+    let response: PypiResponse = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid PyPI response: {e}")))?;
     let version = response.info.version;
-    if version.is_empty() {
-        return None;
+    if version.trim().is_empty() {
+        return Ok(None);
     }
-    Some(Candidate {
+    Ok(Some(Candidate {
         collector: "pypi",
-        version,
+        version: version.trim().to_string(),
         multi_source: false,
-    })
+    }))
 }
 
 pub struct PypiCollector<'a> {
@@ -55,8 +59,15 @@ impl<'a> Collector for PypiCollector<'a> {
         // OBS name to the PyPI name. Here the package is already the
         // PyPI name.
         let url = format!("{PYPI_API}/{}/json", encode_path(package));
-        let body = self.http.get(&url)?;
-        Ok(parse_pypi_response(&body))
+        // A 404 is a fact about PyPI, not a loss: the package is
+        // unknown there. Only Repology and PyPI map a 404 to None
+        // — a 404 on Anitya or Distrowatch means the endpoint or
+        // table is gone, so it reads Lost (see `collect_outcomes`).
+        match self.http.get(&url) {
+            Ok(body) => parse_pypi_response(&body),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -67,7 +78,7 @@ mod tests {
     #[test]
     fn version_extracted() {
         let body = r#"{"info": {"name": "requests", "version": "2.32.3"}}"#;
-        let candidate = parse_pypi_response(body).unwrap();
+        let candidate = parse_pypi_response(body).unwrap().unwrap();
         assert_eq!(candidate.version, "2.32.3");
         assert_eq!(candidate.collector, "pypi");
     }
@@ -75,11 +86,11 @@ mod tests {
     #[test]
     fn empty_version_is_none() {
         let body = r#"{"info": {"name": "requests", "version": ""}}"#;
-        assert!(parse_pypi_response(body).is_none());
+        assert_eq!(parse_pypi_response(body).unwrap(), None);
     }
 
     #[test]
-    fn invalid_json_is_none() {
-        assert!(parse_pypi_response("not json").is_none());
+    fn invalid_json_is_err() {
+        assert!(parse_pypi_response("not json").is_err());
     }
 }

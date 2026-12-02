@@ -45,11 +45,14 @@ struct RepologyPackage {
 }
 
 /// Parse a Repology `/api/v1/project/<name>` response. Returns the newest
-/// version, or None for a response with no usable release entry.
-pub fn parse_repology_response(body: &str) -> Option<Candidate> {
-    let packages: Vec<RepologyPackage> = serde_json::from_str(body).ok()?;
+/// version, or None for a response with no usable release entry. A body
+/// that fails to parse is an error, never a miss: a 200-with-garbage
+/// must read Lost, not NotFound (see `collect_outcomes`).
+pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpError> {
+    let packages: Vec<RepologyPackage> = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid Repology response: {e}")))?;
     if packages.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // Prefer the highest version among `newest` entries — but only
@@ -61,16 +64,20 @@ pub fn parse_repology_response(body: &str) -> Option<Candidate> {
     // direct upstream check.
     let newest: Vec<&RepologyPackage> = packages.iter().filter(|p| p.status == "newest").collect();
     if let Some(best) = max_version(&newest) {
+        // Compare trimmed: `max_version` trims, and rpmvercmp does
+        // not ignore trailing separators, so an untrimmed padded
+        // newest entry would fail equality and drop a distinct repo,
+        // losing self-confirmation.
         let repos: std::collections::HashSet<&str> = newest
             .iter()
-            .filter(|p| rpmvercmp(&p.version, &best) == std::cmp::Ordering::Equal)
+            .filter(|p| rpmvercmp(p.version.trim(), &best) == std::cmp::Ordering::Equal)
             .map(|p| p.repo.as_str())
             .collect();
-        return Some(Candidate {
+        return Ok(Some(Candidate {
             collector: "repology",
             version: best,
             multi_source: repos.len() >= 2,
-        });
+        }));
     }
 
     // Fallback: highest version among release statuses.
@@ -78,18 +85,23 @@ pub fn parse_repology_response(body: &str) -> Option<Candidate> {
         .iter()
         .filter(|p| RELEASE_STATUSES.contains(&p.status.as_str()))
         .collect();
-    max_version(&release).map(|version| Candidate {
+    Ok(max_version(&release).map(|version| Candidate {
         collector: "repology",
         version,
         multi_source: false,
-    })
+    }))
 }
 
 /// The highest version (by RPM comparison) in the list, or None.
+/// An empty version is not a version: it is skipped, like the
+/// other collectors map an empty best to None — an all-empty
+/// newest must never confirm as a self-confirming empty
+/// candidate that shadows real candidates.
 fn max_version(packages: &[&RepologyPackage]) -> Option<String> {
     packages
         .iter()
-        .map(|p| p.version.clone())
+        .map(|p| p.version.trim().to_string())
+        .filter(|version| !version.is_empty())
         .max_by(|a, b| rpmvercmp(a, b))
 }
 
@@ -140,8 +152,16 @@ impl<'a> Collector for RepologyCollector<'a> {
     fn latest_version(&self, package: &str) -> Result<Option<Candidate>, HttpError> {
         self.pace();
         let url = format!("{REPOLOGY_API}/project/{}", encode_path(package));
-        let body = self.http.get(&url)?;
-        Ok(parse_repology_response(&body))
+        // A 404 is a fact about Repology, not a loss: the project
+        // is unknown there. Only Repology and PyPI map a 404 to
+        // None — a 404 on Anitya or Distrowatch means the endpoint
+        // or table is gone, so it reads Lost (see
+        // `collect_outcomes`).
+        match self.http.get(&url) {
+            Ok(body) => parse_repology_response(&body),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -159,7 +179,7 @@ mod tests {
 
     #[test]
     fn newest_wins_over_outdated() {
-        let candidate = parse_repology_response(FIXTURE).unwrap();
+        let candidate = parse_repology_response(FIXTURE).unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
         assert!(candidate.multi_source);
         assert_eq!(candidate.collector, "repology");
@@ -168,7 +188,7 @@ mod tests {
     #[test]
     fn devel_and_incorrect_are_ignored() {
         // 2.1 is `devel` and 0.5 is `incorrect`; neither may win.
-        let candidate = parse_repology_response(FIXTURE).unwrap();
+        let candidate = parse_repology_response(FIXTURE).unwrap().unwrap();
         assert_ne!(candidate.version, "2.1");
         assert_ne!(candidate.version, "0.5");
     }
@@ -179,7 +199,7 @@ mod tests {
             {"repo": "opensuse_tumbleweed", "version": "1.9", "status": "outdated"},
             {"repo": "debian_12", "version": "1.10", "status": "outdated"}
         ]"#;
-        let candidate = parse_repology_response(body).unwrap();
+        let candidate = parse_repology_response(body).unwrap().unwrap();
         // 1.10 > 1.9 by RPM comparison.
         assert_eq!(candidate.version, "1.10");
         assert!(!candidate.multi_source);
@@ -187,7 +207,7 @@ mod tests {
 
     #[test]
     fn empty_response_is_none() {
-        assert!(parse_repology_response("[]").is_none());
+        assert_eq!(parse_repology_response("[]").unwrap(), None);
     }
 
     #[test]
@@ -199,7 +219,7 @@ mod tests {
             {"repo": "opensuse_tumbleweed", "version": "1.9", "status": "outdated"},
             {"repo": "fedora_41", "version": "2.0", "status": "newest"}
         ]"#;
-        let candidate = parse_repology_response(body).unwrap();
+        let candidate = parse_repology_response(body).unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
         assert!(!candidate.multi_source);
     }
@@ -211,7 +231,21 @@ mod tests {
             {"repo": "fedora_41", "version": "2.0", "status": "newest"},
             {"repo": "debian_12", "version": "2.0", "status": "newest"}
         ]"#;
-        let candidate = parse_repology_response(body).unwrap();
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(candidate.multi_source);
+    }
+
+    #[test]
+    fn padded_newest_versions_still_confirm() {
+        // A trailing space on one newest entry must not drop its
+        // repo: rpmvercmp does not ignore trailing separators, so
+        // the compare trims like `max_version` does.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.0", "status": "newest"},
+            {"repo": "debian_12", "version": "2.0 ", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
         assert!(candidate.multi_source);
     }
@@ -224,14 +258,40 @@ mod tests {
             {"repo": "fedora_41", "version": "2.0", "status": "newest"},
             {"repo": "debian_12", "version": "1.9", "status": "newest"}
         ]"#;
-        let candidate = parse_repology_response(body).unwrap();
+        let candidate = parse_repology_response(body).unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
         assert!(!candidate.multi_source);
     }
 
     #[test]
-    fn invalid_json_is_none() {
-        assert!(parse_repology_response("not json").is_none());
+    fn empty_versions_read_as_no_candidate() {
+        // All-empty `newest` versions map to None, like
+        // Anitya/PyPI/Distrowatch — an empty best never confirms
+        // as a self-confirming empty candidate.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "", "status": "newest"},
+            {"repo": "debian_12", "version": "", "status": "newest"}
+        ]"#;
+        assert_eq!(parse_repology_response(body).unwrap(), None);
+        // An empty `newest` does not shadow a real release version.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "", "status": "newest"},
+            {"repo": "opensuse_tumbleweed", "version": "1.9", "status": "outdated"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "1.9");
+        // A whitespace-only `newest` is not a version either.
+        let body = r#"[
+            {"repo": "fedora_41", "version": " ", "status": "newest"},
+            {"repo": "opensuse_tumbleweed", "version": "1.9", "status": "outdated"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "1.9");
+    }
+
+    #[test]
+    fn invalid_json_is_err() {
+        assert!(parse_repology_response("not json").is_err());
     }
 
     #[test]

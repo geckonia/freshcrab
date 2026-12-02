@@ -23,7 +23,7 @@ pub const USER_AGENT: &str = "freshcrab/0.1 (https://github.com/scarabeusiv/fres
 /// a public read leaves the run going. A 404 is a distinct variant too
 /// ([`HttpError::NotFound`]): the status, not the error text, decides
 /// it, so a mapping matches a missing resource only by its status. Any other failure is [`HttpError::Other`].
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
     /// The server rejected the credentials (HTTP 401/403). Carries
     /// the underlying error text (e.g. `http status: 401`).
