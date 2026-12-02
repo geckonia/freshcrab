@@ -37,7 +37,7 @@ use geectl::pull_request::{
     OpinionState, PullRequestBackend, PullRequestRef, PullRequestSearch, PullRequestStatus,
     PullRequestSummary,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Error raised when discovery cannot evaluate. A leg that fails is
@@ -130,15 +130,28 @@ pub struct ReviewerDiscovery {
 }
 
 impl ReviewerDiscovery {
-    /// True when both legs are known: only then may a caller read
-    /// "nothing pending" from empty buckets.
+    /// True when both legs are known and no item is unreadable:
+    /// only then may a caller read "nothing pending" from empty
+    /// buckets. Known legs with non-empty `unknown_items` still
+    /// leave items unproven.
     pub fn is_complete(&self) -> bool {
-        matches!(self.obs_leg, LegOutcome::Known) && matches!(self.gitea_leg, LegOutcome::Known)
+        self.unknown_items.is_empty()
+            && matches!(self.obs_leg, LegOutcome::Known)
+            && matches!(self.gitea_leg, LegOutcome::Known)
     }
 
     /// Fail closed on a partial read: an empty-buckets report from
-    /// an UNKNOWN or truncated leg is never "nothing pending".
+    /// an UNKNOWN or truncated leg — or with unreadable items —
+    /// is never "nothing pending".
     pub fn check_complete(&self) -> Result<(), DiscoveryError> {
+        if let Some(first) = self.unknown_items.first() {
+            return Err(DiscoveryError(format!(
+                "reviewer discovery: {} unknown item(s), first {}: {}",
+                self.unknown_items.len(),
+                first.handle,
+                first.reason
+            )));
+        }
         for (leg, outcome) in [("obs", &self.obs_leg), ("gitea", &self.gitea_leg)] {
             match outcome {
                 LegOutcome::Known => {}
@@ -200,9 +213,10 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// `row_limit` caps each leg's kept rows (0 = uncapped): a leg
 /// reaching the cap reads `Truncated` and warns loudly, never
 /// silently drops rows. `max_detail_lookups` bounds the per-item
-/// `show` reads across both legs: past it, items read UNKNOWN with
-/// reason "detail budget reached" while the leg still counts as
-/// known.
+/// forge reads across both legs — `show`, maintainer, team and
+/// project-maintainer reads all draw from it: past it, items read
+/// UNKNOWN with reason "detail budget reached" while the leg still
+/// counts as known.
 pub fn reviewer_discovery(
     source: &dyn PullRequestSource,
     meta: &dyn ProjectMetaRead,
@@ -289,15 +303,17 @@ pub fn reviewer_discovery(
     discovery
 }
 
-/// Cap one leg's rows at `row_limit` (0 = uncapped). A leg at or
-/// over the cap is truncated: the warning names the cap loudly.
+/// Cap one leg's rows at `row_limit` (0 = uncapped). A leg over
+/// the cap is truncated: the warning names the cap loudly. A leg
+/// returning exactly the cap is complete — nothing was dropped, so
+/// no truncation is reported.
 fn cap_leg(
     mut summaries: Vec<PullRequestSummary>,
     row_limit: usize,
     leg: &str,
     discovery: &mut ReviewerDiscovery,
 ) -> (Vec<PullRequestSummary>, bool) {
-    if row_limit == 0 || summaries.len() < row_limit {
+    if row_limit == 0 || summaries.len() <= row_limit {
         return (summaries, false);
     }
     discovery.warnings.push(format!(
@@ -305,6 +321,19 @@ fn cap_leg(
     ));
     summaries.truncate(row_limit);
     (summaries, true)
+}
+
+/// Spend one lookup from the detail budget. Every per-item forge
+/// read — `show`, maintainer, team and project-maintainer reads —
+/// draws from the same budget, so no leg reads unboundedly past
+/// it. Past the budget the read is not attempted: false means the
+/// caller records UNKNOWN with reason "detail budget reached".
+fn spend_lookup(lookups: &mut usize, max_detail_lookups: usize) -> bool {
+    if *lookups >= max_detail_lookups {
+        return false;
+    }
+    *lookups += 1;
+    true
 }
 
 /// One per-item detail read, against the lookup budget. Past the
@@ -316,14 +345,13 @@ fn detail<T>(
     discovery: &mut ReviewerDiscovery,
     read: impl FnOnce() -> Result<T, GeectlError>,
 ) -> Option<T> {
-    if *lookups >= max_detail_lookups {
+    if !spend_lookup(lookups, max_detail_lookups) {
         discovery.unknown_items.push(UnknownItem {
             handle: handle.to_string(),
             reason: "detail budget reached".to_string(),
         });
         return None;
     }
-    *lookups += 1;
     match read() {
         Ok(value) => Some(value),
         Err(error) => {
@@ -336,27 +364,39 @@ fn detail<T>(
     }
 }
 
-/// Split a `project/package` repository name.
+/// Split a `project/package` repository name: exactly one `/`
+/// with a non-empty project and package. Anything else is not a
+/// repository name — no slash, an empty half, or a second slash
+/// reads UNKNOWN, never a silently wrong split.
 fn split_repository(repository: &str) -> Option<(&str, &str)> {
-    repository.split_once('/')
+    let (project, package) = repository.split_once('/')?;
+    if project.is_empty() || package.is_empty() || package.contains('/') {
+        return None;
+    }
+    Some((project, package))
 }
 
 /// True when `user` is an explicit person `maintainer` of
-/// `project/package`, from the package maintainers. A failed read
-/// is `None` (unknown), never "not a maintainer".
+/// `project/package`, from the package maintainers. The read draws
+/// from the detail budget: past it the read is not attempted and
+/// errs "detail budget reached". A failed read errs with its
+/// reason. Either error reads UNKNOWN, never "not a maintainer".
 fn user_maintains_package(
     source: &dyn PullRequestSource,
     user: &str,
     project: &str,
     package: &str,
-) -> Option<bool> {
+    lookups: &mut usize,
+    max_detail_lookups: usize,
+) -> Result<bool, String> {
+    if !spend_lookup(lookups, max_detail_lookups) {
+        return Err("detail budget reached".to_string());
+    }
     match source.maintainers(project, package) {
-        Ok(roles) => Some(
-            roles
-                .iter()
-                .any(|role: &NamedRole| role.name == user && role.role == "maintainer"),
-        ),
-        Err(_) => None,
+        Ok(roles) => Ok(roles
+            .iter()
+            .any(|role: &NamedRole| role.name == user && role.role == "maintainer")),
+        Err(error) => Err(format!("maintainer read failed: {error}")),
     }
 }
 
@@ -377,26 +417,28 @@ fn classify_obs(
         return;
     };
     // Bucket A: no reviewer asked, and the user maintains the target.
-    // A target repository that is not project/package reads UNKNOWN,
-    // never dropped: the item cannot be classified, so it is surfaced
-    // like the maintainer-read failure below.
+    // The target comes from the fetched detail, not the summary:
+    // the list entry may predate a retarget. A target repository
+    // that is not project/package reads UNKNOWN, never dropped:
+    // the item cannot be classified, so it is surfaced like the
+    // maintainer-read failure below.
     if pull_request.reviews.is_empty() {
-        let Some((project, package)) = split_repository(&summary.target.repository) else {
+        let Some((project, package)) = split_repository(&pull_request.target.repository) else {
             discovery.unknown_items.push(UnknownItem {
                 handle: handle.clone(),
                 reason: "target repository is not project/package".to_string(),
             });
             return;
         };
-        match user_maintains_package(source, user, project, package) {
-            Some(true) => {
+        match user_maintains_package(source, user, project, package, lookups, max_detail_lookups) {
+            Ok(true) => {
                 discovery.bucket_a.push(summary.clone());
             }
-            Some(false) => {}
-            None => {
+            Ok(false) => {}
+            Err(reason) => {
                 discovery.unknown_items.push(UnknownItem {
                     handle: handle.clone(),
-                    reason: "maintainer read failed".to_string(),
+                    reason,
                 });
             }
         }
@@ -412,7 +454,7 @@ fn classify_obs(
         if review.state != OpinionState::Asked {
             continue;
         }
-        match review_asked_of_user(source, meta, user, review) {
+        match review_asked_of_user(source, meta, user, review, lookups, max_detail_lookups) {
             AskOutcome::Yes => {
                 matched = true;
                 break;
@@ -458,6 +500,8 @@ fn review_asked_of_user(
     meta: &dyn ProjectMetaRead,
     user: &str,
     review: &geectl::pull_request::ReviewOpinion,
+    lookups: &mut usize,
+    max_detail_lookups: usize,
 ) -> AskOutcome {
     let mut unknown: Option<String> = None;
     for part in review.reviewer.split(", ") {
@@ -482,21 +526,36 @@ fn review_asked_of_user(
             continue;
         };
         match package {
-            Some(package) => match user_maintains_package(source, user, project, package) {
-                Some(true) => return AskOutcome::Yes,
-                Some(false) => {}
-                None => unknown = Some("maintainer read failed".to_string()),
-            },
-            None => match meta.project_maintainers(project) {
-                Ok(maintainers) => {
-                    if maintainers.iter().any(|name| name == user) {
-                        return AskOutcome::Yes;
+            Some(package) => {
+                match user_maintains_package(
+                    source,
+                    user,
+                    project,
+                    package,
+                    lookups,
+                    max_detail_lookups,
+                ) {
+                    Ok(true) => return AskOutcome::Yes,
+                    Ok(false) => {}
+                    Err(reason) => unknown = Some(reason),
+                }
+            }
+            None => {
+                if !spend_lookup(lookups, max_detail_lookups) {
+                    unknown = Some("detail budget reached".to_string());
+                } else {
+                    match meta.project_maintainers(project) {
+                        Ok(maintainers) => {
+                            if maintainers.iter().any(|name| name == user) {
+                                return AskOutcome::Yes;
+                            }
+                        }
+                        Err(error) => {
+                            unknown = Some(format!("project maintainer read failed: {error}"));
+                        }
                     }
                 }
-                Err(error) => {
-                    unknown = Some(format!("project maintainer read failed: {error}"));
-                }
-            },
+            }
         }
     }
     match unknown {
@@ -531,6 +590,11 @@ fn classify_gitea(
     }) else {
         return;
     };
+    // Every ask is evaluated, like the OBS leg: a match buckets
+    // the item, an unverifiable ask reads UNKNOWN, and only a full
+    // pass with neither buckets it nowhere. An unverifiable ask
+    // never aborts the scan — a later ask may still name the user.
+    let mut unknown: Option<String> = None;
     for review in &pull_request.reviews {
         if review.state != OpinionState::Asked {
             continue;
@@ -545,6 +609,10 @@ fn classify_gitea(
         // UNKNOWN, never silently skipped. A team ask without a
         // team id cannot be verified at all, so it reads UNKNOWN.
         if let Some(team_id) = review.team_id {
+            if !spend_lookup(lookups, max_detail_lookups) {
+                unknown = Some("detail budget reached".to_string());
+                continue;
+            }
             match source.is_team_member(team_id, user) {
                 Ok(true) => {
                     discovery.bucket_c.push(summary.clone());
@@ -552,23 +620,21 @@ fn classify_gitea(
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    discovery.unknown_items.push(UnknownItem {
-                        handle: handle.clone(),
-                        reason: format!("team membership read failed: {error}"),
-                    });
-                    return;
+                    unknown = Some(format!("team membership read failed: {error}"));
                 }
             }
         } else if review.reviewer.starts_with('@') {
-            discovery.unknown_items.push(UnknownItem {
-                handle: handle.clone(),
-                reason: format!(
-                    "team review {} carries no team id: membership cannot be verified",
-                    review.reviewer
-                ),
-            });
-            return;
+            unknown = Some(format!(
+                "team review {} carries no team id: membership cannot be verified",
+                review.reviewer
+            ));
         }
+    }
+    if let Some(reason) = unknown {
+        discovery.unknown_items.push(UnknownItem {
+            handle: handle.clone(),
+            reason,
+        });
     }
 }
 
@@ -675,6 +741,11 @@ impl UpdaterDiscovery {
         if packages.is_empty() {
             return Err(DiscoveryError(
                 "updater discovery: no packages to discover".to_string(),
+            ));
+        }
+        if probes.is_empty() {
+            return Err(DiscoveryError(
+                "updater discovery: no sources to probe".to_string(),
             ));
         }
         let mut warnings = Vec::new();
@@ -847,12 +918,31 @@ pub struct DeltaOutcome {
     pub skipped_legs: Vec<String>,
 }
 
+/// One leg's current read for the delta diff: failed, complete, or
+/// truncated. The distinction is the signal a bare `Option` cannot
+/// carry: a complete empty set is a true drain (RESOLVE lines
+/// emit), while a truncated read is not proof of anything — the
+/// OBS leg hard-fails on it, baseline untouched, like a failed
+/// read. The incoming and Gitea legs keep the `Option` shape: a
+/// partial read there fills the page and is skipped on the cap,
+/// so an empty read is a drain by construction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LegRead {
+    /// The leg's read failed.
+    #[default]
+    Failed,
+    /// The leg read completely: an empty set is a true drain.
+    Complete(RefSet),
+    /// The leg read only part of the set.
+    Truncated,
+}
+
 /// The inputs to one delta diff: the stored sets and the current
 /// reads. A `None` current set means that leg's read failed.
 #[derive(Debug, Clone)]
 pub struct DeltaInput {
     pub stored_outgoing: RefSet,
-    pub current_outgoing: Option<RefSet>,
+    pub current_outgoing: LegRead,
     pub stored_incoming: RefSet,
     pub current_incoming: Option<RefSet>,
     pub stored_prs: RefSet,
@@ -868,7 +958,7 @@ impl Default for DeltaInput {
     fn default() -> Self {
         DeltaInput {
             stored_outgoing: RefSet::default(),
-            current_outgoing: None,
+            current_outgoing: LegRead::Failed,
             stored_incoming: RefSet::default(),
             current_incoming: None,
             stored_prs: RefSet::default(),
@@ -881,26 +971,31 @@ impl Default for DeltaInput {
 
 /// Diff active SRs, incoming requests and open PRs against the
 /// stored state. The OBS leg hard-fails (`Err`, baseline
-/// untouched; the caller keeps the stored state); the incoming
-/// and Gitea legs fail soft (diff skipped, stored set kept, a
-/// `! <leg> unavailable` warning — a leg failure never fabricates
-/// RESOLVE lines). A full page likewise skips that leg's diff.
+/// untouched; the caller keeps the stored state) on a failed or
+/// truncated read; a complete read diffs, and a complete empty
+/// read against a non-empty baseline is a true drain — RESOLVE
+/// lines emit. The incoming and Gitea legs fail soft (diff
+/// skipped, stored set kept, a `! <leg> unavailable` warning — a
+/// leg failure never fabricates RESOLVE lines). A full page
+/// likewise skips that leg's diff.
 pub fn diff_delta(input: DeltaInput) -> Result<DeltaOutcome, DiscoveryError> {
     let mut outcome = DeltaOutcome::default();
-    // The OBS leg hard-fails: an empty OBS read while the baseline
-    // holds outgoing SRs is an error too — an empty read is not proof
-    // nothing is active, and the resolve loop below would otherwise
-    // fabricate a RESOLVE for every stored SR.
-    let Some(current_outgoing) = &input.current_outgoing else {
-        return Err(DiscoveryError(
-            "delta watch: OBS leg unavailable, baseline untouched".to_string(),
-        ));
+    // The OBS leg hard-fails on a failed or truncated read: only a
+    // complete read may resolve stored SRs, so a partial read
+    // never fabricates a RESOLVE for every stored SR.
+    let current_outgoing = match &input.current_outgoing {
+        LegRead::Failed => {
+            return Err(DiscoveryError(
+                "delta watch: OBS leg unavailable, baseline untouched".to_string(),
+            ));
+        }
+        LegRead::Truncated => {
+            return Err(DiscoveryError(
+                "delta watch: OBS leg truncated, baseline untouched".to_string(),
+            ));
+        }
+        LegRead::Complete(set) => set,
     };
-    if current_outgoing.items.is_empty() && !input.stored_outgoing.items.is_empty() {
-        return Err(DiscoveryError(
-            "delta watch: OBS leg returned an empty outgoing set while the baseline holds outgoing SRs — an empty read is not proof nothing is active, baseline untouched".to_string(),
-        ));
-    }
     diff_leg(
         &input.stored_outgoing,
         current_outgoing,
@@ -994,18 +1089,18 @@ fn diff_leg(
 fn diff_incoming(stored: &RefSet, current: &RefSet, outcome: &mut DeltaOutcome) {
     let mut stored_plain: BTreeMap<String, String> = BTreeMap::new();
     let mut current_plain: BTreeMap<String, String> = BTreeMap::new();
-    let mut stored_maintenance = 0usize;
-    let mut current_maintenance = 0usize;
+    let mut stored_maintenance: BTreeSet<String> = BTreeSet::new();
+    let mut current_maintenance: BTreeSet<String> = BTreeSet::new();
     for (handle, state) in &stored.items {
         if is_maintenance(handle) {
-            stored_maintenance += 1;
+            stored_maintenance.insert(handle.clone());
         } else {
             stored_plain.insert(handle.clone(), state.clone());
         }
     }
     for (handle, state) in &current.items {
         if is_maintenance(handle) {
-            current_maintenance += 1;
+            current_maintenance.insert(handle.clone());
         } else {
             current_plain.insert(handle.clone(), state.clone());
         }
@@ -1022,8 +1117,10 @@ fn diff_incoming(stored: &RefSet, current: &RefSet, outcome: &mut DeltaOutcome) 
         |id| DeltaLine::ResolveIncomingSr { id },
         outcome,
     );
-    let new = current_maintenance.saturating_sub(stored_maintenance);
-    let closed = stored_maintenance.saturating_sub(current_maintenance);
+    // The counts come from the handle sets, not the sizes: equal
+    // counts with different requests still turned over.
+    let new = current_maintenance.difference(&stored_maintenance).count();
+    let closed = stored_maintenance.difference(&current_maintenance).count();
     if new > 0 || closed > 0 {
         outcome
             .lines
@@ -1320,6 +1417,17 @@ fn stale_for(
             );
         }
     };
+    // The summary's count gated the fetch; the detail's count
+    // decides: a request that grew a second action between the
+    // list and the fetch is not checked either.
+    if pull_request.action_count != 1 {
+        return (
+            StaleState::NotChecked {
+                reason: format!("{} actions", pull_request.action_count),
+            },
+            String::new(),
+        );
+    }
     let Some(pinned) = &pull_request.source.commit else {
         return (
             StaleState::NotChecked {
@@ -1915,14 +2023,15 @@ mod tests {
 
     #[test]
     fn reviewer_malformed_target_repository_reads_unknown() {
+        // The target comes from the fetched detail, not the
+        // summary: a malformed detail target reads UNKNOWN even
+        // when the summary's target is well-formed.
         let mut source = FakeSource::new();
-        let mut item = summary(PullRequestRef::Obs(11), "alice", PullRequestStatus::Open);
-        item.target.repository = "devel:foo".to_string();
-        source.obs = vec![item.clone()];
-        source.details.insert(
-            "obs:11".to_string(),
-            pull_request(PullRequestRef::Obs(11), "alice", vec![], None),
-        );
+        let item = summary(PullRequestRef::Obs(11), "alice", PullRequestStatus::Open);
+        source.obs = vec![item];
+        let mut detail = pull_request(PullRequestRef::Obs(11), "alice", vec![], None);
+        detail.target.repository = "devel:foo".to_string();
+        source.details.insert("obs:11".to_string(), detail);
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.bucket_a.is_empty());
         assert_eq!(discovery.unknown_items.len(), 1);
@@ -1930,6 +2039,44 @@ mod tests {
         assert!(discovery.unknown_items[0]
             .reason
             .contains("not project/package"));
+    }
+
+    #[test]
+    fn reviewer_bucket_a_uses_the_detail_target() {
+        // The summary's target predates a retarget: bucket A
+        // follows the detail's target, not the summary's.
+        let mut source = FakeSource::new();
+        let obs = summary(PullRequestRef::Obs(12), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs];
+        let mut detail = pull_request(PullRequestRef::Obs(12), "alice", vec![], None);
+        detail.target.repository = "devel:bar/bar".to_string();
+        source.details.insert("obs:12".to_string(), detail);
+        source.maintainers.insert(
+            "devel:bar/bar".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(12));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn split_repository_rejects_malformed_names() {
+        assert_eq!(
+            split_repository("devel:foo/foo"),
+            Some(("devel:foo", "foo"))
+        );
+        assert_eq!(split_repository("devel:foo"), None);
+        assert_eq!(split_repository("a/b/c"), None);
+        assert_eq!(split_repository("/foo"), None);
+        assert_eq!(split_repository("devel:foo/"), None);
+        assert_eq!(split_repository(""), None);
     }
 
     #[test]
@@ -2107,6 +2254,68 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_gitea_unverifiable_ask_does_not_abort_the_scan() {
+        // Like the OBS leg, every ask is evaluated: an
+        // unverifiable team ask never aborts the scan — a later ask
+        // may still name the user, and only a full pass with no
+        // match reads UNKNOWN.
+        let mut source = FakeSource::new();
+        let pr_user = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        let pr_unknown = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 2,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        source.gitea = vec![pr_user.clone(), pr_unknown.clone()];
+        source.details.insert(
+            "gitea:openSUSE/foo#1".to_string(),
+            pull_request(
+                pr_user.reference.clone(),
+                "alice",
+                vec![opinion("@team-a", None, None), opinion("carol", None, None)],
+                None,
+            ),
+        );
+        source.details.insert(
+            "gitea:openSUSE/foo#2".to_string(),
+            pull_request(
+                pr_unknown.reference.clone(),
+                "alice",
+                vec![
+                    opinion("@team-b", None, None),
+                    opinion("@team-c", None, Some(33)),
+                ],
+                None,
+            ),
+        );
+        source.team_members.insert(33, vec!["dave".to_string()]);
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_c.len(), 1);
+        assert_eq!(
+            discovery.bucket_c[0].reference,
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            }
+        );
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].handle, "gitea:openSUSE/foo#2");
+    }
+
+    #[test]
     fn reviewer_obs_leg_failure_reads_unknown() {
         let mut source = FakeSource::new();
         source.obs_error = Some("connection refused".to_string());
@@ -2172,9 +2381,74 @@ mod tests {
                 pull_request(PullRequestRef::Obs(id), "alice", vec![], None),
             );
         }
-        let discovery = reviewer_discovery(&source, &source, "carol", 0, 1);
+        // The first item spends the budget on its show and its
+        // maintainer read; the second item's show is over budget.
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 2);
         assert_eq!(discovery.unknown_items.len(), 1);
         assert_eq!(discovery.unknown_items[0].reason, "detail budget reached");
+    }
+
+    #[test]
+    fn reviewer_maintainer_read_draws_from_the_detail_budget() {
+        // The maintainer read is a budgeted forge read, not a free
+        // one: with a budget of one the show spends it and the
+        // maintainer read is not attempted.
+        let mut source = FakeSource::new();
+        source.obs = vec![summary(
+            PullRequestRef::Obs(13),
+            "alice",
+            PullRequestStatus::Open,
+        )];
+        source.details.insert(
+            "obs:13".to_string(),
+            pull_request(PullRequestRef::Obs(13), "alice", vec![], None),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 1);
+        assert!(discovery.bucket_a.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].reason, "detail budget reached");
+    }
+
+    #[test]
+    fn reviewer_unknown_items_are_not_complete() {
+        // Known legs with an unreadable item read as
+        // nothing-pending unless completeness requires empty
+        // unknowns.
+        let mut source = FakeSource::new();
+        source.obs = vec![summary(
+            PullRequestRef::Obs(9),
+            "alice",
+            PullRequestStatus::Open,
+        )];
+        source.detail_error = Some("timeout".to_string());
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(matches!(discovery.obs_leg, LegOutcome::Known));
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert!(!discovery.is_complete());
+        let error = discovery.check_complete().unwrap_err();
+        assert!(error.0.contains("unknown item"));
+    }
+
+    #[test]
+    fn reviewer_leg_at_exactly_the_cap_is_complete() {
+        // A leg returning exactly the cap dropped nothing: it is
+        // complete, not truncated.
+        let mut source = FakeSource::new();
+        for id in 1..=2 {
+            source.obs.push(summary(
+                PullRequestRef::Obs(id),
+                "alice",
+                PullRequestStatus::Open,
+            ));
+            source.details.insert(
+                format!("obs:{id}"),
+                pull_request(PullRequestRef::Obs(id), "alice", vec![], None),
+            );
+        }
+        let discovery = reviewer_discovery(&source, &source, "carol", 2, 10);
+        assert!(matches!(discovery.obs_leg, LegOutcome::Known));
+        assert!(!discovery.warnings.iter().any(|w| w.contains("truncated")));
+        assert!(discovery.is_complete());
     }
 
     // -- Updater discovery -------------------------------------------
@@ -2317,6 +2591,15 @@ mod tests {
     }
 
     #[test]
+    fn updater_empty_probe_list_is_wrong_input() {
+        // No probes means no source can determine any package: a
+        // sweep with nothing to probe is wrong input, like a sweep
+        // with no packages — not a Partial verdict over an empty
+        // source list.
+        assert!(UpdaterDiscovery::evaluate(&["foo".to_string()], &[], &[]).is_err());
+    }
+
+    #[test]
     fn updater_deliberate_skips_named_on_the_verdict() {
         let repology = FakeProbe {
             name: "repology",
@@ -2350,7 +2633,7 @@ mod tests {
         let stored = refset(&[("obs:1", "new"), ("obs:2", "review")]);
         let outcome = diff_delta(DeltaInput {
             stored_outgoing: stored.clone(),
-            current_outgoing: Some(stored),
+            current_outgoing: LegRead::Complete(stored),
             stored_incoming: refset(&[]),
             current_incoming: Some(refset(&[])),
             stored_prs: refset(&[]),
@@ -2366,7 +2649,7 @@ mod tests {
     fn delta_new_state_change_and_resolve() {
         let outcome = diff_delta(DeltaInput {
             stored_outgoing: refset(&[("obs:1", "new"), ("obs:2", "new")]),
-            current_outgoing: Some(refset(&[("obs:1", "review"), ("obs:3", "new")])),
+            current_outgoing: LegRead::Complete(refset(&[("obs:1", "review"), ("obs:3", "new")])),
             stored_incoming: refset(&[("obs:10", "new")]),
             current_incoming: Some(refset(&[("obs:11", "new")])),
             stored_prs: refset(&[("gitea:a/b#1", "open")]),
@@ -2401,7 +2684,7 @@ mod tests {
     fn delta_obs_leg_failure_hard_fails() {
         let outcome = diff_delta(DeltaInput {
             stored_outgoing: refset(&[("obs:1", "new")]),
-            current_outgoing: None,
+            current_outgoing: LegRead::Failed,
             ..DeltaInput::default()
         });
         assert!(outcome.is_err());
@@ -2411,7 +2694,7 @@ mod tests {
     fn delta_leg_failure_never_fabricates_resolve() {
         let outcome = diff_delta(DeltaInput {
             stored_outgoing: refset(&[("obs:1", "new")]),
-            current_outgoing: Some(refset(&[("obs:1", "new")])),
+            current_outgoing: LegRead::Complete(refset(&[("obs:1", "new")])),
             stored_incoming: refset(&[("obs:10", "new")]),
             current_incoming: None,
             stored_prs: refset(&[("gitea:a/b#1", "open")]),
@@ -2433,7 +2716,7 @@ mod tests {
         }
         let outcome = diff_delta(DeltaInput {
             stored_outgoing: refset(&[]),
-            current_outgoing: Some(refset(&[])),
+            current_outgoing: LegRead::Complete(refset(&[])),
             stored_incoming: refset(&[]),
             current_incoming: Some(RefSet { items: current }),
             stored_prs: refset(&[]),
@@ -2452,7 +2735,7 @@ mod tests {
     fn delta_maintenance_aggregates() {
         let outcome = diff_delta(DeltaInput {
             stored_outgoing: refset(&[]),
-            current_outgoing: Some(refset(&[])),
+            current_outgoing: LegRead::Complete(refset(&[])),
             stored_incoming: refset(&[("maintenance_incident:1", "new")]),
             current_incoming: Some(refset(&[
                 ("maintenance_incident:1", "new"),
@@ -2470,13 +2753,36 @@ mod tests {
     }
 
     #[test]
-    fn delta_empty_obs_read_with_stored_outgoing_is_an_error() {
-        // An empty OBS read is not proof nothing is active: with a
+    fn delta_complete_empty_obs_read_drains_the_baseline() {
+        // A complete empty read is a true drain: the stored SRs
+        // resolve instead of erroring.
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[("obs:1", "new"), ("obs:2", "review")]),
+            current_outgoing: LegRead::Complete(refset(&[])),
+            stored_incoming: refset(&[]),
+            current_incoming: Some(refset(&[])),
+            stored_prs: refset(&[]),
+            current_prs: Some(refset(&[])),
+            ..DeltaInput::default()
+        })
+        .unwrap();
+        assert!(outcome.changed);
+        assert!(outcome.lines.contains(&DeltaLine::ResolveSr {
+            id: "obs:1".to_string()
+        }));
+        assert!(outcome.lines.contains(&DeltaLine::ResolveSr {
+            id: "obs:2".to_string()
+        }));
+    }
+
+    #[test]
+    fn delta_truncated_obs_read_with_stored_outgoing_is_an_error() {
+        // A truncated read is not proof nothing is active: with a
         // stored outgoing SR the resolve loop would fabricate a
         // RESOLVE for it, so the leg hard-fails instead.
         let error = diff_delta(DeltaInput {
             stored_outgoing: refset(&[("obs:1", "new")]),
-            current_outgoing: Some(refset(&[])),
+            current_outgoing: LegRead::Truncated,
             stored_incoming: refset(&[]),
             current_incoming: Some(refset(&[])),
             stored_prs: refset(&[]),
@@ -2484,7 +2790,34 @@ mod tests {
             ..DeltaInput::default()
         })
         .unwrap_err();
-        assert!(error.0.contains("empty outgoing set"));
+        assert!(error.0.contains("truncated"));
+    }
+
+    #[test]
+    fn delta_maintenance_turnover_at_equal_counts() {
+        // Equal counts with different requests still turned over:
+        // the aggregate counts come from the handle sets, not the
+        // sizes, so a full turnover is not silent.
+        let outcome = diff_delta(DeltaInput {
+            stored_outgoing: refset(&[]),
+            current_outgoing: LegRead::Complete(refset(&[])),
+            stored_incoming: refset(&[
+                ("maintenance_incident:1", "new"),
+                ("maintenance_incident:2", "new"),
+            ]),
+            current_incoming: Some(refset(&[
+                ("maintenance_incident:3", "new"),
+                ("maintenance_incident:4", "new"),
+            ])),
+            stored_prs: refset(&[]),
+            current_prs: Some(refset(&[])),
+            ..DeltaInput::default()
+        })
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            vec![DeltaLine::MaintenanceAggregate { new: 2, closed: 2 }]
+        );
     }
 
     #[test]
@@ -2493,7 +2826,7 @@ mod tests {
         // so the empty read is not an error.
         let outcome = diff_delta(DeltaInput {
             stored_outgoing: refset(&[]),
-            current_outgoing: Some(refset(&[])),
+            current_outgoing: LegRead::Complete(refset(&[])),
             stored_incoming: refset(&[]),
             current_incoming: Some(refset(&[])),
             stored_prs: refset(&[]),
@@ -2706,6 +3039,26 @@ mod tests {
         source.details.insert("obs:8".to_string(), pr);
         let heads = FakeHeads::new();
         let view = status_view(&source, &heads, vec![item], StatusOpts::default());
+        assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
+    }
+
+    #[test]
+    fn status_detail_action_count_is_rechecked() {
+        // The summary's count gated the fetch; the detail's count
+        // decides: a request that grew a second action between the
+        // list and the fetch is not checked either.
+        let mut source = FakeSource::new();
+        let reference = PullRequestRef::Obs(14);
+        let mut pr = pull_request(reference.clone(), "alice", vec![], Some("aaa"));
+        pr.action_count = 2;
+        source.details.insert("obs:14".to_string(), pr);
+        let heads = FakeHeads::new();
+        let view = status_view(
+            &source,
+            &heads,
+            vec![summary(reference, "alice", PullRequestStatus::Open)],
+            StatusOpts::default(),
+        );
         assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
     }
 
