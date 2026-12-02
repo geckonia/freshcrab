@@ -1358,11 +1358,24 @@ mod tests {
         // the bracket must not smuggle the masked link through.
         let mut item = test_item();
         item.title = "\\[legit](https://evil.example) look here".to_string();
-        let event = NotifyEvent::ReviewQueueItem(item);
+        let event = NotifyEvent::ReviewQueueItem(item.clone());
         let message = format_message(&event);
         assert!(!message.contains("[legit](https://evil.example)"));
         assert!(message.contains("\\\\\\[legit\\](https://evil.example)"));
         assert!(message.ends_with("https://build.opensuse.org/request/show/123"));
+        // The escape must survive into the posted webhook body:
+        // asserting on `format_message` alone leaves the flush
+        // path (JSON encoding, the `content` field) unpinned.
+        let (notifier, client) = test_notifier();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(item));
+        notifier.flush(&live());
+        let json = client.posted_json();
+        assert_eq!(json.len(), 2);
+        assert_eq!(json[0].0, "https://discord.example/hook");
+        let discord: serde_json::Value = serde_json::from_str(&json[0].1).unwrap();
+        let content = discord["content"].as_str().unwrap();
+        assert!(!content.contains("[legit](https://evil.example)"));
+        assert!(content.contains("\\\\\\[legit\\](https://evil.example)"));
     }
 
     #[test]
