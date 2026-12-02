@@ -3625,6 +3625,7 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
         add_entry(&mut q, "kernel", UpdateKind::Security);
+        add_entry(&mut q, "bar", UpdateKind::Hotfix);
         add_entry(&mut q, "vim", UpdateKind::Routine);
         let config = load_config_text("priority_overrides:\n  - vim:security\n").unwrap();
         let order: Vec<&str> = q
@@ -3634,7 +3635,16 @@ mod tests {
             .collect();
         // vim's override promotes it to security; within the rank,
         // insertion order is kept (kernel before vim).
-        assert_eq!(order, vec!["kernel", "vim", "foo"]);
+        assert_eq!(order, vec!["kernel", "vim", "bar", "foo"]);
+        // A demotion is intended too: a security entry overridden
+        // to routine dispatches as routine, behind hotfixes.
+        let config = load_config_text("priority_overrides:\n  - kernel:routine\n").unwrap();
+        let order: Vec<&str> = q
+            .pending_prioritized(&config)
+            .iter()
+            .map(|e| e.package.as_str())
+            .collect();
+        assert_eq!(order, vec!["bar", "foo", "kernel", "vim"]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

@@ -279,7 +279,9 @@ flowchart TD
   existing config.yaml; it never creates one. The daemon runs until
   the token
   budget is exhausted, so the order items are processed in — what
-  goes first within the budget — is a human decision. Items are
+  goes first within the budget — is a human decision. An override may
+  demote as well as promote: Security or Hotfix overridden to Routine
+  dispatches as Routine — that demotion is intended. Items are
   locked on assignment to one executor. Locks carry timestamps and
   the daemon tracks them — if an item runs long, the daemon returns
   it to the queue. Each worker is limited to 30 minutes; the daemon
