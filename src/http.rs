@@ -733,6 +733,67 @@ mod tests {
     }
 
     #[test]
+    fn ureq_post_json_sends_json_content_type() {
+        // The webhook send must carry `Content-Type:
+        // application/json`: the fake records the `post_json`
+        // path but no headers, so only the real client on the
+        // wire can pin the header. A loopback capture server
+        // records the request headers; a regression to the XML
+        // `post` path (or a dropped header) fails here, not at
+        // the webhook.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                if stream.read(&mut byte).unwrap() == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            // Drain the body so the send completes.
+            let len = text
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            tx.send(text).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+        });
+        let client = UreqClient::new();
+        let body = client
+            .post_json(&format!("http://{addr}/hook"), "{}")
+            .unwrap();
+        assert_eq!(body, "{}");
+        server.join().unwrap();
+        let headers = rx.recv().unwrap();
+        let content_type = headers.lines().find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-type:")
+                .map(|v| v.trim().to_string())
+        });
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+    }
+
+    #[test]
     fn webhook_error_mapper_bad_uri_is_a_fixed_message() {
         // `BadUri` is matched directly, never scrubbed by replace:
         // a normalized or encoded spelling of the URL cannot slip
