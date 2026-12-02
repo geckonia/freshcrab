@@ -36,22 +36,16 @@ use crate::queue::{
     ReviewerDiscoveryInstance, ReviewerDiscoveryRecord, SubmissionBaseline,
 };
 use crate::review_queue::{
-use crate::review_queue::{
-    acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
-use crate::review_queue::{
     acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
     freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
     notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments,
     refresh_signals, request_changes, review_stage_ready, target_package, ActionBudget,
     ReviewStage,
 };
-};
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
-use geectl::gitea::GiteaClient;
-use geectl::obs::ObsClient;
 use geectl::pull_request::{PullRequestBackend, PullRequestClient};
 
 /// The outcome of one pipeline pass: the dispatch counts and the

@@ -500,8 +500,9 @@ fn format_message_slack(event: &NotifyEvent) -> String {
 /// U+2028, U+2029, and U+0085, which Discord/Slack clients also
 /// render as line breaks. A forge-controlled field must not inject
 /// extra lines into the one-line head (or forge a freshcrab-styled
-/// line in the operator channel).
-fn strip_newlines(text: &str) -> String {
+/// line in the operator channel). The status view reuses this strip
+/// for its rows and warnings.
+pub(crate) fn strip_newlines(text: &str) -> String {
     text.replace(['\r', '\n', '\u{2028}', '\u{2029}', '\u{85}'], "")
 }
 
