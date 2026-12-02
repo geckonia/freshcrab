@@ -496,14 +496,19 @@ fn format_message_slack(event: &NotifyEvent) -> String {
     format_message_for(event, true)
 }
 
-/// Strip line breaks: `\r` and `\n`, and the Unicode separators
-/// U+2028, U+2029, and U+0085, which Discord/Slack clients also
-/// render as line breaks. A forge-controlled field must not inject
-/// extra lines into the one-line head (or forge a freshcrab-styled
-/// line in the operator channel). The status view reuses this strip
-/// for its rows and warnings.
+/// Strip control characters and line separators: every C0/C1
+/// control (BEL, backspace, VT, FF, ESC, CR, LF, NEL, and the
+/// rest — a forge title carrying an escape sequence must not
+/// reach an operator terminal) plus the Unicode separators
+/// U+2028 and U+2029, which Discord/Slack clients also render
+/// as line breaks. A forge-controlled field must not inject
+/// extra lines into the one-line head (or forge a
+/// freshcrab-styled line in the operator channel). The status view
+/// reuses this strip for its rows and warnings.
 pub(crate) fn strip_newlines(text: &str) -> String {
-    text.replace(['\r', '\n', '\u{2028}', '\u{2029}', '\u{85}'], "")
+    text.chars()
+        .filter(|c| !c.is_control() && *c != '\u{2028}' && *c != '\u{2029}')
+        .collect()
 }
 
 /// Escape `&`, `<`, `>` for Slack: `&` first, so the entities
@@ -1605,6 +1610,7 @@ mod tests {
             lock: None,
             attempts: 0,
             source_states: BTreeMap::new(),
+            wait: None,
             sr_id: Some("1401757".to_string()),
             cves: Vec::new(),
             escalation_reason: Some("no devel project".to_string()),
@@ -1679,6 +1685,18 @@ mod tests {
         let content = discord["content"].as_str().unwrap();
         assert!(!content.contains("[legit](https://evil.example)"));
         assert!(content.contains("\\\\\\[legit\\](https://evil.example)"));
+    }
+
+    #[test]
+    fn strip_newlines_filters_all_controls() {
+        // BEL, backspace, and the C1 controls are controls too:
+        // a forge field carrying one must not reach a terminal.
+        assert_eq!(
+            strip_newlines("a\u{7}b\u{8}c\u{9f}d\u{2028}e\u{2029}f"),
+            "abcdef"
+        );
+        // A tab is a control as well — it does not survive the strip.
+        assert_eq!(strip_newlines("a\tb"), "ab");
     }
 
     #[test]
