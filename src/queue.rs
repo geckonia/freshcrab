@@ -658,6 +658,13 @@ struct QueueStoreFile {
     /// Queue files without a `pool_stamps` field load with none.
     #[serde(default)]
     pool_stamps: Vec<PoolStamp>,
+    /// The last cleanup run time (unix seconds, see
+    /// `Queue::cleanup_last_run`): the timer trigger reads it, and
+    /// the store persists it, so a daemon restart does not re-run
+    /// a sweep on the first cycle. Queue files without the field
+    /// load with none (no sweep has run).
+    #[serde(default)]
+    cleanup_last_run_unix: Option<u64>,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -689,6 +696,10 @@ pub struct Queue {
     entries: Vec<QueueEntry>,
     reviews: Vec<ReviewRecord>,
     pool_stamps: Vec<PoolStamp>,
+    /// The last cleanup run time (unix seconds), or None when no
+    /// sweep has run since the store was created. Persisted with
+    /// the store (see `QueueStoreFile`).
+    cleanup_last_run_unix: Option<u64>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -734,6 +745,7 @@ impl Queue {
             entries: Vec::new(),
             reviews: Vec::new(),
             pool_stamps: Vec::new(),
+            cleanup_last_run_unix: None,
             lock_file: Some(lock_file),
             notifier: Notifier::disabled(),
         };
@@ -770,6 +782,7 @@ impl Queue {
                 entries,
                 reviews: Vec::new(),
                 pool_stamps: Vec::new(),
+                cleanup_last_run_unix: None,
             }
         } else {
             serde_json::from_str(&text)
@@ -784,6 +797,7 @@ impl Queue {
         // The same for review records: one record per (instance, ref).
         self.reviews = repair_review_records(compact_review_records(store.reviews));
         self.pool_stamps = store.pool_stamps;
+        self.cleanup_last_run_unix = store.cleanup_last_run_unix;
         Ok(())
     }
 
@@ -817,6 +831,7 @@ impl Queue {
             entries: self.entries.clone(),
             reviews,
             pool_stamps: self.pool_stamps.clone(),
+            cleanup_last_run_unix: self.cleanup_last_run_unix,
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -1492,6 +1507,21 @@ impl Queue {
         self.pool_stamps.iter().find(|s| s.key == key)
     }
 
+    /// The last cleanup run time (unix seconds), or None when no
+    /// sweep has run since the store was created. The timer trigger
+    /// reads it; a restart reads it back instead of re-running a
+    /// sweep on the first cycle.
+    pub fn cleanup_last_run(&self) -> Option<u64> {
+        self.cleanup_last_run_unix
+    }
+
+    /// Record the last cleanup run time (unix seconds). The store
+    /// persists it on the next save (through the dry-run guard, so
+    /// a dry-run records it in memory only).
+    pub fn set_cleanup_last_run(&mut self, now: u64) {
+        self.cleanup_last_run_unix = Some(now);
+    }
+
     /// Count entries whose SR was filed on the given UTC day (the day
     /// number from [`day_of_epoch`]).
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
@@ -1860,6 +1890,29 @@ mod tests {
         assert_eq!(foo.upstream_version, "2.0");
         assert_eq!(q2.find("bar").unwrap().status, "blocked");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cleanup_last_run_roundtrips_through_the_store() {
+        // A fresh store has no last run; a recorded one survives a
+        // save and a reopen, so a daemon restart does not re-run a
+        // sweep on the first cycle.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(q.cleanup_last_run(), None);
+        q.set_cleanup_last_run(1_700_000_000);
+        q.save(&live()).unwrap();
+        drop(q);
+        let q2 = Queue::open(&path).unwrap();
+        assert_eq!(q2.cleanup_last_run(), Some(1_700_000_000));
+        let _ = fs::remove_file(&path);
+        // A store file without the field (and a legacy bare array)
+        // loads with none, never a default timestamp.
+        let legacy = tmp_path();
+        fs::write(&legacy, "[]").unwrap();
+        let q3 = Queue::open(&legacy).unwrap();
+        assert_eq!(q3.cleanup_last_run(), None);
+        let _ = fs::remove_file(&legacy);
     }
 
     #[test]
