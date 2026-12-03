@@ -265,8 +265,8 @@ fn canonical_url(url: &str) -> String {
     if scheme != "http" && scheme != "https" {
         return trimmed.to_string();
     }
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, format!("/{path}")),
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, String::new()),
     };
     if authority.is_empty() || authority.contains('@') {
@@ -274,8 +274,10 @@ fn canonical_url(url: &str) -> String {
     }
     let (host, port) = match authority.strip_prefix('[') {
         Some(bracketed) => match bracketed.split_once("]:") {
-            Some((host, port)) => (format!("[{host}]"), Some(port)),
-            None => (authority.to_string(), None),
+            Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                (format!("[{host}]"), Some(port))
+            }
+            _ => (authority.to_string(), None),
         },
         None => match authority.rsplit_once(':') {
             Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
@@ -900,6 +902,97 @@ mod tests {
         assert_eq!(submission_url("weird", ""), None);
         assert_eq!(submission_url("gitea:openSUSE/factory", ""), None);
         assert_eq!(submission_url("gitea:openSUSE/factory#x", ""), None);
+    }
+
+    #[test]
+    fn canonical_url_lowercases_scheme_and_host_keeps_path_case() {
+        assert_eq!(
+            canonical_url("HTTPS://API.Example.COM/Path/To"),
+            "https://api.example.com/Path/To".to_string()
+        );
+        assert_eq!(
+            canonical_url("http://HOST/Path"),
+            "http://host/Path".to_string()
+        );
+    }
+
+    #[test]
+    fn canonical_url_drops_default_port_keeps_other_ports() {
+        assert_eq!(
+            canonical_url("https://host:443/p"),
+            "https://host/p".to_string()
+        );
+        assert_eq!(
+            canonical_url("http://host:80/p"),
+            "http://host/p".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://host:8443/p"),
+            "https://host:8443/p".to_string()
+        );
+        assert_eq!(
+            canonical_url("http://host:8080/p"),
+            "http://host:8080/p".to_string()
+        );
+    }
+
+    #[test]
+    fn canonical_url_keeps_query_and_fragment_case() {
+        assert_eq!(
+            canonical_url("https://HOST?Q=1"),
+            "https://host?Q=1".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://HOST#Frag"),
+            "https://host#Frag".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://HOST/p?Q=1"),
+            "https://host/p?Q=1".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://HOST/p#Frag"),
+            "https://host/p#Frag".to_string()
+        );
+    }
+
+    #[test]
+    fn canonical_url_non_numeric_port_rides_in_host() {
+        assert_eq!(
+            canonical_url("https://HOST:ABC"),
+            "https://host:abc".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://[::1]:ABC"),
+            "https://[::1]:abc".to_string()
+        );
+    }
+
+    #[test]
+    fn canonical_url_ipv6_numeric_port_kept_or_dropped() {
+        assert_eq!(
+            canonical_url("https://[::1]:8080/p"),
+            "https://[::1]:8080/p".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://[::1]:443"),
+            "https://[::1]".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://[::1]/p"),
+            "https://[::1]/p".to_string()
+        );
+    }
+
+    #[test]
+    fn canonical_url_unparsable_spellings_key_trimmed() {
+        assert_eq!(canonical_url("example.com/p"), "example.com/p".to_string());
+        assert_eq!(canonical_url("ftp://HOST/p"), "ftp://HOST/p".to_string());
+        assert_eq!(canonical_url("https:///p"), "https:///p".to_string());
+        assert_eq!(
+            canonical_url("https://user@HOST/p"),
+            "https://user@HOST/p".to_string()
+        );
     }
 
     #[test]
