@@ -511,7 +511,7 @@ mod tests {
     use crate::dry_run::DryRun;
     use crate::http::{HttpClient, HttpError};
     use crate::notify::{Notifier, NotifyEvent};
-    use crate::obs_gateway::FakeObsGateway;
+    use crate::obs_gateway::{FakeObsGateway, ObsGateway};
     use crate::queue::{DedupChecks, QueueEntry, UpdateKind};
     use crate::target::Target;
     use crate::worker::{DryRunExecutor, Execution, UpdateExecutor, UpdatePlan};
@@ -585,7 +585,12 @@ mod tests {
     /// filing tests with a fake HTTP POST).
     struct CompletedExecutor;
     impl UpdateExecutor for CompletedExecutor {
-        fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+        fn execute(
+            &self,
+            _plan: &UpdatePlan,
+            _gateway: &dyn ObsGateway,
+            _dry_run: &DryRun,
+        ) -> Result<Execution, String> {
             Ok(Execution::Completed)
         }
     }
@@ -1938,7 +1943,12 @@ mod tests {
     /// crash, so the test can read the timestamp the lock carries.
     struct SlowThenCrashExecutor;
     impl UpdateExecutor for SlowThenCrashExecutor {
-        fn execute(&self, plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+        fn execute(
+            &self,
+            plan: &UpdatePlan,
+            _gateway: &dyn ObsGateway,
+            _dry_run: &DryRun,
+        ) -> Result<Execution, String> {
             if plan.package == "slow-a" {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 Ok(Execution::Completed)

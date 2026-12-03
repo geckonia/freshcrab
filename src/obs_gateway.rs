@@ -11,8 +11,8 @@
 use crate::dry_run::DryRun;
 use geectl::error::GeectlError;
 use geectl::obs::{
-    FiledRequest, MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload,
-    ObsClient, SrFiling, SrPayload,
+    ChangeDevelPayload, DeletePayload, FiledRequest, MaintainedInstance, MaintenanceBranchOptions,
+    MaintenanceBranchResult, MaintenanceIncidentPayload, ObsClient, SrFiling, SrPayload,
 };
 
 /// The OBS operations the worker needs, as typed methods. The filing
@@ -40,6 +40,42 @@ pub trait ObsGateway {
     fn file_maintenance_incident(
         &self,
         payload: &MaintenanceIncidentPayload,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError>;
+    /// Branch `package` into its maintenance branch project and
+    /// return where it landed (None in dry-run: nothing branched).
+    /// The branch project defaults to the server-derived
+    /// `home:<user>:branches:OBS_Maintained:<package>`; pass a target
+    /// project in `options` to land it elsewhere. A target naming a
+    /// maintained product is refused. The live executor's branch step
+    /// for a Leap plan goes through here, never through geectl's
+    /// `ObsClient` directly.
+    fn maintenance_branch(
+        &self,
+        package: &str,
+        options: &MaintenanceBranchOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<MaintenanceBranchResult>, GeectlError>;
+    /// File `payload` as a change-devel request: move the devel
+    /// project of a package. Returns the new request id in live mode,
+    /// None in dry-run. The admin operation from geectl #18; no
+    /// production caller yet (a caller is a separate decision), but
+    /// the seam is the complete maintenance-request surface so an
+    /// admin flow never reaches past the gateway.
+    fn file_change_devel(
+        &self,
+        payload: &ChangeDevelPayload,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError>;
+    /// File `payload` as a delete request: delete a package, a
+    /// repository, or a whole project. Returns the new request id in
+    /// live mode, None in dry-run. The admin operation from geectl
+    /// #18; no production caller yet (a caller is a separate
+    /// decision), but the seam is the complete maintenance-request
+    /// surface so an admin flow never reaches past the gateway.
+    fn file_delete_request(
+        &self,
+        payload: &DeletePayload,
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError>;
 }
@@ -105,6 +141,42 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // ids); the gateway contract stays the bare request id.
         result.map(|opt| opt.map(|filed| filed.id))
     }
+
+    fn maintenance_branch(
+        &self,
+        package: &str,
+        options: &MaintenanceBranchOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<MaintenanceBranchResult>, GeectlError> {
+        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+        let result = self.obs.maintenance_branch(package, options, &geectl_dry);
+        dry_run.merge_plan(&geectl_dry.plan());
+        result
+    }
+
+    fn file_change_devel(
+        &self,
+        payload: &ChangeDevelPayload,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError> {
+        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+        let filing = SrFiling::new(self.obs, &geectl_dry);
+        let result = filing.file_change_devel(payload);
+        dry_run.merge_plan(&geectl_dry.plan());
+        result
+    }
+
+    fn file_delete_request(
+        &self,
+        payload: &DeletePayload,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError> {
+        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+        let filing = SrFiling::new(self.obs, &geectl_dry);
+        let result = filing.file_delete_request(payload);
+        dry_run.merge_plan(&geectl_dry.plan());
+        result
+    }
 }
 
 /// A fake gateway for tests: canned results per operation, returned
@@ -122,6 +194,13 @@ pub struct FakeObsGateway {
     pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
     pub file_maintenance_incident: Result<Option<String>, GeectlError>,
+    pub maintenance_branch: Result<Option<MaintenanceBranchResult>, GeectlError>,
+    pub file_change_devel: Result<Option<String>, GeectlError>,
+    pub file_delete_request: Result<Option<String>, GeectlError>,
+    /// Packages `maintenance_branch` was called for, in call order
+    /// (test pin: the executor's Leap branch step must request the
+    /// branch for the plan's package).
+    pub maintenance_branch_calls: std::cell::RefCell<Vec<String>>,
     /// Packages `has_open_sr` was called for, in call order (test
     /// pin: the dispatcher must stop at the first auth rejection,
     /// so a later package is never checked).
@@ -138,7 +217,11 @@ impl FakeObsGateway {
             maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
             file_maintenance_incident: Ok(None),
+            maintenance_branch: Ok(None),
+            file_change_devel: Ok(None),
+            file_delete_request: Ok(None),
             has_open_sr_calls: std::cell::RefCell::new(Vec::new()),
+            maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -148,6 +231,11 @@ impl FakeObsGateway {
     /// Packages `has_open_sr` was called for, in call order.
     pub fn has_open_sr_calls(&self) -> Vec<String> {
         self.has_open_sr_calls.borrow().clone()
+    }
+
+    /// Packages `maintenance_branch` was called for, in call order.
+    pub fn maintenance_branch_calls(&self) -> Vec<String> {
+        self.maintenance_branch_calls.borrow().clone()
     }
 }
 
@@ -214,6 +302,34 @@ impl ObsGateway for FakeObsGateway {
     ) -> Result<Option<String>, GeectlError> {
         self.file_maintenance_incident.clone()
     }
+
+    fn maintenance_branch(
+        &self,
+        package: &str,
+        _options: &MaintenanceBranchOptions,
+        _dry_run: &DryRun,
+    ) -> Result<Option<MaintenanceBranchResult>, GeectlError> {
+        self.maintenance_branch_calls
+            .borrow_mut()
+            .push(package.to_string());
+        self.maintenance_branch.clone()
+    }
+
+    fn file_change_devel(
+        &self,
+        _payload: &ChangeDevelPayload,
+        _dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError> {
+        self.file_change_devel.clone()
+    }
+
+    fn file_delete_request(
+        &self,
+        _payload: &DeletePayload,
+        _dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError> {
+        self.file_delete_request.clone()
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +387,78 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("maintenance incident")),
             "incident filing line missing from plan: {:?}",
+            dry.plan()
+        );
+
+        // The maintenance branch step: in dry-run nothing is
+        // branched and the would-branch line lands in the plan.
+        assert_eq!(
+            gateway
+                .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &dry)
+                .unwrap(),
+            None
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|l| l.contains("branch maintained package foo")),
+            "maintenance branch line missing from plan: {:?}",
+            dry.plan()
+        );
+
+        // A target project override names the landing project in
+        // the would-branch line: the executor passes the plan's
+        // branch project this way.
+        let targeted = MaintenanceBranchOptions::new()
+            .with_target_project("home:scarabeus_iv:branches:OBS_Maintained:foo")
+            .unwrap();
+        assert_eq!(
+            gateway.maintenance_branch("foo", &targeted, &dry).unwrap(),
+            None
+        );
+        assert!(
+            dry.plan().iter().any(|l| l.contains(
+                "branch maintained package foo to home:scarabeus_iv:branches:OBS_Maintained:foo"
+            )),
+            "targeted maintenance branch line missing from plan: {:?}",
+            dry.plan()
+        );
+
+        // Change-devel and delete go through SrFiling like the
+        // submit path: in dry-run they file nothing and the
+        // would-file lines land in the plan.
+        let change_devel = ChangeDevelPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Move the devel project for foo",
+        )
+        .unwrap();
+        assert_eq!(
+            gateway.file_change_devel(&change_devel, &dry).unwrap(),
+            None
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|l| l.contains("file change devel request for")),
+            "change-devel filing line missing from plan: {:?}",
+            dry.plan()
+        );
+
+        let delete = DeletePayload::new(
+            "home:scarabeus_iv",
+            geectl::obs::DeleteTarget::Package("foo".to_string()),
+            "Delete foo",
+        )
+        .unwrap();
+        assert_eq!(gateway.file_delete_request(&delete, &dry).unwrap(), None);
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|l| l.contains("file delete request for")),
+            "delete filing line missing from plan: {:?}",
             dry.plan()
         );
     }
