@@ -439,8 +439,9 @@ reviewers decline.
 - Instance rebind: the instance alias is not an identity — the URL
   is persisted with the record, and an alias rebound to another URL
   is another instance, so the stored record is dropped and a fresh
-  one inserted instead. Only the self-filed cooldown carries across
-  the rebind; the human decision does not survive it.
+  one inserted instead. Only the self-filed cooldown — and its
+  expiry-notification marker — carries across the rebind; the human
+  decision does not survive it.
 - Guards: `kill_switch` pauses the queue entirely; `report_only`
   suppresses all reviewer writes — comments, review-state changes,
   and follow-up writes, as well as filing; `dry_run` is the global
@@ -471,13 +472,13 @@ reviewers decline.
   link to the submission on the forge. Informational only: approval
   stays on the forge, and a notification never carries an approve
   action.
-- Four events are defined: an item lands in the human review
+- Four events notify: an item lands in the human review
   queue, a self-owned submission's cooldown expires (24 hours), a
   hotfix-priority item arrives, an item becomes blocked or
-  escalated. Two notify now; the cooldown-expiry and
-  hotfix-arrival events are defined but not yet emitted — the
-  daemon will emit them (the cooldown and the hotfix queue live
-  there).
+  escalated. The cooldown-expiry event fires once per cooldown
+  period from the pipeline sweep; the hotfix-arrival event fires
+  on the transition into hotfix membership. Terminal records
+  never notify for either event: the ref is gone from the server.
 - The review-queue landing and the escalation are wired to the
   queue itself: a record notifies when classification lands it in
   the `mid` or `human` tier (first classification, or a tier

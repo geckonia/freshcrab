@@ -29,8 +29,8 @@ use crate::observer::Observer;
 use crate::queue::{now_unix, DedupChecks, Queue, QueueEntry};
 use crate::review_queue::{
     classify_records, discover, effective_obs_url, freshness_token, human_handoff_report,
-    own_sr_ids, post_comments, refresh_signals, request_changes, review_stage_ready, ActionBudget,
-    ReviewStage,
+    notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments, refresh_signals,
+    request_changes, review_stage_ready, ActionBudget, ReviewStage,
 };
 use crate::watcher::Watcher;
 use crate::worker::{DryRunExecutor, Worker};
@@ -337,6 +337,48 @@ pub fn run_pipeline_once(
         }
         Err(e) => {
             eprintln!("review queue classification failed: {e}");
+        }
+    }
+
+    // The cooldown-expired notifications (issue #38): once per
+    // run, after classification, notify for every self-owned
+    // submission whose 24-hour cooldown has expired and that
+    // has not been notified for this cooldown period yet. A
+    // failure is logged loudly and the run continues, like the
+    // other review stages.
+    match notify_expired_cooldowns(&mut *queue, dry_run, now) {
+        Ok(notified) => {
+            if notified > 0 {
+                if dry_run.enabled() {
+                    eprintln!(
+                        "review queue: would record {notified} expired cooldown notification(s) (dry run)"
+                    );
+                } else {
+                    eprintln!("review queue: recorded {notified} expired cooldown notification(s)");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("review queue cooldown notification failed: {e}");
+        }
+    }
+
+    // The hotfix-arrival notifications (issue #38): once per
+    // run, after classification, notify for every hotfix
+    // arrival not yet notified. A failure is logged loudly and
+    // the run continues, like the other review stages.
+    match notify_hotfix_arrivals(&mut *queue, dry_run) {
+        Ok(notified) => {
+            if notified > 0 {
+                if dry_run.enabled() {
+                    eprintln!("review queue: would record {notified} hotfix arrival notification(s) (dry run)");
+                } else {
+                    eprintln!("review queue: recorded {notified} hotfix arrival notification(s)");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("review queue hotfix notification failed: {e}");
         }
     }
 

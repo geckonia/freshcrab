@@ -379,10 +379,10 @@ filing anonymously.
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
 `FRESHCRAB_SLACK_WEBHOOK_URL`). One URL per channel per
-deployment. The review-queue landing and the escalation notify;
-the cooldown-expiry and hotfix-arrival events are defined but not
-yet emitted (the daemon will emit them). Without either URL the
-run sends no notifications.
+deployment. All four review-queue events notify: the
+review-queue landing, the escalation, the cooldown expiry, and
+the hotfix arrival. Without either URL the run sends no
+notifications.
 
 ## Run the tests
 

@@ -444,6 +444,14 @@ pub struct ReviewRecord {
     /// time is still recorded.
     #[serde(default)]
     pub cooldown_until: Option<String>,
+    /// Whether the cooldown-expiry notification has been sent
+    /// for the current cooldown period. The expiry is a
+    /// persistent state, not a transition, so the marker is
+    /// what makes the notification fire once (see
+    /// `notify_cooldown_expired_for`); a new cooldown period
+    /// re-arms it (see `record_self_filed`).
+    #[serde(default)]
+    pub cooldown_expired_notified: bool,
     /// True when this record is a hotfix (an agent-found small fix,
     /// quick commit and forward): it is processed first, ahead of
     /// the normal queue and behind security, and it bypasses the
@@ -457,6 +465,29 @@ pub struct ReviewRecord {
     /// `upsert`).
     #[serde(default)]
     pub hotfix: bool,
+    /// How many times this record has arrived in the hotfix
+    /// queue: every transition into hotfix membership bumps it.
+    /// The hotfix-arrived event's fingerprint carries it (see
+    /// `NotifyEvent::hotfix_arrived`), so a re-arrival in the
+    /// same second as the previous one — `updated_at` is
+    /// second-resolution — is still a new occurrence and
+    /// notifies again, while a repeat of the same arrival
+    /// dedups.
+    #[serde(default)]
+    pub hotfix_arrivals: u64,
+    /// Whether the latest hotfix arrival has been notified.
+    /// The arrival is a persistent state, not a transition:
+    /// `record_verdict` bumps `hotfix_arrivals` and clears
+    /// this on the transition into membership, and the
+    /// `notify_hotfix_arrivals` sweep is what sets it — only
+    /// when the sink actually records the event. A disabled
+    /// sink or a failed save leaves it unset, so the next
+    /// sweep retries instead of dropping the arrival. Leaving
+    /// hotfix membership does not clear it either way: an
+    /// arrival that happened stays pending for the sweep even
+    /// when the membership was transient.
+    #[serde(default)]
+    pub hotfix_arrival_notified: bool,
     #[serde(default)]
     pub action_history: Vec<ReviewAction>,
     pub created_at: String,
@@ -504,7 +535,10 @@ impl ReviewRecord {
             attempts: 0,
             self_filed: false,
             cooldown_until: None,
+            cooldown_expired_notified: false,
             hotfix: false,
+            hotfix_arrivals: 0,
+            hotfix_arrival_notified: false,
             action_history: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
@@ -1167,6 +1201,52 @@ impl<'a> ReviewQueue<'a> {
         self.store.save(dry_run).map_err(|e| ReviewQueueError(e.0))
     }
 
+    /// Clear the cooldown-expiry marker on the given records, in
+    /// this view and in the store behind it. `save` copies the
+    /// view's records into the store before writing, so a failed
+    /// save leaves the markers in the store's memory: without
+    /// this a later stage's successful save would persist markers
+    /// for events that were discarded (see
+    /// `notify_expired_cooldowns`).
+    fn clear_cooldown_expired_notified(&mut self, keys: &[(String, String)]) {
+        for (instance, reference) in keys {
+            if let Some(i) = self.position(instance, reference) {
+                self.records[i].cooldown_expired_notified = false;
+            }
+        }
+        for record in self.store.reviews_mut() {
+            if keys.iter().any(|(instance, reference)| {
+                *instance == record.instance && *reference == record.reference
+            }) {
+                record.cooldown_expired_notified = false;
+            }
+        }
+    }
+
+    /// Clear the hotfix-arrival marker on the given records,
+    /// in this view and in the store behind it. `save` copies the
+    /// view's records into the store before writing, so a failed
+    /// save leaves the markers in the store's memory: without
+    /// this a later stage's successful save would persist markers
+    /// for events that were discarded (see
+    /// `notify_hotfix_arrivals`). The arrival count is a sequence
+    /// number, not a notification claim, so it needs no rollback:
+    /// the unset marker is what makes the sweep retry the arrival.
+    fn clear_hotfix_arrival_notified(&mut self, keys: &[(String, String)]) {
+        for (instance, reference) in keys {
+            if let Some(i) = self.position(instance, reference) {
+                self.records[i].hotfix_arrival_notified = false;
+            }
+        }
+        for record in self.store.reviews_mut() {
+            if keys.iter().any(|(instance, reference)| {
+                *instance == record.instance && *reference == record.reference
+            }) {
+                record.hotfix_arrival_notified = false;
+            }
+        }
+    }
+
     /// Return the record for (`instance`, `reference`), or None.
     pub fn find(&self, instance: &str, reference: &str) -> Option<&ReviewRecord> {
         self.position(instance, reference)
@@ -1179,6 +1259,12 @@ impl<'a> ReviewQueue<'a> {
     /// Discovery never resets triage work: a record that was
     /// triaged, actioned, or escalated keeps its status; only a
     /// terminal record whose ref is open again returns to `open`.
+    /// A reopened record leaves hotfix membership behind: its
+    /// arrival was never sent — a terminal record never
+    /// notifies — so the next FIXABLE verdict is a new arrival.
+    /// Leaving it past the deadline consumes the expiry marker
+    /// without notifying, like the other exits: the period was
+    /// never waited out.
     /// A record handed in with status `terminal` marks the existing
     /// record terminal (the ref left the server). Server-derived
     /// fields (title, author, binding, last_checked) refresh on
@@ -1191,7 +1277,10 @@ impl<'a> ReviewQueue<'a> {
     /// rebound to another URL is another instance: the stored
     /// record is dropped and the fresh one inserted instead. The
     /// self-filed cooldown carries across the rebind, so a rebound
-    /// alias never skips it.
+    /// alias never skips it. The cooldown-expiry marker carries
+    /// with it — consumed without notifying when the dropped
+    /// record was hotfix past its deadline — so a rebind never
+    /// re-emits an expiry already notified for the period.
     pub fn upsert(&mut self, record: ReviewRecord) -> bool {
         let now = now_iso();
         if let Some(i) = self.position(&record.instance, &record.reference) {
@@ -1206,10 +1295,21 @@ impl<'a> ReviewQueue<'a> {
             {
                 let self_filed = self.records[i].self_filed;
                 let cooldown_until = self.records[i].cooldown_until.clone();
+                // The marker carries across — consumed without
+                // notifying when the dropped record was hotfix
+                // past its deadline: the period was never waited
+                // out, so the fresh record must not emit for it.
+                let notified = self.records[i].cooldown_expired_notified
+                    || (self.records[i].hotfix
+                        && Self::cooldown_deadline_passed(
+                            &self.records[i],
+                            now.parse::<u64>().unwrap_or(0),
+                        ));
                 self.records.remove(i);
                 let mut record = record;
                 record.self_filed = self_filed;
                 record.cooldown_until = cooldown_until;
+                record.cooldown_expired_notified = notified;
                 record.audit_log.push(format!(
                     "{now}: instance alias rebound from {stored_url} to {}; record reset",
                     record.instance_url
@@ -1266,7 +1366,15 @@ impl<'a> ReviewQueue<'a> {
                     existing.stamp_key = None;
                     existing.hold = false;
                     // The hotfix membership rested on the dropped
-                    // verdict, so it goes with it.
+                    // verdict, so it goes with it. Leaving it past
+                    // the deadline consumes the expiry marker
+                    // without notifying: the period was never
+                    // waited out.
+                    if existing.hotfix
+                        && Self::cooldown_deadline_passed(existing, now.parse::<u64>().unwrap_or(0))
+                    {
+                        existing.cooldown_expired_notified = true;
+                    }
                     existing.hotfix = false;
                     existing.status = "open".to_string();
                     let had_lock = existing.lock.is_some();
@@ -1303,7 +1411,7 @@ impl<'a> ReviewQueue<'a> {
                     existing.instance_url = record.instance_url;
                 }
                 existing.last_checked = now.clone();
-                existing.updated_at = now;
+                existing.updated_at = now.clone();
                 // A hotfix sighting sticks: once an item is a
                 // hotfix, later sightings that do not say so never
                 // un-hotfix it. (The cooldown and the self-filed
@@ -1321,6 +1429,25 @@ impl<'a> ReviewQueue<'a> {
                 } else if existing.status == "terminal" {
                     existing.status = "open".to_string();
                     existing.lock = None;
+                    // A reopened record leaves hotfix membership
+                    // behind: its arrival was never sent — a
+                    // terminal record never notifies — so the next
+                    // FIXABLE verdict is a new arrival. A live
+                    // hotfix sighting still sticks (see above).
+                    // Leaving it past the deadline consumes the
+                    // expiry marker without notifying, like the
+                    // other exits: the period was never waited out.
+                    if !record.hotfix {
+                        if existing.hotfix
+                            && Self::cooldown_deadline_passed(
+                                existing,
+                                now.parse::<u64>().unwrap_or(0),
+                            )
+                        {
+                            existing.cooldown_expired_notified = true;
+                        }
+                        existing.hotfix = false;
+                    }
                 }
                 false
             }
@@ -1515,6 +1642,10 @@ impl<'a> ReviewQueue<'a> {
         let record = &mut self.records[i];
         record.self_filed = true;
         record.cooldown_until = Some((now + COOLDOWN_SECS).to_string());
+        // A new cooldown period re-arms the expiry
+        // notification: the marker only ever covers the period
+        // it was set for.
+        record.cooldown_expired_notified = false;
         record.updated_at = now_iso();
         true
     }
@@ -1553,6 +1684,105 @@ impl<'a> ReviewQueue<'a> {
         match &record.cooldown_until {
             Some(until) => until.parse::<u64>().is_ok_and(|t| now >= t),
             None => false,
+        }
+    }
+
+    /// Notify once when the record's cooldown has expired, if
+    /// it has not been notified for this cooldown period yet.
+    /// The expiry is a persistent state, not a transition, so
+    /// the marker (`cooldown_expired_notified`) is what makes
+    /// it fire once: without it the event would re-fire on
+    /// every sweep — and on every daemon restart, where the
+    /// sink's in-memory dedup starts empty — for as long as
+    /// the cooldown stayed expired. A new cooldown period
+    /// re-arms the marker (see `record_self_filed`). A hotfix
+    /// record never notifies: hotfix membership bypasses the
+    /// cooldown, so there is no waiting-out to report. A terminal
+    /// record never notifies: the ref is gone from the server, so
+    /// there is no submission left to report on. A disabled
+    /// sink records nothing, so the marker stays unset then:
+    /// setting it would lose the event for the period — the sweep
+    /// would report it notified while nothing was ever delivered
+    /// — and the marker is what makes the event fire once a sink
+    /// is configured. Returns true when a notification was
+    /// recorded. The caller saves and flushes after (see
+    /// `notify_expired_cooldowns`).
+    pub fn notify_cooldown_expired_for(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        now: u64,
+    ) -> bool {
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        if self.records[i].cooldown_expired_notified
+            || !self.cooldown_expired(instance, reference, now)
+        {
+            return false;
+        }
+        // A terminal record never notifies: the ref left the
+        // server, so there is no submission left to report on.
+        if self.records[i].status == "terminal" {
+            return false;
+        }
+        // A disabled sink records nothing: leave the marker
+        // unset, or the event would be lost for the period.
+        if !self.notifier.enabled() {
+            return false;
+        }
+        let existing = &mut self.records[i];
+        let Some(event) = NotifyEvent::cooldown_expired(existing) else {
+            return false;
+        };
+        // The marker is set only when the sink records the
+        // event: a dedup hit leaves it unset, so the sweep
+        // retries instead of persisting a marker for an event
+        // that was never recorded.
+        if self.notifier.notify(&event) {
+            existing.cooldown_expired_notified = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Notify once for a hotfix arrival that has not been
+    /// notified yet (see `hotfix_arrival_notified`): the record
+    /// arrived in the hotfix queue and the sweep has not emitted
+    /// it. The arrival is a persistent state, not a transition,
+    /// so this re-checks every sweep — a disabled sink records
+    /// nothing, so the marker stays unset then and the next
+    /// sweep retries; a dedup hit likewise leaves it unset. A
+    /// terminal record never notifies. Returns true when a
+    /// notification was recorded. The caller saves and flushes
+    /// after (see `notify_hotfix_arrivals`).
+    pub fn notify_hotfix_arrival_for(&mut self, instance: &str, reference: &str) -> bool {
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        if self.records[i].hotfix_arrivals == 0
+            || self.records[i].hotfix_arrival_notified
+            || self.records[i].status == "terminal"
+        {
+            return false;
+        }
+        // A disabled sink records nothing: leave the marker
+        // unset, or the arrival would be lost for the period.
+        if !self.notifier.enabled() {
+            return false;
+        }
+        let existing = &mut self.records[i];
+        let event = NotifyEvent::hotfix_arrived(existing);
+        // The marker is set only when the sink records the
+        // event: a dedup hit leaves it unset, so the sweep
+        // retries instead of persisting a marker for an event
+        // that was never recorded.
+        if self.notifier.notify(&event) {
+            existing.hotfix_arrival_notified = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1839,6 +2069,19 @@ impl<'a> ReviewQueue<'a> {
         }
     }
 
+    /// True when the record's cooldown deadline has passed: the
+    /// record was self-filed, a cooldown was recorded, and `now`
+    /// is at or past it. Used when a record leaves hotfix
+    /// membership: the period was never waited out, so the expiry
+    /// marker is consumed without notifying (see `record_verdict`).
+    fn cooldown_deadline_passed(record: &ReviewRecord, now_secs: u64) -> bool {
+        record.self_filed
+            && record
+                .cooldown_until
+                .as_ref()
+                .is_some_and(|until| until.parse::<u64>().is_ok_and(|t| now_secs >= t))
+    }
+
     /// Record a review verdict on the record for (`instance`,
     /// `reference`): the role, the verdict, and the stamp key
     /// re-derived from the reviewed content (see `obs_stamp_key` /
@@ -1848,6 +2091,25 @@ impl<'a> ReviewQueue<'a> {
     /// a contributor verdict is ternary PASS/FIXABLE/BLOCK. A
     /// FIXABLE verdict sets the hold (see `fixable_holds`) and the
     /// hotfix membership; any other verdict clears both.
+    /// Becoming a hotfix marks the arrival un-notified (see
+    /// `hotfix_arrival_notified`); the `notify_hotfix_arrivals`
+    /// sweep is what emits it, once per arrival (see
+    /// `NotifyEvent::hotfix_arrived`): a repeat FIXABLE verdict
+    /// is not a new arrival, but a re-arrival after a PASS is —
+    /// even in the same second as the previous arrival. A
+    /// terminal record never notifies on becoming a hotfix:
+    /// the ref is gone from the server, so there is no
+    /// submission left to prioritize — the verdict and the flag
+    /// are still recorded, and no arrival is counted for it.
+    /// Leaving hotfix membership past the cooldown deadline
+    /// consumes the expiry marker without notifying: the period
+    /// was never waited out, so there is no waiting-out to
+    /// report. Leaving membership does not clear the arrival
+    /// marker: an arrival that happened stays pending for the
+    /// sweep even when the membership was transient.
+    ///
+    /// The caller saves after recording (the membership and the
+    /// arrival count are queue state); the sweep notifies.
     ///
     /// A key that moved refuses the verdict: when the record
     /// already carries a stamp key and the re-derived key differs,
@@ -1894,6 +2156,18 @@ impl<'a> ReviewQueue<'a> {
                         existing.hold = false;
                         // The verdict the membership rested on is
                         // gone, so the hotfix flag goes with it.
+                        // Leaving it past the deadline consumes
+                        // the expiry marker without notifying,
+                        // like the normal exit: the period was
+                        // never waited out.
+                        if existing.hotfix
+                            && Self::cooldown_deadline_passed(
+                                existing,
+                                now.parse::<u64>().unwrap_or(0),
+                            )
+                        {
+                            existing.cooldown_expired_notified = true;
+                        }
                         existing.hotfix = false;
                         existing
                             .audit_log
@@ -1917,9 +2191,39 @@ impl<'a> ReviewQueue<'a> {
                 // and bypassing the cooldown so the nit is
                 // quick-fixed and forwarded as priority. A
                 // superseding PASS/BLOCK ends the membership.
+                let was_hotfix = existing.hotfix;
                 existing.hotfix = verdict == "FIXABLE";
+                // Leaving hotfix membership past the cooldown
+                // deadline consumes the expiry marker without
+                // notifying: the period was never waited out, so
+                // there is no waiting-out to report.
+                if was_hotfix && !existing.hotfix {
+                    let now_secs = now.parse::<u64>().unwrap_or(0);
+                    if Self::cooldown_deadline_passed(existing, now_secs) {
+                        existing.cooldown_expired_notified = true;
+                    }
+                }
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
+                // A hotfix arrival is a persistent state, not
+                // a notification: the transition bumps the arrival
+                // count and clears the marker, and the
+                // `notify_hotfix_arrivals` sweep is what emits it.
+                // A repeat FIXABLE verdict is not a new arrival,
+                // and a superseding PASS/BLOCK followed by FIXABLE
+                // is. A terminal record never notifies: the verdict
+                // and the flag are still recorded, but there is no
+                // submission left to prioritize — so no arrival is
+                // counted for it either. A disabled sink cannot
+                // drop the transition: the marker stays unset and
+                // the sweep retries. A failed save cannot strand
+                // the count: the marker is what gates the retry,
+                // and it is only set when the sweep records the
+                // event.
+                if !was_hotfix && existing.hotfix && existing.status != "terminal" {
+                    existing.hotfix_arrivals += 1;
+                    existing.hotfix_arrival_notified = false;
+                }
                 Ok(true)
             }
             None => Ok(false),
@@ -4736,6 +5040,107 @@ pub fn classify_records(
     Ok(report)
 }
 
+/// Notify once for every self-owned submission whose 24-hour
+/// cooldown has expired (see
+/// `ReviewQueue::notify_cooldown_expired_for`). Runs once per
+/// pipeline run, after classification: the expiry is read
+/// from the current queue state, and the notification rides
+/// the same save-then-flush contract as classification — a
+/// failed save drops the recorded events and clears the markers
+/// the sweep set, a successful save sends them. Returns the
+/// number of records notified.
+pub fn notify_expired_cooldowns(
+    queue: &mut Queue,
+    dry_run: &DryRun,
+    now: u64,
+) -> Result<usize, ReviewQueueError> {
+    let mut queue = ReviewQueue::new(queue);
+    let keys: Vec<(String, String)> = queue
+        .entries()
+        .iter()
+        .map(|r| (r.instance.clone(), r.reference.clone()))
+        .collect();
+    let mut notified = 0;
+    let mut marked: Vec<(String, String)> = Vec::new();
+    for (instance, reference) in &keys {
+        if queue.notify_cooldown_expired_for(instance, reference, now) {
+            marked.push((instance.clone(), reference.clone()));
+            notified += 1;
+        }
+    }
+    if notified == 0 {
+        // Nothing new expired, but a retry from an earlier
+        // failed send may still be queued: flush it instead of
+        // leaving it a full poll interval, like the dispatcher
+        // failure-path flush.
+        queue.notifier().flush(dry_run);
+        return Ok(0);
+    }
+    if let Err(e) = queue.save(dry_run) {
+        // The save failed: the markers were already copied into
+        // the store (see `save`), so clear them there and here —
+        // a later stage's successful save would otherwise persist
+        // markers for events that were discarded.
+        queue.clear_cooldown_expired_notified(&marked);
+        queue.notifier().discard_pending();
+        return Err(e);
+    }
+    queue.notifier().flush(dry_run);
+    Ok(notified)
+}
+
+/// Notify once for every hotfix arrival not yet notified (see
+/// `ReviewQueue::notify_hotfix_arrival_for`). Runs once per
+/// pipeline run, after classification, next to
+/// `notify_expired_cooldowns`: the arrival is read from the
+/// current queue state, and the notification rides the same
+/// save-then-flush contract as classification — a failed save
+/// drops the recorded events and clears the markers the sweep
+/// set, a successful save sends them. Like its sibling it takes
+/// the store and builds its view internally, so the sweep always
+/// reads fresh state: a caller-owned view could be stale, and a
+/// stale view's save would overwrite the store and clobber
+/// just-persisted cooldown markers. Returns the number of
+/// records notified.
+pub fn notify_hotfix_arrivals(
+    queue: &mut Queue,
+    dry_run: &DryRun,
+) -> Result<usize, ReviewQueueError> {
+    let mut queue = ReviewQueue::new(queue);
+    let keys: Vec<(String, String)> = queue
+        .entries()
+        .iter()
+        .map(|r| (r.instance.clone(), r.reference.clone()))
+        .collect();
+    let mut notified = 0;
+    let mut marked: Vec<(String, String)> = Vec::new();
+    for (instance, reference) in &keys {
+        if queue.notify_hotfix_arrival_for(instance, reference) {
+            marked.push((instance.clone(), reference.clone()));
+            notified += 1;
+        }
+    }
+    if notified == 0 {
+        // Nothing new arrived, but a retry from an earlier
+        // failed send may still be queued: flush it instead of
+        // leaving it a full poll interval, like the dispatcher
+        // failure-path flush.
+        queue.notifier().flush(dry_run);
+        return Ok(0);
+    }
+    if let Err(e) = queue.save(dry_run) {
+        // The save failed: the markers were already copied into
+        // the store (see `save`), so clear them there and here —
+        // a later stage's successful save would otherwise persist
+        // markers for events that were discarded.
+        queue.clear_hotfix_arrival_notified(&marked);
+        queue.notifier().discard_pending();
+        return Err(e);
+    }
+    queue.notifier().flush(dry_run);
+    Ok(notified)
+}
+
 /// The fingerprint of the snapshot a verdict was raised on: the
 /// ruleset version, the snapshot with its read time blanked (the
 /// read time changes on every run and is not server state), and
@@ -7517,6 +7922,697 @@ mod tests {
             client.clone(),
         );
         (notifier, client)
+    }
+
+    #[test]
+    fn record_verdict_fixable_on_terminal_notifies_nothing() {
+        // A FIXABLE verdict on a terminal record still records
+        // the verdict and the hotfix flag, but queues no arrival:
+        // the ref is gone from the server, so there is no
+        // submission left to prioritize.
+        let path = tmp_path("verdict-hotfix-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut queue = ReviewQueue::with_notifier(&mut store, notifier);
+        let mut record = ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        let key = &"a".repeat(64);
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", key)
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert!(record.hotfix);
+        assert_eq!(record.hotfix_arrivals, 0);
+        queue.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_hotfix_exit_past_deadline_consumes_marker() {
+        // Leaving hotfix membership past the cooldown deadline
+        // consumes the expiry marker without notifying: the
+        // period was never waited out, so there is no
+        // waiting-out to report — and the sweep must not emit
+        // it later.
+        let path = tmp_path("verdict-hotfix-exit-consumes");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.record_self_filed("default", "obs:123", 1000, &live());
+        let key = &"a".repeat(64);
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        assert!(queue.find("default", "obs:123").unwrap().hotfix);
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        // The sweep takes the store, so save the view first.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "PASS", key)
+            .unwrap());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(!record.hotfix);
+        assert!(record.cooldown_expired_notified);
+        // The exit consumed the marker without notifying.
+        queue.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        // The consumed marker stays consumed: the sweep never
+        // emits for this period.
+        assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 2_000_000_000));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_hotfix_exit_before_deadline_keeps_marker() {
+        // Leaving hotfix membership before the deadline leaves
+        // the marker unset: the waiting-out still happens, so
+        // the expiry notifies when it comes.
+        let path = tmp_path("verdict-hotfix-exit-keeps");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        // 1_900_000_000 is past the wall clock: the deadline
+        // (plus 24h) is still in the future at verdict time.
+        queue.record_self_filed("default", "obs:123", 1_900_000_000, &live());
+        let key = &"a".repeat(64);
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "PASS", key)
+            .unwrap());
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        // The FIXABLE arrival itself still notified: only the
+        // cooldown marker is what the exit leaves alone. The
+        // arrival stays pending after the PASS (the exit does
+        // not clear it), so the sweep emits it.
+        // The sweep takes the store, so save the view first.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.notify_cooldown_expired_for("default", "obs:123", 1_900_000_000 + 86_400));
+        queue.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 4);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_key_moved_past_deadline_consumes_marker() {
+        // A moved stamp key drops the verdict and clears the
+        // hotfix flag: leaving hotfix membership past the
+        // deadline consumes the expiry marker without
+        // notifying, like the normal exit — the period was
+        // never waited out.
+        let path = tmp_path("verdict-key-moved-consumes");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.record_self_filed("default", "obs:123", 1000, &live());
+        let key = &"a".repeat(64);
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        assert!(queue.find("default", "obs:123").unwrap().hotfix);
+        // The sweep takes the store, so save the view first.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let mut queue = ReviewQueue::new(&mut store);
+        let moved = &"b".repeat(64);
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "PASS", moved)
+            .is_err());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(!record.hotfix);
+        assert!(record.verdict.is_none());
+        assert!(record.cooldown_expired_notified);
+        // The exit consumed the marker without notifying.
+        queue.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        // The consumed marker stays consumed: the sweep never
+        // emits for this period.
+        assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 2_000_000_000));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_fixable_notifies_hotfix_arrival_once() {
+        let path = tmp_path("verdict-hotfix-notify");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        let key = &"a".repeat(64);
+        // The FIXABLE verdict makes the record a hotfix: the
+        // sweep notifies once, one post per channel.
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", key)
+            .unwrap());
+        // The sweep takes the store, so save the view first.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let mut queue = ReviewQueue::new(&mut store);
+        for (url, body) in client.posted() {
+            assert!(body.contains("hotfix-priority"));
+            assert!(body.contains("obs:42"));
+            // The webhook URL is the destination, never part of
+            // the payload.
+            assert!(!body.contains("discord.example"));
+            assert!(!body.contains("slack.example"));
+            assert!(url.contains("discord.example") || url.contains("slack.example"));
+        }
+        // A repeat FIXABLE verdict is not a new arrival: nothing
+        // more is posted.
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", key)
+            .unwrap());
+        // The sweep takes the store, so save the view first.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 0);
+        assert_eq!(client.posted().len(), 2);
+        let mut queue = ReviewQueue::new(&mut store);
+        // A superseding PASS ends the membership, so a later
+        // FIXABLE is a new arrival and notifies again — the
+        // arrival count discriminates it even in the same second
+        // as the previous arrival.
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "PASS", key)
+            .unwrap());
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", key)
+            .unwrap());
+        // The sweep takes the store, so save the view first.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 4);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_cooldown_expired_for_notifies_once_per_period() {
+        let path = tmp_path("cooldown-expired-notify");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut queue = ReviewQueue::with_notifier(&mut store, notifier);
+        queue.upsert(review_record("obs:123"));
+        queue.record_self_filed("default", "obs:123", 1000, &live());
+        // Still in the cooldown: nothing to notify.
+        assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_399));
+        queue.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        // Expired: one notification, one post per channel.
+        assert!(queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
+        queue.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        for (url, body) in client.posted() {
+            assert!(body.contains("cooldown expired"));
+            assert!(body.contains("obs:123"));
+            assert!(!body.contains("discord.example"));
+            assert!(!body.contains("slack.example"));
+            assert!(url.contains("discord.example") || url.contains("slack.example"));
+        }
+        // The same period never notifies twice, however many
+        // sweeps run over it.
+        assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
+        assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 90_000));
+        queue.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        // A new cooldown period re-arms the notification.
+        queue.record_self_filed("default", "obs:123", 200_000, &live());
+        assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 200_000 + 86_399));
+        assert!(queue.notify_cooldown_expired_for("default", "obs:123", 200_000 + 86_400));
+        queue.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 4);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_cooldown_expired_for_skips_terminal() {
+        // A terminal record never notifies: the ref is gone from
+        // the server, so there is no submission left to report
+        // on — including a long-expired cooldown on an old
+        // terminal record.
+        let path = tmp_path("cooldown-expired-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        let mut queue = ReviewQueue::with_notifier(&mut store, notifier);
+        let mut record = review_record("obs:123");
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        queue.record_self_filed("default", "obs:123", 1000, &live());
+        assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        queue.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_cooldown_expired_for_skips_disabled_sink() {
+        // A disabled sink records nothing: the marker must stay
+        // unset, or the event would be lost for the period while
+        // the sweep reported it notified.
+        let path = tmp_path("cooldown-disabled-sink");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.record_self_filed("default", "obs:123", 1000, &live());
+        assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        // The event is not lost, only deferred: once a sink is
+        // attached the same expired cooldown notifies.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let (notifier, client) = test_notifier();
+        let mut queue = ReviewQueue::with_notifier(&mut store, notifier);
+        assert!(queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
+        queue.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_expired_cooldowns_sweeps_once_and_saves() {
+        let path = tmp_path("cooldown-sweep");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        // The sweep builds its view with `ReviewQueue::new`, so
+        // the sink comes from the store — the same wiring the
+        // pipeline uses (see `review_queue_uses_the_store_notifier`).
+        store.set_notifier(notifier);
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(review_record("obs:123"));
+            queue.upsert(review_record("obs:124"));
+            queue.upsert(review_record("obs:125"));
+            queue.record_self_filed("default", "obs:123", 1000, &live());
+            // obs:124 was filed later, so its cooldown has not
+            // expired at the sweep time below.
+            queue.record_self_filed("default", "obs:124", 2000, &live());
+            // obs:125 was never self-filed: no cooldown, no
+            // notification.
+            queue.save(&live()).unwrap();
+        }
+        // Only obs:123's cooldown has expired at this time. The
+        // sweep notifies once, saves, and posts through the
+        // store's sink.
+        let notified = notify_expired_cooldowns(&mut store, &live(), 1000 + 86_400).unwrap();
+        assert_eq!(notified, 1);
+        assert_eq!(client.posted().len(), 2);
+        assert!(client.posted()[0].1.contains("cooldown expired"));
+        assert!(client.posted()[0].1.contains("obs:123"));
+        // A second sweep notifies nothing: the marker persisted.
+        let notified = notify_expired_cooldowns(&mut store, &live(), 1000 + 86_400).unwrap();
+        assert_eq!(notified, 0);
+        assert_eq!(client.posted().len(), 2);
+        // The marker survived the save: reopening the store shows it.
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        assert!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        assert!(
+            !queue
+                .find("default", "obs:124")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_expired_cooldowns_failed_save_rolls_back_marker() {
+        // A failed sweep save must not persist the marker: the
+        // events were discarded, so a later stage's successful
+        // save would otherwise persist a marker for an
+        // undelivered event.
+        let path = tmp_path("cooldown-failed-save");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(review_record("obs:123"));
+            queue.record_self_filed("default", "obs:123", 1000, &live());
+            queue.save(&live()).unwrap();
+        }
+        // Force the save to fail: the queue path becomes a
+        // directory, so the atomic rename fails. The save above
+        // created the file, so remove it first.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(notify_expired_cooldowns(&mut store, &live(), 1000 + 86_400).is_err());
+        assert!(client.posted().is_empty());
+        // The marker is cleared in the store, not only in the
+        // sweep's view: the failed save copied it there first.
+        let queue = ReviewQueue::new(&mut store);
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        drop(queue);
+        // The event is not lost, only deferred: with the path
+        // writable again the same expired cooldown notifies.
+        fs::remove_dir(&path).unwrap();
+        let notified = notify_expired_cooldowns(&mut store, &live(), 1000 + 86_400).unwrap();
+        assert_eq!(notified, 1);
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_expired_cooldowns_dry_run_persists_nothing() {
+        let path = tmp_path("cooldown-sweep-dry");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(review_record("obs:123"));
+            queue.record_self_filed("default", "obs:123", 1000, &live());
+            queue.save(&live()).unwrap();
+        }
+        // The sweep sees the expired cooldown, but dry-run sends
+        // nothing and saves nothing: the would-send is noted in
+        // the plan, and the marker must not persist.
+        let dry_run = dry();
+        let notified = notify_expired_cooldowns(&mut store, &dry_run, 1000 + 86_400).unwrap();
+        assert_eq!(notified, 1);
+        assert!(client.posted().is_empty());
+        assert!(!dry_run.plan().is_empty());
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_hotfix_arrivals_sweeps_once_and_saves() {
+        let path = tmp_path("hotfix-sweep");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        // The sweep takes the store, so the sink comes from the
+        // store — the same wiring the pipeline uses (see
+        // `review_queue_uses_the_store_notifier`).
+        store.set_notifier(notifier);
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(review_record("obs:123"));
+            let key = &"a".repeat(64);
+            assert!(queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+                .unwrap());
+            queue.save(&live()).unwrap();
+        }
+        // The sweep notifies once, saves, and posts through the
+        // store's sink.
+        let notified = notify_hotfix_arrivals(&mut store, &live()).unwrap();
+        assert_eq!(notified, 1);
+        assert_eq!(client.posted().len(), 2);
+        assert!(client.posted()[0].1.contains("hotfix-priority"));
+        assert!(client.posted()[0].1.contains("obs:123"));
+        // A second sweep notifies nothing: the marker persisted.
+        let notified = notify_hotfix_arrivals(&mut store, &live()).unwrap();
+        assert_eq!(notified, 0);
+        assert_eq!(client.posted().len(), 2);
+        // The marker and the count survived the save: reopening
+        // the store shows them.
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.hotfix_arrivals, 1);
+        assert!(record.hotfix_arrival_notified);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_hotfix_arrivals_builds_fresh_view() {
+        // The sweep takes the store and builds its view
+        // internally, so it always reads fresh state: no
+        // caller-owned view can go stale between the arrival
+        // and the sweep.
+        let path = tmp_path("hotfix-sweep-fresh-view");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(review_record("obs:123"));
+            let key = &"a".repeat(64);
+            assert!(queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+                .unwrap());
+            queue.save(&live()).unwrap();
+        }
+        // No view is held here: the sweep reads the store
+        // itself and notifies the arrival recorded above.
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_hotfix_arrivals_dry_run_persists_nothing() {
+        let path = tmp_path("hotfix-sweep-dry");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(review_record("obs:123"));
+            let key = &"a".repeat(64);
+            assert!(queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+                .unwrap());
+            queue.save(&live()).unwrap();
+        }
+        // The sweep sees the pending arrival, but dry-run sends
+        // nothing and saves nothing: the would-send is noted in
+        // the plan, and the marker must not persist.
+        let dry_run = dry();
+        let notified = notify_hotfix_arrivals(&mut store, &dry_run).unwrap();
+        assert_eq!(notified, 1);
+        assert!(client.posted().is_empty());
+        assert!(!dry_run.plan().is_empty());
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.hotfix_arrivals, 1);
+        assert!(!record.hotfix_arrival_notified);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_hotfix_arrivals_skips_disabled_sink() {
+        // A disabled sink records nothing: the arrival must stay
+        // pending, or the transition would be lost for the period
+        // while the sweep reported it notified.
+        let path = tmp_path("hotfix-disabled-sink");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        let key = &"a".repeat(64);
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        // The sweep takes the store, so save the view first: the
+        // disabled sink must see the arrival and still report
+        // nothing, not miss it for want of a record.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 0);
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.hotfix_arrivals, 1);
+        assert!(!record.hotfix_arrival_notified);
+        // The arrival is not lost, only deferred: once a sink is
+        // attached the same arrival notifies.
+        drop(queue);
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_hotfix_arrivals_failed_save_rolls_back_marker() {
+        // A failed sweep save must not persist the marker: the
+        // events were discarded, so a later stage's successful
+        // save would otherwise persist a marker for an
+        // undelivered arrival.
+        let path = tmp_path("hotfix-failed-save");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(review_record("obs:123"));
+            let key = &"a".repeat(64);
+            assert!(queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+                .unwrap());
+            queue.save(&live()).unwrap();
+        }
+        // Force the save to fail: the queue path becomes a
+        // directory, so the atomic rename fails. The save above
+        // created the file, so remove it first.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(notify_hotfix_arrivals(&mut store, &live()).is_err());
+        assert!(client.posted().is_empty());
+        // The marker is cleared in the view and in the store,
+        // not only in the sweep's view: the failed save copied
+        // it there first. The arrival count is a sequence number,
+        // not a notification claim, so it stays bumped.
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.hotfix_arrivals, 1);
+        assert!(!record.hotfix_arrival_notified);
+        drop(queue);
+        // The arrival is not lost, only deferred: with the path
+        // writable again the same arrival notifies.
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_hotfix_arrivals_skips_terminal() {
+        // A terminal record never notifies, even with a pending
+        // arrival: the ref is gone from the server, so there is
+        // no submission left to prioritize.
+        let path = tmp_path("hotfix-sweep-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        // The sink lives on the store: the sweep builds its view
+        // from the store, so a view-only sink would never see
+        // the arrival — and the 0 below would prove nothing
+        // about the terminal guard.
+        store.set_notifier(notifier);
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        let key = &"a".repeat(64);
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        assert!(queue.mark_terminal("default", "obs:123"));
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 0);
+        assert!(client.posted().is_empty());
+        let queue = ReviewQueue::new(&mut store);
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .hotfix_arrival_notified
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn notify_expired_cooldowns_flushes_pending_when_nothing_new() {
+        // A send queued by an earlier stage waits a full poll
+        // interval when acting stages are off and report_only
+        // holds — unless the sweep flushes it even when nothing
+        // new notified.
+        let path = tmp_path("cooldown-flush-retry");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(review_record("obs:123"));
+            queue.record_self_filed("default", "obs:123", 1000, &live());
+            // The expiry notified (recorded into pending) but was
+            // never flushed: the marker is set, the send is pending.
+            assert!(queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
+            queue.save(&live()).unwrap();
+        }
+        // Nothing new expired (the marker is set), but the
+        // pending send must still flush instead of waiting a
+        // full poll interval.
+        let notified = notify_expired_cooldowns(&mut store, &live(), 1000 + 86_400).unwrap();
+        assert_eq!(notified, 0);
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
@@ -13837,16 +14933,188 @@ mod tests {
     }
 
     #[test]
-    fn upsert_rebind_carries_cooldown() {
-        let path = tmp_path("upsert-rebind-cooldown");
+    fn upsert_binding_change_past_deadline_consumes_marker() {
+        // A binding change drops the verdict and clears the
+        // hotfix flag: leaving hotfix membership past the
+        // deadline consumes the expiry marker without
+        // notifying, like the normal verdict exit.
+        let path = tmp_path("upsert-binding-consumes");
         let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(fake_pr_binding()),
+        );
+        q.upsert(record.clone());
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        let key = &"a".repeat(64);
+        assert!(q
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        assert!(q.find("default", "obs:123").unwrap().hotfix);
+        // The sweep takes the store, so save the view first.
+        q.save(&live()).unwrap();
+        drop(q);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let mut q = ReviewQueue::new(&mut store);
+        let mut moved = fake_pr_binding();
+        moved.source_commit = Some("other-rev".to_string());
+        record.binding = Some(moved);
+        q.upsert(record);
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(!record.hotfix);
+        assert!(record.verdict.is_none());
+        assert!(record.cooldown_expired_notified);
+        assert_eq!(record.status, "open");
+        q.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        assert!(!q.notify_cooldown_expired_for("default", "obs:123", 2_000_000_000));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_rebind_hotfix_past_deadline_consumes_marker() {
+        // An alias rebind drops the record and inserts a fresh
+        // one: when the dropped record was hotfix past its
+        // deadline, the fresh record carries the marker as
+        // consumed — the period was never waited out, so the
+        // next sweep must not emit for it.
+        let path = tmp_path("upsert-rebind-consumes");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
         let mut q = ReviewQueue::new(&mut store);
         let mut record = review_record("obs:123");
         record.instance_url = "https://api.opensuse.org".to_string();
         q.upsert(record);
         q.record_self_filed("default", "obs:123", 1000, &live());
+        let key = &"a".repeat(64);
+        assert!(q
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        assert!(q.find("default", "obs:123").unwrap().hotfix);
+        // The sweep takes the store, so save the view first.
+        q.save(&live()).unwrap();
+        drop(q);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let mut q = ReviewQueue::new(&mut store);
+        let mut rebound = review_record("obs:123");
+        rebound.instance_url = "https://gitea.opensuse.org".to_string();
+        assert!(q.upsert(rebound));
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(!record.hotfix);
+        assert!(record.self_filed);
+        assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        assert!(record.cooldown_expired_notified);
+        q.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        assert!(!q.notify_cooldown_expired_for("default", "obs:123", 2_000_000_000));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_reopen_terminal_hotfix_clears_membership() {
+        // A terminal record's FIXABLE verdict sets the hotfix
+        // flag but never notifies. When the ref is open again
+        // the record reopens without the membership, so the
+        // next FIXABLE verdict is a new arrival and notifies.
+        let path = tmp_path("upsert-reopen-hotfix");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(q.mark_terminal("default", "obs:123"));
+        let key = &"a".repeat(64);
+        assert!(q
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        assert!(q.find("default", "obs:123").unwrap().hotfix);
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        // The ref is open again: the record reopens without
+        // the hotfix membership.
+        q.upsert(review_record("obs:123"));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "open");
+        assert!(!record.hotfix);
+        assert!(q
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        // The sweep takes the store, so save the view first.
+        q.save(&live()).unwrap();
+        drop(q);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_reopen_terminal_hotfix_past_deadline_consumes_marker() {
+        // A terminal hotfix record past its cooldown deadline
+        // that reopens consumes the expiry marker without
+        // notifying, like the other hotfix exits: the period
+        // was never waited out, so the sweep must not emit
+        // for it later.
+        let path = tmp_path("upsert-reopen-hotfix-consumes");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        assert!(q.mark_terminal("default", "obs:123"));
+        let key = &"a".repeat(64);
+        assert!(q
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        assert!(q.find("default", "obs:123").unwrap().hotfix);
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        // The ref is open again: the record reopens without
+        // the hotfix membership, and the marker is consumed.
+        q.upsert(review_record("obs:123"));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "open");
+        assert!(!record.hotfix);
+        assert!(record.cooldown_expired_notified);
+        // The consumed marker stays consumed: the sweep never
+        // emits for this period.
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        assert!(!q.notify_cooldown_expired_for("default", "obs:123", 2_000_000_000));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_rebind_carries_cooldown() {
+        let path = tmp_path("upsert-rebind-cooldown");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, _client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        let mut record = review_record("obs:123");
+        record.instance_url = "https://api.opensuse.org".to_string();
+        q.upsert(record);
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        // The expiry was already notified for this period: the
+        // marker must carry across the rebind with the cooldown,
+        // or the next sweep would emit a duplicate.
+        assert!(q.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
         // A human decision is on the record too: the rebind drops
-        // it with the record — only the cooldown carries across.
+        // it with the record — only the cooldown (and its notified
+        // marker) carries across.
         q.record_human_decision("default", "obs:123", "approved")
             .unwrap();
         // The alias now points at another instance: the record is
@@ -13857,6 +15125,7 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert!(record.self_filed);
         assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        assert!(record.cooldown_expired_notified);
         assert!(ReviewQueue::cooldown_active(record, 1000));
         assert!(record
             .audit_log
@@ -13864,6 +15133,9 @@ mod tests {
             .any(|l| l.contains("cooldown carried across the rebind")));
         assert!(record.human_decision.is_none());
         assert_eq!(record.status, "open");
+        // The carried marker still suppresses a re-emit for the
+        // same period.
+        assert!(!q.notify_cooldown_expired_for("default", "obs:123", 1000 + 90_000));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -13871,12 +15143,14 @@ mod tests {
     #[test]
     fn legacy_review_record_loads_with_new_defaults() {
         // A store file written before locks, attempts, self-filed
-        // state, cooldowns, and hotfix existed loads with the defaults.
+        // state, cooldowns, hotfix, and the cooldown-expiry marker
+        // existed loads with the defaults.
         let path = tmp_path("legacy-review-record");
         let mut store = Queue::open(&path).unwrap();
         let mut q = ReviewQueue::new(&mut store);
         let mut record = review_record("obs:123");
         record.hotfix = true;
+        record.cooldown_expired_notified = true;
         q.upsert(record);
         q.lock_record("default", "obs:123", "worker-1", 1000, &live())
             .unwrap();
@@ -13891,7 +15165,10 @@ mod tests {
         stored.remove("attempts");
         stored.remove("self_filed");
         stored.remove("cooldown_until");
+        stored.remove("cooldown_expired_notified");
         stored.remove("hotfix");
+        stored.remove("hotfix_arrivals");
+        stored.remove("hotfix_arrival_notified");
         fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
         let mut store = Queue::open(&path).unwrap();
         let q = ReviewQueue::new(&mut store);
@@ -13900,7 +15177,10 @@ mod tests {
         assert_eq!(record.attempts, 0);
         assert!(!record.self_filed);
         assert!(record.cooldown_until.is_none());
+        assert!(!record.cooldown_expired_notified);
         assert!(!record.hotfix);
+        assert_eq!(record.hotfix_arrivals, 0);
+        assert!(!record.hotfix_arrival_notified);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
