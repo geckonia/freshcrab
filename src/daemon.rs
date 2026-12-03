@@ -37,6 +37,7 @@ use crate::config::{load_config, Config};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_from_env;
+use crate::notify::Notifier;
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::run_pipeline_once;
 use crate::queue::{now_unix, Queue};
@@ -96,8 +97,22 @@ pub fn reclaim_at_startup(
     let review_report = {
         let mut review = ReviewQueue::new(queue);
         let report = review.reclaim_stale_records(now, dry_run);
-        review.save(dry_run).map_err(|e| e.0)?;
-        report
+        // The reclaim may have queued escalation notifications
+        // (see `reclaim_stale_records`): flush them after the
+        // save lands, like every pipeline stage — a save that
+        // succeeded must send what it recorded, and a save that
+        // failed must drop the pending events instead of leaving
+        // them to be sent for state that never landed.
+        match review.save(dry_run) {
+            Ok(()) => {
+                review.notifier().flush(dry_run);
+                report
+            }
+            Err(e) => {
+                review.notifier().discard_pending();
+                return Err(e.0);
+            }
+        }
     };
     Ok(ReclaimSummary {
         queue_requeued: queue_report.requeued,
@@ -768,6 +783,11 @@ pub fn run_daemon(
             return ExitCode::from(1);
         }
     };
+    // The notification sink for the daemon's runs: the review queue
+    // and the dispatcher notify it when an item needs human
+    // attention. The webhooks come from the environment; without
+    // them the sink is a no-op and the run behaves exactly as before.
+    queue.set_notifier(Notifier::from_env());
     let mut observer = match Observer::initialize(&config.observer, queue_path, dry_run) {
         Ok(observer) => observer,
         Err(e) => {
@@ -848,6 +868,26 @@ pub fn run_daemon(
 mod tests {
     use super::*;
     use crate::config::{load_config_text, ModelPrice, ObserverSettings};
+    use crate::http::FakeHttpClient;
+    use std::sync::Arc;
+
+    fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
+        // Canned 200s, so the posts succeed and the event is marked
+        // sent (without them the fake fails the post and the next
+        // flush retries it).
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        (notifier, client)
+    }
+
     use crate::queue::{DedupChecks, QueueEntry, UpdateKind};
     use crate::review_queue::ReviewBinding;
     use crate::sources::{gitea_handle, obs_handle};
@@ -1179,6 +1219,40 @@ mod tests {
             .find(|r| r.reference == "obs:1400002")
             .unwrap();
         assert!(fresh.lock.is_some());
+    }
+
+    #[test]
+    fn reclaim_at_startup_flushes_escalations() {
+        // A reclaim that escalates a record with an unreconciled
+        // action intent queues a notification: the startup reclaim
+        // must flush it after the save lands, like every pipeline
+        // stage — otherwise the escalation lingers in pending until
+        // the next pipeline flush, and a save failure there would
+        // discard a notification that already landed.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let path_str = path.to_str().unwrap();
+        let mut queue = Queue::open(path_str).unwrap();
+        let (notifier, client) = test_notifier();
+        queue.set_notifier(notifier);
+        {
+            let mut review = ReviewQueue::new(&mut queue);
+            let mut record =
+                ReviewRecord::new("obs:1400001", "default", "obs", "title", "author", None);
+            record.lock = Some(crate::queue::ItemLock::new("worker", 1000));
+            review.upsert(record);
+            review.record_action_intent("default", "obs:1400001", "file SR 1401757", &live());
+            review.save(&live()).unwrap();
+        }
+        queue.save(&live()).unwrap();
+        let summary = reclaim_at_startup(&mut queue, 8200, &live()).unwrap();
+        assert_eq!(summary.review_parked, 1);
+        assert_eq!(summary.review_requeued, 0);
+        // The escalation posted (one post per channel) — it did
+        // not linger in pending.
+        assert_eq!(client.posted().len(), 2);
+        assert!(client.posted()[0].1.contains("obs:1400001"));
+        assert!(client.posted()[0].1.contains("file SR 1401757"));
     }
 
     #[test]

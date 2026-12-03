@@ -5,12 +5,15 @@
 //!
 //! - an item lands in the human review queue (classification
 //!   lands it in the `mid`/`human` tier)
-//! - a self-owned submission's cooldown expires (24 hours; emitted by
-//!   the daemon — the cooldown mechanism lives there, so nothing in
-//!   the queue calls that constructor yet)
+//! - a self-owned submission's cooldown expires (24 hours; swept once
+//!   per pipeline run by `notify_expired_cooldowns` — one notification
+//!   per cooldown period, see `ReviewQueue::notify_cooldown_expired_for`)
 //! - a hotfix-priority item arrives (agent-found small fixes, ordered
-//!   first; emitted by the daemon — the hotfix queue lives there, so
-//!   nothing in the queue calls that constructor yet)
+//!   first; the `notify_hotfix_arrivals` sweep notifies once per
+//!   pipeline run for every arrival not yet notified — a FIXABLE
+//!   verdict. `record_verdict` only records the membership; the
+//!   sweep is what emits, so a disabled sink or a failed save
+//!   defers the arrival to the next sweep instead of dropping it)
 //! - an item becomes blocked or escalated (`ReviewQueue::escalate`,
 //!   `Queue::escalate`)
 //!
@@ -41,7 +44,9 @@
 //! instance URL, reference, link) notifies at most once per
 //! process, with the escalation fingerprint (review records) or the
 //! reason (updater entries) discriminating a re-escalation from a
-//! repeat. The link is part of the key so an instance-alias rebound
+//! repeat — and the cooldown deadline / verdict recording time
+//! discriminating a new cooldown period / a hotfix re-arrival from
+//! a repeat. The link is part of the key so an instance-alias rebound
 //! — same ref, new link — notifies again instead of leaving the
 //! human with the stale link; the instance URL is part of the key
 //! so a rebind across two non-default instances does not suppress
@@ -299,21 +304,41 @@ fn canonical_url(url: &str) -> String {
 }
 
 /// One notification event: what happened, to which item. The
-/// cooldown-expired and hotfix-arrived events are emitted by the
-/// daemon (#21): the cooldown (24 hours) and the hotfix queue live
-/// there, so nothing in the queue calls those constructors yet —
-/// they are the daemon's emission API, pinned here so the payload
-/// shape is fixed before the daemon lands.
+/// cooldown-expired event is emitted by the per-run sweep
+/// (`notify_expired_cooldowns` in `review_queue`); the
+/// hotfix-arrived event is emitted by the per-run sweep
+/// (`notify_hotfix_arrivals` in `review_queue`) — `record_verdict`
+/// only records the arrival, the sweep is what emits it. Each
+/// carries a fingerprint that discriminates a re-occurrence from
+/// a repeat (see `dedup_key`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotifyEvent {
     /// A record landed in the human review queue (classification
     /// landed it in the `mid`/`human` tier — see
     /// `ReviewQueue::set_classification`).
     ReviewQueueItem(NotifyItem),
-    /// A self-owned submission's cooldown expired.
-    CooldownExpired(NotifyItem),
-    /// A hotfix-priority item arrived.
-    HotfixArrived(NotifyItem),
+    /// A self-owned submission's cooldown expired. `fingerprint`
+    /// is the cooldown deadline, so a second period's expiry
+    /// notifies again while a repeat of the same period does
+    /// not (see `dedup_key`).
+    CooldownExpired {
+        item: NotifyItem,
+        fingerprint: String,
+    },
+    /// A hotfix-priority item arrived. `fingerprint` is the
+    /// verdict recording time plus the arrival count, so a
+    /// re-FIXABLE after a PASS notifies again — even in the same
+    /// second as the previous arrival — while a repeat FIXABLE
+    /// does not (see `dedup_key`). Emitted by the
+    /// `notify_hotfix_arrivals` sweep, not by `record_verdict`:
+    /// the arrival is a persistent state (see
+    /// `hotfix_arrival_notified`), so a disabled sink or a
+    /// failed save defers it to the next sweep instead of
+    /// dropping the transition.
+    HotfixArrived {
+        item: NotifyItem,
+        fingerprint: String,
+    },
     /// An item became blocked or escalated. `reason` is the
     /// escalation reason; `fingerprint` discriminates a
     /// re-escalation from a repeat — the classification fingerprint
@@ -333,17 +358,35 @@ impl NotifyEvent {
         NotifyEvent::ReviewQueueItem(NotifyItem::from_record(record))
     }
 
-    /// The cooldown-expired event for a record. Daemon emission
-    /// API: the daemon calls this when a self-owned submission's
-    /// 24-hour cooldown expires.
-    pub fn cooldown_expired(record: &ReviewRecord) -> Self {
-        NotifyEvent::CooldownExpired(NotifyItem::from_record(record))
+    /// The cooldown-expired event for a record. Called by
+    /// `notify_expired_cooldowns` when a self-owned submission's
+    /// 24-hour cooldown expires; the fingerprint is the cooldown
+    /// deadline, so a second period's expiry is a new occurrence.
+    /// Returns None when the record carries no cooldown deadline:
+    /// a missing deadline must never map to an empty fingerprint,
+    /// or two deadline-less records would silently share one
+    /// dedup key. The caller already verified the cooldown
+    /// expired, so None is unreachable there — it is the fail
+    /// fast for future callers.
+    pub fn cooldown_expired(record: &ReviewRecord) -> Option<Self> {
+        let deadline = record.cooldown_until.clone()?;
+        Some(NotifyEvent::CooldownExpired {
+            item: NotifyItem::from_record(record),
+            fingerprint: deadline,
+        })
     }
 
-    /// The hotfix-arrived event for a record. Daemon emission API:
-    /// the daemon calls this when a hotfix-priority item arrives.
+    /// The hotfix-arrived event for a record. Called by the
+    /// `notify_hotfix_arrivals` sweep for a record whose latest
+    /// arrival has not been notified yet; the fingerprint is the
+    /// verdict recording time plus the arrival count, so a
+    /// re-FIXABLE after a PASS is a new occurrence even in the
+    /// same second as the previous arrival.
     pub fn hotfix_arrived(record: &ReviewRecord) -> Self {
-        NotifyEvent::HotfixArrived(NotifyItem::from_record(record))
+        NotifyEvent::HotfixArrived {
+            item: NotifyItem::from_record(record),
+            fingerprint: format!("{}:{}", record.updated_at, record.hotfix_arrivals),
+        }
     }
 
     /// The blocked/escalated event for a review record: the
@@ -372,8 +415,8 @@ impl NotifyEvent {
     fn kind(&self) -> &'static str {
         match self {
             NotifyEvent::ReviewQueueItem(_) => "review-queue-item",
-            NotifyEvent::CooldownExpired(_) => "cooldown-expired",
-            NotifyEvent::HotfixArrived(_) => "hotfix-arrived",
+            NotifyEvent::CooldownExpired { .. } => "cooldown-expired",
+            NotifyEvent::HotfixArrived { .. } => "hotfix-arrived",
             NotifyEvent::BlockedEscalated { .. } => "blocked-escalated",
         }
     }
@@ -382,8 +425,8 @@ impl NotifyEvent {
     fn item(&self) -> &NotifyItem {
         match self {
             NotifyEvent::ReviewQueueItem(item)
-            | NotifyEvent::CooldownExpired(item)
-            | NotifyEvent::HotfixArrived(item) => item,
+            | NotifyEvent::CooldownExpired { item, .. }
+            | NotifyEvent::HotfixArrived { item, .. } => item,
             NotifyEvent::BlockedEscalated { item, .. } => item,
         }
     }
@@ -391,13 +434,16 @@ impl NotifyEvent {
     /// The dedup key: (event, instance, instance URL, reference,
     /// reason, fingerprint, link). A re-escalation on a changed
     /// snapshot carries a new fingerprint, so it notifies again; a
-    /// repeat of the same escalation does not. The link is part of
-    /// the key so an instance-alias rebound — same ref, new link —
-    /// notifies again instead of leaving the human with the stale
-    /// link; the instance URL is part of the key so the same
-    /// reference on two different instances notifies twice. Both
-    /// the instance URL and the link are canonicalized (see
-    /// `canonical_url`), so a config respelling of the same
+    /// repeat of the same escalation does not. The cooldown-expired
+    /// fingerprint is the cooldown deadline and the hotfix-arrived
+    /// fingerprint is the verdict recording time, so a new period
+    /// or a re-arrival notifies again while a repeat does not. The
+    /// link is part of the key so an instance-alias rebound — same
+    /// ref, new link — notifies again instead of leaving the human
+    /// with the stale link; the instance URL is part of the key so
+    /// the same reference on two different instances notifies
+    /// twice. Both the instance URL and the link are canonicalized
+    /// (see `canonical_url`), so a config respelling of the same
     /// instance — `:443` vs a bare host, case — keys the same
     /// instead of notifying twice.
     fn dedup_key(&self) -> NotifyKey {
@@ -407,6 +453,10 @@ impl NotifyEvent {
                 fingerprint,
                 ..
             } => (reason.clone(), fingerprint.clone().unwrap_or_default()),
+            NotifyEvent::CooldownExpired { fingerprint, .. }
+            | NotifyEvent::HotfixArrived { fingerprint, .. } => {
+                (String::new(), fingerprint.clone())
+            }
             _ => (String::new(), String::new()),
         };
         let item = self.item();
@@ -497,10 +547,10 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
         NotifyEvent::ReviewQueueItem(_) => {
             format!("freshcrab: {reference} needs human review")
         }
-        NotifyEvent::CooldownExpired(_) => {
+        NotifyEvent::CooldownExpired { .. } => {
             format!("freshcrab: cooldown expired for {reference}")
         }
-        NotifyEvent::HotfixArrived(_) => {
+        NotifyEvent::HotfixArrived { .. } => {
             format!("freshcrab: hotfix-priority item {reference} arrived")
         }
         NotifyEvent::BlockedEscalated { reason, .. } => {
@@ -558,6 +608,12 @@ pub struct Notifier {
     slack_url: Option<String>,
     client: Arc<dyn HttpClient + Send + Sync>,
     sent: Arc<Mutex<HashSet<NotifyKey>>>,
+    /// Keys noted by a dry-run flush. Separate from `sent` on
+    /// purpose: a dry-run note must never suppress a later live
+    /// send of the same event — the live `sent` set only ever
+    /// records events that were actually posted. Shared across
+    /// clones, like `sent`.
+    noted: Arc<Mutex<HashSet<NotifyKey>>>,
     /// Events recorded by `notify`, sent by `flush` after the
     /// state change they report is saved. Shared across clones,
     /// like `sent`, so every view over one store flushes together.
@@ -598,6 +654,7 @@ impl Notifier {
             slack_url: clean_url(std::env::var(SLACK_WEBHOOK_URL_ENV).ok()),
             client: Arc::new(UreqClient::new()),
             sent: Arc::new(Mutex::new(HashSet::new())),
+            noted: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
         }
@@ -611,6 +668,7 @@ impl Notifier {
             slack_url: None,
             client: Arc::new(UreqClient::new()),
             sent: Arc::new(Mutex::new(HashSet::new())),
+            noted: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
         }
@@ -628,6 +686,7 @@ impl Notifier {
             slack_url: clean_url(slack_url),
             client,
             sent: Arc::new(Mutex::new(HashSet::new())),
+            noted: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
         }
@@ -645,10 +704,17 @@ impl Notifier {
     /// notification goes out for state that did not land. An event
     /// already sent, already pending, or already queued for retry,
     /// is not recorded again. A disabled sink (no URLs configured)
-    /// records nothing.
-    pub fn notify(&self, event: &NotifyEvent) {
+    /// records nothing. Returns true when the event was recorded
+    /// into pending: callers that set a one-shot marker or bump a
+    /// counter for the event only do so on true, so a dedup hit
+    /// never persists a marker for an event that was never
+    /// recorded. A dry-run note is not a recording — `flush`
+    /// tracks it in the separate `noted` set, never in `sent` —
+    /// so it never makes `notify` report a later live send as a
+    /// duplicate.
+    pub fn notify(&self, event: &NotifyEvent) -> bool {
         if !self.enabled() {
-            return;
+            return false;
         }
         let key = event.dedup_key();
         let sent = lock_or_recover(&self.sent);
@@ -658,9 +724,10 @@ impl Notifier {
             || pending.iter().any(|e| e.dedup_key() == key)
             || retries.iter().any(|e| e.dedup_key() == key)
         {
-            return;
+            return false;
         }
         pending.push(event.clone());
+        true
     }
 
     /// Drop the recorded events without sending them. The caller
@@ -678,7 +745,9 @@ impl Notifier {
 
     /// Send every recorded event, in recording order, once per
     /// (event, item) — retries first, then the newly recorded
-    /// events. Call after the state change the events report is
+    /// events (in dry-run, only the newly recorded events are
+    /// previewed — the retries stay queued for the next live
+    /// flush). Call after the state change the events report is
     /// saved: a failed save drops the recorded events (see
     /// `discard_pending`), so no notification goes out for state
     /// that did not land, and a later stage's flush cannot send
@@ -697,17 +766,26 @@ impl Notifier {
     /// channel that accepted it). In dry-run, nothing is sent:
     /// the would-send is noted through `dry_run` instead, once per
     /// configured channel in that channel's rendering, and the
-    /// event is marked sent so it is not noted again.
+    /// event is marked noted so it is not noted again. A dry-run
+    /// preview covers the newly recorded events only: the retries
+    /// stay queued for the next live flush — a retry reports state
+    /// that already landed, and a preview must not consume it.
     pub fn flush(&self, dry_run: &DryRun) {
         if !self.enabled() {
             return;
         }
         // Retries first: they report the oldest landed state, and
-        // they stay ahead of events recorded since.
-        let mut events = {
+        // they stay ahead of events recorded since. A dry-run
+        // preview never drains them: a retry reports state that
+        // already landed, its marker already persisted, so the
+        // sweep never re-records it — consuming it in a preview
+        // would lose the notification permanently. Only a live
+        // flush drains the retry set.
+        let mut events = Vec::new();
+        if !dry_run.enabled() {
             let mut retries = lock_or_recover(&self.retries);
-            std::mem::take(&mut *retries)
-        };
+            events.extend(std::mem::take(&mut *retries));
+        }
         {
             let mut pending = lock_or_recover(&self.pending);
             events.extend(std::mem::take(&mut *pending));
@@ -727,6 +805,17 @@ impl Notifier {
                 // channel's rendering: a Slack-only deployment
                 // must not preview Discord bracket-escaping it
                 // will never send (and vice versa).
+                //
+                // A dry-run note goes into the separate `noted`
+                // set, never into `sent`: a note is not a send,
+                // and recording it as sent would make a later
+                // live `notify` of the same event dedup-drop it
+                // — the notification would be lost. An
+                // already-noted key is not noted twice.
+                let mut noted = lock_or_recover(&self.noted);
+                if noted.contains(&key) {
+                    continue;
+                }
                 if self.discord_url.is_some() {
                     dry_run.note(&format!("would notify (discord): {message}"));
                 }
@@ -736,7 +825,7 @@ impl Notifier {
                         format_message_slack(event)
                     ));
                 }
-                lock_or_recover(&self.sent).insert(key);
+                noted.insert(key);
                 continue;
             }
             let mut ok = true;
@@ -791,20 +880,6 @@ impl Notifier {
             let mut retries = lock_or_recover(&self.retries);
             retries.extend(failed);
         }
-    }
-
-    /// The cooldown-expired emission point for the daemon: record
-    /// that a self-owned submission's cooldown expired (sent by
-    /// `flush` after the daemon saves).
-    pub fn notify_cooldown_expired(&self, item: NotifyItem) {
-        self.notify(&NotifyEvent::CooldownExpired(item));
-    }
-
-    /// The hotfix-arrived emission point for the daemon: record
-    /// that a hotfix-priority item arrived (sent by `flush` after
-    /// the daemon saves).
-    pub fn notify_hotfix_arrived(&self, item: NotifyItem) {
-        self.notify(&NotifyEvent::HotfixArrived(item));
     }
 }
 
@@ -1149,6 +1224,47 @@ mod tests {
     }
 
     #[test]
+    fn notify_reports_whether_it_recorded() {
+        // A first notify records the event; a duplicate records
+        // nothing — callers that set a one-shot marker only do so
+        // when the sink actually recorded it.
+        let (notifier, client) = test_notifier();
+        let event = NotifyEvent::ReviewQueueItem(test_item());
+        assert!(notifier.notify(&event));
+        assert!(!notifier.notify(&event));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+    }
+
+    #[test]
+    fn notify_dry_run_note_does_not_suppress_live_notify() {
+        // A dry-run note goes into `noted`, never `sent`: the
+        // same event still notifies on the live run instead of
+        // dedup-dropping.
+        let (notifier, client) = test_notifier();
+        let event = NotifyEvent::ReviewQueueItem(test_item());
+        assert!(notifier.notify(&event));
+        notifier.flush(&dry());
+        assert!(client.posted().is_empty());
+        assert!(notifier.notify(&event));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+    }
+
+    #[test]
+    fn cooldown_expired_returns_none_without_deadline() {
+        // A record with no cooldown deadline has no period to
+        // report: the constructor returns None instead of
+        // sharing one empty-fingerprint dedup key.
+        let record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        assert!(record.cooldown_until.is_none());
+        assert!(NotifyEvent::cooldown_expired(&record).is_none());
+        let mut dated = record.clone();
+        dated.cooldown_until = Some("87400".to_string());
+        assert!(NotifyEvent::cooldown_expired(&dated).is_some());
+    }
+
+    #[test]
     fn notify_dedups_by_event_and_item() {
         let (notifier, client) = test_notifier();
         let event = NotifyEvent::ReviewQueueItem(test_item());
@@ -1162,7 +1278,10 @@ mod tests {
     fn notify_same_item_different_event_posts_again() {
         let (notifier, client) = test_notifier();
         notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
-        notifier.notify(&NotifyEvent::CooldownExpired(test_item()));
+        notifier.notify(&NotifyEvent::CooldownExpired {
+            item: test_item(),
+            fingerprint: "87400".to_string(),
+        });
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 4);
     }
@@ -1176,6 +1295,47 @@ mod tests {
         notifier.notify(&NotifyEvent::blocked_escalated(&record, "r", "fp2"));
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 4);
+    }
+
+    #[test]
+    fn notify_cooldown_repeat_dedups_new_period_posts_again() {
+        // The fingerprint is the cooldown deadline: a repeat of
+        // the same period dedups, a new period is a new
+        // occurrence and posts again.
+        let (notifier, client) = test_notifier();
+        let record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        let mut first = record.clone();
+        first.cooldown_until = Some("87400".to_string());
+        let mut second = record.clone();
+        second.cooldown_until = Some("286400".to_string());
+        notifier.notify(&NotifyEvent::cooldown_expired(&first).unwrap());
+        notifier.notify(&NotifyEvent::cooldown_expired(&first).unwrap());
+        notifier.notify(&NotifyEvent::cooldown_expired(&second).unwrap());
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 4);
+    }
+
+    #[test]
+    fn notify_hotfix_repeat_dedups_rearrival_posts_again() {
+        // The fingerprint is the verdict recording time plus the
+        // arrival count: a repeat of the same arrival dedups, a
+        // re-arrival (a later verdict) is a new occurrence and posts
+        // again — even in the same second as the previous arrival.
+        let (notifier, client) = test_notifier();
+        let record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        let mut first = record.clone();
+        first.updated_at = "1700000000".to_string();
+        let repeat = first.clone();
+        let mut same_second_rearrival = first.clone();
+        same_second_rearrival.hotfix_arrivals = 1;
+        let mut later = record.clone();
+        later.updated_at = "1700000005".to_string();
+        notifier.notify(&NotifyEvent::hotfix_arrived(&first));
+        notifier.notify(&NotifyEvent::hotfix_arrived(&repeat));
+        notifier.notify(&NotifyEvent::hotfix_arrived(&same_second_rearrival));
+        notifier.notify(&NotifyEvent::hotfix_arrived(&later));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 6);
     }
 
     #[test]
@@ -1304,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn notify_dry_run_flush_marks_sent() {
+    fn notify_dry_run_flush_marks_noted() {
         // A dry-run flush notes the would-send once per channel:
         // a second notify + flush does not note it again.
         let (notifier, client) = test_notifier();
@@ -1317,6 +1477,46 @@ mod tests {
         notifier.notify(&event);
         notifier.flush(&dry_run);
         assert_eq!(dry_run.plan().len(), 2);
+    }
+
+    #[test]
+    fn notify_dry_run_flush_keeps_live_retries() {
+        // A live send failure queues the event for retry; a
+        // dry-run cycle after it must not consume the retry: its
+        // marker already persisted, so the sweep never
+        // re-records it, and a preview that drained it would
+        // lose the notification permanently. The dry-run preview
+        // covers the newly recorded events only.
+        let client = Arc::new(FlakyHttpClient::new(2));
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        let event = NotifyEvent::ReviewQueueItem(test_item());
+        notifier.notify(&event);
+        notifier.flush(&live());
+        // Both sends failed: nothing posted, the event is queued
+        // for retry.
+        assert!(client.posted().is_empty());
+        // A second event recorded since is previewed by the
+        // dry-run flush — but the retry is not.
+        let mut other = test_item();
+        other.reference = "obs:124".to_string();
+        notifier.notify(&NotifyEvent::ReviewQueueItem(other));
+        let dry_run = dry();
+        notifier.flush(&dry_run);
+        assert!(client.posted().is_empty());
+        assert_eq!(dry_run.plan().len(), 2);
+        assert!(dry_run.plan().iter().all(|l| l.contains("obs:124")));
+        assert!(!dry_run.plan().iter().any(|l| l.contains("obs:123")));
+        // The retry survived the preview: the next live flush
+        // sends it, and a further flush sends nothing new.
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        assert!(client.posted()[0].1.contains("obs:123 needs human review"));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
     }
 
     #[test]
@@ -1378,9 +1578,13 @@ mod tests {
     #[test]
     fn notify_daemon_events_post() {
         let (notifier, client) = test_notifier();
-        let record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
-        notifier.notify_cooldown_expired(NotifyItem::from_record(&record));
-        notifier.notify_hotfix_arrived(NotifyItem::from_record(&record));
+        let mut record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        record.cooldown_until = Some("87400".to_string());
+        // The canonical constructors are the only emission
+        // path: the fingerprint comes from the record, never
+        // from an arbitrary caller-supplied string.
+        notifier.notify(&NotifyEvent::cooldown_expired(&record).unwrap());
+        notifier.notify(&NotifyEvent::hotfix_arrived(&record));
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 4);
         assert!(client.posted()[0].1.contains("cooldown expired"));
