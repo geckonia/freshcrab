@@ -132,13 +132,21 @@ pub trait UpdateExecutor {
     ///
     /// Branching is the first step, and it differs by target: a
     /// Factory plan branches from its devel project; a Leap plan
-    /// branches with `ObsClient::maintenance_branch` into
+    /// branches with the gateway's `maintenance_branch` into
     /// `plan.branch_project` (the server-derived maintenance branch)
     /// — never a plain branch, and never from a devel project, which
     /// a Leap plan does not have. Land it in `plan.branch_project`:
     /// pass `MaintenanceBranchOptions::with_target_project` for it,
     /// or verify `MaintenanceBranchResult.target_project` equals it.
-    fn execute(&self, plan: &UpdatePlan, dry_run: &DryRun) -> Result<Execution, String>;
+    /// The gateway is passed in so the branch step goes through the
+    /// OBS seam (`ObsGateway`), never through geectl's `ObsClient`
+    /// directly.
+    fn execute(
+        &self,
+        plan: &UpdatePlan,
+        gateway: &dyn ObsGateway,
+        dry_run: &DryRun,
+    ) -> Result<Execution, String>;
 }
 
 /// The shipped executor: in dry-run it logs the would-do
@@ -150,7 +158,12 @@ pub trait UpdateExecutor {
 pub struct DryRunExecutor;
 
 impl UpdateExecutor for DryRunExecutor {
-    fn execute(&self, plan: &UpdatePlan, dry_run: &DryRun) -> Result<Execution, String> {
+    fn execute(
+        &self,
+        plan: &UpdatePlan,
+        gateway: &dyn ObsGateway,
+        dry_run: &DryRun,
+    ) -> Result<Execution, String> {
         if dry_run.live() {
             return Err(
                 "live update executor is not configured yet (the agent/CI step); \
@@ -167,13 +180,39 @@ impl UpdateExecutor for DryRunExecutor {
             // its branch is the server-derived maintenance branch
             // (from the maintained project, not a devel project).
             Target::Leap { .. } => {
-                // The branch source is the maintained project (the
-                // update project), which the plan does not carry —
-                // name the target, not a project, in the note.
-                dry_run.note(&format!(
-                    "would branch maintained {} for {} into {}",
-                    plan.package, plan.target, branch
-                ));
+                // The branch is the server-derived maintenance branch:
+                // request it through the gateway (never through geectl
+                // directly). In dry-run the gateway records the
+                // would-branch line and returns None; a Some result
+                // (a live executor only) must land in the plan's
+                // branch project.
+                match &plan.branch_project {
+                    Some(branch_project) => {
+                        let options = MaintenanceBranchOptions::new()
+                            .with_target_project(branch_project)
+                            .map_err(|e| e.to_string())?;
+                        let landed = gateway
+                            .maintenance_branch(&plan.package, &options, dry_run)
+                            .map_err(|e| e.to_string())?;
+                        if let Some(result) = landed {
+                            if result.target_project != *branch_project {
+                                return Err(format!(
+                                    "maintenance branch for {} landed in {}, not the plan's branch project {}",
+                                    plan.package, result.target_project, branch_project
+                                ));
+                            }
+                        }
+                    }
+                    None => {
+                        // No branch project resolved: the branch
+                        // cannot be requested — name the target, not
+                        // a project, in the note.
+                        dry_run.note(&format!(
+                            "would branch maintained {} for {} into {}",
+                            plan.package, plan.target, branch
+                        ));
+                    }
+                }
                 dry_run.note(&format!(
                     "would apply the Leap update for {} (backport patch + Release bump + one .changes entry)",
                     plan.package
@@ -426,7 +465,7 @@ impl<'a> Worker<'a> {
             }
         };
         // 7. Execute the update steps.
-        let execution = match self.executor.execute(&plan, self.dry_run) {
+        let execution = match self.executor.execute(&plan, self.gateway, self.dry_run) {
             Ok(execution) => execution,
             Err(reason) => {
                 return WorkerOutcome::Escalated { reason };
@@ -477,6 +516,23 @@ impl<'a> Worker<'a> {
     /// package is maintained on this target and names the branch
     /// project), build the plan and the incident payload, execute
     /// the update steps, and file the maintenance incident.
+    ///
+    /// Instance matching (OBS vs IBS — the flow plusky was asked to
+    /// define, #7): freshcrab files to OBS (`api.opensuse.org`)
+    /// only. The geectl client is pointed at one base URL, and the
+    /// maintenance flow is OBS-only in v1 — IBS (`build.suse.com`)
+    /// is a separate instance with separate credentials and is not
+    /// targeted here; an IBS maintenance flow is a separate decision,
+    /// not a silent fallback. Within OBS, the listing is matched by
+    /// release: the worker takes the first instance whose
+    /// `source_project` equals the entry target's update project
+    /// (`Target::update_project`, e.g. leap-15.6 maps to
+    /// `openSUSE:Leap:15.6:Update`); instances for other releases
+    /// are ignored, and no match escalates as `NotMaintained`. The
+    /// branch project is the matched instance's server-derived
+    /// `target_project`, and the branch step targets exactly that
+    /// project — never a devel project, and never a maintained
+    /// product directly.
     ///
     /// The devel-project lookup, devel-version check, and open-SR
     /// check of the Factory path do not apply: a Leap update has no
@@ -569,7 +625,7 @@ impl<'a> Worker<'a> {
             }
         };
         // 5. Execute the update steps.
-        let execution = match self.executor.execute(&plan, self.dry_run) {
+        let execution = match self.executor.execute(&plan, self.gateway, self.dry_run) {
             Ok(execution) => execution,
             Err(reason) => {
                 return WorkerOutcome::Escalated { reason };
@@ -1107,7 +1163,12 @@ mod tests {
         // worker reports AuthRejected, not an escalation of the package.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
-            fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
                 Ok(Execution::Completed)
             }
         }
@@ -1166,7 +1227,12 @@ mod tests {
     fn run_dry_run_with_completed_executor_stays_planned() {
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
-            fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
                 Ok(Execution::Completed)
             }
         }
@@ -1205,7 +1271,12 @@ mod tests {
     fn run_live_with_completed_executor_files() {
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
-            fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
                 Ok(Execution::Completed)
             }
         }
@@ -1266,7 +1337,12 @@ mod tests {
         // is covered by tests/test_sr.rs.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
-            fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
                 Ok(Execution::Completed)
             }
         }
@@ -1496,11 +1572,11 @@ mod tests {
                     }
                     other => panic!("expected Maintenance payload, got {other:?}"),
                 }
-                // The dry-run plan records the maintenance branch step.
-                assert!(dry
-                    .plan()
-                    .iter()
-                    .any(|l| l.contains("would branch maintained foo for leap-15.6")));
+                // The maintenance branch step goes through the
+                // gateway: the executor requested the branch for the
+                // package (the fake records the call; the real gateway
+                // records the would-branch line in dry-run).
+                assert_eq!(gateway.maintenance_branch_calls(), vec!["foo".to_string()]);
             }
             other => panic!("expected Planned, got {other:?}"),
         }
@@ -1510,7 +1586,12 @@ mod tests {
     fn run_maintenance_live_with_completed_executor_files() {
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
-            fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
                 Ok(Execution::Completed)
             }
         }
@@ -1670,7 +1751,12 @@ mod tests {
         // done would silently drop this fix.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
-            fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
                 Ok(Execution::Completed)
             }
         }
@@ -1699,7 +1785,12 @@ mod tests {
         // dedup wording, not on the kind alone.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
-            fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
                 Ok(Execution::Completed)
             }
         }
@@ -1729,7 +1820,12 @@ mod tests {
         // test).
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
-            fn execute(&self, _plan: &UpdatePlan, _dry_run: &DryRun) -> Result<Execution, String> {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
                 Ok(Execution::Completed)
             }
         }
