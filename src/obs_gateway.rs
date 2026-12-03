@@ -101,7 +101,9 @@ impl ObsGateway for GeectlObsGateway<'_> {
         let filing = SrFiling::new(self.obs, &geectl_dry);
         let result = filing.file_maintenance_incident(payload);
         dry_run.merge_plan(&geectl_dry.plan());
-        result
+        // geectl 0.3.2 files a typed incident (id plus superseded
+        // ids); the gateway contract stays the bare request id.
+        result.map(|opt| opt.map(|filed| filed.id))
     }
 }
 

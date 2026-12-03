@@ -35,6 +35,30 @@ fn hop_search_url() -> String {
         .unwrap()
 }
 
+/// Geectl 0.3.2 verifies the filing target against the Factory
+/// record before filing: it reads the target package meta in
+/// Factory and requires the recorded devel to match the target.
+/// The canned meta records this test target as the devel.
+fn with_factory_meta(http: FakeHttpClient) -> FakeHttpClient {
+    http.with(
+        "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+        "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+    )
+}
+
+/// The spec reads the live version guard sends: the filed Version
+/// (2.0) against the target current Version (1.0).
+fn with_spec_versions(http: FakeHttpClient) -> FakeHttpClient {
+    http.with(
+        "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+        "Name: foo\nVersion: 2.0\nRelease: 1\n",
+    )
+    .with(
+        "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+        "Name: foo\nVersion: 1.0\nRelease: 1\n",
+    )
+}
+
 fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
     ObsClient::with_credentials(
         http,
@@ -49,7 +73,7 @@ fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
 #[test]
 fn dry_run_logs_payload_and_posts_nothing() {
     let dry = DryRun::new(true);
-    let http = FakeHttpClient::new().with_post(
+    let http = with_factory_meta(FakeHttpClient::new()).with_post(
         "https://api.opensuse.org/request?cmd=create",
         "<request id=\"1400001\"></request>",
     );
@@ -76,7 +100,7 @@ fn dry_run_logs_payload_and_posts_nothing() {
 #[test]
 fn live_posts_xml_and_returns_request_id() {
     let live = DryRun::new(false);
-    let http = FakeHttpClient::new()
+    let http = with_spec_versions(with_factory_meta(FakeHttpClient::new()))
         .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create",
@@ -123,7 +147,7 @@ fn live_without_credentials_fails_closed() {
 #[test]
 fn create_request_rejects_unexpected_response() {
     let live = DryRun::new(false);
-    let http = FakeHttpClient::new()
+    let http = with_spec_versions(with_factory_meta(FakeHttpClient::new()))
         .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create",

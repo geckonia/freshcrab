@@ -319,9 +319,9 @@ dependencies = [
 
 [[package]]
 name = "geectl"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91b452a094ed3c00e1b1fa89d97b574caccc5f154efcc6795e13e94ba5d22c9"
+checksum = "6b280df051400bc28705d2847fa122f2165b8974258910a379f2998f7aa527a7"
 dependencies = [
  "base64",
  "chardetng",
@@ -333,10 +333,13 @@ dependencies = [
  "log",
  "md5",
  "pulldown-cmark",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "toml",
+ "unicode-segmentation",
  "ureq",
 ]
 
@@ -1010,6 +1013,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "unicode-width"
