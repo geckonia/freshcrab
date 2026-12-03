@@ -8,14 +8,11 @@
 # a new tag exists, opens a PR updating the tag (and the pinned commit
 # SHA, which the Dockerfile build verifies the clone against) in the
 # Dockerfile and the docs that name it. A PR opened with GITHUB_TOKEN
-# starts no workflows, so the job dispatches the test workflow on the
-# bump branch explicitly; the dispatched run lands its checks on the
-# PR head commit. A re-run reuses the branch and PR a previous run left
-# behind and dispatches again, so a dispatch failure does not wedge the
-# next weekly run. Only the test workflow is covered: actionlint,
-# assets-drift, dependency-review, typos and CodeQL have no trigger
-# that puts their checks on a GITHUB_TOKEN-opened PR, so they wait
-# for a maintainer's approval. The PR still goes through the review gate.
+# starts no workflows, so the branch is pushed and the PR opened with
+# a fine-grained PAT (secrets.SKILL_TAG_BUMP_PAT): events the PAT
+# creates trigger workflows, so the PR goes through the same CI +
+# review gate as any other change. A re-run reuses the branch and PR
+# a previous run left behind.
 name: Bump opensuse-packaging-skill tag
 
 on:
@@ -27,8 +24,6 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  # Dispatching the test workflow on the bump branch (see below).
-  actions: write
 
 # One bump at a time; a superseded run is cancelled.
 concurrency:
@@ -41,6 +36,19 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Push the bump branch with the PAT, not GITHUB_TOKEN: a
+          # push the PAT creates triggers workflows.
+          token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+
+      - name: Check bump token is configured
+        env:
+          BUMP_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+        run: |
+          if [ -z "${BUMP_TOKEN}" ]; then
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on geckonia/freshcrab and store it as SKILL_TAG_BUMP_PAT."
+            exit 1
+          fi
 
       - name: Check latest skill tag
         id: check
@@ -84,13 +92,14 @@ jobs:
 
       - name: Open PR for new tag
         if: steps.check.outputs.latest != steps.check.outputs.current
-        # Worst case is ~5m45s at 5 s per gh call: 210 s of fixed
-        # sleeps (pr-list retries 2x10 s, dispatch retries 2x10 s,
-        # poll 17x10 s) plus 25 gh calls. The job timeout is 15
-        # minutes, so there is room.
-        timeout-minutes: 7
+        # Worst case is ~20 s of fixed sleeps (pr-list retries 2x10 s)
+        # plus a handful of gh calls. The job timeout is 15 minutes,
+        # so there is room.
+        timeout-minutes: 5
         env:
-          GH_TOKEN: ${{ github.token }}
+          # gh authenticates with the PAT in this step, so the PR it
+          # opens triggers workflows like any other change.
+          GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
         run: |
           set -euo pipefail
           latest="${{ steps.check.outputs.latest }}"
@@ -106,9 +115,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # Idempotency: a previous run may have pushed this branch and
-          # opened the PR and then failed at dispatch or poll. Re-running
-          # must reuse that branch and PR and dispatch again, not die on
-          # checkout -b / push / pr create. The branch name carries the
+          # opened the PR. Re-running must reuse that branch and PR, not
+          # die on checkout -b / push / pr create. The branch name carries the
           # tag, so an existing branch of this name is this bump — but
           # verify it pins this tag and SHA before trusting it, and leave
           # it otherwise untouched (a maintainer's fix on the open PR is
@@ -122,11 +130,11 @@ jobs:
               echo "branch ${branch} already exists; reusing it"
               git fetch origin "${branch}"
               git checkout "${branch}"
-              grep -q "^ARG PACKAGING_SKILL_TAG=${latest_esc}$" Dockerfile || { echo "existing branch ${branch} does not pin tag ${latest}; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
-              grep -q "^ARG PACKAGING_SKILL_SHA=${sha}$" Dockerfile || { echo "existing branch ${branch} does not pin SHA ${sha}; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
-              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" README.md || { echo "existing branch ${branch} does not update the README tag; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
-              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" docs/runbook.md || { echo "existing branch ${branch} does not update the runbook tag; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
-              grep -F -q "(fetched at build time, tag ${latest})" docs/runbook.md || { echo "existing branch ${branch} does not update the runbook skill phrase; refusing to re-dispatch it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -q "^ARG PACKAGING_SKILL_TAG=${latest_esc}$" Dockerfile || { echo "existing branch ${branch} does not pin tag ${latest}; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -q "^ARG PACKAGING_SKILL_SHA=${sha}$" Dockerfile || { echo "existing branch ${branch} does not pin SHA ${sha}; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" README.md || { echo "existing branch ${branch} does not update the README tag; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" docs/runbook.md || { echo "existing branch ${branch} does not update the runbook tag; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
+              grep -F -q "(fetched at build time, tag ${latest})" docs/runbook.md || { echo "existing branch ${branch} does not update the runbook skill phrase; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
               ;;
             2)
               git checkout -b "${branch}"
@@ -157,9 +165,9 @@ jobs:
           # Reuse the PR for this branch if one exists, else open it.
           # --head matches fork PRs by branch name too: only this repo's
           # own branch may be reused.
-          # The list is a read, so retry it like the dispatch: a transient
-          # API error here must not fail the step (and a failed list must
-          # never read as "no PR exists").
+          # The list is a read, so retry it: a transient API error here
+          # must not fail the step (and a failed list must never read
+          # as "no PR exists").
           pr=""
           pr_list_ok=""
           for attempt in 1 2 3; do
@@ -173,55 +181,5 @@ jobs:
           else
             echo "reusing PR #${pr}"
           fi
-          # A PR opened with GITHUB_TOKEN starts no workflows, so the
-          # test suite would wait for a maintainer's "Approve and run
-          # workflows". Dispatch it on the bump branch instead: a
-          # workflow_dispatch run lands its checks on the PR head
-          # commit. The branch is cut from this main, so it carries
-          # the test workflow's workflow_dispatch trigger. The signal is
-          # branch-head-only: the dispatched run tests the branch head,
-          # not the PR's merge commit; the PR still goes through the
-          # review gate.
-          # Bound the poll to runs created after this dispatch: without
-          # it, a re-run would match the previous invocation's run on
-          # the same branch and SHA and log a stale URL as proof. The
-          # 10 s backoff covers a run created in the same second as the
-          # timestamp and any small runner/API clock skew; a previous
-          # invocation's run is minutes older, so it still cannot match.
-          dispatch_start=$(date -u -d '10 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
-          # Retry the dispatch: a transient failure here used to fail the
-          # job and wedge the next run. A retry after an ambiguous
-          # failure can create a duplicate run; the test workflow cancels
-          # the earlier run on the same ref, and the poll below matches
-          # the newest run.
-          dispatched=""
-          for attempt in 1 2 3; do
-            if gh workflow run test.yml --ref "${branch}"; then dispatched=1; break; fi
-            if [ "${attempt}" -lt 3 ]; then echo "dispatch attempt ${attempt} failed; retrying..." >&2; sleep 10; fi
-          done
-          if [ -z "${dispatched}" ]; then echo "::error::failed to dispatch test.yml on ${branch} after 3 attempts" >&2; exit 1; fi
-          # The dispatch only proves the request was accepted, not
-          # that a run exists: poll for a workflow_dispatch run on this
-          # branch whose head is the pushed commit, log its URL, and
-          # fail if none appears; otherwise the PR keeps the silent
-          # zero-check state this dispatch is meant to remove. The event
-          # filter matters: a pull_request run on the same branch and SHA
-          # would otherwise satisfy the poll with the wrong URL. Matches
-          # are sorted by creation time and the newest wins, so a retry
-          # that created a duplicate run still polls the fresh one.
-          head_sha=$(git rev-parse HEAD)
-          run_url=""
-          run_err=$(mktemp)
-          for attempt in $(seq 1 18); do
-            if run_url=$(gh run list --workflow test.yml --branch "${branch}" --limit 50 --json url,headSha,event,createdAt,databaseId 2>"${run_err}" | jq -r --arg sha "${head_sha}" --arg event workflow_dispatch --arg since "${dispatch_start}" 'map(select(.headSha == $sha and .event == $event and .createdAt > $since)) | sort_by([.createdAt, .databaseId]) | last | .url // empty'); then
-              if [ -s "${run_err}" ]; then cat "${run_err}" >&2; fi
-            else
-              echo "run-list attempt ${attempt} failed:" >&2
-              cat "${run_err}" >&2
-            fi
-            if [ -n "${run_url}" ]; then break; fi
-            if [ "${attempt}" -lt 18 ]; then sleep 10; fi
-          done
-          rm -f "${run_err}"
-          if [ -z "${run_url}" ]; then echo "::error::no test.yml run appeared for ${branch} at ${head_sha}" >&2; exit 1; fi
-          echo "Dispatched test run: ${run_url}"
+          # The branch was pushed and the PR opened with the PAT, so
+          # the PR triggers the suite like any other change.
