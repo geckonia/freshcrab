@@ -1,0 +1,32 @@
+# Merge gate for the skill-tag-bump workflow: the weekly bump opens its
+# PR with secrets.SKILL_TAG_BUMP_PAT, so the secret must exist before
+# the workflow that relies on it lands. This check fails while the
+# secret is missing and passes once it exists. It never runs the bump
+# logic and never touches the scheduled run.
+name: Check skill-tag-bump token configured
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/skill-tag-bump.yml
+      - .github/workflows/skill-tag-bump-token.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check-bump-token:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Secrets are not passed to fork PRs, so an empty secret there says
+    # nothing about the repo: skip instead of failing.
+    if: github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
+    steps:
+      - name: Check SKILL_TAG_BUMP_PAT exists
+        env:
+          BUMP_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+        run: |
+          if [ -z "${BUMP_TOKEN}" ]; then
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on geckonia/freshcrab and store it as SKILL_TAG_BUMP_PAT."
+            exit 1
+          fi
