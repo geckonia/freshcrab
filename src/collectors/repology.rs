@@ -49,8 +49,18 @@ struct RepologyPackage {
 /// that fails to parse is an error, never a miss: a 200-with-garbage
 /// must read Lost, not NotFound (see `collect_outcomes`).
 pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpError> {
-    let packages: Vec<RepologyPackage> = serde_json::from_str(body)
+    let mut packages: Vec<RepologyPackage> = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Repology response: {e}")))?;
+    // Versions are normalized once, here, at parse: rpmvercmp
+    // does not ignore trailing separators, so a padded version
+    // would fail equality against the trimmed best and drop a
+    // distinct repo. Normalizing at every compare instead kept
+    // producing a new untrimmed compare each round; a version
+    // entering the collector is normalized once, and every
+    // compare below reads the normalized value.
+    for package in &mut packages {
+        package.version = package.version.trim().to_string();
+    }
     if packages.is_empty() {
         return Ok(None);
     }
@@ -64,13 +74,12 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
     // direct upstream check.
     let newest: Vec<&RepologyPackage> = packages.iter().filter(|p| p.status == "newest").collect();
     if let Some(best) = max_version(&newest) {
-        // Compare trimmed: `max_version` trims, and rpmvercmp does
-        // not ignore trailing separators, so an untrimmed padded
-        // newest entry would fail equality and drop a distinct repo,
-        // losing self-confirmation.
+        // Versions are normalized at parse, so this compare reads
+        // the normalized values: a padded newest entry matches the
+        // best and keeps its repo, preserving self-confirmation.
         let repos: std::collections::HashSet<&str> = newest
             .iter()
-            .filter(|p| rpmvercmp(p.version.trim(), &best) == std::cmp::Ordering::Equal)
+            .filter(|p| rpmvercmp(&p.version, &best) == std::cmp::Ordering::Equal)
             .map(|p| p.repo.as_str())
             .collect();
         return Ok(Some(Candidate {
@@ -100,7 +109,7 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
 fn max_version(packages: &[&RepologyPackage]) -> Option<String> {
     packages
         .iter()
-        .map(|p| p.version.trim().to_string())
+        .map(|p| p.version.clone())
         .filter(|version| !version.is_empty())
         .max_by(|a, b| rpmvercmp(a, b))
 }
