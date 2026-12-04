@@ -320,7 +320,6 @@ fn check_table_shape(sink: &PageSink) -> Result<(), HttpError> {
 /// returned the page is known complete: an empty version on the
 /// target row is not a hit, and an unlisted package on a complete
 /// page reads a clean miss, never Lost.
-
 pub fn parse_distrowatch_page(html: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
     // One tokenizer pass feeds the single sink: it proves the
     // page complete and reads the rows together. The shape

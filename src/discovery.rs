@@ -30,7 +30,7 @@
 //! reads and returns a verdict the core applies.
 
 use crate::collectors::Collector;
-use crate::review_queue::{target_package, PullRequestSource};
+use crate::review_queue::PullRequestSource;
 use geectl::error::GeectlError;
 use geectl::obs::{NamedRole, ObsClient, RevisionSpec};
 use geectl::pull_request::{
@@ -351,14 +351,18 @@ pub fn reviewer_discovery_split(
 /// the list entry may predate a retarget, so a summary target
 /// outside the queue proves nothing — only the fresh detail
 /// target can drop a row, and only when it names a package
-/// outside the set.
+/// outside the set. The split is the strict `split_repository`:
+/// the loose last-segment parse would drop a retargeted row
+/// (`a/b/c` reads as package `c`) or keep one misattributed to
+/// `c` — a malformed target is kept and reads UNKNOWN in
+/// `classify_obs`, never dropped on a guessed segment.
 fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
     let Some(packages) = packages else {
         return true;
     };
-    match target_package(repository) {
+    match split_repository(repository) {
         None => true,
-        Some(package) => packages.contains(package),
+        Some((_, package)) => packages.contains(package),
     }
 }
 
@@ -547,7 +551,7 @@ fn detail<T>(
 /// with a non-empty project and package. Anything else is not a
 /// repository name — no slash, an empty half, or a second slash
 /// reads UNKNOWN, never a silently wrong split.
-fn split_repository(repository: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_repository(repository: &str) -> Option<(&str, &str)> {
     let (project, package) = repository.split_once('/')?;
     if project.is_empty() || package.is_empty() || package.contains('/') {
         return None;
@@ -2675,6 +2679,39 @@ mod tests {
         );
         assert_eq!(discovery.unknown_items.len(), 1);
         assert_eq!(discovery.unknown_items[0].handle, "obs:11");
+    }
+
+    #[test]
+    fn scoped_discovery_keeps_multi_slash_retargeted_rows() {
+        // A detail target with a second slash (`a/b/c`) is not a
+        // repository name: the loose last-segment parse read it as
+        // package `c` and dropped the row when `c` was not queued
+        // (or kept it misattributed to `c` when it was). The strict
+        // split keeps it — it reads UNKNOWN in `classify_obs`,
+        // never silently dropped on a guessed segment.
+        let mut source = FakeSource::new();
+        let mut item = summary(PullRequestRef::Obs(11), "alice", PullRequestStatus::Open);
+        item.target.repository = "a/b/c".to_string();
+        source.obs = vec![item];
+        let mut detail = pull_request(PullRequestRef::Obs(11), "alice", vec![], None);
+        detail.target.repository = "a/b/c".to_string();
+        source.details.insert("obs:11".to_string(), detail);
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            Some(&packages),
+        );
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].handle, "obs:11");
+        assert!(discovery.unknown_items[0]
+            .reason
+            .contains("not project/package"));
     }
 
     #[test]

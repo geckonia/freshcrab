@@ -22,8 +22,8 @@
 
 use crate::config::Config;
 use crate::discovery::{
-    fetch_final_states, reviewer_discovery_split, GateError, GateInput, LegOutcome,
-    ProjectMetaRead, ReviewerDiscovery, ReviewerRoleRead,
+    fetch_final_states, reviewer_discovery_split, split_repository, GateError, GateInput,
+    LegOutcome, ProjectMetaRead, ReviewerDiscovery, ReviewerRoleRead,
 };
 use crate::dispatcher::Dispatcher;
 use crate::dispatcher::GateSource;
@@ -839,6 +839,14 @@ fn leg_string(outcome: &LegOutcome) -> String {
     }
 }
 
+/// The stored bucket items for a leg's summaries: the reference
+/// plus the target package the gate matches on. The package comes
+/// from the strict `split_repository`: the loose last-segment
+/// parse would store `c` for a retargeted `a/b/c` target, and the
+/// gate would match it to the wrong package. An unparsable target
+/// stores `""` — the existing fail-closed encoding, which the gate
+/// matches to every package (see `gate_input`), so an item whose
+/// target cannot be read never files over silently.
 fn bucket_items(
     summaries: &[geectl::pull_request::PullRequestSummary],
 ) -> Vec<ReviewerDiscoveryBucketItem> {
@@ -846,7 +854,8 @@ fn bucket_items(
         .iter()
         .map(|summary| ReviewerDiscoveryBucketItem {
             reference: summary.reference.to_string(),
-            package: target_package(&summary.target.repository)
+            package: split_repository(&summary.target.repository)
+                .map(|(_, package)| package)
                 .unwrap_or("")
                 .to_string(),
         })
@@ -4479,6 +4488,45 @@ mod gate_tests {
         );
         let verdict = dispatch_gate(input).unwrap();
         assert_eq!(verdict.kind, GateKind::Incoming);
+    }
+
+    #[test]
+    fn bucket_items_uses_the_strict_split_for_targets() {
+        // A retargeted `a/b/c` target stores `""` (the fail-closed
+        // encoding the gate matches to every package), never the
+        // loose last segment `c` — the gate would match `c` to the
+        // wrong package and file over it. A well-formed target
+        // still stores its package, and a target naming no package
+        // stores `""` too.
+        use geectl::pull_request::{PullRequestEndpoint, PullRequestRef, PullRequestStatus};
+        let summary = |reference: PullRequestRef, repository: &str| {
+            geectl::pull_request::PullRequestSummary {
+                reference,
+                title: String::new(),
+                author: String::new(),
+                status: PullRequestStatus::Open,
+                source: PullRequestEndpoint {
+                    repository: String::new(),
+                    branch: None,
+                    commit: None,
+                },
+                target: PullRequestEndpoint {
+                    repository: repository.to_string(),
+                    branch: None,
+                    commit: None,
+                },
+                action_count: 1,
+            }
+        };
+        let items = bucket_items(&[
+            summary(PullRequestRef::Obs(1), "devel:foo/foo"),
+            summary(PullRequestRef::Obs(2), "a/b/c"),
+            summary(PullRequestRef::Obs(3), "devel:foo"),
+        ]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].package, "foo");
+        assert_eq!(items[1].package, "");
+        assert_eq!(items[2].package, "");
     }
 
     #[test]
