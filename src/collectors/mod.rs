@@ -21,6 +21,26 @@ use crate::http::HttpError;
 use crate::version::rpmvercmp;
 use std::cmp::Ordering;
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+
+/// Bytes percent-encoded in a URL path segment: everything except
+/// alphanumerics and `-_.+:` (see `encode_path`). Note `~` is encoded
+/// here, unlike in a query value.
+const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'+')
+    .remove(b':');
+
+/// Bytes percent-encoded in a URL query value: everything except
+/// alphanumerics and `-_.~` (see `encode_query`).
+const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 pub mod anitya;
 pub mod distrowatch;
 pub mod pypi;
@@ -47,34 +67,14 @@ pub struct Candidate {
 /// always encoded — a name containing `/`, `?`, `&` or `=`
 /// would otherwise rewrite the request URL.
 pub(crate) fn encode_path(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+' | ':') {
-            out.push(ch);
-        } else {
-            for byte in ch.to_string().as_bytes() {
-                out.push_str(&format!("%{byte:02X}"));
-            }
-        }
-    }
-    out
+    utf8_percent_encode(value, PATH_ENCODE_SET).to_string()
 }
 
 /// Percent-encode a value interpolated into a URL query value. Unlike
 /// a path segment, a query value decodes `+` as a space, so `+` (and
 /// `:`) are encoded here too. Keeps unreserved characters and `~`.
 pub(crate) fn encode_query(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
-            out.push(ch);
-        } else {
-            for byte in ch.to_string().as_bytes() {
-                out.push_str(&format!("%{byte:02X}"));
-            }
-        }
-    }
-    out
+    utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
 }
 
 /// True when `name` is a valid OBS package or project name
@@ -195,15 +195,27 @@ mod tests {
         assert_eq!(encode_path("openSUSE:Factory"), "openSUSE:Factory");
         assert_eq!(encode_path("gcc-c++"), "gcc-c++");
         assert_eq!(encode_path("foo/bar?x=1&y=2"), "foo%2Fbar%3Fx%3D1%26y%3D2");
+        // Every kept char passes through: alphanumerics and `-_.+:`.
+        assert_eq!(encode_path("aZ09-_.+:"), "aZ09-_.+:");
+        // `~` is not in the path set (unlike query): it encodes.
+        assert_eq!(encode_path("~"), "%7E");
+        // Non-ASCII encodes as UTF-8 bytes, uppercase hex.
+        assert_eq!(encode_path("λ"), "%CE%BB");
+        assert_eq!(encode_path("𝄞"), "%F0%9D%84%9E");
     }
 
     #[test]
     fn encode_query_encodes_plus() {
         // A query value decodes `+` as a space, so `+` must be encoded
-        // (a path segment keeps it raw).
+        // (a path segment keeps it raw); `:` encodes here too, `~` passes.
         assert_eq!(encode_query("gcc-c++"), "gcc-c%2B%2B");
         assert_eq!(encode_query("foo bar"), "foo%20bar");
         assert_eq!(encode_query("curl"), "curl");
+        assert_eq!(encode_query("a+b:c"), "a%2Bb%3Ac");
+        // Every kept char passes through: alphanumerics and `-_.~`.
+        assert_eq!(encode_query("aZ09-_.~"), "aZ09-_.~");
+        // Non-ASCII encodes as UTF-8 bytes, uppercase hex.
+        assert_eq!(encode_query("λ"), "%CE%BB");
     }
 
     #[test]

@@ -299,6 +299,7 @@ dependencies = [
  "clap_mangen",
  "fs2",
  "geectl",
+ "percent-encoding",
  "regex",
  "serde",
  "serde_json",
