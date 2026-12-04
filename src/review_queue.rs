@@ -2436,6 +2436,20 @@ pub fn enumerate_instances_with(
     }
     let mut scan = InstanceScan::default();
     for (alias, url) in unique {
+        // An alias containing "::" is unusable: the submission
+        // baseline keys join instance and reference with "::", so
+        // such an alias would misparse in `baseline_instance` /
+        // `baseline_display` and attribute entries to the wrong
+        // instance. The instance is unscannable, never silently
+        // miskeyed.
+        if alias.contains("::") {
+            scan.unscannable.push((
+                alias,
+                "instance alias contains '::', which the submission-baseline key separator reserves"
+                    .to_string(),
+            ));
+            continue;
+        }
         let mut reasons: Vec<String> = Vec::new();
         let mut obs_error: Option<String> = None;
         let obs_credentials = match resolve_obs(&url) {
@@ -9226,6 +9240,40 @@ mod tests {
         assert!(scan.instances.is_empty());
         assert_eq!(scan.unscannable.len(), 3);
         assert!(scan.unscannable.iter().any(|(alias, _)| alias == "staging"));
+    }
+
+    #[test]
+    fn enumerate_marks_separator_alias_unscannable() {
+        // An alias containing "::" would misparse the
+        // submission-baseline keys (`instance::reference`), so
+        // the instance is unscannable, never silently miskeyed —
+        // even though it carries credentials.
+        let file_config = geectl_config::Config {
+            instances: vec![(
+                "foo::bar".to_string(),
+                "https://api.example.org".to_string(),
+            )],
+            ..geectl_config::Config::default()
+        };
+        let scan = enumerate_instances_with(
+            &file_config,
+            "https://api.opensuse.org",
+            "https://src.opensuse.org",
+            &|_| {
+                Ok(Credentials::Basic {
+                    username: "u".to_string(),
+                    password: "p".to_string(),
+                })
+            },
+            &|_| Ok(Credentials::None),
+        );
+        assert!(scan.instances.iter().all(|i| i.alias != "foo::bar"));
+        let entry = scan
+            .unscannable
+            .iter()
+            .find(|(alias, _)| alias == "foo::bar")
+            .unwrap();
+        assert!(entry.1.contains("'::'"));
     }
 
     #[test]
