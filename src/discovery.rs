@@ -165,7 +165,7 @@ impl ReviewerDiscovery {
                 }
                 LegOutcome::Truncated { shown } => {
                     return Err(DiscoveryError(format!(
-                        "reviewer discovery: {leg} leg truncated at {shown} rows: more items may exist"
+                        "reviewer discovery: {leg} leg truncated: {shown} rows shown: more items may exist"
                     )));
                 }
             }
