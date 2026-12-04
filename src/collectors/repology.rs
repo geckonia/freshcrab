@@ -35,12 +35,29 @@ pub const REPOLOGY_API: &str = "https://repology.org/api/v1";
 /// Statuses that denote a real release (used for the fallback max).
 const RELEASE_STATUSES: &[&str] = &["newest", "unique", "outdated", "legacy", "rolling"];
 
+/// A JSON null reads as the field's default: serde's `default`
+/// covers a missing field, not an explicit null, so one
+/// `version: null` entry failed the whole Vec parse (Err ->
+/// Lost) when usable entries were present.
+fn null_as_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(|value| value.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct RepologyPackage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     repo: String,
+    // Defaulted like the other fields: one entry missing its
+    // version — or carrying an explicit null — must not fail
+    // the whole Vec parse (Err -> Lost) when usable entries
+    // are present — it flows through the empty-filter in
+    // `max_version` like an empty version.
+    #[serde(default, deserialize_with = "null_as_default")]
     version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     status: String,
 }
 
@@ -77,9 +94,16 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
         // Versions are normalized at parse, so this compare reads
         // the normalized values: a padded newest entry matches the
         // best and keeps its repo, preserving self-confirmation.
+        // An empty repo is not a source: an explicit null reads as
+        // "" through `null_as_default`, and counting it would let
+        // one real newest plus one null-repo newest self-confirm
+        // on a single real source, so empty repos are filtered
+        // before counting, the same way empty versions are
+        // filtered in `max_version`.
         let repos: std::collections::HashSet<&str> = newest
             .iter()
             .filter(|p| rpmvercmp(&p.version, &best) == std::cmp::Ordering::Equal)
+            .filter(|p| !p.repo.is_empty())
             .map(|p| p.repo.as_str())
             .collect();
         return Ok(Some(Candidate {
@@ -246,6 +270,31 @@ mod tests {
     }
 
     #[test]
+    fn null_repo_newest_does_not_self_confirm() {
+        // An explicit `repo: null` reads as "" through
+        // `null_as_default`: one real newest plus one null-repo
+        // newest at the same version is a single real source, not
+        // a consensus, so the empty repo must not count.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.0", "status": "newest"},
+            {"repo": null, "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(!candidate.multi_source);
+        // Two real repos still confirm, with a null-repo third
+        // entry alongside.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.0", "status": "newest"},
+            {"repo": "debian_12", "version": "2.0", "status": "newest"},
+            {"repo": null, "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(candidate.multi_source);
+    }
+
+    #[test]
     fn padded_newest_versions_still_confirm() {
         // A trailing space on one newest entry must not drop its
         // repo: rpmvercmp does not ignore trailing separators, and
@@ -297,6 +346,51 @@ mod tests {
         ]"#;
         let candidate = parse_repology_response(body).unwrap().unwrap();
         assert_eq!(candidate.version, "1.9");
+    }
+
+    #[test]
+    fn entry_missing_its_version_field_does_not_poison_the_read() {
+        // A missing `version` field defaults to empty, like an
+        // empty version: the entry drops out of the max, and the
+        // usable entries still read — one malformed entry must
+        // not fail the whole response (Err -> Lost).
+        let body = r#"[
+            {"repo": "fedora_41", "status": "newest"},
+            {"repo": "debian_12", "version": "2.0", "status": "newest"},
+            {"repo": "opensuse_tumbleweed", "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(candidate.multi_source);
+        // All entries missing `version`: no usable entry, None —
+        // not an error.
+        let body = r#"[
+            {"repo": "fedora_41", "status": "newest"},
+            {"repo": "debian_12", "status": "newest"}
+        ]"#;
+        assert_eq!(parse_repology_response(body).unwrap(), None);
+    }
+
+    #[test]
+    fn entry_with_explicit_null_version_does_not_poison_the_read() {
+        // An explicit `version: null` defaults like a missing
+        // field: serde's `default` covers a missing field, not a
+        // null, so one null entry failed the whole Vec parse
+        // (Err -> Lost) when usable entries were present.
+        let body = r#"[
+            {"repo": "fedora_41", "version": null, "status": "newest"},
+            {"repo": "debian_12", "version": "2.0", "status": "newest"},
+            {"repo": "opensuse_tumbleweed", "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(candidate.multi_source);
+        // All entries null: no usable entry, None — not an error.
+        let body = r#"[
+            {"repo": "fedora_41", "version": null, "status": "newest"},
+            {"repo": "debian_12", "version": null, "status": "newest"}
+        ]"#;
+        assert_eq!(parse_repology_response(body).unwrap(), None);
     }
 
     #[test]
