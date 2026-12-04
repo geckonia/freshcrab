@@ -19,13 +19,15 @@
 //! the HTML tree builder recovers a missing `</tr>` or `</table>`
 //! silently (implied end tags, per the spec), so a truncated page
 //! would read as a clean miss. They are checked first, on the token
-//! stream from `html5ever`'s tokenizer (`validate_table_shape`): a
-//! row that opens inside another row, a row that never closes before
-//! the table closes, and a table that never closes are all
-//! truncation, read Lost. The tokenizer — not string scanning —
-//! decides what is a tag: a `<tr` inside a `<script>` block or a
-//! comment is character data, never a row, and `<track>` is a
-//! different element, never a row start.
+//! stream from `html5ever`'s tokenizer (`validate_table_shape`),
+//! with shape tracked per table: tables nest — the live page wraps
+//! its package table in layout tables — so a row opening inside a
+//! nested table is a new row, not a missing `</tr>`; a row that
+//! never closes before its own table closes, and a table that never
+//! closes, are truncation, read Lost. The tokenizer — not string
+//! scanning — decides what is a tag: a `<tr` inside a `<script>`
+//! block or a comment is character data, never a row, and `<track>`
+//! is a different element, never a row start.
 
 use crate::collectors::{Candidate, Collector};
 use crate::http::{HttpClient, HttpError};
@@ -37,16 +39,26 @@ use std::cell::{Cell, RefCell};
 
 pub const DISTROWATCH_URL: &str = "https://distrowatch.com/table.php?distribution=opensuse";
 
+/// One open table's shape: whether its current row is open and
+/// how many of its rows completed.
+#[derive(Default)]
+struct TableFrame {
+    in_row: bool,
+    completed_rows: usize,
+}
+
 /// The table shape the token stream must show, recorded by the
-/// [`TokenSink`] below: whether a table opened and closed, whether
-/// a row is open, how many rows completed, and the first structural
-/// error. `Cell` because `TokenSink::process_token` takes `&self`.
+/// [`TokenSink`] below: whether any table opened, whether any row
+/// opened, how many rows completed, the first structural error,
+/// and the stack of tables still open. Tables nest — the live
+/// Distrowatch page wraps its package table in layout tables — so
+/// shape is tracked per table: a row opening inside a nested
+/// table is a new row, not a missing `</tr>`. `Cell`/`RefCell`
+/// because `TokenSink::process_token` takes `&self`.
 #[derive(Default)]
 struct TableShape {
+    tables: RefCell<Vec<TableFrame>>,
     saw_table: Cell<bool>,
-    in_table: Cell<bool>,
-    table_closed: Cell<bool>,
-    in_row: Cell<bool>,
     saw_row: Cell<bool>,
     completed_rows: Cell<usize>,
     error: Cell<Option<&'static str>>,
@@ -72,30 +84,33 @@ impl TokenSink for TableShape {
         match (tag.kind, &*tag.name) {
             (TagKind::StartTag, "table") => {
                 self.saw_table.set(true);
-                self.in_table.set(true);
+                self.tables.borrow_mut().push(TableFrame::default());
             }
             (TagKind::EndTag, "table") => {
-                if self.in_table.get() {
-                    if self.in_row.get() {
+                if let Some(frame) = self.tables.borrow_mut().pop() {
+                    if frame.in_row {
                         self.fail("distrowatch page has a row with a missing </tr>");
                     }
-                    self.in_table.set(false);
-                    self.table_closed.set(true);
                 }
             }
             (TagKind::StartTag, "tr") => {
-                if self.in_table.get() {
-                    if self.in_row.get() {
+                if let Some(frame) = self.tables.borrow_mut().last_mut() {
+                    if frame.in_row {
                         self.fail("distrowatch page has a row with a missing </tr>");
                     } else {
-                        self.in_row.set(true);
+                        frame.in_row = true;
                         self.saw_row.set(true);
                     }
                 }
             }
-            (TagKind::EndTag, "tr") if self.in_row.get() => {
-                self.in_row.set(false);
-                self.completed_rows.set(self.completed_rows.get() + 1);
+            (TagKind::EndTag, "tr") => {
+                if let Some(frame) = self.tables.borrow_mut().last_mut() {
+                    if frame.in_row {
+                        frame.in_row = false;
+                        frame.completed_rows += 1;
+                        self.completed_rows.set(self.completed_rows.get() + 1);
+                    }
+                }
             }
             _ => {}
         }
@@ -109,10 +124,13 @@ impl TokenSink for TableShape {
 /// then no complete row, then the first structural error, then a
 /// table that never closed — so a truncated page reads Lost with
 /// the same verdicts as before. A row that opens inside another row
-/// and a row that never closes before the table closes are both a
-/// missing `</tr>`; a cut after the last complete row (a trailing
-/// `<tr`, a partial close, a dropped `</table>` footer) is
-/// truncation. Anything after the table close is ignored, and a
+/// of the same table and a row that never closes before its own
+/// table closes are both a missing `</tr>`; a cut after the last
+/// complete row (a trailing `<tr`, a partial close, a dropped
+/// `</table>` footer, a cut inside a later table) is truncation.
+/// Shape is tracked per table, so a nested table neither hides
+/// truncation in a later table nor reads a well-formed layout as
+/// Lost. Anything after the last table close is ignored, and a
 /// `<tr` inside a script block or a comment never opens a row: the
 /// tokenizer emits those as character data, never a tag token.
 fn validate_table_shape(html: &str) -> Result<(), HttpError> {
@@ -136,7 +154,7 @@ fn validate_table_shape(html: &str) -> Result<(), HttpError> {
     if let Some(message) = shape.error.get() {
         return Err(HttpError::Other(message.to_string()));
     }
-    if shape.in_row.get() || !shape.table_closed.get() {
+    if !shape.tables.borrow().is_empty() {
         return Err(HttpError::Other(
             "distrowatch page is truncated after complete rows".to_string(),
         ));
@@ -154,39 +172,70 @@ fn validate_table_shape(html: &str) -> Result<(), HttpError> {
 /// page is known complete: an empty version on the target row is
 /// not a hit, and an unlisted package on a complete page reads a
 /// clean miss, never Lost.
+/// One open table's row state: whether its current row is open
+/// and the row's cells so far.
+#[derive(Default)]
+struct RowTableFrame {
+    in_row: bool,
+    row: Vec<String>,
+}
+
 /// Row/cell extraction on the token stream, run only after
 /// `validate_table_shape` proved the page complete: the sink
-/// assumes a well-formed table, so it never guesses at a missing
+/// assumes well-formed tables, so it never guesses at a missing
 /// close — a `td` opening inside a cell closes the open one (the
 /// tree builder's implied `</td>`), and a `tr` closing inside a
 /// cell closes that cell too. Character tokens are the parser's
 /// decoded text: entities decoded, tags inside script blocks and
 /// comments never tokens. No DOM is built at all.
+///
+/// Tables nest, so row state is a stack of frames, one per open
+/// table; cells are a stack too, tagged with the table depth they
+/// opened at — a cell opened in an outer row stays open across a
+/// nested table, and text inside the nested table is descendant
+/// text of that cell, so character tokens append to every open
+/// cell.
 #[derive(Default)]
 struct RowExtractor {
-    in_table: Cell<bool>,
-    in_row: Cell<bool>,
-    in_cell: Cell<bool>,
-    current_row: RefCell<Vec<String>>,
-    current_cell: RefCell<String>,
+    tables: RefCell<Vec<RowTableFrame>>,
+    cells: RefCell<Vec<(usize, String)>>,
     rows: RefCell<Vec<Vec<String>>>,
 }
 
 impl RowExtractor {
+    /// Close the open cell of the innermost table, if any — the
+    /// tree builder's implied `</td>`. A cell opened in an outer
+    /// table is left alone: the nested table's cells are not its
+    /// close.
     fn close_cell(&self) {
-        if self.in_cell.get() {
-            let cell = std::mem::take(&mut *self.current_cell.borrow_mut());
-            self.current_row.borrow_mut().push(cell);
-            self.in_cell.set(false);
+        let depth = self.tables.borrow().len();
+        let cell = {
+            let mut cells = self.cells.borrow_mut();
+            if matches!(cells.last(), Some((cell_depth, _)) if *cell_depth == depth) {
+                cells.pop().map(|(_, cell)| cell)
+            } else {
+                None
+            }
+        };
+        if let Some(cell) = cell {
+            if let Some(frame) = self.tables.borrow_mut().last_mut() {
+                frame.row.push(cell);
+            }
         }
     }
 
+    /// Close the innermost table's open row, if any, landing it
+    /// in `rows`.
     fn close_row(&self) {
-        if self.in_row.get() {
-            self.close_cell();
-            let row = std::mem::take(&mut *self.current_row.borrow_mut());
-            self.rows.borrow_mut().push(row);
-            self.in_row.set(false);
+        self.close_cell();
+        let mut tables = self.tables.borrow_mut();
+        if let Some(frame) = tables.last_mut() {
+            if frame.in_row {
+                let row = std::mem::take(&mut frame.row);
+                frame.in_row = false;
+                drop(tables);
+                self.rows.borrow_mut().push(row);
+            }
         }
     }
 }
@@ -197,24 +246,47 @@ impl TokenSink for RowExtractor {
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
         match token {
             Token::TagToken(tag) => match (tag.kind, &*tag.name) {
-                (TagKind::StartTag, "table") => self.in_table.set(true),
+                (TagKind::StartTag, "table") => {
+                    self.tables.borrow_mut().push(RowTableFrame::default());
+                }
                 (TagKind::EndTag, "table") => {
                     self.close_row();
-                    self.in_table.set(false);
+                    self.tables.borrow_mut().pop();
                 }
-                (TagKind::StartTag, "tr") if self.in_table.get() => {
-                    self.in_row.set(true);
+                (TagKind::StartTag, "tr") => {
+                    let has_table = !self.tables.borrow().is_empty();
+                    if has_table {
+                        self.close_row();
+                        let mut tables = self.tables.borrow_mut();
+                        if let Some(frame) = tables.last_mut() {
+                            frame.in_row = true;
+                            frame.row.clear();
+                        }
+                    }
                 }
                 (TagKind::EndTag, "tr") => self.close_row(),
-                (TagKind::StartTag, "td") if self.in_row.get() => {
-                    self.close_cell();
-                    self.in_cell.set(true);
+                (TagKind::StartTag, "td") => {
+                    let in_row = self
+                        .tables
+                        .borrow()
+                        .last()
+                        .map(|frame| frame.in_row)
+                        .unwrap_or(false);
+                    if in_row {
+                        self.close_cell();
+                        let depth = self.tables.borrow().len();
+                        self.cells.borrow_mut().push((depth, String::new()));
+                    }
                 }
                 (TagKind::EndTag, "td") => self.close_cell(),
                 _ => {}
             },
-            Token::CharacterTokens(text) if self.in_cell.get() => {
-                self.current_cell.borrow_mut().push_str(&text);
+            Token::CharacterTokens(text) => {
+                // Descendant text of every open cell: text inside a
+                // nested table's cell is text of the outer cell too.
+                for (_, cell) in self.cells.borrow_mut().iter_mut() {
+                    cell.push_str(&text);
+                }
             }
             _ => {}
         }
@@ -505,6 +577,42 @@ mod tests {
                 "footer {footer:?} should read a clean miss"
             );
         }
+    }
+
+    #[test]
+    fn nested_layout_table_wrapping_the_package_table_is_not_truncation() {
+        // The live page wraps its package table in layout tables:
+        // a row opening inside a nested table is a new row, not a
+        // missing `</tr>`.
+        let page = "<table><tr><td><table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n</table></td></tr></table>";
+        let candidate = parse_distrowatch_page(page, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        // The counterfactual: the package row in the outer table
+        // still reads.
+        let page = "<table><tr><td class=\"pkg\">foo</td><td>2.0</td></tr></table>";
+        let candidate = parse_distrowatch_page(page, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn truncation_in_a_later_table_is_an_error() {
+        // A cut inside a second table reads Lost even when the
+        // target sits in the first, complete table: completeness
+        // is proved for every table, not just the first.
+        let page = "<table><tr><td class=\"pkg\">foo</td><td>2.0</td></tr></table><table><tr><td class=\"pkg\">bar</td><td>1.0</td>";
+        assert!(parse_distrowatch_page(page, "foo").is_err());
+        assert!(parse_distrowatch_page(page, "qux").is_err());
+        // The counterfactual: both tables complete reads a clean miss.
+        let page = "<table><tr><td class=\"pkg\">foo</td><td>2.0</td></tr></table><table><tr><td class=\"pkg\">bar</td><td>1.0</td></tr></table>";
+        assert!(parse_distrowatch_page(page, "qux").unwrap().is_none());
+    }
+
+    #[test]
+    fn package_row_in_a_second_table_is_read() {
+        // Rows are read from every table, not just the first.
+        let page = "<table><tr><td colspan=\"2\">advertisement</td></tr></table><table><tr><td class=\"pkg\">foo</td><td>2.0</td></tr></table>";
+        let candidate = parse_distrowatch_page(page, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
     }
 
     #[test]
