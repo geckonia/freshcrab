@@ -30,8 +30,8 @@
 //! element, never a row start. A `<tr` inside a `<script>` or
 //! `<style>` block is NOT character data — the bare tokenizer
 //! never switches to script/style-data state without a tree
-//! builder driving it — so the sink tracks script/style depth
-//! and ignores every token inside one.
+//! builder driving it — so the sink tracks the opening
+//! script/style tag and ignores every token inside one.
 
 use crate::collectors::{Candidate, Collector};
 use crate::http::{HttpClient, HttpError};
@@ -76,8 +76,8 @@ struct TableFrame {
 /// decoded text: entities decoded, tags inside comments never
 /// tokens. Tags inside script/style blocks DO arrive as tokens —
 /// the bare tokenizer never switches to script/style-data state
-/// — so the sink tracks script/style depth and ignores every
-/// token inside one. No DOM is built at all. Text inside a
+/// — so the sink tracks the opening script/style tag and
+/// ignores every token inside one. No DOM is built at all. Text inside a
 /// nested table is that table's cell text, not the outer cell's:
 /// character tokens append only to the innermost open cell of
 /// the innermost open table, so an outer layout cell cannot
@@ -92,10 +92,14 @@ struct PageSink {
     saw_row: Cell<bool>,
     completed_rows: Cell<usize>,
     error: Cell<Option<&'static str>>,
-    /// Depth inside `<script>`/`<style>` blocks: the bare
-    /// tokenizer emits their content as tag tokens, so tokens
-    /// at depth > 0 are code, never table structure or cell text.
-    script_depth: Cell<usize>,
+    /// The opening tag of the `<script>`/`<style>` block the
+    /// sink is inside, if any: the bare tokenizer emits the
+    /// block's content as tag tokens, so tokens inside one are
+    /// code, never table structure or cell text. The opening
+    /// tag — not a counter — is tracked, so an unmatched
+    /// `<script>` quoted inside a script string cannot leak
+    /// and swallow the rest of the page.
+    raw_tag: Cell<Option<&'static str>>,
 }
 
 impl PageSink {
@@ -104,6 +108,27 @@ impl PageSink {
     fn fail(&self, message: &'static str) {
         if self.error.get().is_none() {
             self.error.set(Some(message));
+        }
+    }
+
+    /// Open a raw-text block, if none is open: a start tag quoted
+    /// inside the block is code, not a new block. A self-closing
+    /// `<script/>` opens no block: it never gets an end tag, so
+    /// tracking it would open a block that never closes and swallow
+    /// the rest of the page as script. Invalid HTML — script is a
+    /// raw-text element — but cheap to refuse.
+    fn open_raw(&self, tag: &'static str, self_closing: bool) {
+        if !self_closing && self.raw_tag.get().is_none() {
+            self.raw_tag.set(Some(tag));
+        }
+    }
+
+    /// Close a raw-text block, but only on the end tag matching
+    /// the opening tag: a `</style>` quoted inside a script
+    /// string must not close the script block.
+    fn close_raw(&self, tag: &'static str) {
+        if self.raw_tag.get() == Some(tag) {
+            self.raw_tag.set(None);
         }
     }
 
@@ -158,17 +183,14 @@ impl TokenSink for PageSink {
                 // switches to script/style-data state (no tree
                 // builder drives it), so a tag quoted inside a
                 // `<script>` or `<style>` block arrives as a real
-                // tag token. Track the depth and ignore every
+                // tag token. Track the opening tag and ignore every
                 // token inside one — a quoted `<tr>` must not open
                 // a row, close a cell, or land as cell text.
-                (TagKind::StartTag, "script" | "style") => {
-                    self.script_depth.set(self.script_depth.get() + 1);
-                }
-                (TagKind::EndTag, "script" | "style") => {
-                    self.script_depth
-                        .set(self.script_depth.get().saturating_sub(1));
-                }
-                _ if self.script_depth.get() > 0 => {}
+                (TagKind::StartTag, "script") => self.open_raw("script", tag.self_closing),
+                (TagKind::StartTag, "style") => self.open_raw("style", tag.self_closing),
+                (TagKind::EndTag, "script") => self.close_raw("script"),
+                (TagKind::EndTag, "style") => self.close_raw("style"),
+                _ if self.raw_tag.get().is_some() => {}
                 (TagKind::StartTag, "table") => {
                     self.saw_table.set(true);
                     // Layout: a table opening inside an open row
@@ -271,30 +293,29 @@ impl TokenSink for PageSink {
                 (TagKind::EndTag, "td") => self.close_cell(),
                 _ => {}
             },
-            Token::CharacterTokens(text) => {
-                // Tokens inside a script/style block are code, not
-                // cell text: the bare tokenizer emits script
-                // content as character tokens, and a cell open
-                // across the block would otherwise absorb it.
-                if self.script_depth.get() == 0 {
-                    // Only the innermost open cell takes the text:
-                    // text inside a nested table belongs to that
-                    // table's cell, not to an outer layout cell that
-                    // happens to stay open across it. Appending to
-                    // every open cell let the outer cell absorb the
-                    // entire nested table, so a query for the layout
-                    // label could match the concatenated blob as the
-                    // version instead of missing cleanly. A cell
-                    // opened in an outer table is not the innermost
-                    // table's cell: stray text directly inside a
-                    // nested table (not in any of its cells) is
-                    // dropped, like `close_cell` drops a close for
-                    // a cell at another depth.
-                    let depth = self.tables.borrow().len();
-                    if let Some((cell_depth, cell)) = self.cells.borrow_mut().last_mut() {
-                        if *cell_depth == depth {
-                            cell.push_str(&text);
-                        }
+            // Tokens inside a script/style block are code, not
+            // cell text: the bare tokenizer emits script content
+            // as character tokens (and tag-like text as tag
+            // tokens, ignored at the tag level above), and a cell
+            // open across the block would otherwise absorb it.
+            Token::CharacterTokens(text) if self.raw_tag.get().is_none() => {
+                // Only the innermost open cell takes the text:
+                // text inside a nested table belongs to that
+                // table's cell, not to an outer layout cell that
+                // happens to stay open across it. Appending to
+                // every open cell let the outer cell absorb the
+                // entire nested table, so a query for the layout
+                // label could match the concatenated blob as the
+                // version instead of missing cleanly. A cell
+                // opened in an outer table is not the innermost
+                // table's cell: stray text directly inside a
+                // nested table (not in any of its cells) is
+                // dropped, like `close_cell` drops a close for
+                // a cell at another depth.
+                let depth = self.tables.borrow().len();
+                if let Some((cell_depth, cell)) = self.cells.borrow_mut().last_mut() {
+                    if *cell_depth == depth {
+                        cell.push_str(&text);
                     }
                 }
             }
@@ -319,7 +340,7 @@ impl TokenSink for PageSink {
 /// the last table close is ignored, and a `<tr` inside a comment
 /// never opens a row: the tokenizer emits it as character data,
 /// never a tag token. A `<tr` inside a script/style block DOES
-/// arrive as a tag token — the sink's script/style-depth tracking
+/// arrive as a tag token — the sink's opening-tag tracking
 /// is what keeps it from opening a row.
 fn check_table_shape(sink: &PageSink) -> Result<(), HttpError> {
     if !sink.saw_row.get() && !sink.saw_table.get() {
@@ -480,7 +501,7 @@ mod tests {
         // A '<tr>' quoted inside a <script> block *inside* an
         // open table (no cell open) must not open a row: the bare
         // tokenizer emits it as a tag token, so only the sink's
-        // script-depth tracking keeps it from reading as a row
+        // opening-tag tracking keeps it from reading as a row
         // with a missing </tr>. Without the tracking this page
         // reads Lost; with it, a clean miss.
         let page = "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<script>var s='<tr>';</script>\n</table>";
@@ -494,6 +515,62 @@ mod tests {
         // must not open a row (which would read Lost) and the
         // code must not join the version string.
         let page = "<table>\n<tr><td class=\"pkg\">foo</td><td><script>var s='<tr>';</script>2.0</td></tr>\n</table>";
+        let candidate = parse_distrowatch_page(page, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn self_closing_script_tag_does_not_swallow_the_page() {
+        // A self-closing `<script/>` opens no block: it never gets
+        // an end tag, so tracking it would open a block that never
+        // closes and the real row after it would never parse.
+        // (Invalid HTML —
+        // script is a raw-text element — but the sink refuses it
+        // rather than swallowing the rest of the page.) The guard
+        // is shared by `<style/>` and by a space before the slash,
+        // so all three spellings are pinned here.
+        for tag in ["<script/>", "<style/>", "<script />"] {
+            let page = format!(
+                "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n{tag}\n<tr><td class=\"pkg\">bar</td><td>3.0</td></tr>\n</table>"
+            );
+            let candidate = parse_distrowatch_page(&page, "bar").unwrap().unwrap();
+            assert_eq!(candidate.version, "3.0", "tag {tag} swallowed the page");
+        }
+    }
+
+    #[test]
+    fn unmatched_script_start_inside_script_string_does_not_swallow_the_page() {
+        // A `<script>` quoted inside a script string — with no
+        // matching `</script>` in the string — must not leak
+        // depth: the real `</script>` closes the block and the
+        // real row after it still parses. Counting starts left
+        // depth 1 forever and swallowed the rest of the page
+        // as script.
+        let page = "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<script>document.write(\"<script src='x.js'>\");</script>\n<tr><td class=\"pkg\">bar</td><td>3.0</td></tr>\n</table>";
+        let candidate = parse_distrowatch_page(page, "bar").unwrap().unwrap();
+        assert_eq!(candidate.version, "3.0");
+    }
+
+    #[test]
+    fn mismatched_style_end_inside_script_does_not_close_the_block() {
+        // A `</style>` quoted inside a script string must not
+        // close the script block: only the end tag matching the
+        // opening tag closes it, so the quoted `<tr>` after it
+        // still reads as code and the real row still parses.
+        let page = "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<script>var s='</style>'; var t='<tr>';</script>\n<tr><td class=\"pkg\">bar</td><td>3.0</td></tr>\n</table>";
+        let candidate = parse_distrowatch_page(page, "bar").unwrap().unwrap();
+        assert_eq!(candidate.version, "3.0");
+    }
+
+    #[test]
+    fn script_inside_open_row_quoting_a_full_row_is_not_a_row() {
+        // A complete '<tr><td>...</td></tr>' quoted inside a
+        // <script> block inside an open row must not land as a
+        // phantom row: the sink's opening-tag tracking ignores
+        // every tag token inside the block, not just the '<tr>'
+        // start tag. Without it the quoted '<tr>' opens a row
+        // inside the open one and the page reads Lost.
+        let page = "<table>\n<tr><td class=\"pkg\">foo</td><script>var s='<tr><td>evil</td></tr>';</script><td>2.0</td></tr>\n</table>";
         let candidate = parse_distrowatch_page(page, "foo").unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
     }
