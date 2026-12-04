@@ -489,11 +489,18 @@ mod tests {
     }
 
     #[test]
-    fn footer_script_quoting_a_row_tag_is_not_truncation() {
-        // A valid footer script quoting '<tr>' is not a leftover
-        // row: the page reads a clean miss, not truncated.
-        let page = "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n</table><script>var s='<tr>';</script>";
-        assert!(parse_distrowatch_page(page, "qux").unwrap().is_none());
+    fn script_inside_open_table_before_a_real_row_is_not_a_row() {
+        // A '<tr>' quoted inside a <script> block inside an open
+        // table must not open a row — and the real row after the
+        // script must still parse. The old footer test placed the
+        // script after </table>, where no table is open so the
+        // '<tr>' start tag is ignored regardless of script
+        // handling; this one exercises the path: a phantom row
+        // would read Lost (missing </tr>) instead of the real
+        // row's version.
+        let page = "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<script>var s='<tr>';</script>\n<tr><td class=\"pkg\">bar</td><td>3.0</td></tr>\n</table>";
+        let candidate = parse_distrowatch_page(page, "bar").unwrap().unwrap();
+        assert_eq!(candidate.version, "3.0");
     }
 
     #[test]
