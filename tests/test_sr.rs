@@ -46,8 +46,8 @@ fn with_factory_meta(http: FakeHttpClient) -> FakeHttpClient {
     )
 }
 
-/// The spec reads the live version guard sends: the filed Version
-/// (2.0) against the target current Version (1.0).
+/// The spec the live version guard reads: the filed Version
+/// (2.0) against the target's current Version (1.0).
 fn with_spec_versions(http: FakeHttpClient) -> FakeHttpClient {
     http.with(
         "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
