@@ -372,7 +372,10 @@ fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
 /// foreign rows, not the author's own. Scoped (`packages` Some):
 /// the scope decision is made on the fetched detail target in
 /// `classify_obs`, not on the summary — the list entry may
-/// predate a retarget, so only fresh data can drop a row.
+/// predate a retarget, so only fresh data can drop a row. Scope
+/// is still a pre-filter hint for the cap: rows whose summary
+/// target is in scope sort first, so the cap drops
+/// likely-out-of-scope rows before in-scope ones.
 #[allow(clippy::too_many_arguments)]
 fn discover_obs_leg(
     source: &dyn PullRequestSource,
@@ -405,10 +408,19 @@ fn discover_obs_leg(
             discovery.obs_leg = LegOutcome::Unknown(reason);
         }
         Ok(summaries) => {
-            let summaries: Vec<PullRequestSummary> = summaries
+            let mut summaries: Vec<PullRequestSummary> = summaries
                 .into_iter()
                 .filter(|summary| summary.author != user)
                 .collect();
+            // Scope is a pre-filter hint for the cap, not a drop:
+            // rows whose summary target is in scope sort first
+            // (stable, so list order is kept within each group),
+            // so the cap drops likely-out-of-scope rows first
+            // instead of in-scope rows behind them. Retarget-safe
+            // confirmation stays in `classify_obs`: a row sorted
+            // last on a stale summary target still classifies on
+            // its fresh detail target when the cap covers it.
+            summaries.sort_by_key(|summary| !in_scope(&summary.target.repository, packages));
             let (kept, truncated) = cap_leg(summaries, row_limit, "obs", discovery);
             for summary in kept {
                 classify_obs(
@@ -432,7 +444,9 @@ fn discover_obs_leg(
 /// The Gitea leg of reviewer discovery: the same shape as the OBS
 /// leg; a failure reads UNKNOWN. Own items are dropped before
 /// the row cap, and scope is decided on the fetched detail
-/// target in `classify_gitea`, like the OBS leg.
+/// target in `classify_gitea`, like the OBS leg. Scope is a
+/// pre-filter hint for the cap there too: summary-in-scope rows
+/// sort first, so the cap drops likely-out-of-scope rows first.
 fn discover_gitea_leg(
     source: &dyn PullRequestSource,
     user: Option<&str>,
@@ -463,10 +477,15 @@ fn discover_gitea_leg(
             discovery.gitea_leg = LegOutcome::Unknown(reason);
         }
         Ok(summaries) => {
-            let summaries: Vec<PullRequestSummary> = summaries
+            let mut summaries: Vec<PullRequestSummary> = summaries
                 .into_iter()
                 .filter(|summary| summary.author != user)
                 .collect();
+            // Scope is a pre-filter hint for the cap, not a drop —
+            // see the OBS leg: summary-in-scope rows sort first
+            // (stable), retarget-safe confirmation stays in
+            // `classify_gitea`.
+            summaries.sort_by_key(|summary| !in_scope(&summary.target.repository, packages));
             let (kept, truncated) = cap_leg(summaries, row_limit, "gitea", discovery);
             for summary in kept {
                 classify_gitea(
@@ -2532,6 +2551,162 @@ mod tests {
     }
 
     #[test]
+    fn scoped_discovery_cap_prefers_summary_in_scope_rows() {
+        // The cap-before-scope stall: on a busy instance the leg
+        // truncated at the cap before scope filtering, so an
+        // in-scope row listed after out-of-scope rows was dropped
+        // every run and stalled behind skips. Scope is now a
+        // pre-filter hint for the cap — in-scope-by-summary rows
+        // sort first (stable), so the cap drops the out-of-scope
+        // row instead. The detail target still decides scope.
+        let mut source = FakeSource::new();
+        let mut bar = summary(PullRequestRef::Obs(3), "dave", PullRequestStatus::Open);
+        bar.target.repository = "devel:bar/bar".to_string();
+        let foo_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        let foo_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        source.obs = vec![bar, foo_a, foo_b];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.details.insert(
+            "obs:2".to_string(),
+            pull_request(
+                PullRequestRef::Obs(2),
+                "bob",
+                vec![opinion("user carol", None, None)],
+                None,
+            ),
+        );
+        let mut bar_detail = pull_request(PullRequestRef::Obs(3), "dave", vec![], None);
+        bar_detail.target.repository = "devel:bar/bar".to_string();
+        source.details.insert("obs:3".to_string(), bar_detail);
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            2,
+            10,
+            Some(&packages),
+        );
+        assert!(matches!(
+            discovery.obs_leg,
+            LegOutcome::Truncated { shown: 2 }
+        ));
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(2));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn scoped_discovery_cap_prefers_summary_in_scope_rows_gitea() {
+        // Same stall on the Gitea leg: the cap ran before scope
+        // filtering there too, so the hint ordering applies to
+        // both legs.
+        let mut source = FakeSource::new();
+        let mut bar = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "bar".to_string(),
+                number: 3,
+            },
+            "erin",
+            PullRequestStatus::Open,
+        );
+        bar.target.repository = "devel:bar/bar".to_string();
+        let foo_a = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        let foo_b = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 2,
+            },
+            "bob",
+            PullRequestStatus::Open,
+        );
+        source.gitea = vec![bar, foo_a, foo_b];
+        source.details.insert(
+            "gitea:openSUSE/foo#1".to_string(),
+            pull_request(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 1,
+                },
+                "alice",
+                vec![opinion("dave", None, None)],
+                None,
+            ),
+        );
+        source.details.insert(
+            "gitea:openSUSE/foo#2".to_string(),
+            pull_request(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 2,
+                },
+                "bob",
+                vec![opinion("dave", None, None)],
+                None,
+            ),
+        );
+        let mut bar_detail = pull_request(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "bar".to_string(),
+                number: 3,
+            },
+            "erin",
+            vec![],
+            None,
+        );
+        bar_detail.target.repository = "devel:bar/bar".to_string();
+        source
+            .details
+            .insert("gitea:openSUSE/bar#3".to_string(), bar_detail);
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("dave"),
+            2,
+            10,
+            Some(&packages),
+        );
+        assert!(matches!(
+            discovery.gitea_leg,
+            LegOutcome::Truncated { shown: 2 }
+        ));
+        assert_eq!(discovery.bucket_c.len(), 2);
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
     fn scoped_discovery_keeps_retarget_into_queued_package() {
         // The named retarget hole: the summary's target predates
         // a retarget into a queued package, so the summary alone
@@ -2611,7 +2786,7 @@ mod tests {
     fn reviewer_own_items_drop_before_the_cap() {
         // A run with many own items must not truncate and fail
         // closed while foreign rows wait: the author filter runs
-        // before the row cap, like the scope filter, so the cap
+        // before the row cap, like the scope hint, so the cap
         // covers foreign rows only.
         let mut source = FakeSource::new();
         let own_a = summary(PullRequestRef::Obs(21), "carol", PullRequestStatus::Open);

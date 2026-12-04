@@ -13,7 +13,9 @@ pub const ANITYA_API: &str = "https://release-monitoring.org/api/v2";
 
 #[derive(Debug, Deserialize)]
 struct AnityaResponse {
-    #[serde(default)]
+    /// Required: a body with no `items` field is a shape change,
+    /// not an empty result — `{}` must read Lost, never a clean
+    /// miss.
     items: Vec<AnityaProject>,
 }
 
@@ -96,6 +98,15 @@ mod tests {
     fn no_items_is_none() {
         let body = r#"{"items": [], "items_per_page": 25, "page": 1, "total_items": 0}"#;
         assert_eq!(parse_anitya_response(body).unwrap(), None);
+    }
+
+    #[test]
+    fn missing_items_is_err() {
+        // A body with no `items` field is a shape change, not an
+        // empty result: `{}` or an error object must read Lost,
+        // never a clean miss.
+        assert!(parse_anitya_response("{}").is_err());
+        assert!(parse_anitya_response(r#"{"error": "upstream changed"}"#).is_err());
     }
 
     #[test]
