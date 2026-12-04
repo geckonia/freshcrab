@@ -1430,9 +1430,10 @@ impl<'a> ReviewQueue<'a> {
                     existing.status = "open".to_string();
                     existing.lock = None;
                     // A reopened record leaves hotfix membership
-                    // behind: its arrival was never sent — a
-                    // terminal record never notifies — so the next
-                    // FIXABLE verdict is a new arrival. A live
+                    // behind, so the next FIXABLE verdict is a new
+                    // arrival — whether the earlier arrival was
+                    // sent (verdict while open) or not (verdict
+                    // while terminal, which never notifies). A live
                     // hotfix sighting still sticks (see above).
                     // Leaving it past the deadline consumes the
                     // expiry marker without notifying, like the
@@ -15093,6 +15094,46 @@ mod tests {
         // emits for this period.
         q.notifier().flush(&live());
         assert!(client.posted().is_empty());
+        assert!(!q.notify_cooldown_expired_for("default", "obs:123", 2_000_000_000));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_reopen_terminal_hotfix_verdict_while_open_past_deadline_consumes_marker() {
+        // A FIXABLE verdict recorded while the record was open
+        // (arrival recorded) and the record went terminal
+        // afterwards: when the ref reappears past the cooldown
+        // deadline, the reopen still consumes the expiry marker
+        // without notifying, like the other hotfix exits — the
+        // period was never waited out.
+        let path = tmp_path("upsert-reopen-hotfix-open-consumes");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, _client) = test_notifier();
+        store.set_notifier(notifier);
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.record_self_filed("default", "obs:123", 1000, &live());
+        let key = &"a".repeat(64);
+        assert!(q
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .unwrap());
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.hotfix);
+        // The arrival is recorded while the record is open.
+        assert_eq!(record.hotfix_arrivals, 1);
+        assert!(!record.hotfix_arrival_notified);
+        assert!(q.mark_terminal("default", "obs:123"));
+        // The ref is open again past the deadline: the record
+        // reopens without the hotfix membership, and the marker
+        // is consumed.
+        q.upsert(review_record("obs:123"));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "open");
+        assert!(!record.hotfix);
+        assert!(record.cooldown_expired_notified);
+        // The consumed marker stays consumed: the sweep never
+        // emits for this period.
         assert!(!q.notify_cooldown_expired_for("default", "obs:123", 2_000_000_000));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
