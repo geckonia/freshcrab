@@ -3,14 +3,19 @@
 //! Distrowatch lists package versions per distribution in an HTML table.
 //! It is a secondary signal: a Distrowatch-only candidate never confirms
 //! on its own (see `crate::collectors`). The page is parsed with a real
-//! HTML parser (`scraper` over `html5ever`), not string scanning: tag
+//! HTML parser (`html5ever` directly), not string scanning: tag
 //! case, nested tags, entities, `<script>` blocks and comments are all
 //! handled by the parser, by construction. The hand-rolled scanner kept
 //! producing a new edge case every review round — a `<tr` inside a
 //! footer script, a missing `</tr>` merging two rows — so the
-//! extraction is the parser's now.
+//! extraction is the parser's now. Rows and cells are read off the
+//! same token stream (a second `TokenSink`), so no DOM is built at
+//! all: `html5ever` ships no selector engine, `scraper` (the usual
+//! selector layer) is not used — it pulls MPL-2.0 transitive crates
+//! outside the repo's license allowlist — and `markup5ever_rcdom`
+//! is not used either — an unlicensed, unsupported test helper.
 //!
-//! Two completeness invariants cannot be read off the parsed tree:
+//! Two completeness invariants cannot be read off a parsed tree:
 //! the HTML tree builder recovers a missing `</tr>` or `</table>`
 //! silently (implied end tags, per the spec), so a truncated page
 //! would read as a clean miss. They are checked first, on the token
@@ -28,8 +33,7 @@ use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
     BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use scraper::{Html, Selector};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 pub const DISTROWATCH_URL: &str = "https://distrowatch.com/table.php?distribution=opensuse";
 
@@ -150,16 +154,96 @@ fn validate_table_shape(html: &str) -> Result<(), HttpError> {
 /// page is known complete: an empty version on the target row is
 /// not a hit, and an unlisted package on a complete page reads a
 /// clean miss, never Lost.
+/// Row/cell extraction on the token stream, run only after
+/// `validate_table_shape` proved the page complete: the sink
+/// assumes a well-formed table, so it never guesses at a missing
+/// close — a `td` opening inside a cell closes the open one (the
+/// tree builder's implied `</td>`), and a `tr` closing inside a
+/// cell closes that cell too. Character tokens are the parser's
+/// decoded text: entities decoded, tags inside script blocks and
+/// comments never tokens. No DOM is built at all.
+#[derive(Default)]
+struct RowExtractor {
+    in_table: Cell<bool>,
+    in_row: Cell<bool>,
+    in_cell: Cell<bool>,
+    current_row: RefCell<Vec<String>>,
+    current_cell: RefCell<String>,
+    rows: RefCell<Vec<Vec<String>>>,
+}
+
+impl RowExtractor {
+    fn close_cell(&self) {
+        if self.in_cell.get() {
+            let cell = std::mem::take(&mut *self.current_cell.borrow_mut());
+            self.current_row.borrow_mut().push(cell);
+            self.in_cell.set(false);
+        }
+    }
+
+    fn close_row(&self) {
+        if self.in_row.get() {
+            self.close_cell();
+            let row = std::mem::take(&mut *self.current_row.borrow_mut());
+            self.rows.borrow_mut().push(row);
+            self.in_row.set(false);
+        }
+    }
+}
+
+impl TokenSink for RowExtractor {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        match token {
+            Token::TagToken(tag) => match (tag.kind, &*tag.name) {
+                (TagKind::StartTag, "table") => self.in_table.set(true),
+                (TagKind::EndTag, "table") => {
+                    self.close_row();
+                    self.in_table.set(false);
+                }
+                (TagKind::StartTag, "tr") if self.in_table.get() => {
+                    self.in_row.set(true);
+                }
+                (TagKind::EndTag, "tr") => self.close_row(),
+                (TagKind::StartTag, "td") if self.in_row.get() => {
+                    self.close_cell();
+                    self.in_cell.set(true);
+                }
+                (TagKind::EndTag, "td") => self.close_cell(),
+                _ => {}
+            },
+            Token::CharacterTokens(text) if self.in_cell.get() => {
+                self.current_cell.borrow_mut().push_str(&text);
+            }
+            _ => {}
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+/// Read the table's rows off the token stream: each row is its
+/// `td` cells in order, trimmed by the caller. Header and ad rows
+/// (fewer than two cells) are returned too — the caller decides
+/// completeness.
+fn extract_table_rows(html: &str) -> Vec<Vec<String>> {
+    let extractor = RowExtractor::default();
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from(html));
+    let tokenizer = Tokenizer::new(extractor, TokenizerOpts::default());
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    let sink = tokenizer.sink;
+    sink.rows.into_inner()
+}
+
 pub fn parse_distrowatch_page(html: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
     validate_table_shape(html)?;
-    let document = Html::parse_document(html);
-    let row_selector = Selector::parse("table tr").expect("static row selector");
     let mut saw_complete_row = false;
-    for row in document.select(&row_selector) {
-        let cells: Vec<String> = row
-            .child_elements()
-            .filter(|child| child.value().name() == "td")
-            .map(|cell| cell.text().collect::<String>().trim().to_string())
+    for cells in extract_table_rows(html) {
+        let cells: Vec<String> = cells
+            .into_iter()
+            .map(|cell| cell.trim().to_string())
             .collect();
         if cells.len() >= 2 {
             saw_complete_row = true;

@@ -74,7 +74,6 @@ clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
-scraper = "0.29.0"
 html5ever = "0.40"
 
 [lints.rust]
