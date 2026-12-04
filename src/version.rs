@@ -1,156 +1,31 @@
-//! RPM version comparison, implemented in pure Rust.
+//! RPM version comparison.
 //!
-//! This is the rpm `rpmvercmp` algorithm: versions are compared segment by
-//! segment, where a segment is a run of digits or a run of letters. Numeric
-//! segments compare numerically (so 1.10 > 1.9); alpha segments compare
-//! lexically. `~` sorts before everything, including the end of the string
-//! (pre-release: 1.0~rc1 < 1.0). `^` sorts after the end of the string but
-//! before any other character (post-release snapshot: 1.0 < 1.0^git1 <
-//! 1.0.1). Separators (anything that is not alphanumeric, `~`, or `^`) are
-//! skipped.
+//! The `rpmvercmp` core is the `sandogasa-rpmvercmp` crate: versions are
+//! compared segment by segment, where a segment is a run of digits or a run
+//! of letters. Numeric segments compare numerically (so 1.10 > 1.9); alpha
+//! segments compare lexically. `~` sorts before everything, including the
+//! end of the string (pre-release: 1.0~rc1 < 1.0). `^` sorts after the end
+//! of the string but before any other character (post-release snapshot:
+//! 1.0 < 1.0^git1 < 1.0.1). Separators (anything that is not alphanumeric,
+//! `~`, or `^`) are skipped.
 //!
 //! `rpmvercmp(a, b)` returns `Ordering::Less` if a < b, `Equal` if a == b,
-//! `Greater` if a > b. `compare_evr` compares (epoch:)version-release
-//! strings the way RPM does.
+//! `Greater` if a > b.
+//!
+//! `compare_evr` is freshcrab's own EVR splitting on top of that core, and
+//! it deliberately does NOT follow the crate's `compare_evr`: a huge epoch
+//! saturates to `u64::MAX` instead of falling through to 0, a non-numeric
+//! `:` prefix stays part of the version, and a trailing `-` yields an empty
+//! release that compares equal to no release. The unit tests below pin all
+//! three.
 
 use std::cmp::Ordering;
 
-fn is_digit(ch: char) -> bool {
-    ch.is_ascii_digit()
-}
-
-fn is_alpha(ch: char) -> bool {
-    ch.is_ascii_alphabetic()
-}
-
-fn is_alnum(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
-}
-
-/// Compare two version (or release) strings the way RPM does.
-pub fn rpmvercmp(a: &str, b: &str) -> Ordering {
-    if a == b {
-        return Ordering::Equal;
-    }
-
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut i = 0usize;
-    let mut j = 0usize;
-
-    while i < a.len() || j < b.len() {
-        // Skip separators (anything outside alnum, `~`, `^`).
-        while i < a.len() && !is_alnum(a[i]) && a[i] != '~' && a[i] != '^' {
-            i += 1;
-        }
-        while j < b.len() && !is_alnum(b[j]) && b[j] != '~' && b[j] != '^' {
-            j += 1;
-        }
-
-        // Tilde sorts before everything, including the end of the string.
-        let a_tilde = i < a.len() && a[i] == '~';
-        let b_tilde = j < b.len() && b[j] == '~';
-        if a_tilde || b_tilde {
-            if !a_tilde {
-                return Ordering::Greater;
-            }
-            if !b_tilde {
-                return Ordering::Less;
-            }
-            i += 1;
-            j += 1;
-            continue;
-        }
-
-        // Caret sorts after the end of the string but before any character.
-        let a_caret = i < a.len() && a[i] == '^';
-        let b_caret = j < b.len() && b[j] == '^';
-        if a_caret || b_caret {
-            if i >= a.len() {
-                return Ordering::Less;
-            }
-            if j >= b.len() {
-                return Ordering::Greater;
-            }
-            if !a_caret {
-                return Ordering::Greater;
-            }
-            if !b_caret {
-                return Ordering::Less;
-            }
-            i += 1;
-            j += 1;
-            continue;
-        }
-
-        // One string ended: the other (longer) one is newer.
-        if i >= a.len() {
-            return Ordering::Less;
-        }
-        if j >= b.len() {
-            return Ordering::Greater;
-        }
-
-        // Both have a segment: take the run of digits or the run of letters.
-        let (seg_a, is_num_a) = take_segment(&a, &mut i);
-        let (seg_b, is_num_b) = take_segment(&b, &mut j);
-
-        // A numeric segment is newer than an alpha segment.
-        if is_num_a && !is_num_b {
-            return Ordering::Greater;
-        }
-        if !is_num_a && is_num_b {
-            return Ordering::Less;
-        }
-
-        if is_num_a {
-            // Numeric: strip leading zeros, longer run wins, then lexical.
-            let stripped_a = seg_a.trim_start_matches('0');
-            let stripped_b = seg_b.trim_start_matches('0');
-            let stripped_a = if stripped_a.is_empty() {
-                "0"
-            } else {
-                stripped_a
-            };
-            let stripped_b = if stripped_b.is_empty() {
-                "0"
-            } else {
-                stripped_b
-            };
-            if stripped_a.len() != stripped_b.len() {
-                return if stripped_a.len() > stripped_b.len() {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                };
-            }
-            if stripped_a != stripped_b {
-                return stripped_a.cmp(stripped_b);
-            }
-        } else if seg_a != seg_b {
-            return seg_a.cmp(&seg_b);
-        }
-    }
-
-    Ordering::Equal
-}
-
-/// Take the next segment (a run of digits or a run of letters) starting at
-/// `pos`, advancing `pos` past it. Returns (segment, is_numeric).
-fn take_segment(chars: &[char], pos: &mut usize) -> (String, bool) {
-    let start = *pos;
-    if is_digit(chars[*pos]) {
-        while *pos < chars.len() && is_digit(chars[*pos]) {
-            *pos += 1;
-        }
-        (chars[start..*pos].iter().collect(), true)
-    } else {
-        while *pos < chars.len() && is_alpha(chars[*pos]) {
-            *pos += 1;
-        }
-        (chars[start..*pos].iter().collect(), false)
-    }
-}
+// The segment comparison core lives in the `sandogasa-rpmvercmp` crate;
+// `compare_evr` below keeps freshcrab's own EVR splitting (see the module
+// docs) on top of it. The re-export keeps `crate::version::rpmvercmp` the
+// name every caller already uses.
+pub use sandogasa_rpmvercmp::rpmvercmp;
 
 fn parse_epoch(version: &str) -> (u64, &str) {
     if let Some((epoch, rest)) = version.split_once(':') {
@@ -443,6 +318,27 @@ mod tests {
             compare_evr("99999999999999999999999:1.0", "18446744073709551615:1.0"),
             Ordering::Equal
         );
+    }
+
+    #[test]
+    fn non_numeric_colon_prefix_stays_in_version() {
+        // A `:` prefix that is not a numeric epoch is not an epoch at
+        // all: the whole string stays the version (RPM's rule). The
+        // crate's `compare_evr` parses it as epoch 0 with version
+        // "1.0", which would read Equal here.
+        assert_eq!(compare_evr("foo:1.0", "1.0"), Ordering::Less);
+        assert_eq!(compare_evr("1.0", "foo:1.0"), Ordering::Greater);
+        assert_eq!(compare_evr("foo:1.0", "foo:1.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn trailing_dash_release_is_empty() {
+        // "1.0-" is version "1.0" with an empty release, which compares
+        // equal to no release. The crate's `compare_evr` treats a
+        // present-but-empty release as newer than no release.
+        assert_eq!(compare_evr("1.0-", "1.0"), Ordering::Equal);
+        assert_eq!(compare_evr("1.0-", "1.0-"), Ordering::Equal);
+        assert_eq!(compare_evr("1.0-", "1.0-1"), Ordering::Less);
     }
 
     #[test]

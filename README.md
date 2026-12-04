@@ -218,7 +218,7 @@ src/
   lib.rs               library root
   main.rs              CLI entry point
   config.rs            load + validate config.yaml (strict subset parser)
-  version.rs           pure-Rust rpmvercmp + EVR comparison
+  version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
   dry_run.rs           global dry-run mode + the single guard every
                        mutation consults (CLI > env > config)
