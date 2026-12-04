@@ -7623,8 +7623,10 @@ mod tests {
         // load with a warning, never carried into the delta watch
         // where it would crash the daemon loop on every cycle.
         let path = tmp_path("repair-separator");
-        let bad_instance = ReviewRecord::new("obs:123", "foo::bar", "obs", "stale", "someone", None);
-        let bad_reference = ReviewRecord::new("obs::124", "default", "obs", "stale", "someone", None);
+        let bad_instance =
+            ReviewRecord::new("obs:123", "foo::bar", "obs", "stale", "someone", None);
+        let bad_reference =
+            ReviewRecord::new("obs::124", "default", "obs", "stale", "someone", None);
         let good = ReviewRecord::new("obs:125", "default", "obs", "healthy", "someone", None);
         let text = serde_json::to_string_pretty(&serde_json::json!({
             "entries": [],

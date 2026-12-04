@@ -1584,15 +1584,9 @@ fn run_delta_watch(
                     continue;
                 }
                 if target_project(&binding.target_repository) == FACTORY_PROJECT {
-                    outgoing.insert(
-                        key,
-                        record.status.clone(),
-                    );
+                    outgoing.insert(key, record.status.clone());
                 } else {
-                    incoming.insert(
-                        key,
-                        record.status.clone(),
-                    );
+                    incoming.insert(key, record.status.clone());
                 }
             }
             "gitea" => {
@@ -1619,10 +1613,7 @@ fn run_delta_watch(
                     continue;
                 }
                 if gitea_user.as_deref() == Some(record.author.as_str()) {
-                    prs.insert(
-                        key,
-                        record.status.clone(),
-                    );
+                    prs.insert(key, record.status.clone());
                 }
             }
             _ => {}
@@ -2038,9 +2029,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 // credentials must not gate/skip every package
                 // with a green exit (see `GateError::Auth`).
                 if e.kind() == ErrorKind::AuthFailed {
-                    return Err(GateError::Auth(format!(
-                        "devel project lookup failed: {e}"
-                    )));
+                    return Err(GateError::Auth(format!("devel project lookup failed: {e}")));
                 }
                 // Chain the devel error after the discovery error
                 // pushed above: a fresh GateInput here would drop
@@ -2068,9 +2057,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => {
                 if e.kind() == ErrorKind::AuthFailed {
-                    return Err(GateError::Auth(format!(
-                        "devel version lookup failed: {e}"
-                    )));
+                    return Err(GateError::Auth(format!("devel version lookup failed: {e}")));
                 }
                 input_errors.push(format!("devel version lookup failed: {e}"));
                 false
@@ -2349,9 +2336,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
                         }
                         Err(e) => {
                             if e.kind() == ErrorKind::AuthFailed {
-                                return Err(GateError::Auth(format!(
-                                    "cannot read obs:{id}: {e}"
-                                )));
+                                return Err(GateError::Auth(format!("cannot read obs:{id}: {e}")));
                             }
                             input_errors.push(format!("cannot read obs:{id}: {e}"));
                             continue;
