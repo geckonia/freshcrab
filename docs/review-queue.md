@@ -476,8 +476,9 @@ reviewers decline.
   queue, a self-owned submission's cooldown expires (24 hours), a
   hotfix-priority item arrives, an item becomes blocked or
   escalated. The cooldown-expiry event fires once per cooldown
-  period from the pipeline sweep; the hotfix-arrival event fires
-  on the transition into hotfix membership. Terminal records
+  period from the pipeline sweep; the hotfix-arrival event is
+  recorded on the transition into hotfix membership and emitted
+  by the per-run notify_hotfix_arrivals sweep. Terminal records
   never notify for either event: the ref is gone from the server.
 - The review-queue landing and the escalation are wired to the
   queue itself: a record notifies when classification lands it in
