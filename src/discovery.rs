@@ -88,7 +88,10 @@ pub enum LegOutcome {
     /// The leg's search failed: the list is UNKNOWN, never
     /// "nothing pending".
     Unknown(String),
-    /// The leg returned at least the row cap: more rows may exist.
+    /// The leg dropped a row at the row cap that may be in scope:
+    /// more in-scope rows may exist. A dropped tail row is unproven,
+    /// its summary target may predate a retarget into scope, so any
+    /// dropped row truncates the leg, not only in-scope ones.
     Truncated { shown: usize },
 }
 
@@ -246,7 +249,7 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// both legs (`creator == user`, PR author == user).
 ///
 /// `row_limit` caps each leg's kept rows (0 = uncapped): a leg
-/// reaching the cap reads `Truncated` and warns loudly, never
+/// dropping an in-scope row at the cap reads `Truncated` and warns loudly, never
 /// silently drops rows. `max_detail_lookups` bounds the per-item
 /// forge reads across both legs — `show`, maintainer, team and
 /// project-maintainer reads all draw from it: past it, items read
@@ -374,8 +377,13 @@ fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
 /// `classify_obs`, not on the summary — the list entry may
 /// predate a retarget, so only fresh data can drop a row. Scope
 /// is still a pre-filter hint for the cap: rows whose summary
-/// target is in scope sort first, so the cap drops
-/// likely-out-of-scope rows before in-scope ones.
+/// target is in scope sort first, and the cap exempts them (see
+/// `cap_leg`) — only the out-of-scope tail counts against it —
+/// so a busy instance never drops a legitimately in-scope row
+/// before `classify_obs` sees its fresh detail target. A dropped
+/// tail row still truncates the leg: its summary may predate a
+/// retarget into scope, so dropping it unproven would read Known
+/// over a contributor row.
 #[allow(clippy::too_many_arguments)]
 fn discover_obs_leg(
     source: &dyn PullRequestSource,
@@ -415,13 +423,14 @@ fn discover_obs_leg(
             // Scope is a pre-filter hint for the cap, not a drop:
             // rows whose summary target is in scope sort first
             // (stable, so list order is kept within each group),
-            // so the cap drops likely-out-of-scope rows first
-            // instead of in-scope rows behind them. Retarget-safe
+            // and `cap_leg` exempts them from the cap — only the
+            // out-of-scope tail counts against it. Retarget-safe
             // confirmation stays in `classify_obs`: a row sorted
             // last on a stale summary target still classifies on
             // its fresh detail target when the cap covers it.
             summaries.sort_by_key(|summary| !in_scope(&summary.target.repository, packages));
-            let (kept, truncated) = cap_leg(summaries, row_limit, "obs", discovery);
+            let (kept, truncated) = cap_leg(summaries, row_limit, "obs", packages, discovery);
+            let shown = kept.len();
             for summary in kept {
                 classify_obs(
                     source,
@@ -435,7 +444,7 @@ fn discover_obs_leg(
                 );
             }
             if truncated {
-                discovery.obs_leg = LegOutcome::Truncated { shown: row_limit };
+                discovery.obs_leg = LegOutcome::Truncated { shown };
             }
         }
     }
@@ -446,7 +455,10 @@ fn discover_obs_leg(
 /// the row cap, and scope is decided on the fetched detail
 /// target in `classify_gitea`, like the OBS leg. Scope is a
 /// pre-filter hint for the cap there too: summary-in-scope rows
-/// sort first, so the cap drops likely-out-of-scope rows first.
+/// sort first, and the cap exempts them like the OBS leg — only
+/// the out-of-scope tail counts against it. A dropped tail row
+/// truncates the leg there too: its summary may predate a
+/// retarget into scope.
 fn discover_gitea_leg(
     source: &dyn PullRequestSource,
     user: Option<&str>,
@@ -486,7 +498,8 @@ fn discover_gitea_leg(
             // (stable), retarget-safe confirmation stays in
             // `classify_gitea`.
             summaries.sort_by_key(|summary| !in_scope(&summary.target.repository, packages));
-            let (kept, truncated) = cap_leg(summaries, row_limit, "gitea", discovery);
+            let (kept, truncated) = cap_leg(summaries, row_limit, "gitea", packages, discovery);
+            let shown = kept.len();
             for summary in kept {
                 classify_gitea(
                     source,
@@ -499,30 +512,96 @@ fn discover_gitea_leg(
                 );
             }
             if truncated {
-                discovery.gitea_leg = LegOutcome::Truncated { shown: row_limit };
+                discovery.gitea_leg = LegOutcome::Truncated { shown };
             }
         }
     }
 }
 
-/// Cap one leg's rows at `row_limit` (0 = uncapped). A leg over
-/// the cap is truncated: the warning names the cap loudly. A leg
-/// returning exactly the cap is complete — nothing was dropped, so
-/// no truncation is reported.
+/// Cap one leg's rows at `row_limit` (0 = uncapped), scope-aware.
+/// Scoped (`packages` Some): rows whose summary target is in scope
+/// are exempt from the cap — they are always kept, so a busy
+/// instance never drops a legitimately in-scope row before
+/// `classify_*` sees its fresh detail target. The cap bounds only
+/// the summary-out-of-scope tail: at most `row_limit` rows are kept
+/// when the in-scope count fits the cap, and every in-scope row is
+/// kept when it does not. Unscoped (`packages` None) every row is
+/// in scope by definition, so the exemption cannot apply there and
+/// the cap binds every row as before. A leg over the cap is
+/// truncated when any row was dropped: a dropped tail row is
+/// unproven, its summary target may predate a retarget into scope,
+/// so only a fresh detail read could drop it, and the cap drops it
+/// without one. The warning names the cap loudly. A leg returning
+/// exactly the cap is complete — nothing was dropped, so no
+/// truncation is reported. The detail budget still bounds the
+/// reads: an in-scope row past it reads UNKNOWN in `detail`,
+/// never silently dropped.
 fn cap_leg(
-    mut summaries: Vec<PullRequestSummary>,
+    summaries: Vec<PullRequestSummary>,
     row_limit: usize,
     leg: &str,
+    packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
 ) -> (Vec<PullRequestSummary>, bool) {
     if row_limit == 0 || summaries.len() <= row_limit {
         return (summaries, false);
     }
-    discovery.warnings.push(format!(
-        "WARNING: {leg} reviewer-discovery leg truncated at {row_limit} rows: more items may exist"
-    ));
-    summaries.truncate(row_limit);
-    (summaries, true)
+    let total = summaries.len();
+    // Scope decides which rows the cap exempts, not which drops
+    // the leg survives: a dropped tail row is unproven, its
+    // summary target may predate a retarget into scope, so the
+    // leg reads Truncated whenever any row is dropped. Unscoped
+    // every row is in scope, so the cap binds every row as
+    // before and the same rule applies there.
+    let in_scope_total = match packages {
+        None => total,
+        Some(packages) => summaries
+            .iter()
+            .filter(|summary| in_scope(&summary.target.repository, Some(packages)))
+            .count(),
+    };
+    let kept: Vec<PullRequestSummary> = match packages {
+        None => {
+            // Unscoped: no scope to exempt on — the cap binds
+            // every row as before.
+            let mut summaries = summaries;
+            summaries.truncate(row_limit);
+            summaries
+        }
+        Some(packages) => {
+            // Scoped: in-scope-by-summary rows are exempt from
+            // the cap (their scope is only confirmed on the fresh
+            // detail target in `classify_*`, but dropping one
+            // here would discard it before ever being
+            // classified); the cap bounds the out-of-scope tail
+            // only.
+            let allowance = row_limit.saturating_sub(in_scope_total);
+            let mut kept = Vec::with_capacity(total.min(row_limit.max(in_scope_total)));
+            let mut out_kept = 0usize;
+            for summary in summaries {
+                if in_scope(&summary.target.repository, Some(packages)) {
+                    kept.push(summary);
+                } else if out_kept < allowance {
+                    out_kept += 1;
+                    kept.push(summary);
+                }
+            }
+            kept
+        }
+    };
+    // Any dropped row truncates: the kept set is short of the
+    // total exactly when the cap dropped a row, and a dropped
+    // row may have retargeted into scope since the summary was
+    // listed. Unscoped this is the same as the old in-scope
+    // count, because every row is in scope there.
+    let truncated = kept.len() < total;
+    if truncated {
+        discovery.warnings.push(format!(
+            "WARNING: {leg} reviewer-discovery leg truncated: {} of {total} rows shown (cap {row_limit}): more items may exist",
+            kept.len()
+        ));
+    }
+    (kept, truncated)
 }
 
 /// Spend one lookup from the detail budget. Every per-item forge
@@ -2601,12 +2680,86 @@ mod tests {
             10,
             Some(&packages),
         );
-        assert!(matches!(
-            discovery.obs_leg,
-            LegOutcome::Truncated { shown: 2 }
-        ));
+        // The out-of-scope bar row was dropped, so the leg reads
+        // Truncated: a dropped tail row is unproven, its summary
+        // may predate a retarget into scope, so the leg cannot
+        // read Known over it.
+        assert_eq!(discovery.obs_leg, LegOutcome::Truncated { shown: 2 });
+        assert!(!discovery.is_complete());
+        assert!(discovery.check_complete().is_err());
         assert_eq!(discovery.bucket_a.len(), 1);
         assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(2));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn scoped_discovery_cap_exempts_summary_in_scope_rows() {
+        // The cap-before-scope stall, past the sort: on a busy
+        // instance the in-scope rows alone exceed the cap, so the
+        // sort cannot save them — the third in-scope row sits past
+        // the cap and was dropped every run, stalling behind
+        // skips. In-scope-by-summary rows are now exempt from the
+        // cap (only the out-of-scope tail counts against it), so
+        // the row past the cap is still classified on its fresh
+        // detail target. The leg reads Truncated, not Known: the
+        // bar row was dropped, and its summary may predate a
+        // retarget into scope, so the drop is unproven and the
+        // leg cannot read complete over it.
+        let mut source = FakeSource::new();
+        let mut bar = summary(PullRequestRef::Obs(4), "dave", PullRequestStatus::Open);
+        bar.target.repository = "devel:bar/bar".to_string();
+        let foo_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        let foo_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        let foo_c = summary(PullRequestRef::Obs(3), "erin", PullRequestStatus::Open);
+        source.obs = vec![bar, foo_a, foo_b, foo_c];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.details.insert(
+            "obs:2".to_string(),
+            pull_request(
+                PullRequestRef::Obs(2),
+                "bob",
+                vec![opinion("user carol", None, None)],
+                None,
+            ),
+        );
+        source.details.insert(
+            "obs:3".to_string(),
+            pull_request(PullRequestRef::Obs(3), "erin", vec![], None),
+        );
+        let mut bar_detail = pull_request(PullRequestRef::Obs(4), "dave", vec![], None);
+        bar_detail.target.repository = "devel:bar/bar".to_string();
+        source.details.insert("obs:4".to_string(), bar_detail);
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            2,
+            10,
+            Some(&packages),
+        );
+        assert_eq!(discovery.obs_leg, LegOutcome::Truncated { shown: 3 });
+        assert!(!discovery.is_complete());
+        assert!(discovery.check_complete().is_err());
+        assert_eq!(discovery.bucket_a.len(), 2);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
+        assert_eq!(discovery.bucket_a[1].reference, PullRequestRef::Obs(3));
         assert_eq!(discovery.bucket_b.len(), 1);
         assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(2));
         assert!(discovery.unknown_items.is_empty());
@@ -2698,11 +2851,173 @@ mod tests {
             10,
             Some(&packages),
         );
-        assert!(matches!(
-            discovery.gitea_leg,
-            LegOutcome::Truncated { shown: 2 }
-        ));
+        // The out-of-scope bar row was dropped, so the leg reads
+        // Truncated: a dropped tail row is unproven, its summary
+        // may predate a retarget into scope, so the leg cannot
+        // read Known over it.
+        assert_eq!(discovery.gitea_leg, LegOutcome::Truncated { shown: 2 });
+        assert!(!discovery.is_complete());
+        assert!(discovery.check_complete().is_err());
         assert_eq!(discovery.bucket_c.len(), 2);
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn scoped_discovery_cap_exempts_summary_in_scope_rows_gitea() {
+        // Same exemption on the Gitea leg: three in-scope rows
+        // past a cap of two are all classified into bucket C —
+        // the third row sits past the cap and must not be dropped.
+        let mut source = FakeSource::new();
+        let mut bar = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "bar".to_string(),
+                number: 4,
+            },
+            "erin",
+            PullRequestStatus::Open,
+        );
+        bar.target.repository = "devel:bar/bar".to_string();
+        let foo_a = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        let foo_b = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 2,
+            },
+            "bob",
+            PullRequestStatus::Open,
+        );
+        let foo_c = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 3,
+            },
+            "erin",
+            PullRequestStatus::Open,
+        );
+        source.gitea = vec![bar, foo_a, foo_b, foo_c];
+        for (number, author) in [(1, "alice"), (2, "bob"), (3, "erin")] {
+            source.details.insert(
+                format!("gitea:openSUSE/foo#{number}"),
+                pull_request(
+                    PullRequestRef::Gitea {
+                        owner: "openSUSE".to_string(),
+                        repo: "foo".to_string(),
+                        number,
+                    },
+                    author,
+                    vec![opinion("dave", None, None)],
+                    None,
+                ),
+            );
+        }
+        let mut bar_detail = pull_request(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "bar".to_string(),
+                number: 4,
+            },
+            "erin",
+            vec![],
+            None,
+        );
+        bar_detail.target.repository = "devel:bar/bar".to_string();
+        source
+            .details
+            .insert("gitea:openSUSE/bar#4".to_string(), bar_detail);
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("dave"),
+            2,
+            10,
+            Some(&packages),
+        );
+        // The out-of-scope bar row was dropped, so the leg reads
+        // Truncated: a dropped tail row is unproven, its summary
+        // may predate a retarget into scope, so the leg cannot
+        // read Known over it.
+        assert_eq!(discovery.gitea_leg, LegOutcome::Truncated { shown: 3 });
+        assert!(!discovery.is_complete());
+        assert!(discovery.check_complete().is_err());
+        assert_eq!(discovery.bucket_c.len(), 3);
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn scoped_discovery_cap_retargeted_tail_row_reads_truncated() {
+        // The round-17 fail-open: a tail row whose summary target
+        // is out of scope but whose detail target retargeted into
+        // a queued package, dropped by the cap before any detail
+        // fetch. The leg must read Truncated, never Known over a
+        // contributor row it never saw.
+        let mut source = FakeSource::new();
+        let mut bar = summary(PullRequestRef::Obs(3), "dave", PullRequestStatus::Open);
+        bar.target.repository = "devel:bar/bar".to_string();
+        let foo_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        let foo_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        source.obs = vec![bar, foo_a, foo_b];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.details.insert(
+            "obs:2".to_string(),
+            pull_request(
+                PullRequestRef::Obs(2),
+                "bob",
+                vec![opinion("user carol", None, None)],
+                None,
+            ),
+        );
+        // The dropped bar row retargeted into the queued package:
+        // had the cap covered it, it would bucket into A.
+        let mut bar_detail = pull_request(PullRequestRef::Obs(3), "dave", vec![], None);
+        bar_detail.target.repository = "devel:foo/foo".to_string();
+        source.details.insert("obs:3".to_string(), bar_detail);
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            2,
+            10,
+            Some(&packages),
+        );
+        // The bar row was dropped by the cap before its detail
+        // was read, so the leg cannot prove it out of scope: it
+        // reads Truncated, and the gate fails closed on it.
+        assert_eq!(discovery.obs_leg, LegOutcome::Truncated { shown: 2 });
+        assert!(!discovery.is_complete());
+        assert!(discovery.check_complete().is_err());
+        // The kept rows still classify: the cap only hides the
+        // dropped row, it does not disturb the kept ones.
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_b.len(), 1);
         assert!(discovery.unknown_items.is_empty());
     }
 
