@@ -2025,6 +2025,14 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 });
             }
             Err(e) => {
+                // An auth failure aborts the run: rotated
+                // credentials must not gate/skip every package
+                // with a green exit (see `GateError::Auth`).
+                if e.kind() == ErrorKind::AuthFailed {
+                    return Err(GateError::Auth(format!(
+                        "devel project lookup failed: {e}"
+                    )));
+                }
                 // Chain the devel error after the discovery error
                 // pushed above: a fresh GateInput here would drop
                 // it, and CheckFailed would keep only the devel
@@ -2050,6 +2058,11 @@ impl GateSource for PipelineGateSource<'_, '_> {
             // blocking dispatch on an input error.
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => {
+                if e.kind() == ErrorKind::AuthFailed {
+                    return Err(GateError::Auth(format!(
+                        "devel version lookup failed: {e}"
+                    )));
+                }
                 input_errors.push(format!("devel version lookup failed: {e}"));
                 false
             }
@@ -2064,15 +2077,25 @@ impl GateSource for PipelineGateSource<'_, '_> {
             match self.obs.cat(&devel_project, &devel_package, &file, None) {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => input_errors.push(format!(
-                    "cannot read {devel_project}/{devel_package}/{file}: {e}"
-                )),
+                Err(e) => {
+                    if e.kind() == ErrorKind::AuthFailed {
+                        return Err(GateError::Auth(format!(
+                            "cannot read {devel_project}/{devel_package}/{file}: {e}"
+                        )));
+                    }
+                    input_errors.push(format!(
+                        "cannot read {devel_project}/{devel_package}/{file}: {e}"
+                    ));
+                }
             }
         }
         // Scmsync + reviewer role (preflight checks 4-5).
         let devel_scmsync = match self.obs.project_has_scmsync(&devel_project) {
             Ok(has) => Some(has),
             Err(e) => {
+                if e.kind() == ErrorKind::AuthFailed {
+                    return Err(GateError::Auth(format!("scmsync lookup failed: {e}")));
+                }
                 input_errors.push(format!("scmsync lookup failed: {e}"));
                 None
             }
@@ -2107,7 +2130,12 @@ impl GateSource for PipelineGateSource<'_, '_> {
                     ReviewerRoleRead::Present(others.join(", "))
                 }
             }
-            Err(e) => ReviewerRoleRead::Unknown(e.to_string()),
+            Err(e) => {
+                if e.kind() == ErrorKind::AuthFailed {
+                    return Err(GateError::Auth(format!("reviewer lookup failed: {e}")));
+                }
+                ReviewerRoleRead::Unknown(e.to_string())
+            }
         };
         // A partial discovery never reads as complete: empty
         // buckets from an UNKNOWN or truncated leg — or with
@@ -2311,6 +2339,11 @@ impl GateSource for PipelineGateSource<'_, '_> {
                             }
                         }
                         Err(e) => {
+                            if e.kind() == ErrorKind::AuthFailed {
+                                return Err(GateError::Auth(format!(
+                                    "cannot read obs:{id}: {e}"
+                                )));
+                            }
                             input_errors.push(format!("cannot read obs:{id}: {e}"));
                             continue;
                         }
@@ -4184,6 +4217,85 @@ mod gate_tests {
             &Target::Factory,
             UpdateKind::Routine,
         )
+    }
+
+    #[test]
+    fn gate_input_returns_auth_error_when_the_forge_rejects_credentials() {
+        // Rotated credentials must abort the run, never gate/skip
+        // every package with a green exit: an AuthFailed forge
+        // read returns `GateError::Auth` instead of an input
+        // error. The counterfactual is the 500 client above — a
+        // non-auth failure still returns Ok with the devel error
+        // chained into `input_errors`, so the gate CheckFaileds
+        // the one package and the batch continues. The read that
+        // proves it is the per-record request read: it runs on the
+        // instance's credentialed client, so a 401 there is an
+        // auth rejection, while the devel lookup is a public read
+        // whose 401 is only a network error.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(obs_record(
+            "obs:42",
+            "api",
+            "scarabeusiv",
+            "openSUSE:Factory/foo",
+        ));
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "Name: foo\nVersion: 1.0\n",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
+            )
+            .with_status(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                401,
+                "unauthorized",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let obs: &'static geectl::obs::ObsClient<'static> = Box::leak(Box::new(
+            geectl::obs::ObsClient::with_credentials(
+                http,
+                Credentials::Basic {
+                    username: "freshcrab".to_string(),
+                    password: "test".to_string(),
+                },
+            )
+            .unwrap(),
+        ));
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("scarabeusiv".to_string()), None));
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert("api".to_string(), obs);
+        let source = PipelineGateSource::new(
+            obs,
+            identities,
+            Some(empty_discovery_record()),
+            None,
+            instance_obs,
+            None,
+        );
+        let err = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap_err();
+        assert!(
+            err.is_auth(),
+            "an auth failure must return GateError::Auth, got: {err}"
+        );
     }
 
     #[test]

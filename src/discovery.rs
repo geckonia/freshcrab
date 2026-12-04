@@ -1890,8 +1890,10 @@ pub enum ReviewerRoleRead {
 /// then INCOMING, then landed-STOP, then FORWARD, then PROCEED.
 /// `CheckFailed`
 /// is the fail-closed verdict when the gate cannot read its
-/// inputs. Usage errors are `Err(GateError)`, not a verdict:
-/// CHECK-FAILED covers failed reads, not bad calls.
+/// inputs. Usage errors are `Err(GateError::Usage)`, not a verdict:
+/// CHECK-FAILED covers failed reads, not bad calls. An auth
+/// failure is `Err(GateError::Auth)`: the dispatcher aborts the
+/// run on it instead of skipping the entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateKind {
     Stop,
@@ -1912,13 +1914,37 @@ pub struct GateVerdict {
     pub notices: Vec<String>,
 }
 
-/// A usage error for the gate: bad input, not a failed read.
+/// A gate failure: a usage error or an authentication failure.
+/// The two abort differently — a usage error (bad input, not a
+/// failed read) skips the entry, an auth failure (rotated or bad
+/// credentials) aborts the run — so the kind travels with the
+/// error instead of being re-parsed from its text. Without the
+/// distinction the gate runs first and turns every auth failure
+/// into a per-package skip, so rotated credentials gate/skip
+/// everything with a green exit while the worker's AuthRejected
+/// arm never fires.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GateError(pub String);
+pub enum GateError {
+    /// Bad input, not a failed read: the entry is skipped.
+    Usage(String),
+    /// The forge rejected the credentials: abort the run.
+    Auth(String),
+}
+
+impl GateError {
+    /// Whether this failure aborts the run instead of skipping
+    /// the entry.
+    pub fn is_auth(&self) -> bool {
+        matches!(self, GateError::Auth(_))
+    }
+}
 
 impl fmt::Display for GateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dispatch gate usage error: {}", self.0)
+        match self {
+            GateError::Usage(message) => write!(f, "dispatch gate usage error: {message}"),
+            GateError::Auth(message) => write!(f, "dispatch gate auth error: {message}"),
+        }
     }
 }
 
@@ -1971,10 +1997,10 @@ pub struct GateInput {
 /// (`CheckFailed`) instead of reporting proceed.
 pub fn dispatch_gate(input: GateInput) -> Result<GateVerdict, GateError> {
     if input.package.is_empty() {
-        return Err(GateError("package must not be empty".to_string()));
+        return Err(GateError::Usage("package must not be empty".to_string()));
     }
     if input.devel_scmsync == Some(false) && !input.own_prs.is_empty() {
-        return Err(GateError(
+        return Err(GateError::Usage(
             "own Gitea PRs listed for a devel project without scmsync: the PR leg runs only on a scmsync devel project".to_string(),
         ));
     }
