@@ -407,7 +407,14 @@ impl<'a> Dispatcher<'a> {
             // outcome for it. Advance the cursor to it now, so a
             // later break in this iteration leaves the cursor on
             // the last entry actually evaluated, never on an
-            // unevaluated tail.
+            // unevaluated tail. The cursor before the advance is
+            // kept: an abort below (budget, auth) restores it, so
+            // the next run retries this entry — it recorded no
+            // outcome — instead of resuming after it and making
+            // it wait a full cycle. A gated, waiting, or skipped
+            // entry keeps the advanced cursor: its outcome is
+            // recorded, and rotation moves on.
+            let prev_cursor = queue.scan_cursor().map(str::to_string);
             queue.set_scan_cursor(Some(entry.package.clone()));
             // Dispatch gate (issue #40, component 5): the
             // preflight verdict for this package, before any budget
@@ -443,6 +450,7 @@ impl<'a> Dispatcher<'a> {
                         entry.package,
                         strip_newlines(&e.to_string())
                     );
+                    queue.set_scan_cursor(prev_cursor.clone());
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
                         "OBS authentication rejected ({}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD",
@@ -566,6 +574,7 @@ impl<'a> Dispatcher<'a> {
                         strip_newlines(&entry.package),
                         strip_newlines(&e.to_string())
                     );
+                    queue.set_scan_cursor(prev_cursor.clone());
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
                         "OBS authentication rejected ({}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD",
@@ -681,13 +690,16 @@ impl<'a> Dispatcher<'a> {
                     Ok(BudgetDecision::Proceed(res)) => reservation = Some(res),
                     Ok(BudgetDecision::Throttled { reason }) => {
                         eprintln!("budget throttled: {reason}; stopping dispatch");
+                        queue.set_scan_cursor(prev_cursor.clone());
                         break;
                     }
                     Ok(BudgetDecision::BudgetExhausted { reason }) => {
                         eprintln!("budget exhausted: {reason}; stopping dispatch");
+                        queue.set_scan_cursor(prev_cursor.clone());
                         break;
                     }
                     Err(e) => {
+                        queue.set_scan_cursor(prev_cursor.clone());
                         self.flush_on_abort(queue);
                         return Err(QueueError(format!(
                             "budget check failed ({e}); stopping dispatch"
@@ -836,6 +848,7 @@ impl<'a> Dispatcher<'a> {
                         // recorded, so its spend is not claimed either:
                         // the shared cleanup below releases the
                         // reservation and the lock.
+                        queue.set_scan_cursor(prev_cursor.clone());
                         self.flush_on_abort(queue);
                         return Err(QueueError(format!(
                         "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
@@ -1420,6 +1433,57 @@ mod tests {
         let third = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(third.outcomes[0].package, "c-pkg");
         assert_eq!(queue.scan_cursor(), Some("c-pkg"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn abort_restores_the_cursor_to_the_entry_before_the_aborted_one() {
+        // An abort (here: the gate rejecting the credentials on
+        // "b-pkg") must not move the cursor past the entry it
+        // aborted on: the entry recorded no outcome, so the next
+        // run retries it instead of resuming after it and making
+        // it wait a full cycle. The counterfactual is the batch-full
+        // cursor above — an evaluated entry keeps the advanced
+        // cursor, so "a-pkg" (planned this run) stays the cursor
+        // and the next run starts at "b-pkg".
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["a-pkg", "b-pkg"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("a-pkg", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate = AuthGateSource {
+            inner: allow_gate(),
+            fail_auth_for: "b-pkg".to_string(),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
+        assert!(
+            err.to_string().contains("authentication rejected"),
+            "expected an auth abort, got: {err}"
+        );
+        // "a-pkg" was evaluated (its planned outcome recorded);
+        // "b-pkg" recorded nothing, so the cursor is back on
+        // "a-pkg" and the next run retries "b-pkg" first. (The
+        // decisions are not asserted: in dry-run `record_decision`
+        // is a no-op, so the ledger stays empty here.)
+        assert_eq!(queue.scan_cursor(), Some("a-pkg"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
