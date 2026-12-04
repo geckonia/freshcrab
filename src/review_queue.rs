@@ -1066,10 +1066,23 @@ pub(crate) fn compact_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRe
 /// it inferred from its reference prefix (`obs:` / `gitea:`);
 /// a record whose reference names neither backend is dropped
 /// with a warning, never carried as an orphan no arm can act on.
+/// A record whose instance or reference contains the baseline
+/// separator `::` is dropped the same way: it cannot key a
+/// baseline entry (see `baseline_key`), and carrying it would
+/// panic the delta watch on every daemon cycle — a stale queue
+/// file from before enumeration rejected `::` aliases, or a hand
+/// edit, must degrade to a warning, never a crash loop.
 pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
     records
         .into_iter()
         .filter_map(|mut record| {
+            if record.instance.contains("::") || record.reference.contains("::") {
+                eprintln!(
+                    "warning: dropping review record {:?} / {:?} with '::' in instance or reference (cannot key a baseline entry)",
+                    record.instance, record.reference
+                );
+                return None;
+            }
             if record.backend.is_empty() {
                 if let Some(backend) = record
                     .reference
@@ -7599,6 +7612,32 @@ mod tests {
         assert_eq!(q.entries().len(), 1);
         assert_eq!(q.find("default", "obs:123").unwrap().backend, "obs");
         assert!(q.find("default", "garbage").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queue_load_drops_records_whose_parts_contain_the_separator() {
+        // A stale stored record with `::` in its instance or
+        // reference cannot key a baseline entry: it is dropped on
+        // load with a warning, never carried into the delta watch
+        // where it would crash the daemon loop on every cycle.
+        let path = tmp_path("repair-separator");
+        let bad_instance = ReviewRecord::new("obs:123", "foo::bar", "obs", "stale", "someone", None);
+        let bad_reference = ReviewRecord::new("obs::124", "default", "obs", "stale", "someone", None);
+        let good = ReviewRecord::new("obs:125", "default", "obs", "healthy", "someone", None);
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "entries": [],
+            "reviews": [bad_instance, bad_reference, good],
+        }))
+        .unwrap();
+        fs::write(&path, format!("{text}\n")).unwrap();
+        let mut store = Queue::open(&path).unwrap();
+        let q = ReviewQueue::new(&mut store);
+        assert_eq!(q.entries().len(), 1);
+        assert!(q.find("default", "obs:125").is_some());
+        assert!(q.find("foo::bar", "obs:123").is_none());
+        assert!(q.find("default", "obs::124").is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

@@ -1322,22 +1322,21 @@ fn target_project(repository: &str) -> &str {
 /// plus the handle (`<alias>::<reference>`), so the same `obs:<id>`
 /// on two instances is two entries, never one colliding row — the
 /// handle carries no host. The separator is `::`, so neither an
-/// instance alias nor a handle may contain it: the invariant is
-/// checked here — a `::` in either half would misparse in
-/// `baseline_instance` / `baseline_display` and attribute the
-/// entry to the wrong instance.
-fn baseline_key(instance: &str, reference: &str) -> String {
-    // A real assert, not debug-only: in release a "::" in either
-    // half would misparse silently in `baseline_instance` /
-    // `baseline_display` and attribute the entry to the wrong
-    // instance. Enumeration rejects "::" aliases, so this can
-    // only fire on a stale stored record — and then it must fail
-    // loudly, never miskey.
-    assert!(
-        !instance.contains("::") && !reference.contains("::"),
-        "baseline key parts must not contain '::': {instance:?} / {reference:?}"
-    );
-    format!("{instance}::{reference}")
+/// instance alias nor a handle may contain it: a `::` in either
+/// half would misparse in `baseline_instance` / `baseline_display`
+/// and attribute the entry to the wrong instance, so this returns
+/// None for such a record instead of keying it. It never asserts:
+/// stored data is untrusted input — a stale queue file (from
+/// before enumeration rejected `::` aliases) or a hand edit can
+/// carry `::` in either half, and an assert would crash the
+/// daemon loop on every cycle. Callers skip-and-warn the record
+/// instead (see `run_delta_watch`); load drops such records in
+/// `repair_review_records`.
+fn baseline_key(instance: &str, reference: &str) -> Option<String> {
+    if instance.contains("::") || reference.contains("::") {
+        return None;
+    }
+    Some(format!("{instance}::{reference}"))
 }
 
 /// The handle a baseline key displays as: the reference half. A
@@ -1522,6 +1521,27 @@ fn run_delta_watch(
     // record the run could not classify is not resolved away.
     let mut skipped_keys: Vec<String> = Vec::new();
     for record in queue.reviews() {
+        // A stored record whose instance or reference contains the
+        // separator cannot key a baseline entry at all. Skip it
+        // with a warning, like the legacy paths skip what they
+        // cannot classify — never panic on stored data. The load
+        // repair drops such records, so this fires only for a
+        // record that appeared after load; an open record's bare
+        // reference keeps a bare old baseline entry at the save
+        // (a keyed old entry resolves away — its instance no
+        // longer matches — which cleans the stale entry up), while
+        // a terminal record's entry resolves away as usual.
+        let Some(key) = baseline_key(&record.instance, &record.reference) else {
+            eprintln!(
+                "delta watch: skipping record with '::' in instance or reference: {} / {}",
+                strip_newlines(&record.instance),
+                strip_newlines(&record.reference)
+            );
+            if record.status != "terminal" {
+                skipped_keys.push(record.reference.clone());
+            }
+            continue;
+        };
         // Maintenance-ness is recorded for terminal records too:
         // a RESOLVE for a maintenance item aggregates into the
         // counted line instead of printing per-item, and the
@@ -1532,7 +1552,7 @@ fn run_delta_watch(
                 && target_project(&binding.target_repository) != FACTORY_PROJECT
             {
                 maintenance.insert(
-                    baseline_key(&record.instance, &record.reference),
+                    key.clone(),
                     is_maintenance_target(&binding.target_repository),
                 );
             }
@@ -1542,7 +1562,7 @@ fn run_delta_watch(
         }
         let Some(binding) = &record.binding else {
             skipped_no_binding += 1;
-            skipped_keys.push(baseline_key(&record.instance, &record.reference));
+            skipped_keys.push(key);
             continue;
         };
         match record.backend.as_str() {
@@ -1556,12 +1576,12 @@ fn run_delta_watch(
                 }
                 if target_project(&binding.target_repository) == FACTORY_PROJECT {
                     outgoing.insert(
-                        baseline_key(&record.instance, &record.reference),
+                        key,
                         record.status.clone(),
                     );
                 } else {
                     incoming.insert(
-                        baseline_key(&record.instance, &record.reference),
+                        key,
                         record.status.clone(),
                     );
                 }
@@ -1591,7 +1611,7 @@ fn run_delta_watch(
                 }
                 if gitea_user.as_deref() == Some(record.author.as_str()) {
                     prs.insert(
-                        baseline_key(&record.instance, &record.reference),
+                        key,
                         record.status.clone(),
                     );
                 }
@@ -2446,14 +2466,84 @@ mod delta_watch_tests {
     }
 
     #[test]
-    #[should_panic(expected = "must not contain '::'")]
     fn baseline_key_rejects_separator_in_parts() {
         // A "::" in either half would misparse in
         // `baseline_instance` / `baseline_display` and attribute
-        // the entry to the wrong instance: fail loudly, never
-        // miskey — enumeration rejects "::" aliases, so this can
-        // only fire on a stale stored record.
-        let _ = baseline_key("foo::bar", "obs:1");
+        // the entry to the wrong instance — so the key is refused,
+        // never miskeyed and never panicked on: stored data is
+        // untrusted input, and the caller skips-and-warns the
+        // record instead.
+        assert!(baseline_key("foo::bar", "obs:1").is_none());
+        assert!(baseline_key("default", "obs::1").is_none());
+        assert_eq!(
+            baseline_key("default", "obs:1").as_deref(),
+            Some("default::obs:1")
+        );
+    }
+
+    #[test]
+    fn delta_watch_skips_a_record_whose_parts_contain_the_separator() {
+        // A stale stored record with `::` in its instance (a queue
+        // file from before enumeration rejected such aliases, or a
+        // hand edit) must not crash the daemon loop: the record is
+        // skipped with a warning, the healthy records still refresh,
+        // and its bare old baseline entry carries forward at the
+        // save instead of reading as RESOLVE.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:1",
+            "foo::bar",
+            "obs",
+            "stale record",
+            "alice",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                target_repository: "openSUSE:Factory/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:2",
+            "default",
+            "obs",
+            "healthy record",
+            "alice",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                target_repository: "openSUSE:Factory/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        let mut outgoing = BTreeMap::new();
+        outgoing.insert("obs:1".to_string(), "open".to_string());
+        outgoing.insert("default::obs:2".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing,
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let identities = InstanceIdentities::new();
+        let instance_obs = std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        // The healthy record still refreshes, and the bad record's
+        // bare old entry carries forward instead of resolving away.
+        assert!(baseline.outgoing.contains_key("default::obs:2"));
+        assert!(baseline.outgoing.contains_key("obs:1"));
     }
 
     #[test]
