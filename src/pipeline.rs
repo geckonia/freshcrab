@@ -41,8 +41,7 @@ use crate::review_queue::{
     acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
     freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
     notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments, refresh_signals,
-    request_changes, review_stage_ready, ActionBudget, PullRequestSource,
-    ReviewStage,
+    request_changes, review_stage_ready, ActionBudget, PullRequestSource, ReviewStage,
 };
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
