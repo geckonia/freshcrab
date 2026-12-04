@@ -1010,7 +1010,10 @@ fn is_transient_geectl_error(error: &GeectlError) -> bool {
 }
 
 /// Resolve one package's devel project, retrying transient forge
-/// errors up to three attempts. The successful names are kept as
+/// errors up to three attempts, with a short backoff between
+/// attempts: a 429 (mapped to ServerError by geectl) retried at
+/// once only deepens the rate limit, and a flaky 500 needs a beat
+/// to recover. The successful names are kept as
 /// the loop goes, so a failure late in the set does not discard
 /// the names already resolved — only the fallback to unscoped
 /// discovery discards them, after the retries.
@@ -1020,11 +1023,14 @@ fn devel_project_with_retry(
     package: &str,
 ) -> Result<Option<(String, String)>, GeectlError> {
     let mut last_error = None;
-    for _ in 0..3 {
+    for attempt in 0..3 {
         match obs.devel_project(project, package) {
             Ok(found) => return Ok(found),
             Err(e) if is_transient_geectl_error(&e) => last_error = Some(e),
             Err(e) => return Err(e),
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
         }
     }
     Err(last_error.expect("three attempts leave an error"))
