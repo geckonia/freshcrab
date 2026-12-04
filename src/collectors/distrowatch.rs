@@ -681,11 +681,8 @@ mod tests {
         );
         // The counterfactual: a table left open with every row
         // closed still reads as truncated after complete rows.
-        let err = parse_distrowatch_page(
-            "<table><tr><td>foo</td><td>2.0</td></tr>",
-            "foo",
-        )
-        .unwrap_err();
+        let err =
+            parse_distrowatch_page("<table><tr><td>foo</td><td>2.0</td></tr>", "foo").unwrap_err();
         assert!(
             err.to_string().contains("truncated after complete rows"),
             "unexpected error: {err}"
