@@ -43,6 +43,10 @@ fs2 = "0.4"
 sha2 = "0.11"
 # Base64 for the HTTP Basic auth header.
 base64 = "0.23"
+# Percent-encoding for URL path/query values (src/collectors/mod.rs):
+# the hand-rolled loops are replaced by the crate's encode sets
+# (2.3.2 is already in the lock via ureq; no new transitive deps).
+percent-encoding = "2"
 # Regex for the scope predicates (src/scope.rs): the literal
 # Factory/Leap repo patterns and the optional widening patterns.
 regex = "1"
