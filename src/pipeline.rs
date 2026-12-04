@@ -952,20 +952,24 @@ fn discovery_for_gate(fresh: Option<ReviewerDiscoveryRecord>) -> Option<Reviewer
 /// The devel name matters because a contributor item for a queued
 /// package targets the devel package, not the Factory name — a
 /// filter on Factory names alone would drop it and let the gate
-/// file over a contributor's submission. Returns None when the
-/// set cannot be built soundly — no default OBS client, or a
-/// devel lookup failed — and the caller runs unscoped discovery
-/// instead: dropping a row whose devel name is unknown would
-/// silently lose a contributor item for a renamed devel package.
-/// A package with no devel project contributes only its Factory
-/// name (there is no devel name to miss). An empty queue scopes
-/// to the empty set: no queued package matches, so only rows
-/// with no parsable target (kept by design) are classified.
+/// file over a contributor's submission. Returns the set plus the
+/// queued names whose devel name could not be resolved: a
+/// persistent devel failure fails closed only for the affected
+/// package(s) — their names are recorded in the discovery record
+/// and the gate CheckFaileds them — instead of discarding the
+/// whole set and running unscoped, which truncates fail-closed on
+/// busy instances and blocks every filing. A package with no
+/// devel project contributes only its Factory name (there is no
+/// devel name to miss), and a package with no default OBS client
+/// contributes only its Factory name and is listed as unresolved.
+/// An empty queue scopes to the empty set: no queued package
+/// matches, so only rows with no parsable target (kept by design)
+/// are classified.
 fn queued_package_set(
     geectl_http: &dyn geectl::http::HttpClient,
     queue: &Queue,
     scan: &crate::review_queue::InstanceScan,
-) -> Option<std::collections::BTreeSet<String>> {
+) -> (std::collections::BTreeSet<String>, Vec<String>) {
     // Pending entries plus in_progress ones: the dispatcher
     // resets stranded in_progress back to pending after discovery
     // and dispatches them in the same run. The set only widens the
@@ -978,33 +982,64 @@ fn queued_package_set(
         .map(|entry| entry.package.clone())
         .collect();
     if packages.is_empty() {
-        return Some(packages);
+        return (packages, Vec::new());
     }
     // The default instance is the production OBS: devel projects
-    // are resolved against Factory there, and only there.
-    let default = scan
+    // are resolved against Factory there, and only there. Match
+    // it by URL, not by the literal "default" alias: enumeration
+    // dedups by URL keeping the named alias, so a named alias
+    // shadowing the production URL leaves no entry with alias
+    // "default" carrying OBS credentials, and an alias-only
+    // lookup would miss the instance that actually files there.
+    // The alias is the fallback for configs whose default OBS is
+    // not production (a custom obs_url): there the URL match
+    // finds nothing and the alias still resolves. No wider
+    // fallback: any credentials-bearing instance could be a
+    // different OBS, and resolving devel names against the wrong
+    // one would scope the run against the wrong instance.
+    // Without either, every package is unresolved: the set keeps
+    // only the Factory names, and the gate fails each package
+    // closed on its own name instead of running unscoped.
+    let mut unresolved: Vec<String> = Vec::new();
+    let Some(default) = scan
         .instances
         .iter()
-        .find(|instance| instance.alias == "default" && instance.obs_credentials.is_some())?;
+        .find(|instance| {
+            instance.obs_credentials.is_some()
+                && geectl::auth::same_api_url(&instance.url, geectl::obs::OBS_API_BASE)
+                    .unwrap_or(false)
+        })
+        .or_else(|| {
+            scan.instances.iter().find(|instance| {
+                instance.alias == "default" && instance.obs_credentials.is_some()
+            })
+        })
+    else {
+        unresolved.extend(packages.iter().cloned());
+        return (packages, unresolved);
+    };
     let clients = instance_clients(geectl_http, default);
-    let obs = clients.obs?;
+    let Some(obs) = clients.obs else {
+        unresolved.extend(packages.iter().cloned());
+        return (packages, unresolved);
+    };
     for package in packages.clone() {
         // A single flaky devel read must not discard the whole
-        // scope set: retry transient errors and only fall back to
-        // unscoped discovery when the retries are exhausted. A
-        // package whose devel name cannot be resolved contributes
-        // only its Factory name if kept — a contributor item
-        // targeting the unknown devel name would be silently
-        // dropped — so a persistent failure still returns None.
+        // scope set: retry transient errors first. A package whose
+        // devel name still cannot be resolved contributes only
+        // its Factory name and is listed as unresolved — a
+        // contributor item targeting the unknown devel name would
+        // otherwise be silently dropped, so the gate fails that
+        // package closed instead of filing over it.
         match devel_project_with_retry(&obs, FACTORY_PROJECT, &package) {
             Ok(Some((_, devel_package))) => {
                 packages.insert(devel_package);
             }
             Ok(None) => {}
-            Err(_) => return None,
+            Err(_) => unresolved.push(package),
         }
     }
-    Some(packages)
+    (packages, unresolved)
 }
 
 /// True when a geectl error is transient: retrying may succeed.
@@ -1310,6 +1345,7 @@ fn run_reviewer_discovery_with(
         Some(ReviewerDiscoveryRecord {
             recorded_at: now_iso(),
             instances,
+            unresolved_devel_packages,
         })
     };
     if let Some(record) = &fresh {
@@ -2152,6 +2188,20 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // run") and by the watcher coverage verdict — it is not
         // silent, it just does not block this filing.
         if let Some(record) = &self.reviewer_discovery {
+            // A package whose devel name could not be resolved
+            // this run fails closed on its own: the scope may have
+            // dropped its contributor rows, so the gate must not
+            // PROCEED over them — but only that package waits, not
+            // the whole batch.
+            if record
+                .unresolved_devel_packages
+                .iter()
+                .any(|name| name == package)
+            {
+                input_errors.push(format!(
+                    "reviewer discovery: devel name for {package} could not be resolved: the scope may have dropped its contributor rows"
+                ));
+            }
             for instance in &record.instances {
                 if let Some(filing) = &self.filing_alias {
                     if &instance.alias != filing {
@@ -3504,6 +3554,7 @@ mod discovery_tests {
     #[test]
     fn discovery_for_gate_uses_only_the_fresh_record() {
         let fresh = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-03T00:00:00Z".to_string(),
             instances: Vec::new(),
         };
@@ -3667,7 +3718,8 @@ mod discovery_tests {
             }],
             unscannable: Vec::new(),
         };
-        let set = queued_package_set(&http, &queue, &scan).expect("set built");
+        let (set, unresolved) = queued_package_set(&http, &queue, &scan);
+        assert!(unresolved.is_empty());
         assert_eq!(
             set,
             [
@@ -3725,7 +3777,8 @@ mod discovery_tests {
             }],
             unscannable: Vec::new(),
         };
-        let set = queued_package_set(&http, &queue, &scan).expect("set built");
+        let (set, unresolved) = queued_package_set(&http, &queue, &scan);
+        assert!(unresolved.is_empty());
         assert_eq!(
             set,
             ["foo".to_string(), "foo-renamed".to_string()]
@@ -3737,11 +3790,13 @@ mod discovery_tests {
     }
 
     #[test]
-    fn queued_package_set_fails_closed_on_a_devel_read_error() {
+    fn queued_package_set_keeps_the_set_and_lists_the_failed_package() {
         // A devel lookup that fails (not a 404 — a real error)
-        // leaves the devel name unknown, so the set is not built
-        // at all: the caller runs unscoped discovery instead of
-        // dropping rows whose devel name it cannot prove.
+        // leaves that package's devel name unknown, so the set
+        // keeps the Factory name and lists the package as
+        // unresolved: the gate fails only that package closed
+        // instead of discarding the whole scope and running
+        // unscoped over every queued package.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
@@ -3778,7 +3833,74 @@ mod discovery_tests {
             }],
             unscannable: Vec::new(),
         };
-        assert!(queued_package_set(&http, &queue, &scan).is_none());
+        let (set, unresolved) = queued_package_set(&http, &queue, &scan);
+        assert_eq!(set, ["foo".to_string()].into_iter().collect());
+        assert_eq!(unresolved, vec!["foo".to_string()]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queued_package_set_uses_the_named_alias_shadowing_the_default_url() {
+        // Enumeration dedups by URL keeping the named alias, so
+        // when a named alias shadows the production URL there is
+        // no entry with alias "default" carrying OBS credentials
+        // — an alias-only lookup would leave every package
+        // unresolved. The match is by production URL, so the
+        // shadowing instance resolves the devel name.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
+        );
+        let scan = InstanceScan {
+            instances: vec![
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://api.opensuse.org".to_string(),
+                    obs_credentials: None,
+                    gitea_credentials: None,
+                    obs_error: None,
+                    gitea_error: None,
+                },
+                Instance {
+                    alias: "api".to_string(),
+                    url: "https://api.opensuse.org".to_string(),
+                    obs_credentials: Some(Credentials::Basic {
+                        username: "scarabeusiv".to_string(),
+                        password: "secret".to_string(),
+                    }),
+                    gitea_credentials: None,
+                    obs_error: None,
+                    gitea_error: None,
+                },
+            ],
+            unscannable: Vec::new(),
+        };
+        let (set, unresolved) = queued_package_set(&http, &queue, &scan);
+        assert!(unresolved.is_empty());
+        assert_eq!(
+            set,
+            ["foo".to_string(), "foo-renamed".to_string()]
+                .into_iter()
+                .collect()
+        );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
@@ -4040,6 +4162,7 @@ mod gate_tests {
 
     fn discovery_record(bucket_c: Vec<ReviewerDiscoveryBucketItem>) -> ReviewerDiscoveryRecord {
         ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-02T00:00:00Z".to_string(),
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "api".to_string(),
@@ -4197,6 +4320,7 @@ mod gate_tests {
     /// ran and found nothing pending anywhere.
     fn empty_discovery_record() -> ReviewerDiscoveryRecord {
         ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-02T00:00:00Z".to_string(),
             instances: Vec::new(),
         }
@@ -4375,6 +4499,7 @@ mod gate_tests {
             UpdateKind::Routine,
         );
         let merged = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-04T00:00:00Z".to_string(),
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "default".to_string(),
@@ -4404,6 +4529,7 @@ mod gate_tests {
         );
         // The counterfactual: the split pair fails closed.
         let split = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-04T00:00:00Z".to_string(),
             instances: vec![
                 ReviewerDiscoveryInstance {
@@ -4750,6 +4876,7 @@ mod gate_tests {
         let path = tmp_path();
         let queue = Queue::open(&path).unwrap();
         let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-02T00:00:00Z".to_string(),
             instances: vec![
                 ReviewerDiscoveryInstance {
@@ -4798,6 +4925,7 @@ mod gate_tests {
         let path = tmp_path();
         let queue = Queue::open(&path).unwrap();
         let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-02T00:00:00Z".to_string(),
             instances: vec![
                 ReviewerDiscoveryInstance {
@@ -4835,6 +4963,65 @@ mod gate_tests {
     }
 
     #[test]
+    fn gate_unresolved_devel_package_fails_closed_only_for_that_package() {
+        // A package whose devel name could not be resolved this
+        // run fails closed on its own: the scope may have dropped
+        // its contributor rows. Every other package is unaffected
+        // — the failure does not degrade the whole batch.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: vec!["foo".to_string()],
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "api".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: "known".to_string(),
+                gitea_leg: "known".to_string(),
+                complete: true,
+                ..Default::default()
+            }],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|error| error.contains("devel name for foo could not be resolved")),
+            "expected the unresolved-devel error, got {:?}",
+            input.input_errors
+        );
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+        let other = source
+            .gate_input(&queue, "bar", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        // (The fake has no canned devel lookup for bar, so the
+        // gate reports that separately — the point here is only
+        // that the unresolved-devel failure does not leak onto
+        // an unrelated package.)
+        assert!(
+            !other
+                .input_errors
+                .iter()
+                .any(|error| error.contains("could not be resolved")),
+            "an unrelated package must not inherit the failure: {:?}",
+            other.input_errors
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn gate_contributor_on_other_instance_does_not_gate_filing() {
         // A contributor item on a non-filing instance must not
         // INCOMING-gate a filing on the first: the gate files on
@@ -4843,6 +5030,7 @@ mod gate_tests {
         let path = tmp_path();
         let queue = Queue::open(&path).unwrap();
         let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-02T00:00:00Z".to_string(),
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "other".to_string(),
@@ -5074,6 +5262,7 @@ mod gate_tests {
         let path = tmp_path();
         let queue = Queue::open(&path).unwrap();
         let incomplete = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-02T00:00:00Z".to_string(),
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "api".to_string(),
