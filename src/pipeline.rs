@@ -41,7 +41,7 @@ use crate::review_queue::{
     acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
     freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
     notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments, refresh_signals,
-    request_changes, review_stage_ready, target_package, ActionBudget, PullRequestSource,
+    request_changes, review_stage_ready, ActionBudget, PullRequestSource,
     ReviewStage,
 };
 use crate::watcher::{WatchCoverage, Watcher};
@@ -2350,7 +2350,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
             // it fails the gate closed instead of being silently
             // skipped — filing over a record the gate cannot read
             // would submit on top of an unknown in-flight update.
-            let Some(target) = target_package(&binding.target_repository) else {
+            let Some((_, target)) = split_repository(&binding.target_repository) else {
                 input_errors.push(format!(
                     "unparsable target repository for review record {}: {:?}",
                     record.reference, binding.target_repository
@@ -4594,6 +4594,44 @@ mod gate_tests {
             "input_errors was: {:?}",
             input.input_errors
         );
+    }
+
+    #[test]
+    fn gate_multi_slash_binding_target_fails_closed() {
+        // A stored binding with a multi-slash target (`a/b/c`,
+        // a hand edit or a corrupt queue file — no forge emits a
+        // second slash) must fail the gate closed, not be silently
+        // skipped: the loose last-segment parse read `c`, which
+        // matches neither the queued package nor its devel name,
+        // so the record dropped out of the in-flight check and
+        // the gate filed over it. The strict split reads it as
+        // unparsable, like a target naming no package at all.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:1", "default", "alice", "a/b/c"));
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            None,
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|error| error.contains("unparsable target repository for review record obs:1")),
+            "expected the unparsable-target error, got {:?}",
+            input.input_errors
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
