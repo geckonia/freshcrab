@@ -1030,6 +1030,20 @@ fn devel_project_with_retry(
     Err(last_error.expect("three attempts leave an error"))
 }
 
+/// The discovery budgets for a scoped run over `set_len` queued
+/// package names: the row cap allows ten rows per name (at least
+/// the unscoped 50), and the detail budget allows four reads per
+/// kept row in each leg (one show plus up to three follow-up
+/// reads), shared across both legs — eight reads per kept row in
+/// total. The budgets are derived from the queued set size, never
+/// uncapped: the search still returns every open row on the
+/// instance, and fetching the detail for each of them would
+/// exhaust rate limits and stall dispatch.
+fn scoped_discovery_budgets(set_len: usize) -> (usize, usize) {
+    let rows = set_len.saturating_mul(10).max(50);
+    (rows, rows.saturating_mul(8))
+}
+
 fn run_reviewer_discovery_with(
     geectl_http: &dyn geectl::http::HttpClient,
     queue: &mut Queue,
@@ -2409,6 +2423,20 @@ mod delta_watch_tests {
         assert!(!key_skipped("default::obs:124", &skipped));
         assert!(!key_skipped("obs:124", &skipped));
         assert!(!key_skipped("default::obs:123", &[]));
+    }
+
+    #[test]
+    fn scoped_discovery_budgets_stay_bounded() {
+        // The bound derives from the queued set size, never
+        // uncapped: a busy instance's search returns every open
+        // row, so the row cap and the detail budget must both
+        // follow from the set — ten rows per name (at least the
+        // unscoped 50), eight detail reads per kept row.
+        assert_eq!(scoped_discovery_budgets(0), (50, 400));
+        assert_eq!(scoped_discovery_budgets(1), (50, 400));
+        assert_eq!(scoped_discovery_budgets(3), (50, 400));
+        assert_eq!(scoped_discovery_budgets(10), (100, 800));
+        assert_eq!(scoped_discovery_budgets(100), (1000, 8000));
     }
 
     #[test]

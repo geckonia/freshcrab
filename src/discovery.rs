@@ -1533,18 +1533,52 @@ impl SourceHead for ObsClient<'_> {
 /// (where "bad" also covers STALE rows), then the rest in server
 /// order. A Gitea closed-not-merged row counts as a decline
 /// (`Closed` — Gitea has no declined state, and `Declined` is
-/// OBS-only). The row cap gives declines at most half the rows
-/// so open rows always get a share, and backfills the leftover
-/// slots from declines when the open rows are short, announcing
-/// the cut. Past the detail budget,
-/// rows carry "(not fetched: detail budget reached)" for the
-/// lookups and "; STALE not checked (detail budget reached)".
+/// OBS-only).
+///
+/// One accounting pass, one invariant: the row set and the detail
+/// budget are computed together, and detail work (the STALE check)
+/// runs only for rows the view shows. The pass is select, then
+/// detail, then order:
+///
+/// 1. Select: partition the summaries into declines and the rest in
+///    server order, then take under the row limit — declines take at
+///    most half the rows so open rows always get a share (at least
+///    one decline when declines exist, so a limit of 1 still shows
+///    one), the rest fill the remaining slots, and leftover slots
+///    backfill from the declines the cap cut. No detail work happens
+///    here: nothing is fetched, no budget is spent, so a row the cap
+///    hides can never burn a lookup.
+/// 2. Detail: the STALE check runs only for the selected rows, and
+///    only for non-decline OBS rows — STALE is meaningless on a
+///    decline (a closed request has no live source to go stale
+///    against). The detail budget follows from the selected set: at
+///    most [`STALE_LOOKUPS_PER_ROW`] lookups per selected row,
+///    capped by the configured maximum, so the budget can never
+///    exceed what the shown rows can spend.
+/// 3. Order: the shown rows sort declines first, then STALE, then
+///    the rest (stable, so server order holds inside each group).
+///    Past the detail budget, rows carry "(not fetched: detail
+///    budget reached)" for the lookups and "; STALE not checked
+///    (detail budget reached)".
+///
+/// One behavior follows from the order: open rows survive the cap
+/// in server order, not stale-first — STALE is only known after
+/// the detail phase, so it cannot decide cap survival without
+/// spending the budget on rows the cap hides. STALE still orders
+/// the shown rows. When nothing is capped the result is identical
+/// to before: every row is shown in the same order.
 fn is_decline(status: PullRequestStatus) -> bool {
     matches!(
         status,
         PullRequestStatus::Declined | PullRequestStatus::Closed
     )
 }
+
+/// The lookups one row's STALE check spends at most: the detail
+/// fetch, the current listing, and the pinned listing
+/// (`stale_for` spends one per read, each guarded by the budget
+/// and the deadline, so a row that fails early spends fewer).
+const STALE_LOOKUPS_PER_ROW: usize = 3;
 
 pub fn status_view(
     source: &dyn PullRequestSource,
@@ -1553,32 +1587,90 @@ pub fn status_view(
     opts: StatusOpts,
 ) -> StatusView {
     let total = summaries.len();
-    let mut lookups = 0usize;
     let detail_deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(opts.detail_deadline_secs);
-    let mut rows: Vec<StatusRow> = Vec::new();
+
+    // 1. Select: declines and the rest, each in server order. No
+    // detail work happens here.
+    let mut declines: Vec<&PullRequestSummary> = Vec::new();
+    let mut rest: Vec<&PullRequestSummary> = Vec::new();
     for summary in &summaries {
-        let mut stale = if is_decline(summary.status) {
-            StaleState::NotChecked {
-                reason: "declined".to_string(),
-            }
+        if is_decline(summary.status) {
+            declines.push(summary);
         } else {
-            StaleState::NotChecked {
-                reason: "not an OBS submit request".to_string(),
-            }
+            rest.push(summary);
+        }
+    }
+    let limit = opts.row_limit.unwrap_or(0);
+    let mut truncated = false;
+    let mut warnings = Vec::new();
+    let mut selected: Vec<&PullRequestSummary> = Vec::new();
+    if limit > 0 && total > limit {
+        // Declines are capped at half the limit: keeping every
+        // decline unconditionally lets closed history saturate the
+        // view and hide every open row. The cap guarantees open
+        // rows always get at least half the view when they exist.
+        // The cap is at least one when declines exist, so a limit
+        // of 1 still shows a decline instead of an empty view.
+        // And the cap backfills: when the open rows are fewer
+        // than the remaining slots, the declines the cap cut fill
+        // the leftover slots instead of leaving the view short —
+        // declines are the most important rows.
+        let decline_cap = (limit / 2).max(1);
+        let mut declines = declines.into_iter();
+        selected.extend(declines.by_ref().take(decline_cap));
+        let remaining = limit.saturating_sub(selected.len());
+        selected.extend(rest.into_iter().take(remaining));
+        let leftover = limit.saturating_sub(selected.len());
+        selected.extend(declines.take(leftover));
+        truncated = true;
+        warnings.push(format!(
+            "{} of {} shown — row limit {} (uncapped with no limit)",
+            selected.len(),
+            total,
+            limit
+        ));
+    } else {
+        selected.extend(declines);
+        selected.extend(rest);
+    }
+
+    // 2. Detail: STALE only for the selected rows. The budget
+    // follows from the selected set: a row's STALE check spends at
+    // most STALE_LOOKUPS_PER_ROW lookups, so the pass never budgets
+    // more than the shown rows can spend — and never spends on a
+    // row the cap hid or on a decline.
+    let stale_candidates = selected
+        .iter()
+        .filter(|summary| {
+            matches!(summary.reference, PullRequestRef::Obs(_)) && !is_decline(summary.status)
+        })
+        .count();
+    let detail_budget = opts
+        .max_detail_lookups
+        .min(stale_candidates.saturating_mul(STALE_LOOKUPS_PER_ROW));
+    let mut lookups = 0usize;
+    let mut rows: Vec<StatusRow> = Vec::new();
+    for summary in selected {
+        let mut stale = StaleState::NotChecked {
+            reason: if is_decline(summary.status) {
+                "declined".to_string()
+            } else {
+                "not an OBS submit request".to_string()
+            },
         };
         let mut note = String::new();
         // STALE is meaningless on a decline — a closed request has
         // no live source to go stale against — and the detail
-        // budget is shared, so checking declines first would burn
-        // the lookups the open rows need. Declines read NotChecked.
+        // budget is shared, so checking declines would burn the
+        // lookups the open rows need. Declines read NotChecked.
         if matches!(summary.reference, PullRequestRef::Obs(_)) && !is_decline(summary.status) {
             let (state, row_note) = stale_for(
                 source,
                 heads,
                 summary,
                 &mut lookups,
-                opts.max_detail_lookups,
+                detail_budget,
                 detail_deadline,
             );
             stale = state;
@@ -1593,62 +1685,22 @@ pub fn status_view(
             note,
         });
     }
-    // Declines first, then STALE rows, then the rest in order.
+
+    // 3. Order: declines first, then STALE rows, then the rest.
     rows.sort_by_key(|row| {
         (
             !is_decline(row.status),
             !matches!(row.stale, StaleState::Stale { .. }),
         )
     });
-    let mut view = StatusView {
+    let shown = rows.len();
+    StatusView {
         rows,
-        shown: 0,
+        shown,
         total,
-        truncated: false,
-        warnings: Vec::new(),
-    };
-    let limit = opts.row_limit.unwrap_or(0);
-    if limit > 0 && view.rows.len() > limit {
-        let declines: Vec<StatusRow> = view
-            .rows
-            .iter()
-            .filter(|row| is_decline(row.status))
-            .cloned()
-            .collect();
-        let rest: Vec<StatusRow> = view
-            .rows
-            .iter()
-            .filter(|row| !is_decline(row.status))
-            .cloned()
-            .collect();
-        // Declines are capped at half the limit: keeping every
-        // decline unconditionally lets closed history saturate the
-        // view and hide every open row. The cap guarantees open
-        // rows always get at least half the view when they exist.
-        // The cap is at least one when declines exist, so a limit
-        // of 1 still shows a decline instead of an empty view.
-        // And the cap backfills: when the open rows are fewer
-        // than the remaining slots, the declines the cap cut fill
-        // the leftover slots instead of leaving the view short —
-        // declines are the most important rows.
-        let decline_cap = (limit / 2).max(1);
-        let mut declines = declines.into_iter();
-        let mut kept: Vec<StatusRow> = declines.by_ref().take(decline_cap).collect();
-        let remaining = limit.saturating_sub(kept.len());
-        kept.extend(rest.into_iter().take(remaining));
-        let leftover = limit.saturating_sub(kept.len());
-        kept.extend(declines.take(leftover));
-        view.rows = kept;
-        view.truncated = true;
-        view.warnings.push(format!(
-            "{} of {} shown — row limit {} (uncapped with no limit)",
-            view.rows.len(),
-            total,
-            limit
-        ));
+        truncated,
+        warnings,
     }
-    view.shown = view.rows.len();
-    view
 }
 
 /// STALE detection for one OBS summary: an expanded file
@@ -2099,6 +2151,10 @@ mod tests {
         obs: Vec<PullRequestSummary>,
         gitea: Vec<PullRequestSummary>,
         details: BTreeMap<String, PullRequest>,
+        /// Every reference `show` was called for, in call order:
+        /// the record that proves STALE ran only for the rows the
+        /// view shows, never for rows the cap hid.
+        shown: std::cell::RefCell<Vec<String>>,
         maintainers: BTreeMap<String, Vec<NamedRole>>,
         project_maintainers: BTreeMap<String, Vec<String>>,
         reviewers: BTreeMap<(String, String), Vec<String>>,
@@ -2123,6 +2179,7 @@ mod tests {
                 gitea_error: None,
                 detail_error: None,
                 requests: BTreeMap::new(),
+                shown: std::cell::RefCell::new(Vec::new()),
             }
         }
     }
@@ -2150,6 +2207,7 @@ mod tests {
         }
 
         fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
+            self.shown.borrow_mut().push(reference.to_string());
             if let Some(message) = &self.detail_error {
                 return Err(geectl_error(message));
             }
@@ -3787,6 +3845,38 @@ mod tests {
         assert_eq!(view.rows[0].status, PullRequestStatus::Declined);
         assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
         assert!(matches!(view.rows[1].stale, StaleState::Stale { .. }));
+    }
+
+    #[test]
+    fn status_stale_never_runs_on_rows_the_cap_hides() {
+        // 45 open rows at the default limit of 40: the cap hides
+        // the last 5 in server order. STALE is detail work, so it
+        // runs only for the 40 shown rows — the hidden rows are
+        // never fetched, even though their details exist. The old
+        // scattered accounting ran the check for every summary
+        // before the cap, burning the budget on rows the view
+        // never shows.
+        let mut source = FakeSource::new();
+        let heads = FakeHeads::new();
+        let mut summaries = Vec::new();
+        for id in 1..=45 {
+            let reference = PullRequestRef::Obs(id);
+            let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
+            source.details.insert(format!("obs:{id}"), pr);
+            summaries.push(summary(reference, "alice", PullRequestStatus::Open));
+        }
+        let view = status_view(&source, &heads, summaries, StatusOpts::default());
+        assert_eq!(view.total, 45);
+        assert_eq!(view.shown, 40);
+        assert!(view.truncated);
+        let shown = source.shown.borrow();
+        assert_eq!(shown.len(), 40);
+        for id in 41..=45 {
+            assert!(
+                !shown.contains(&format!("obs:{id}")),
+                "hidden row obs:{id} was fetched"
+            );
+        }
     }
 
     #[test]
