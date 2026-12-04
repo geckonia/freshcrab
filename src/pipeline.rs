@@ -1010,9 +1010,9 @@ fn queued_package_set(
                     .unwrap_or(false)
         })
         .or_else(|| {
-            scan.instances.iter().find(|instance| {
-                instance.alias == "default" && instance.obs_credentials.is_some()
-            })
+            scan.instances
+                .iter()
+                .find(|instance| instance.alias == "default" && instance.obs_credentials.is_some())
         })
     else {
         unresolved.extend(packages.iter().cloned());
@@ -1228,7 +1228,11 @@ fn run_reviewer_discovery_with(
         // prefix — no second one — and the leg reasons are
         // forge-influenced, so every line is stripped.
         for warning in &discovery.warnings {
-            eprintln!("reviewer discovery: {} {}", strip_newlines(alias), strip_newlines(warning));
+            eprintln!(
+                "reviewer discovery: {} {}",
+                strip_newlines(alias),
+                strip_newlines(warning)
+            );
         }
         for item in &discovery.unknown_items {
             eprintln!(
@@ -1669,7 +1673,10 @@ fn run_delta_watch(
         );
     }
     if !refresh_failed_obs.is_empty() {
-        let mut failed: Vec<String> = refresh_failed_obs.iter().map(|name| strip_newlines(name)).collect();
+        let mut failed: Vec<String> = refresh_failed_obs
+            .iter()
+            .map(|name| strip_newlines(name))
+            .collect();
         failed.sort_unstable();
         eprintln!(
             "delta watch: OBS leg failed on {} this run; submission baseline kept for those instances",
@@ -1677,7 +1684,10 @@ fn run_delta_watch(
         );
     }
     if !refresh_failed_gitea.is_empty() {
-        let mut failed: Vec<String> = refresh_failed_gitea.iter().map(|name| strip_newlines(name)).collect();
+        let mut failed: Vec<String> = refresh_failed_gitea
+            .iter()
+            .map(|name| strip_newlines(name))
+            .collect();
         failed.sort_unstable();
         eprintln!(
             "delta watch: Gitea leg failed on {} this run; pull-request baseline kept for those instances",
@@ -1685,7 +1695,10 @@ fn run_delta_watch(
         );
     }
     if !prs_identity_unknown.is_empty() {
-        let mut unknown: Vec<String> = prs_identity_unknown.iter().map(|name| strip_newlines(name)).collect();
+        let mut unknown: Vec<String> = prs_identity_unknown
+            .iter()
+            .map(|name| strip_newlines(name))
+            .collect();
         unknown.sort_unstable();
         eprintln!(
             "delta watch: Gitea identity unresolved on {} this run; pull-request baseline kept for those instances",
@@ -1712,12 +1725,18 @@ fn run_delta_watch(
             prs.len()
         );
         if !deferred_obs.is_empty() {
-            let mut deferred: Vec<String> = deferred_obs.iter().map(|name| strip_newlines(name)).collect();
+            let mut deferred: Vec<String> = deferred_obs
+                .iter()
+                .map(|name| strip_newlines(name))
+                .collect();
             deferred.sort_unstable();
             detail.push_str(&format!("; OBS deferred on {}", deferred.join(", ")));
         }
         if !deferred_prs.is_empty() {
-            let mut deferred: Vec<String> = deferred_prs.iter().map(|name| strip_newlines(name)).collect();
+            let mut deferred: Vec<String> = deferred_prs
+                .iter()
+                .map(|name| strip_newlines(name))
+                .collect();
             deferred.sort_unstable();
             detail.push_str(&format!("; prs deferred on {}", deferred.join(", ")));
         }
