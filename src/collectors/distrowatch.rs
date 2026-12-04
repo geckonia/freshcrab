@@ -2,281 +2,179 @@
 //!
 //! Distrowatch lists package versions per distribution in an HTML table.
 //! It is a secondary signal: a Distrowatch-only candidate never confirms
-//! on its own (see `crate::collectors`). The parser is scoped to table
-//! rows: within a `<tr>`, the first two `<td>` cells are (package,
-//! version), with any nested tags stripped. Pairing inside a row (not
-//! across the whole document) means a stray cell in an ad or header row
-//! cannot misalign the package rows, and stripping tags keeps a nested
-//! `<a>` out of the version string. The scan matches row and cell tags
-//! case-insensitively with a tag-boundary check, so `<TR>` and
-//! `<td class="x">` parse while `<track>` and `<tdfoo>` do not.
+//! on its own (see `crate::collectors`). The page is parsed with a real
+//! HTML parser (`scraper` over `html5ever`), not string scanning: tag
+//! case, nested tags, entities, `<script>` blocks and comments are all
+//! handled by the parser, by construction. The hand-rolled scanner kept
+//! producing a new edge case every review round — a `<tr` inside a
+//! footer script, a missing `</tr>` merging two rows — so the
+//! extraction is the parser's now.
+//!
+//! Two completeness invariants cannot be read off the parsed tree:
+//! the HTML tree builder recovers a missing `</tr>` or `</table>`
+//! silently (implied end tags, per the spec), so a truncated page
+//! would read as a clean miss. They are checked first, on the token
+//! stream from `html5ever`'s tokenizer (`validate_table_shape`): a
+//! row that opens inside another row, a row that never closes before
+//! the table closes, and a table that never closes are all
+//! truncation, read Lost. The tokenizer — not string scanning —
+//! decides what is a tag: a `<tr` inside a `<script>` block or a
+//! comment is character data, never a row, and `<track>` is a
+//! different element, never a row start.
 
 use crate::collectors::{Candidate, Collector};
 use crate::http::{HttpClient, HttpError};
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{
+    BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
+use scraper::{Html, Selector};
+use std::cell::Cell;
 
 pub const DISTROWATCH_URL: &str = "https://distrowatch.com/table.php?distribution=opensuse";
 
-/// Strip HTML tags from a string (e.g. a nested `<a>` inside a cell),
-/// leaving the text. A `<` without a matching `>` drops the rest.
-fn strip_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for ch in text.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
+/// The table shape the token stream must show, recorded by the
+/// [`TokenSink`] below: whether a table opened and closed, whether
+/// a row is open, how many rows completed, and the first structural
+/// error. `Cell` because `TokenSink::process_token` takes `&self`.
+#[derive(Default)]
+struct TableShape {
+    saw_table: Cell<bool>,
+    in_table: Cell<bool>,
+    table_closed: Cell<bool>,
+    in_row: Cell<bool>,
+    saw_row: Cell<bool>,
+    completed_rows: Cell<usize>,
+    error: Cell<Option<&'static str>>,
+}
+
+impl TableShape {
+    /// Record the first structural error; later ones never
+    /// overwrite it, so the verdict names the earliest problem.
+    fn fail(&self, message: &'static str) {
+        if self.error.get().is_none() {
+            self.error.set(Some(message));
+        }
+    }
+}
+
+impl TokenSink for TableShape {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        let Token::TagToken(tag) = token else {
+            return TokenSinkResult::Continue;
+        };
+        match (tag.kind, &*tag.name) {
+            (TagKind::StartTag, "table") => {
+                self.saw_table.set(true);
+                self.in_table.set(true);
+            }
+            (TagKind::EndTag, "table") => {
+                if self.in_table.get() {
+                    if self.in_row.get() {
+                        self.fail("distrowatch page has a row with a missing </tr>");
+                    }
+                    self.in_table.set(false);
+                    self.table_closed.set(true);
+                }
+            }
+            (TagKind::StartTag, "tr") => {
+                if self.in_table.get() {
+                    if self.in_row.get() {
+                        self.fail("distrowatch page has a row with a missing </tr>");
+                    } else {
+                        self.in_row.set(true);
+                        self.saw_row.set(true);
+                    }
+                }
+            }
+            (TagKind::EndTag, "tr") if self.in_row.get() => {
+                self.in_row.set(false);
+                self.completed_rows.set(self.completed_rows.get() + 1);
+            }
             _ => {}
         }
+        TokenSinkResult::Continue
     }
-    out.trim().to_string()
 }
 
-/// Case-insensitive tag search with a tag-boundary check: find
-/// `<name` (or `</name` for a close tag) where the character after
-/// the name is a tag boundary (ASCII whitespace, `>`, or `/` for
-/// an open tag). A close tag needs a real `>` after the name
-/// (ASCII whitespace allowed before it): end-of-string after the
-/// name is a truncated page, not a closed row — the row advance
-/// assumes the full `</name>` stride, so accepting a truncated
-/// close would panic on the advance instead of reading Lost. A
-/// bare substring search would match `<track>`, `<tracker>`, and
-/// uppercase `<TR>` differently from a real row start, so the
-/// match is case-insensitive and boundary-checked. Returns the
-/// byte index of the `<`; ASCII-only, so the index is always a
-/// char boundary.
-fn find_open_tag(html: &str, from: usize, name: &str) -> Option<usize> {
-    find_tag(html, from, name, false)
-}
-
-fn find_close_tag(html: &str, from: usize, name: &str) -> Option<usize> {
-    find_tag(html, from, name, true)
-}
-
-fn find_tag(html: &str, from: usize, name: &str, close: bool) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let name = name.as_bytes();
-    // `<` + optional `/` + name + one boundary byte.
-    let mut i = from;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        if close {
-            if j >= bytes.len() || bytes[j] != b'/' {
-                i += 1;
-                continue;
-            }
-            j += 1;
-        }
-        if j + name.len() > bytes.len() || !bytes[j..j + name.len()].eq_ignore_ascii_case(name) {
-            i += 1;
-            continue;
-        }
-        let after = j + name.len();
-        if close {
-            // A close tag is only a close tag with a real `>`
-            // after the name (ASCII whitespace allowed before
-            // it): end-of-string is a truncated page, not a
-            // closed row, and the row advance assumes the full
-            // `</name>` stride, so accepting a truncated close
-            // would panic on the advance.
-            let mut k = after;
-            while let Some(b) = bytes.get(k) {
-                if b.is_ascii_whitespace() {
-                    k += 1;
-                } else {
-                    break;
-                }
-            }
-            if bytes.get(k) == Some(&b'>') {
-                return Some(i);
-            }
-            i += 1;
-            continue;
-        }
-        let boundary = match bytes.get(after) {
-            None => true,
-            Some(b) => b.is_ascii_whitespace() || *b == b'>' || *b == b'/',
-        };
-        if boundary {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Extract the text of every `<td>...</td>` cell in `html`, in document
-/// order, with nested tags stripped. Cell tags match
-/// case-insensitively with a tag-boundary check, like the row
-/// scan: `<TD>`, `<td class="x">`, and `<td/>` all open a cell,
-/// while `<tdfoo>` does not.
-fn table_cells(html: &str) -> Vec<String> {
-    let mut cells = Vec::new();
-    let mut rest = html;
-    while let Some(td) = find_open_tag(rest, 0, "td") {
-        let after_tag = match rest[td..].find('>') {
-            Some(pos) => td + pos + 1,
-            None => break,
-        };
-        let end = match find_close_tag(rest, after_tag, "td") {
-            Some(pos) => pos,
-            None => break,
-        };
-        cells.push(strip_tags(&rest[after_tag..end]));
-        rest = &rest[end + "</td>".len()..];
-    }
-    cells
-}
-
-/// The page with `<script>...</script>` blocks and `<!-- ... -->`
-/// comments removed: a `<tr` inside a footer script or a comment
-/// is not a table row, so the truncated-tail check must not see
-/// it. Tag matching is case-insensitive, like the row scan. An
-/// unterminated script or comment runs to the end of the page.
-fn strip_ignorable_sections(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    loop {
-        let script = find_open_tag(rest, 0, "script");
-        let comment = rest.find("<!--");
-        let (start, is_script) = match (script, comment) {
-            (Some(s), Some(c)) => {
-                if s <= c {
-                    (s, true)
-                } else {
-                    (c, false)
-                }
-            }
-            (Some(s), None) => (s, true),
-            (None, Some(c)) => (c, false),
-            (None, None) => break,
-        };
-        out.push_str(&rest[..start]);
-        if is_script {
-            match find_close_tag(rest, start, "script") {
-                Some(close) => match rest[close..].find('>') {
-                    Some(gt) => rest = &rest[close + gt + 1..],
-                    None => rest = "",
-                },
-                None => rest = "",
-            }
-        } else {
-            match rest[start + "<!--".len()..].find("-->") {
-                Some(end) => rest = &rest[start + "<!--".len() + end + "-->".len()..],
-                None => rest = "",
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// A complete `</table>` close tag. `find_close_tag` already
-/// requires a real `>` after the name (ASCII whitespace allowed
-/// before it), so a cut exactly after `</table` — missing only
-/// the final `>` — is no close at all: a truncated page, not a
-/// closed table. A spec-valid `</table >` or `</TABLE\n>` footer
-/// still counts as closed.
-fn has_complete_table_close(html: &str) -> bool {
-    find_close_tag(html, 0, "table").is_some()
-}
-
-/// Parse a Distrowatch package table. Returns the version of `package`,
-/// or None for an unlisted package. Cells are paired (name, version)
-/// inside each `<tr>` row. A page with no table rows at all is an
-/// error, not a miss: a 200-with-garbage must read Lost, never
-/// NotFound — the table is gone, not the package. A page whose rows
-/// never complete — `<tr` with no closing `</tr>` — is the same
-/// error: a truncated page carries no usable row. A row whose
-/// closing tag never comes before the next row opens is the same
-/// error too: the two rows would merge and the second row's
-/// package would read as a miss. A truncated tail
-/// after complete rows is the same error too: the target could be
-/// in the cut-off row, so the rows that did parse never prove a
-/// miss. Completeness is proved, not assumed: after the last
-/// complete row the tail must hold no leftover `<tr` and must
-/// close the table (`</table>`) — a cut between rows, a partial
-/// `</t`/`</`, or a dropped footer all read truncated. A `<tr`
-/// inside a `<script>` block or a comment is not a leftover row,
-/// and neither is anything after the table close. Only a row
-/// with at least two cells counts as complete: a header-only page
-/// (header and ad rows carry fewer cells) reads Lost, never a
-/// miss. Row and cell tags match case-insensitively with a
-/// tag-boundary check, so `<TR>`, `<TD>`, and `<tr class="x">`
-/// all parse, while `<track>` and `<tdfoo>` do not.
-pub fn parse_distrowatch_page(html: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
-    if find_open_tag(html, 0, "tr").is_none() {
+/// Validate the page's table shape on the token stream, before any
+/// row is read: completeness is proved, not assumed. The checks run
+/// in the order the old scanner reported them — no table at all,
+/// then no complete row, then the first structural error, then a
+/// table that never closed — so a truncated page reads Lost with
+/// the same verdicts as before. A row that opens inside another row
+/// and a row that never closes before the table closes are both a
+/// missing `</tr>`; a cut after the last complete row (a trailing
+/// `<tr`, a partial close, a dropped `</table>` footer) is
+/// truncation. Anything after the table close is ignored, and a
+/// `<tr` inside a script block or a comment never opens a row: the
+/// tokenizer emits those as character data, never a tag token.
+fn validate_table_shape(html: &str) -> Result<(), HttpError> {
+    let shape = TableShape::default();
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from(html));
+    let tokenizer = Tokenizer::new(shape, TokenizerOpts::default());
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    let shape = tokenizer.sink;
+    if !shape.saw_row.get() && !shape.saw_table.get() {
         return Err(HttpError::Other(
             "distrowatch page carries no table rows".to_string(),
         ));
     }
-    let mut rest = html;
-    let mut saw_complete_row = false;
-    while let Some(tr) = find_open_tag(rest, 0, "tr") {
-        let row_start = match rest[tr..].find('>') {
-            Some(pos) => tr + pos + 1,
-            None => break,
-        };
-        let row_end = match find_close_tag(rest, row_start, "tr") {
-            Some(pos) => pos,
-            None => break,
-        };
-        // A new row opening inside the row span means this row
-        // never closed: merging the two rows would read only the
-        // first row's cells and silently miss the second row's
-        // package, reporting Complete instead of Lost.
-        if let Some(next_tr) = find_open_tag(rest, row_start, "tr") {
-            if next_tr < row_end {
-                return Err(HttpError::Other(
-                    "distrowatch page has a row with a missing </tr>".to_string(),
-                ));
-            }
-        }
-        let cells = table_cells(&rest[row_start..row_end]);
-        if cells.len() >= 2 {
-            saw_complete_row = true;
-            if cells[0] == package {
-                let version = cells[1].trim().to_string();
-                if !version.is_empty() {
-                    return Ok(Some(Candidate {
-                        collector: "distrowatch",
-                        version,
-                        multi_source: false,
-                    }));
-                }
-                // An empty version is not a hit: fall through to
-                // advance past the row and the completeness checks
-                // below, so a truncated page whose target row
-                // carries an empty version reads Lost, not a miss.
-            }
-        }
-        rest = &rest[row_end + "</tr>".len()..];
-    }
-    // The no-complete-row check comes first: with no complete row
-    // the loop never advanced, so `rest` still holds the full page
-    // and a leftover-`<tr` check would misreport a zero-row
-    // truncation as truncated-after-complete.
-    if !saw_complete_row {
+    if shape.completed_rows.get() == 0 {
         return Err(HttpError::Other(
             "distrowatch page carries no complete table rows".to_string(),
         ));
     }
-    // The tail after the last complete row: a leftover `<tr>`
-    // before the table close means truncation — the target could
-    // be in the cut-off row. A `<tr` inside a `<script>` block or
-    // an HTML comment is not a row (a footer script quoting
-    // '<tr>' is valid), and anything after `</table>` is not
-    // table content, so both are ignored here. A missing table
-    // close is truncation on its own.
-    let table_end = find_close_tag(rest, 0, "table").unwrap_or(rest.len());
-    let tail = strip_ignorable_sections(&rest[..table_end]);
-    if find_open_tag(&tail, 0, "tr").is_some() || !has_complete_table_close(rest) {
+    if let Some(message) = shape.error.get() {
+        return Err(HttpError::Other(message.to_string()));
+    }
+    if shape.in_row.get() || !shape.table_closed.get() {
         return Err(HttpError::Other(
             "distrowatch page is truncated after complete rows".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a Distrowatch package table. Returns the version of `package`,
+/// or None for an unlisted package. Cells are paired (name, version)
+/// inside each `<tr>` row: only a row with at least two `<td>` cells
+/// counts as complete, so a header or ad row cannot misalign the
+/// package rows, and a nested `<a>` inside a cell stays out of the
+/// version string (the parser's text collection, not tag stripping).
+/// The structure check runs first, so by the time rows are read the
+/// page is known complete: an empty version on the target row is
+/// not a hit, and an unlisted package on a complete page reads a
+/// clean miss, never Lost.
+pub fn parse_distrowatch_page(html: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
+    validate_table_shape(html)?;
+    let document = Html::parse_document(html);
+    let row_selector = Selector::parse("table tr").expect("static row selector");
+    let mut saw_complete_row = false;
+    for row in document.select(&row_selector) {
+        let cells: Vec<String> = row
+            .child_elements()
+            .filter(|child| child.value().name() == "td")
+            .map(|cell| cell.text().collect::<String>().trim().to_string())
+            .collect();
+        if cells.len() >= 2 {
+            saw_complete_row = true;
+            if cells[0] == package && !cells[1].is_empty() {
+                return Ok(Some(Candidate {
+                    collector: "distrowatch",
+                    version: cells[1].clone(),
+                    multi_source: false,
+                }));
+            }
+        }
+    }
+    if !saw_complete_row {
+        return Err(HttpError::Other(
+            "distrowatch page carries no complete table rows".to_string(),
         ));
     }
     Ok(None)
