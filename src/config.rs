@@ -17,8 +17,12 @@
 //! old parser kept the backslash and both quotes), and a bare `null`
 //! or float is no longer read as a string (it was never a string in
 //! the subset). A few shapes the old parser read as literal strings
-//! are now rejected instead: YAML 1.1 booleans (`True`), non-decimal
-//! integers (`0x10`), `+`-signed integers and unbalanced quotes.
+//! are now rejected instead: non-decimal integers (`0x10`),
+//! `+`-signed integers, YAML 1.1 booleans (`True`) and unbalanced
+//! quotes. The booleans are rejected even for string fields — the
+//! library reads them as booleans, so quote one (`"True"`) to load it
+//! as a string. An invalid non-decimal spelling (`0xZZ`) is not an
+//! integer, so it still loads as a string.
 //! A leading-zero integer (`010`) was read as the integer 10 by the
 //! old parser; the pre-pass refuses it now. They fail fast like any
 //! other invalid value.
@@ -26,7 +30,7 @@
 use crate::collectors::valid_obs_name;
 use crate::target::Target;
 use noyalib::compat::serde_yaml;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 
@@ -405,8 +409,11 @@ fn strip_comment(line: &str) -> &str {
 /// text reaches noyalib: the library parses full YAML, so inline
 /// flow syntax, `0x`/`0o`/`0b` integers, leading-zero integers,
 /// YAML 1.1 booleans, anchors, aliases, tags, block scalars,
-/// document markers, quoted keys and indented lines outside a
-/// section would otherwise load silently.
+/// document markers, quoted keys, `key:value` lines with no space
+/// after the colon, and indented lines outside a
+/// section would otherwise load silently. Duplicate and spaced keys
+/// are rejected here too, with the line number, as the old parser
+/// rejected them.
 /// The check is lexical — quote- and comment-aware — and mirrors
 /// the old hand-rolled parser's state machine: a `key:` with no
 /// value opens a list (or, for `observer:`/`planner:`, a section),
@@ -425,6 +432,8 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
     }
     let mut section_open = false;
     let mut list_open = false;
+    let mut seen_top: HashSet<&str> = HashSet::new();
+    let mut seen_section: HashSet<&str> = HashSet::new();
     for (lineno, raw_line) in text.lines().enumerate() {
         let lineno = lineno + 1;
         if raw_line.contains('\t') {
@@ -437,9 +446,18 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed == "---" || trimmed == "..." {
+        if trimmed == "---"
+            || trimmed.starts_with("--- ")
+            || trimmed == "..."
+            || trimmed.starts_with("... ")
+        {
             return Err(ConfigError(format!(
                 "line {lineno}: document markers are not in the config subset"
+            )));
+        }
+        if trimmed.starts_with('%') {
+            return Err(ConfigError(format!(
+                "line {lineno}: directives are not in the config subset"
             )));
         }
         // A list item belongs to the most recent `key:` with no
@@ -475,6 +493,15 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 "line {lineno}: expected 'key: value', got {trimmed:?}"
             )));
         };
+        // `key:value` with no space after the colon is not a
+        // mapping in YAML — it is a plain scalar — so it must fail
+        // here with the line number instead of reaching the library
+        // and failing (or folding) as a generic error.
+        if !value.is_empty() && !value.starts_with(' ') {
+            return Err(ConfigError(format!(
+                "line {lineno}: expected a space after the colon in 'key: value', got {trimmed:?}"
+            )));
+        }
         let key = key.trim();
         if key.is_empty() {
             return Err(ConfigError(format!("line {lineno}: empty key")));
@@ -489,6 +516,16 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 "line {lineno}: quoted keys are not in the config subset"
             )));
         }
+        if key.contains(' ') {
+            return Err(ConfigError(format!("line {lineno}: invalid key {key:?}")));
+        }
+        if indented {
+            if !seen_section.insert(key) {
+                return Err(ConfigError(format!("line {lineno}: duplicate key {key}")));
+            }
+        } else if !seen_top.insert(key) {
+            return Err(ConfigError(format!("line {lineno}: duplicate key {key}")));
+        }
         let value = value.trim();
         if !indented {
             list_open = false;
@@ -496,6 +533,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             if value.is_empty() {
                 if key == "observer" || key == "planner" {
                     section_open = true;
+                    seen_section.clear();
                 } else {
                     list_open = true;
                 }
@@ -551,9 +589,11 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
 /// Reject scalar shapes the subset never allowed. Quoted scalars are
 /// left alone: their content is literal (escapes follow YAML — see
 /// the module docs). Anything else is one unquoted scalar, so flow
-/// brackets, a leading `+` on a number, YAML 1.1 booleans,
+/// brackets, a leading `+` on an integer, YAML 1.1 booleans,
 /// non-decimal integers, anchors/aliases/tags and block scalars are
-/// all refused here.
+/// all refused here, as is an unquoted `': '` inside the value (it
+/// is not valid YAML, and the library would fail the whole document
+/// with a generic error instead of naming the line).
 fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -578,31 +618,57 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
     }
     if raw == "True" || raw == "TRUE" || raw == "False" || raw == "FALSE" {
         return Err(ConfigError(format!(
-            "line {lineno}: unsupported boolean {raw:?} (use true/false)"
+            "line {lineno}: unsupported boolean {raw:?} (use true/false, or quote it as a string)"
         )));
     }
-    if raw.starts_with('+') && raw.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+    if raw.ends_with(':') {
         return Err(ConfigError(format!(
-            "line {lineno}: unsupported value syntax: {raw}"
+            "line {lineno}: ':' at the end of an unquoted value must be quoted: {raw}"
         )));
+    }
+    if contains_unquoted_colon_space(raw) {
+        return Err(ConfigError(format!(
+            "line {lineno}: ':' inside an unquoted value must be quoted: {raw}"
+        )));
+    }
+    // A `+` sign is only an integer spelling when every character
+    // after it is a digit (`+3`); `+3abc` is a string in YAML 1.2
+    // and the old parser read it as one too.
+    if let Some(rest) = raw.strip_prefix('+') {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ConfigError(format!(
+                "line {lineno}: unsupported value syntax: {raw}"
+            )));
+        }
     }
     // Non-decimal integers (`0x`, `0o`, `0b`, with an optional `-`):
     // the parser would read them as numbers; the subset reads them
-    // as strings, so they must be refused here.
-    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    // as strings, so they must be refused here. Only genuinely
+    // numeric spellings trip this: an invalid spelling (`0xZZ`,
+    // `0o89`, `0b102`) is a plain string in YAML and the old parser
+    // read it as one too, so it falls through to `validate`.
+    let digits = raw.strip_prefix(['-', '+']).unwrap_or(raw);
     if digits.len() >= 3
         && digits.starts_with('0')
         && matches!(
             digits.as_bytes()[1] as char,
             'x' | 'X' | 'o' | 'O' | 'b' | 'B'
         )
-        && digits[2..]
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        return Err(ConfigError(format!(
-            "line {lineno}: unsupported value syntax: {raw}"
-        )));
+        let is_digit: fn(char) -> bool = match digits.as_bytes()[1] as char {
+            'x' | 'X' => |c| c.is_ascii_hexdigit(),
+            'o' | 'O' => |c| ('0'..='7').contains(&c),
+            _ => |c| c == '0' || c == '1',
+        };
+        let tail = &digits[2..];
+        if !tail.is_empty()
+            && tail.chars().all(|c| is_digit(c) || c == '_')
+            && tail.chars().any(is_digit)
+        {
+            return Err(ConfigError(format!(
+                "line {lineno}: unsupported value syntax: {raw}"
+            )));
+        }
     }
     // Leading-zero integers (`010`, `-010`): the old parser read them
     // as the integer (Rust's parser accepts leading zeros) and the
@@ -618,6 +684,26 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
         )));
     }
     Ok(())
+}
+
+/// Whether `raw` contains a `": "` outside quotes: a colon followed
+/// by a space ends a plain scalar in YAML, so it cannot appear inside
+/// an unquoted value.
+fn contains_unquoted_colon_space(raw: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match bytes[i] as char {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ':' if !in_single && !in_double && bytes[i + 1] == b' ' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Render a mapping key as a plain string. noyalib's mapping keys
@@ -2280,5 +2366,155 @@ mod tests {
     fn subset_rejects_unbalanced_quotes() {
         assert!(load_config_text("bugzilla_search: \"abc\n").is_err());
         assert!(load_config_text("bugzilla_search: 'abc\n").is_err());
+    }
+
+    /// Round-2 review (plusky): YAML 1.1 booleans are rejected even
+    /// for string fields — the library reads them as booleans, so the
+    /// pre-pass refuses them and a string field must quote them.
+    /// (Dropping the branch was tried first: `True` then loaded as a
+    /// boolean, so `kill_switch: True` was accepted and
+    /// `bugzilla_search: True` failed with `expected a string` — the
+    /// opposite of the old parser.)
+    #[test]
+    fn subset_yaml11_booleans_must_be_quoted_for_strings() {
+        let err = load_config_text("bugzilla_search: True\n").unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported boolean"),
+            "got: {err}"
+        );
+        // Quoted, it loads as a string.
+        let cfg = load_config_text("bugzilla_search: \"True\"\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "True");
+        // Boolean fields take only lowercase true/false.
+        assert!(load_config_text("kill_switch: True\n").is_err());
+        let cfg = load_config_text("kill_switch: true\n").unwrap();
+        assert!(cfg.kill_switch);
+    }
+
+    /// Round-2 review: an unquoted `: ` inside a value fails fast
+    /// with a line number instead of failing the whole document in
+    /// the library with a generic error.
+    #[test]
+    fn subset_colon_space_in_value_fails_with_line() {
+        let err = load_config_text("home_project: foo: bar\n").unwrap_err();
+        assert!(err.to_string().contains("line 1"), "got: {err}");
+        let err = load_config_text("concurrency: 3\nbugzilla_search: a: b\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "got: {err}");
+        // Quoted values may contain `: `.
+        let cfg = load_config_text("bugzilla_search: \"a: b\"\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "a: b");
+    }
+
+    /// Round-2 review: document markers with trailing content and
+    /// `%` directives are rejected in the pre-pass.
+    #[test]
+    fn subset_inline_markers_and_directives_rejected() {
+        assert!(load_config_text("--- concurrency: 3\n").is_err());
+        assert!(load_config_text("concurrency: 3\n... trailing\n").is_err());
+        assert!(load_config_text("%TAG ! tag:example\nconcurrency: 3\n").is_err());
+        assert!(load_config_text("%YAML 1.2\nconcurrency: 3\n").is_err());
+    }
+
+    /// Round-2 review: duplicate keys and spaced keys fail with a
+    /// line number, at the top level and inside sections.
+    #[test]
+    fn subset_duplicate_and_spaced_keys_fail_with_line() {
+        let err = load_config_text("concurrency: 3\nconcurrency: 4\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("line 2: duplicate key concurrency"),
+            "got: {err}"
+        );
+        // A top-level key repeated after a section is still a duplicate.
+        let err = load_config_text("concurrency: 3\nobserver:\n  token_cap: 1\nconcurrency: 4\n")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("line 4: duplicate key concurrency"),
+            "got: {err}"
+        );
+        let err = load_config_text("observer:\n  token_cap: 1\n  token_cap: 2\n").unwrap_err();
+        assert!(
+            err.to_string().contains("line 3: duplicate key token_cap"),
+            "got: {err}"
+        );
+        let err = load_config_text("my key: 3\n").unwrap_err();
+        assert!(
+            err.to_string().contains("line 1: invalid key"),
+            "got: {err}"
+        );
+        let err = load_config_text("observer:\n  my key: 3\n").unwrap_err();
+        assert!(
+            err.to_string().contains("line 2: invalid key"),
+            "got: {err}"
+        );
+    }
+
+    /// Round-2 review: the `+` guard only rejects valid integer
+    /// spellings; `+3abc` is a string.
+    #[test]
+    fn subset_plus_guard_only_rejects_integers() {
+        assert!(load_config_text("concurrency: +3\n").is_err());
+        let cfg = load_config_text("bugzilla_search: +3abc\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "+3abc");
+        let cfg = load_config_text("packages:\n  - +3abc\n").unwrap();
+        assert_eq!(cfg.packages, vec!["+3abc".to_string()]);
+        // OCR re-review: `+`-signed non-decimal integers must fail
+        // like their unsigned forms — the library resolves them.
+        assert!(load_config_text("concurrency: +0x10\n").is_err());
+        assert!(load_config_text("concurrency: +0o17\n").is_err());
+        assert!(load_config_text("concurrency: +0b101\n").is_err());
+    }
+
+    /// OCR re-review (NIT): a trailing `:` in an unquoted value
+    /// fails fast with a line number, like an unquoted `: ` does.
+    #[test]
+    fn subset_trailing_colon_in_value_fails_with_line() {
+        let err = load_config_text("home_project: foo:\n").unwrap_err();
+        assert!(err.to_string().contains("line 1"), "got: {err}");
+    }
+
+    /// Round-2 review (plusky), HIGH [2] and LOW [0]: a `key:value`
+    /// line with no space after the colon is not a mapping in YAML,
+    /// so the pre-pass fails it fast with the line number instead of
+    /// leaving it to the library.
+    #[test]
+    fn subset_colon_without_space_fails_with_line() {
+        let err = load_config_text("concurrency:3\n").unwrap_err();
+        assert!(err.to_string().contains("line 1"), "got: {err}");
+        let err = load_config_text("bugzilla_search:foo\n").unwrap_err();
+        assert!(err.to_string().contains("line 1"), "got: {err}");
+        // The review's example: a `bar:baz` line inside a section.
+        let err = load_config_text("observer:\n  budget_file: foo\n  bar:baz\n").unwrap_err();
+        assert!(err.to_string().contains("line 3"), "got: {err}");
+        // A colon without a space inside the value is still fine.
+        let cfg = load_config_text("bugzilla_search: product:openSUSE\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "product:openSUSE");
+        let cfg = load_config_text("bugzilla_search: \"a:b\"\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "a:b");
+    }
+
+    /// Round-2 review (plusky), LOW [1]: the non-decimal guard only
+    /// rejects genuinely numeric spellings; invalid ones are plain
+    /// strings in YAML and load as such.
+    #[test]
+    fn subset_non_decimal_guard_only_rejects_valid_spellings() {
+        let cfg = load_config_text("bugzilla_search: 0xZZ\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "0xZZ");
+        let cfg = load_config_text("bugzilla_search: 0o89\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "0o89");
+        let cfg = load_config_text("bugzilla_search: 0b102\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "0b102");
+        let cfg = load_config_text("bugzilla_search: 0xG\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "0xG");
+        let cfg = load_config_text("packages:\n  - 0xZZ\n").unwrap();
+        assert_eq!(cfg.packages, vec!["0xZZ".to_string()]);
+        // Valid spellings are still refused, signed or not.
+        assert!(load_config_text("concurrency: 0x10\n").is_err());
+        assert!(load_config_text("concurrency: 0X1f\n").is_err());
+        assert!(load_config_text("concurrency: 0o17\n").is_err());
+        assert!(load_config_text("concurrency: 0b101\n").is_err());
+        assert!(load_config_text("concurrency: -0x10\n").is_err());
+        assert!(load_config_text("concurrency: +0x10\n").is_err());
     }
 }
