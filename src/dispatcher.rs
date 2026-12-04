@@ -81,7 +81,7 @@ use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{now_iso, now_unix, DecisionRecord, Queue, QueueEntry, QueueError};
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
 use crate::worker::{Worker, WorkerOutcome};
-use geectl::error::GeectlError;
+use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::BuildResults;
 use serde::Serialize;
 
@@ -416,16 +416,39 @@ impl<'a> Dispatcher<'a> {
             // outcome and skips the worker, including CheckFailed:
             // the gate could not read this package's inputs, so the
             // package waits for the next run — one unreadable
-            // package must not abort the whole batch. A gate that
-            // errors (a usage error, an unreadable input) records a
-            // "skipped" outcome the same way. Systemic failures —
-            // auth, budget, save — still abort the run below.
+            // package must not abort the whole batch. A gate usage
+            // error records a "skipped" outcome the same way. An
+            // auth failure is different: it is a run-level failure
+            // (bad or rotated credentials), not a per-package
+            // problem — the gate runs first, so skipping here would
+            // gate/skip every package with a green exit while the
+            // worker's AuthRejected arm never fires. Auth aborts
+            // the run below, like the worker arm does.
             let verdict = match self
                 .gate_source
                 .gate_input(queue, &entry.package, entry)
                 .and_then(dispatch_gate)
             {
                 Ok(verdict) => verdict,
+                Err(e) if e.is_auth() => {
+                    // The entry stays pending — the next run
+                    // retries it once the credentials are fixed.
+                    // The queue saves first, like every other
+                    // abort path: filings already made were saved
+                    // immediately, and per-entry saves landed the
+                    // earlier outcomes, so the pending notifications
+                    // report state that landed.
+                    eprintln!(
+                        "dispatch gate: {} failed: {}; aborting dispatch",
+                        entry.package,
+                        strip_newlines(&e.to_string())
+                    );
+                    self.flush_on_abort(queue);
+                    return Err(QueueError(format!(
+                        "OBS authentication rejected ({}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD",
+                        strip_newlines(&e.to_string())
+                    )));
+                }
                 Err(e) => {
                     eprintln!(
                         "dispatch gate: {} failed: {}; skipping",
@@ -530,6 +553,24 @@ impl<'a> Dispatcher<'a> {
                     let (verdict, reason) =
                         judge_build(&results, &build_package, wait_state.as_ref(), entry_now);
                     (verdict, reason, entry_now)
+                }
+                Err(e) if e.kind() == ErrorKind::AuthFailed => {
+                    // The build read rejected the credentials: a
+                    // run-level failure, not a per-package skip —
+                    // skipping here would wait/skip every package
+                    // with a green exit. Abort like the gate's auth
+                    // arm and the worker's AuthRejected arm; the
+                    // entry stays pending for the next run.
+                    eprintln!(
+                        "bounded wait: cannot read build results for {}: {}; aborting dispatch",
+                        strip_newlines(&entry.package),
+                        strip_newlines(&e.to_string())
+                    );
+                    self.flush_on_abort(queue);
+                    return Err(QueueError(format!(
+                        "OBS authentication rejected ({}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD",
+                        strip_newlines(&e.to_string())
+                    )));
                 }
                 Err(e) => {
                     eprintln!(
@@ -1003,7 +1044,7 @@ mod tests {
             _entry: &QueueEntry,
         ) -> Result<GateInput, GateError> {
             if self.fail_gate_for.as_deref() == Some(package) {
-                return Err(GateError(format!(
+                return Err(GateError::Usage(format!(
                     "gate input unreadable for {package} (test-injected failure)"
                 )));
             }
@@ -1048,11 +1089,41 @@ mod tests {
         }
     }
 
+    /// A gate source whose gate rejects the credentials for one
+    /// package: the dispatcher's auth arm must abort the run on
+    /// it, never skip the entry like a usage error.
+    struct AuthGateSource {
+        inner: FakeGateSource,
+        fail_auth_for: String,
+    }
+
+    impl GateSource for AuthGateSource {
+        fn gate_input(
+            &self,
+            queue: &Queue,
+            package: &str,
+            entry: &QueueEntry,
+        ) -> Result<GateInput, GateError> {
+            if package == self.fail_auth_for {
+                return Err(GateError::Auth(format!(
+                    "devel project lookup failed: unauthorized for {package} (test-injected auth failure)"
+                )));
+            }
+            self.inner.gate_input(queue, package, entry)
+        }
+
+        fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
+            self.inner.build_results(package)
+        }
+    }
+
     /// A gate source whose build-results read fails with a
-    /// forge-flavoured error: the skipped outcome's reason must
-    /// carry the failure stripped.
+    /// forge-flavoured error of the given kind: a network error
+    /// records a stripped "skipped" reason, an auth failure must
+    /// abort the run instead.
     struct FailingBuildResultsGateSource {
         inner: FakeGateSource,
+        kind: ErrorKind,
         error: String,
     }
 
@@ -1067,10 +1138,7 @@ mod tests {
         }
 
         fn build_results(&self, _package: &str) -> Result<(BuildResults, String), GeectlError> {
-            Err(GeectlError::new(
-                ErrorKind::NetworkError,
-                self.error.clone(),
-            ))
+            Err(GeectlError::new(self.kind, self.error.clone()))
         }
     }
 
@@ -1691,6 +1759,97 @@ mod tests {
     }
 
     #[test]
+    fn gate_auth_failure_aborts_the_run() {
+        // Rotated credentials must abort the run loudly, never
+        // gate/skip every package with a green exit: the gate
+        // runs first, so a per-package skip here would file
+        // nothing and report success while the worker's
+        // AuthRejected arm never fires. The counterfactual is the
+        // usage-error test above — a usage error skips foo and
+        // files bar in the same run.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["foo", "bar"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(2, 20);
+        let gate = AuthGateSource {
+            inner: allow_gate(),
+            fail_auth_for: "foo".to_string(),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
+        assert!(
+            err.to_string().contains("authentication rejected"),
+            "an auth failure must abort loudly, got: {err}"
+        );
+        // Nothing filed: the abort happened on the first entry,
+        // so bar was never evaluated — and foo stays pending for
+        // the next run, once the credentials are fixed.
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+        assert!(queue.decisions().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn build_results_auth_failure_aborts_the_run() {
+        // The bounded wait's build read rejects the credentials:
+        // a run-level failure, not a per-package skip — skipping
+        // here would wait/skip every package with a green exit.
+        // The counterfactual is the network-error test below,
+        // which records a "skipped" outcome and continues.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = FailingBuildResultsGateSource {
+            inner: allow_gate(),
+            kind: ErrorKind::AuthFailed,
+            error: "unauthorized".to_string(),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
+        assert!(
+            err.to_string().contains("authentication rejected"),
+            "an auth failure must abort loudly, got: {err}"
+        );
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn gated_entries_do_not_consume_batch_slots() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -1916,6 +2075,7 @@ mod tests {
         let cfg = config(4, 20);
         let gate = FailingBuildResultsGateSource {
             inner: allow_gate(),
+            kind: ErrorKind::NetworkError,
             error: "transport error\nforged ledger line".to_string(),
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
