@@ -229,6 +229,13 @@ pub struct ReviewerDiscoveryRecord {
     pub recorded_at: String,
     #[serde(default)]
     pub instances: Vec<ReviewerDiscoveryInstance>,
+    /// Queued (Factory) package names whose devel name could not
+    /// be resolved this run: the scope may have dropped their
+    /// contributor rows, so the dispatch gate fails those packages
+    /// closed instead of filing over them. Queue files written
+    /// before this field load with an empty list.
+    #[serde(default)]
+    pub unresolved_devel_packages: Vec<String>,
 }
 
 /// The submission baseline for the delta watch (issue #40): the
@@ -2231,6 +2238,7 @@ mod tests {
         assert!(q.reviewer_discovery().is_none());
         q.record_reviewer_discovery(
             ReviewerDiscoveryRecord {
+                unresolved_devel_packages: Vec::new(),
                 recorded_at: "2026-12-02T21:00:00Z".to_string(),
                 instances: vec![ReviewerDiscoveryInstance {
                     alias: "default".to_string(),
