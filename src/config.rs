@@ -3,14 +3,30 @@
 //! The config file is YAML, but only the documented subset is supported
 //! (see `docs/runbook.md`): top-level `key: value` scalars (string,
 //! integer, boolean) and top-level `key:` followed by `  - item` string
-//! lists. The parser is strict: anything outside the
-//! subset is rejected, so a bad config fails fast instead of being
-//! silently misread. No YAML library is pulled in (standard library
-//! only); the rest of the crate uses serde_json for JSON APIs.
+//! lists, plus the `observer:` and `planner:` sections. The file is
+//! parsed with noyalib; a lexical pre-pass (`check_subset_syntax`)
+//! rejects the YAML the subset never allowed (inline flow syntax,
+//! `0x`/`0o`/`0b` integers, leading-zero integers, YAML 1.1 booleans,
+//! anchors, tags, block
+//! scalars, document markers, quoted keys, indented lines outside a
+//! section), so a bad config still fails fast instead of being
+//! silently misread. The parsed tree is then validated by `validate` —
+//! the domain rules (OBS names, forges, prices, priority overrides)
+//! are unchanged. Quoted escapes now follow YAML (double-quoted
+//! escapes unescape and single-quoted `''` doubling unquotes — the
+//! old parser kept the backslash and both quotes), and a bare `null`
+//! or float is no longer read as a string (it was never a string in
+//! the subset). A few shapes the old parser read as literal strings
+//! are now rejected instead: YAML 1.1 booleans (`True`), non-decimal
+//! integers (`0x10`), `+`-signed integers and unbalanced quotes.
+//! A leading-zero integer (`010`) was read as the integer 10 by the
+//! old parser; the pre-pass refuses it now. They fail fast like any
+//! other invalid value.
 
 use crate::collectors::valid_obs_name;
 use crate::target::Target;
-use std::collections::{BTreeMap, HashMap};
+use noyalib::compat::serde_yaml;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 
@@ -25,18 +41,6 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
-
-/// A parsed YAML scalar, string list, or section (the only shapes
-/// the subset allows). A section is the `observer:` block: its
-/// indented `subkey: value` lines.
-#[derive(Debug, Clone, PartialEq)]
-enum Value {
-    Str(String),
-    Int(i64),
-    Bool(bool),
-    List(Vec<String>),
-    Section(HashMap<String, Value>),
-}
 
 const KNOWN_KEYS: &[&str] = &[
     "packages",
@@ -397,47 +401,30 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// Parse a scalar value: boolean, integer, or (possibly quoted) string.
-fn parse_scalar(raw: &str) -> Result<Value, ConfigError> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err(ConfigError("empty value".to_string()));
+/// Reject the YAML the documented subset never allowed, before the
+/// text reaches noyalib: the library parses full YAML, so inline
+/// flow syntax, `0x`/`0o`/`0b` integers, leading-zero integers,
+/// YAML 1.1 booleans, anchors, aliases, tags, block scalars,
+/// document markers, quoted keys and indented lines outside a
+/// section would otherwise load silently.
+/// The check is lexical — quote- and comment-aware — and mirrors
+/// the old hand-rolled parser's state machine: a `key:` with no
+/// value opens a list (or, for `observer:`/`planner:`, a section),
+/// a `key: value` line closes it, and a list item belongs to the
+/// most recent open list. It never decides validity beyond these
+/// shapes; types and values are the parser's and `validate`'s job.
+/// A line without `key: value` is rejected here, not left for the
+/// library: the parser would silently fold it onto the previous
+/// plain scalar as a continuation.
+fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
+    if text.starts_with('\u{feff}') {
+        return Err(ConfigError(
+            "config starts with a byte-order mark (BOM), which is not in the config subset"
+                .to_string(),
+        ));
     }
-    if raw == "true" {
-        return Ok(Value::Bool(true));
-    }
-    if raw == "false" {
-        return Ok(Value::Bool(false));
-    }
-    // Integers are plain digits with an optional `-`; a leading `+`
-    // is rejected (Rust's parser accepts it, the config subset does
-    // not — `+3` would otherwise parse as 3).
-    if !raw.starts_with('+') {
-        if let Ok(n) = raw.parse::<i64>() {
-            return Ok(Value::Int(n));
-        }
-    }
-    // Quoted string.
-    if raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')))
-    {
-        return Ok(Value::Str(raw[1..raw.len() - 1].to_string()));
-    }
-    // Unquoted string: reject flow syntax and anything that looks like a
-    // nested structure.
-    if raw.contains('[') || raw.contains(']') || raw.contains('{') || raw.contains('}') {
-        return Err(ConfigError(format!("unsupported value syntax: {raw}")));
-    }
-    Ok(Value::Str(raw.to_string()))
-}
-
-/// Parse the documented YAML subset into a key/value map.
-fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
-    let mut map: HashMap<String, Value> = HashMap::new();
-    let mut current_list_key: Option<(Option<String>, String)> = None;
-    let mut current_section: Option<String> = None;
-
+    let mut section_open = false;
+    let mut list_open = false;
     for (lineno, raw_line) in text.lines().enumerate() {
         let lineno = lineno + 1;
         if raw_line.contains('\t') {
@@ -450,163 +437,227 @@ fn parse_subset(text: &str) -> Result<HashMap<String, Value>, ConfigError> {
         if trimmed.is_empty() {
             continue;
         }
-
-        // A list item belongs to the most recent `key:` with no value,
-        // at the top level or inside a section (`observer:` or `planner:`).
-        if let Some(stripped) = trimmed.strip_prefix("- ") {
-            let (section, key) = current_list_key.clone().ok_or_else(|| {
-                ConfigError(format!("line {lineno}: list item without a preceding key"))
-            })?;
-            let item = parse_scalar(stripped)
-                .map_err(|e| ConfigError(format!("line {lineno}: {}", e.0)))?;
-            match item {
-                Value::Str(s) => {
-                    let list = match &section {
-                        None => match map.get_mut(&key) {
-                            Some(Value::List(list)) => list,
-                            _ => {
-                                return Err(ConfigError(format!(
-                                    "line {lineno}: list item for non-list key {key}"
-                                )));
-                            }
-                        },
-                        Some(section) => match map.get_mut(section) {
-                            Some(Value::Section(entries)) => match entries.get_mut(&key) {
-                                Some(Value::List(list)) => list,
-                                _ => {
-                                    return Err(ConfigError(format!(
-                                        "line {lineno}: list item for non-list key {key}"
-                                    )));
-                                }
-                            },
-                            _ => {
-                                return Err(ConfigError(format!(
-                                    "line {lineno}: list item for non-list key {key}"
-                                )));
-                            }
-                        },
-                    };
-                    list.push(s);
-                }
-                _ => {
-                    return Err(ConfigError(format!(
-                        "line {lineno}: list entries must be strings"
-                    )))
-                }
+        if trimmed == "---" || trimmed == "..." {
+            return Err(ConfigError(format!(
+                "line {lineno}: document markers are not in the config subset"
+            )));
+        }
+        // A list item belongs to the most recent `key:` with no
+        // value, at the top level or inside a section.
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            if !list_open {
+                return Err(ConfigError(format!(
+                    "line {lineno}: list item without a preceding key"
+                )));
             }
+            check_subset_scalar(item, lineno)?;
             continue;
         }
         if trimmed == "-" {
             return Err(ConfigError(format!("line {lineno}: empty list item")));
         }
-
-        // An indented line belongs to the open section (`observer:`
-        // or `planner:`), as `subkey: value` or `subkey:` (which
-        // starts a list); anywhere else only list items may be indented.
-        if line.starts_with(' ') {
-            let Some(section) = current_section.clone() else {
-                return Err(ConfigError(format!(
-                    "line {lineno}: unexpected indentation (only list items may be indented)"
-                )));
-            };
-            let (subkey, subvalue) = match trimmed.split_once(':') {
-                Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
-                None => {
-                    return Err(ConfigError(format!(
-                        "line {lineno}: expected 'subkey: value', got {trimmed:?}"
-                    )));
-                }
-            };
-            if subkey.is_empty() || subkey.contains(' ') {
-                return Err(ConfigError(format!(
-                    "line {lineno}: invalid key {subkey:?}"
-                )));
-            }
-            let Some(Value::Section(entries)) = map.get_mut(&section) else {
-                return Err(ConfigError(format!(
-                    "line {lineno}: {section} section is not a section"
-                )));
-            };
-            if entries.contains_key(&subkey) {
-                return Err(ConfigError(format!(
-                    "line {lineno}: duplicate key {subkey}"
-                )));
-            }
-            if subvalue.is_empty() {
-                entries.insert(subkey.clone(), Value::List(Vec::new()));
-                current_list_key = Some((Some(section), subkey));
-            } else {
-                let parsed = parse_scalar(&subvalue)
-                    .map_err(|e| ConfigError(format!("line {lineno}: {}", e.0)))?;
-                entries.insert(subkey, parsed);
-                current_list_key = None;
-            }
-            continue;
+        let indented = line.starts_with(' ');
+        if indented && !section_open {
+            return Err(ConfigError(format!(
+                "line {lineno}: unexpected indentation (only list items may be indented)"
+            )));
         }
-
-        let (key, value) = match line.split_once(':') {
-            Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
-            None => {
+        let Some((key, value)) = line.split_once(':') else {
+            // No colon: not a key line. Inside a section this would
+            // be a plain-scalar continuation; at the top level it is
+            // not a `key: value` line at all.
+            if indented {
                 return Err(ConfigError(format!(
-                    "line {lineno}: expected 'key: value', got {trimmed:?}"
-                )))
+                    "line {lineno}: expected 'subkey: value', got {trimmed:?}"
+                )));
             }
+            return Err(ConfigError(format!(
+                "line {lineno}: expected 'key: value', got {trimmed:?}"
+            )));
         };
+        let key = key.trim();
         if key.is_empty() {
             return Err(ConfigError(format!("line {lineno}: empty key")));
         }
-        if key.contains(' ') {
-            return Err(ConfigError(format!("line {lineno}: invalid key {key:?}")));
+        if key.starts_with(['&', '*', '!']) {
+            return Err(ConfigError(format!(
+                "line {lineno}: anchors/tags are not in the config subset"
+            )));
         }
-        if map.contains_key(&key) {
-            return Err(ConfigError(format!("line {lineno}: duplicate key {key}")));
+        if key.starts_with('"') || key.starts_with('\'') {
+            return Err(ConfigError(format!(
+                "line {lineno}: quoted keys are not in the config subset"
+            )));
         }
-        current_list_key = None;
-        current_section = None;
-
-        if value.is_empty() {
-            if key == "observer" || key == "planner" {
-                // `observer:` / `planner:` with no value opens the
-                // section: indented `subkey: value` lines below
-                // belong to it (see the indented-line branch).
-                map.insert(key.clone(), Value::Section(HashMap::new()));
-                current_section = Some(key);
-            } else {
-                // `key:` with no value starts a list.
-                map.insert(key.clone(), Value::List(Vec::new()));
-                current_list_key = Some((None, key));
-            }
-        } else {
-            let parsed =
-                parse_scalar(&value).map_err(|e| ConfigError(format!("line {lineno}: {}", e.0)))?;
-            map.insert(key, parsed);
-        }
-    }
-
-    Ok(map)
-}
-
-fn require_list(map: &HashMap<String, Value>, name: &str) -> Result<Vec<String>, ConfigError> {
-    match map.get(name) {
-        None => Ok(Vec::new()),
-        Some(Value::List(items)) => {
-            for item in items {
-                if item.is_empty() {
-                    return Err(ConfigError(format!(
-                        "{name}: entries must be non-empty strings"
-                    )));
+        let value = value.trim();
+        if !indented {
+            list_open = false;
+            section_open = false;
+            if value.is_empty() {
+                if key == "observer" || key == "planner" {
+                    section_open = true;
+                } else {
+                    list_open = true;
                 }
             }
-            Ok(items.clone())
+        } else {
+            // A section subkey with no value starts a list;
+            // `subkey: value` closes it.
+            list_open = value.is_empty();
+        }
+        if !value.is_empty() {
+            // An explicit null after a list/section key is not an
+            // empty value: the parser would read it as Null, which
+            // the converter cannot tell from a genuinely empty
+            // `key:`, so it would silently mean "empty/default".
+            if is_null_scalar(value) && is_list_or_section_key(key, indented) {
+                return Err(ConfigError(format!(
+                    "line {lineno}: {key}: explicit null is not allowed here"
+                )));
+            }
+            check_subset_scalar(value, lineno)?;
+        }
+    }
+    Ok(())
+}
+
+/// The YAML spellings of null.
+fn is_null_scalar(value: &str) -> bool {
+    matches!(value, "null" | "Null" | "NULL" | "~")
+}
+
+/// Whether `key` takes a list or a section value: the top-level
+/// list keys and the two sections, plus `prices:` inside the
+/// `observer:` section (`in_section`).
+fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
+    if in_section {
+        key == "prices"
+    } else {
+        matches!(
+            key,
+            "packages"
+                | "exclusions"
+                | "targets"
+                | "hygiene_projects"
+                | "forges"
+                | "bugzilla_assignees"
+                | "priority_overrides"
+                | "observer"
+                | "planner"
+        )
+    }
+}
+
+/// Reject scalar shapes the subset never allowed. Quoted scalars are
+/// left alone: their content is literal (escapes follow YAML — see
+/// the module docs). Anything else is one unquoted scalar, so flow
+/// brackets, a leading `+` on a number, YAML 1.1 booleans,
+/// non-decimal integers, anchors/aliases/tags and block scalars are
+/// all refused here.
+fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    // Quoted: content is literal.
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        return Ok(());
+    }
+    if raw.contains('[') || raw.contains(']') || raw.contains('{') || raw.contains('}') {
+        return Err(ConfigError(format!(
+            "line {lineno}: unsupported value syntax: {raw}"
+        )));
+    }
+    if raw.starts_with(['&', '*', '!', '|', '>']) {
+        return Err(ConfigError(format!(
+            "line {lineno}: unsupported value syntax: {raw}"
+        )));
+    }
+    if raw == "True" || raw == "TRUE" || raw == "False" || raw == "FALSE" {
+        return Err(ConfigError(format!(
+            "line {lineno}: unsupported boolean {raw:?} (use true/false)"
+        )));
+    }
+    if raw.starts_with('+') && raw.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+        return Err(ConfigError(format!(
+            "line {lineno}: unsupported value syntax: {raw}"
+        )));
+    }
+    // Non-decimal integers (`0x`, `0o`, `0b`, with an optional `-`):
+    // the parser would read them as numbers; the subset reads them
+    // as strings, so they must be refused here.
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if digits.len() >= 3
+        && digits.starts_with('0')
+        && matches!(
+            digits.as_bytes()[1] as char,
+            'x' | 'X' | 'o' | 'O' | 'b' | 'B'
+        )
+        && digits[2..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(ConfigError(format!(
+            "line {lineno}: unsupported value syntax: {raw}"
+        )));
+    }
+    // Leading-zero integers (`010`, `-010`): the old parser read them
+    // as the integer (Rust's parser accepts leading zeros) and the
+    // new parser would read them as the string, so string fields and
+    // list items would silently load them. A lone `0` and a scalar
+    // that merely starts with `0` (`0.5`, `010abc`) are untouched.
+    if digits.len() >= 2
+        && digits.starts_with('0')
+        && digits[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(ConfigError(format!(
+            "line {lineno}: leading-zero integer {raw:?} is not in the config subset"
+        )));
+    }
+    Ok(())
+}
+
+/// Render a mapping key as a plain string. noyalib's mapping keys
+/// are already strings, so this is the identity -- kept as a helper
+/// so the unknown-key checks read the same.
+fn key_as_str(key: &str) -> String {
+    key.to_owned()
+}
+
+fn require_list(map: &serde_yaml::Mapping, name: &str) -> Result<Vec<String>, ConfigError> {
+    match map.get(name) {
+        None => Ok(Vec::new()),
+        Some(serde_yaml::Value::Null) => Ok(Vec::new()),
+        Some(serde_yaml::Value::Sequence(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_yaml::Value::String(s) => {
+                        if s.is_empty() {
+                            return Err(ConfigError(format!(
+                                "{name}: entries must be non-empty strings"
+                            )));
+                        }
+                        out.push(s.clone());
+                    }
+                    _ => {
+                        return Err(ConfigError(format!("{name}: list entries must be strings")));
+                    }
+                }
+            }
+            Ok(out)
         }
         Some(_) => Err(ConfigError(format!("{name}: expected a list"))),
     }
 }
 
-fn require_targets(map: &HashMap<String, Value>) -> Result<Vec<Target>, ConfigError> {
+fn require_targets(map: &serde_yaml::Mapping) -> Result<Vec<Target>, ConfigError> {
     match map.get("targets") {
         None => Ok(vec![Target::Factory]),
-        Some(Value::List(items)) => {
+        Some(serde_yaml::Value::Sequence(items)) => {
             if items.is_empty() {
                 return Err(ConfigError(
                     "targets: must list at least one target".to_string(),
@@ -614,6 +665,14 @@ fn require_targets(map: &HashMap<String, Value>) -> Result<Vec<Target>, ConfigEr
             }
             let mut targets = Vec::new();
             for item in items {
+                let item = match item {
+                    serde_yaml::Value::String(s) => s,
+                    _ => {
+                        return Err(ConfigError(
+                            "targets: list entries must be strings".to_string(),
+                        ));
+                    }
+                };
                 targets
                     .push(Target::parse(item).map_err(|e| ConfigError(format!("targets: {e}")))?);
             }
@@ -623,51 +682,50 @@ fn require_targets(map: &HashMap<String, Value>) -> Result<Vec<Target>, ConfigEr
     }
 }
 
-fn require_int(map: &HashMap<String, Value>, name: &str, minimum: i64) -> Result<i64, ConfigError> {
+fn require_int(map: &serde_yaml::Mapping, name: &str, minimum: i64) -> Result<i64, ConfigError> {
     match map.get(name) {
         None => Ok(match name {
             "concurrency" => 3,
             "daily_sr_cap" => 10,
             _ => 0,
         }),
-        Some(Value::Int(n)) => {
-            if *n < minimum {
+        Some(serde_yaml::Value::Number(n)) => {
+            let Some(n) = n.as_i64() else {
+                return Err(ConfigError(format!("{name}: expected an integer")));
+            };
+            if n < minimum {
                 return Err(ConfigError(format!(
                     "{name}: must be >= {minimum}, got {n}"
                 )));
             }
-            Ok(*n)
+            Ok(n)
         }
         Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
     }
 }
 
-fn require_bool(
-    map: &HashMap<String, Value>,
-    name: &str,
-    default: bool,
-) -> Result<bool, ConfigError> {
+fn require_bool(map: &serde_yaml::Mapping, name: &str, default: bool) -> Result<bool, ConfigError> {
     match map.get(name) {
         None => Ok(default),
-        Some(Value::Bool(b)) => Ok(*b),
+        Some(serde_yaml::Value::Bool(b)) => Ok(*b),
         Some(_) => Err(ConfigError(format!("{name}: expected a boolean"))),
     }
 }
 
-fn require_string(map: &HashMap<String, Value>, name: &str) -> Result<String, ConfigError> {
+fn require_string(map: &serde_yaml::Mapping, name: &str) -> Result<String, ConfigError> {
     match map.get(name) {
         None => Ok(String::new()),
-        Some(Value::Str(s)) => Ok(s.clone()),
+        Some(serde_yaml::Value::String(s)) => Ok(s.clone()),
         Some(_) => Err(ConfigError(format!("{name}: expected a string"))),
     }
 }
 
-/// Validate a parsed map into a Config.
-fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
-    let unknown: Vec<&str> = map
+/// Validate a parsed mapping into a Config.
+fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
+    let unknown: Vec<String> = map
         .keys()
+        .map(|k| key_as_str(k))
         .filter(|k| !KNOWN_KEYS.contains(&k.as_str()))
-        .map(|k| k.as_str())
         .collect();
     if !unknown.is_empty() {
         return Err(ConfigError(format!(
@@ -677,30 +735,28 @@ fn validate(map: HashMap<String, Value>) -> Result<Config, ConfigError> {
     }
 
     Ok(Config {
-        packages: validate_packages(require_list(&map, "packages")?)?,
-        exclusions: require_list(&map, "exclusions")?,
-        targets: require_targets(&map)?,
-        concurrency: require_int(&map, "concurrency", 1)? as u32,
-        daily_sr_cap: require_int(&map, "daily_sr_cap", 0)? as u32,
-        kill_switch: require_bool(&map, "kill_switch", false)?,
-        report_only: require_bool(&map, "report_only", true)?,
-        dry_run: require_bool(&map, "dry_run", true)?,
-        home_project: validate_home_project(require_string(&map, "home_project")?)?,
-        review_comment_stage: require_bool(&map, "review_comment_stage", false)?,
-        review_request_changes_stage: require_bool(&map, "review_request_changes_stage", false)?,
-        review_accept_stage: require_bool(&map, "review_accept_stage", false)?,
-        hygiene_projects: validate_hygiene_projects(require_list(&map, "hygiene_projects")?)?,
-        observer: require_observer(&map)?,
-        planner: require_planner(&map)?,
-        forges: validate_forges(require_list(&map, "forges")?)?,
-        bugzilla_search: require_string(&map, "bugzilla_search")?,
-        bugzilla_assignees: validate_bugzilla_assignees(require_list(&map, "bugzilla_assignees")?)?,
-        cleanup_interval_hours: require_int(&map, "cleanup_interval_hours", 0)? as u32,
-        cleanup_usage_items_threshold: require_int(&map, "cleanup_usage_items_threshold", 0)?
-            as u32,
-        cleanup_usage_bytes_threshold: require_int(&map, "cleanup_usage_bytes_threshold", 0)?
-            as u64,
-        priority_overrides: validate_priority_overrides(require_list(&map, "priority_overrides")?)?,
+        packages: validate_packages(require_list(map, "packages")?)?,
+        exclusions: require_list(map, "exclusions")?,
+        targets: require_targets(map)?,
+        concurrency: require_int(map, "concurrency", 1)? as u32,
+        daily_sr_cap: require_int(map, "daily_sr_cap", 0)? as u32,
+        kill_switch: require_bool(map, "kill_switch", false)?,
+        report_only: require_bool(map, "report_only", true)?,
+        dry_run: require_bool(map, "dry_run", true)?,
+        home_project: validate_home_project(require_string(map, "home_project")?)?,
+        review_comment_stage: require_bool(map, "review_comment_stage", false)?,
+        review_request_changes_stage: require_bool(map, "review_request_changes_stage", false)?,
+        review_accept_stage: require_bool(map, "review_accept_stage", false)?,
+        hygiene_projects: validate_hygiene_projects(require_list(map, "hygiene_projects")?)?,
+        observer: require_observer(map)?,
+        planner: require_planner(map)?,
+        forges: validate_forges(require_list(map, "forges")?)?,
+        bugzilla_search: require_string(map, "bugzilla_search")?,
+        bugzilla_assignees: validate_bugzilla_assignees(require_list(map, "bugzilla_assignees")?)?,
+        cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0)? as u32,
+        cleanup_usage_items_threshold: require_int(map, "cleanup_usage_items_threshold", 0)? as u32,
+        cleanup_usage_bytes_threshold: require_int(map, "cleanup_usage_bytes_threshold", 0)? as u64,
+        priority_overrides: validate_priority_overrides(require_list(map, "priority_overrides")?)?,
     })
 }
 
@@ -775,8 +831,8 @@ fn override_line_handle(line: &str) -> Option<&str> {
     Some(handle)
 }
 
-/// Strip one pair of matching surrounding quotes, mirroring
-/// `parse_scalar`: `"vim:routine"` and `'vim:routine'` both name
+/// Strip one pair of matching surrounding quotes, mirroring YAML
+/// quoting: `"vim:routine"` and `'vim:routine'` both name
 /// `vim:routine`. A lone quote, or mismatched quotes, is left alone.
 fn unquote(item: &str) -> &str {
     if item.len() >= 2
@@ -1034,17 +1090,20 @@ fn parse_model_price(raw: &str) -> Result<(String, ModelPrice), ConfigError> {
 /// Absent means unlimited (the default). A zero cap means
 /// unlimited too; a cap must be a non-negative integer, and
 /// prices must be `model=input:output` decimals.
-fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, ConfigError> {
+fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, ConfigError> {
     let Some(section) = map.get("observer") else {
         return Ok(ObserverSettings::default());
     };
-    let Value::Section(section) = section else {
+    if matches!(section, serde_yaml::Value::Null) {
+        return Ok(ObserverSettings::default());
+    }
+    let serde_yaml::Value::Mapping(section) = section else {
         return Err(ConfigError("observer: expected a section".to_string()));
     };
-    let unknown: Vec<&str> = section
+    let unknown: Vec<String> = section
         .keys()
+        .map(|k| key_as_str(k))
         .filter(|k| !OBSERVER_KEYS.contains(&k.as_str()))
-        .map(|k| k.as_str())
         .collect();
     if !unknown.is_empty() {
         return Err(ConfigError(format!(
@@ -1055,11 +1114,14 @@ fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, Co
     let cap = |name: &str| -> Result<Option<u64>, ConfigError> {
         match section.get(name) {
             None => Ok(None),
-            Some(Value::Int(n)) => {
-                if *n < 0 {
+            Some(serde_yaml::Value::Number(n)) => {
+                let Some(n) = n.as_i64() else {
+                    return Err(ConfigError(format!("{name}: expected an integer")));
+                };
+                if n < 0 {
                     return Err(ConfigError(format!("{name}: must be >= 0, got {n}")));
                 }
-                Ok(if *n == 0 { None } else { Some(*n as u64) })
+                Ok(if n == 0 { None } else { Some(n as u64) })
             }
             Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
         }
@@ -1068,7 +1130,7 @@ fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, Co
     let money_cap_micros = cap("money_cap_micros")?;
     let budget_file = match section.get("budget_file") {
         None => String::new(),
-        Some(Value::Str(s)) => s.clone(),
+        Some(serde_yaml::Value::String(s)) => s.clone(),
         Some(_) => {
             return Err(ConfigError(
                 "observer budget_file: expected a string".to_string(),
@@ -1077,21 +1139,30 @@ fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, Co
     };
     let mut model_prices = BTreeMap::new();
     if let Some(prices) = section.get("prices") {
-        let Value::List(entries) = prices else {
-            return Err(ConfigError("observer prices: expected a list".to_string()));
-        };
-        for entry in entries {
-            let (model, price) = parse_model_price(entry)?;
-            if model_prices.insert(model.clone(), price).is_some() {
-                return Err(ConfigError(format!(
-                    "observer prices: duplicate model {model:?}"
-                )));
+        // `prices:` with no entries is an empty price list (a Null
+        // here can only come from a genuinely empty `prices:`, since
+        // the pre-scan rejects an explicit `prices: null`).
+        if let serde_yaml::Value::Sequence(entries) = prices {
+            for entry in entries {
+                let serde_yaml::Value::String(entry) = entry else {
+                    return Err(ConfigError(
+                        "observer prices: list entries must be strings".to_string(),
+                    ));
+                };
+                let (model, price) = parse_model_price(entry)?;
+                if model_prices.insert(model.clone(), price).is_some() {
+                    return Err(ConfigError(format!(
+                        "observer prices: duplicate model {model:?}"
+                    )));
+                }
             }
+        } else if !matches!(prices, serde_yaml::Value::Null) {
+            return Err(ConfigError("observer prices: expected a list".to_string()));
         }
     }
     let action_unit_model = match section.get("action_unit_model") {
         None => String::new(),
-        Some(Value::Str(s)) => s.clone(),
+        Some(serde_yaml::Value::String(s)) => s.clone(),
         Some(_) => {
             return Err(ConfigError(
                 "observer action_unit_model: expected a string".to_string(),
@@ -1110,11 +1181,14 @@ fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, Co
     let count = |name: &str| -> Result<u64, ConfigError> {
         match section.get(name) {
             None => Ok(0),
-            Some(Value::Int(n)) => {
-                if *n < 0 {
+            Some(serde_yaml::Value::Number(n)) => {
+                let Some(n) = n.as_i64() else {
+                    return Err(ConfigError(format!("{name}: expected an integer")));
+                };
+                if n < 0 {
                     return Err(ConfigError(format!("{name}: must be >= 0, got {n}")));
                 }
-                Ok(*n as u64)
+                Ok(n as u64)
             }
             Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
         }
@@ -1152,17 +1226,20 @@ fn require_observer(map: &HashMap<String, Value>) -> Result<ObserverSettings, Co
 /// `poll_interval_seconds` is known, and it must be a positive
 /// integer (a zero interval would spin the poll loop with no
 /// pause). Absent (or an empty section) means the default.
-fn require_planner(map: &HashMap<String, Value>) -> Result<PlannerSettings, ConfigError> {
+fn require_planner(map: &serde_yaml::Mapping) -> Result<PlannerSettings, ConfigError> {
     let Some(section) = map.get("planner") else {
         return Ok(PlannerSettings::default());
     };
-    let Value::Section(section) = section else {
+    if matches!(section, serde_yaml::Value::Null) {
+        return Ok(PlannerSettings::default());
+    }
+    let serde_yaml::Value::Mapping(section) = section else {
         return Err(ConfigError("planner: expected a section".to_string()));
     };
-    let unknown: Vec<&str> = section
+    let unknown: Vec<String> = section
         .keys()
+        .map(|k| key_as_str(k))
         .filter(|k| !PLANNER_KEYS.contains(&k.as_str()))
-        .map(|k| k.as_str())
         .collect();
     if !unknown.is_empty() {
         return Err(ConfigError(format!(
@@ -1172,13 +1249,18 @@ fn require_planner(map: &HashMap<String, Value>) -> Result<PlannerSettings, Conf
     }
     let poll_interval_seconds = match section.get("poll_interval_seconds") {
         None => PlannerSettings::default().poll_interval_seconds,
-        Some(Value::Int(n)) => {
-            if *n < 1 {
+        Some(serde_yaml::Value::Number(n)) => {
+            let Some(n) = n.as_i64() else {
+                return Err(ConfigError(
+                    "poll_interval_seconds: expected an integer".to_string(),
+                ));
+            };
+            if n < 1 {
                 return Err(ConfigError(format!(
                     "poll_interval_seconds: must be >= 1, got {n}"
                 )));
             }
-            *n as u64
+            n as u64
         }
         Some(_) => {
             return Err(ConfigError(
@@ -1295,8 +1377,24 @@ pub fn load_config(path: &str) -> Result<Config, ConfigError> {
 
 /// Load and validate config from a YAML string (used by the tests).
 pub fn load_config_text(text: &str) -> Result<Config, ConfigError> {
-    let map = parse_subset(text)?;
-    validate(map)
+    // A config with no real content (empty, or comments only) is
+    // the default config; the parser would parse it as `Null`,
+    // which is not a mapping, so the empty case is handled here.
+    if !text
+        .lines()
+        .any(|line| !strip_comment(line).trim().is_empty())
+    {
+        return Ok(Config::default());
+    }
+    check_subset_syntax(text)?;
+    let parsed: serde_yaml::Value =
+        serde_yaml::from_str(text).map_err(|e| ConfigError(format!("invalid config: {e}")))?;
+    let serde_yaml::Value::Mapping(map) = parsed else {
+        return Err(ConfigError(
+            "config must be a mapping of key: value pairs".to_string(),
+        ));
+    };
+    validate(&map)
 }
 
 #[cfg(test)]
@@ -2050,7 +2148,7 @@ mod tests {
         assert!(load_config_text(&out).is_ok());
     }
 
-    /// Inputs the old parser rejects, pinned before the serde_yaml
+    /// Inputs the old parser rejects, pinned before the noyalib
     /// swap: the new parser must reject them too.
     #[test]
     fn subset_rejects_yaml_beyond_the_subset() {
@@ -2081,12 +2179,106 @@ mod tests {
         assert!(load_config_text("\"concurrency\": 3\n").is_err());
         // An indented line outside a section is not a continuation:
         // a plain scalar does not fold onto the next line.
-        assert!(
-            load_config_text("bugzilla_search: product:openSUSE\n  Tumbleweed\n").is_err()
-        );
+        assert!(load_config_text("bugzilla_search: product:openSUSE\n  Tumbleweed\n").is_err());
         // A bare null is not an integer here.
         assert!(load_config_text("concurrency: null\n").is_err());
         // A list entry must be a string, not a number.
         assert!(load_config_text("packages:\n  - 42\n").is_err());
+    }
+
+    /// Continuations and misplaced list items are rejected, as the
+    /// old parser rejected them — a plain scalar never folds onto
+    /// the next line.
+    #[test]
+    fn subset_rejects_continuations_and_misplaced_items() {
+        // A plain scalar does not fold onto the next line, inside a
+        // section or at the top level.
+        assert!(load_config_text("observer:\n  budget_file: foo\n    bar\n").is_err());
+        assert!(load_config_text("bugzilla_search: foo\n  - bar\n").is_err());
+        // A list item needs a preceding `key:` with no value.
+        assert!(load_config_text("- foo\n").is_err());
+        assert!(load_config_text("concurrency: 3\n  - foo\n").is_err());
+        assert!(load_config_text("observer:\n  - foo\n").is_err());
+        // A bare list marker is not an item.
+        assert!(load_config_text("packages:\n  -\n").is_err());
+        // A line without `key: value` is not a continuation.
+        assert!(load_config_text("concurrency: 3\n  Tumbleweed\n").is_err());
+    }
+
+    /// An explicit null is not an empty value: a list/section key
+    /// with `null` fails, while a bare `key:` still means empty.
+    #[test]
+    fn subset_explicit_null_is_not_empty() {
+        assert!(load_config_text("packages: null\n").is_err());
+        assert!(load_config_text("packages: ~\n").is_err());
+        assert!(load_config_text("observer: null\n").is_err());
+        assert!(load_config_text("planner: null\n").is_err());
+        assert!(load_config_text("observer:\n  prices: null\n").is_err());
+        assert!(load_config_text("targets: null\n").is_err());
+        let cfg = load_config_text("packages:\n").unwrap();
+        assert!(cfg.packages.is_empty());
+        let cfg = load_config_text("observer:\n").unwrap();
+        assert_eq!(cfg.observer, ObserverSettings::default());
+        // `prices:` with no entries is an empty price list.
+        let cfg = load_config_text("observer:\n  prices:\n").unwrap();
+        assert!(cfg.observer.model_prices.is_empty());
+    }
+
+    /// Inert YAML is not in the subset: an anchor line on its own
+    /// and a byte-order mark both fail.
+    #[test]
+    fn subset_rejects_inert_yaml() {
+        assert!(load_config_text("&a\nconcurrency: 3\n").is_err());
+        assert!(load_config_text("\u{feff}concurrency: 3\n").is_err());
+    }
+
+    /// A complex key is rejected. noyalib's mapping keys are strings,
+    /// so a sequence key fails at parse time and the error no longer
+    /// names the key; the contract is the rejection, not the name.
+    #[test]
+    fn subset_complex_keys_are_rejected() {
+        assert!(load_config_text("[foo]: 1\n").is_err());
+    }
+
+    /// Leading-zero integers are refused by the pre-pass in every
+    /// position: the old parser read `010` as the integer 10 and the
+    /// new parser would read it as the string, so string fields and
+    /// list items would silently load it.
+    #[test]
+    fn subset_rejects_leading_zero_integers() {
+        assert!(load_config_text("concurrency: 010\n").is_err());
+        assert!(load_config_text("concurrency: -010\n").is_err());
+        assert!(load_config_text("bugzilla_search: 010\n").is_err());
+        assert!(load_config_text("packages:\n  - 010\n").is_err());
+        // A lone `0` and a scalar that merely starts with `0` are untouched.
+        assert!(load_config_text("concurrency: 10\n").is_ok());
+        assert!(load_config_text("daily_sr_cap: 0\n").is_ok());
+        assert!(load_config_text("concurrency: 0.5\n").is_err());
+        assert!(load_config_text("bugzilla_search: 010abc\n").is_ok());
+    }
+
+    /// Anchors, aliases and tags on keys escape the value checks, so
+    /// the pre-pass refuses them on the key itself.
+    #[test]
+    fn subset_rejects_anchors_and_tags_on_keys() {
+        assert!(load_config_text("&a packages:\n  - foo\n").is_err());
+        assert!(load_config_text("!tag packages:\n  - foo\n").is_err());
+        assert!(load_config_text("*a packages:\n  - foo\n").is_err());
+    }
+
+    /// An empty key is named as such instead of surfacing as an
+    /// unknown key `"null"`.
+    #[test]
+    fn subset_rejects_empty_key() {
+        let err = load_config_text(": value\n").unwrap_err();
+        assert!(err.to_string().contains("empty key"), "got: {err}");
+    }
+
+    /// An unbalanced quote is a parse error under the new parser; the
+    /// old parser read it as a literal string.
+    #[test]
+    fn subset_rejects_unbalanced_quotes() {
+        assert!(load_config_text("bugzilla_search: \"abc\n").is_err());
+        assert!(load_config_text("bugzilla_search: 'abc\n").is_err());
     }
 }

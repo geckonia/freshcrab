@@ -217,7 +217,7 @@ deny.toml              cargo-deny policy: allowed licenses, advisories, sources
 src/
   lib.rs               library root
   main.rs              CLI entry point
-  config.rs            load + validate config.yaml (strict subset parser)
+  config.rs            load + validate config.yaml (noyalib + strict subset validation)
   version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
   dry_run.rs           global dry-run mode + the single guard every
