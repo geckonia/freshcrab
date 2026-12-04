@@ -490,8 +490,9 @@ A Distrowatch-only candidate confirms only with another source. A pre-release
 
 ### Version comparison
 
-Comparison is proper RPM version comparison (`rpmvercmp`), implemented
-in pure Rust in `src/version.rs` — version-segment ordering:
+Comparison is proper RPM version comparison (`rpmvercmp`), provided by
+the `sandogasa-rpmvercmp` crate, with freshcrab's own EVR splitting in
+`src/version.rs` — version-segment ordering:
 
 - numeric segments compare numerically (`1.10` > `1.9`),
 - `~` sorts before everything including the end (a tilde version is a
@@ -657,7 +658,7 @@ src/
   lib.rs               library root
   main.rs              CLI entry point
   config.rs            load + validate config.yaml (strict subset parser)
-  version.rs           pure-Rust rpmvercmp + EVR comparison
+  version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
   dry_run.rs           global dry-run mode + the single guard every
                        mutation consults (CLI > env > config)
