@@ -1221,26 +1221,26 @@ fn run_reviewer_discovery_with(
             gitea_user.as_deref(),
             row_limit,
             max_detail_lookups,
-            packages.as_ref(),
+            Some(&packages),
         );
         let complete = discovery.is_complete();
         // The warnings already carry their own `WARNING: `
         // prefix — no second one — and the leg reasons are
         // forge-influenced, so every line is stripped.
         for warning in &discovery.warnings {
-            eprintln!("reviewer discovery: {} {}", alias, strip_newlines(warning));
+            eprintln!("reviewer discovery: {} {}", strip_newlines(alias), strip_newlines(warning));
         }
         for item in &discovery.unknown_items {
             eprintln!(
                 "reviewer discovery: {} unknown item {}: {}",
-                alias,
+                strip_newlines(alias),
                 strip_newlines(&item.handle),
                 strip_newlines(&item.reason)
             );
         }
         eprintln!(
             "reviewer discovery: {} obs={} gitea={} buckets A={} B={} C={} unknown={} complete={complete}",
-            alias,
+            strip_newlines(alias),
             strip_newlines(&leg_string(&discovery.obs_leg)),
             strip_newlines(&leg_string(&discovery.gitea_leg)),
             discovery.bucket_a.len(),
@@ -1251,7 +1251,7 @@ fn run_reviewer_discovery_with(
         if !complete {
             eprintln!(
                 "reviewer discovery: {} incomplete: nothing pending cannot be read from this run",
-                alias
+                strip_newlines(alias)
             );
         }
         let record = ReviewerDiscoveryInstance {
@@ -1358,9 +1358,17 @@ fn run_reviewer_discovery_with(
 }
 
 /// The project half of a `project/package` (OBS) or `owner/repo`
-/// (Gitea) target repository.
+/// (Gitea) target repository, from the same strict split as
+/// `target_package`: a first-segment read would disagree with the
+/// last-segment package on a multi-slash repo (`a/b/c` reads
+/// project `a`, package `c`), so an unparsable target reads as
+/// no project at all. Every caller compares against a real
+/// project name, which is never empty, so `""` keeps the
+/// fail-closed direction at each site.
 fn target_project(repository: &str) -> &str {
-    repository.split('/').next().unwrap_or("")
+    split_repository(repository)
+        .map(|(project, _)| project)
+        .unwrap_or("")
 }
 
 /// The submission-baseline key for a review record: the instance
@@ -1661,7 +1669,7 @@ fn run_delta_watch(
         );
     }
     if !refresh_failed_obs.is_empty() {
-        let mut failed: Vec<&str> = refresh_failed_obs.iter().map(String::as_str).collect();
+        let mut failed: Vec<String> = refresh_failed_obs.iter().map(|name| strip_newlines(name)).collect();
         failed.sort_unstable();
         eprintln!(
             "delta watch: OBS leg failed on {} this run; submission baseline kept for those instances",
@@ -1669,7 +1677,7 @@ fn run_delta_watch(
         );
     }
     if !refresh_failed_gitea.is_empty() {
-        let mut failed: Vec<&str> = refresh_failed_gitea.iter().map(String::as_str).collect();
+        let mut failed: Vec<String> = refresh_failed_gitea.iter().map(|name| strip_newlines(name)).collect();
         failed.sort_unstable();
         eprintln!(
             "delta watch: Gitea leg failed on {} this run; pull-request baseline kept for those instances",
@@ -1677,7 +1685,7 @@ fn run_delta_watch(
         );
     }
     if !prs_identity_unknown.is_empty() {
-        let mut unknown: Vec<&str> = prs_identity_unknown.iter().map(String::as_str).collect();
+        let mut unknown: Vec<String> = prs_identity_unknown.iter().map(|name| strip_newlines(name)).collect();
         unknown.sort_unstable();
         eprintln!(
             "delta watch: Gitea identity unresolved on {} this run; pull-request baseline kept for those instances",
@@ -1704,12 +1712,12 @@ fn run_delta_watch(
             prs.len()
         );
         if !deferred_obs.is_empty() {
-            let mut deferred: Vec<&str> = deferred_obs.iter().map(String::as_str).collect();
+            let mut deferred: Vec<String> = deferred_obs.iter().map(|name| strip_newlines(name)).collect();
             deferred.sort_unstable();
             detail.push_str(&format!("; OBS deferred on {}", deferred.join(", ")));
         }
         if !deferred_prs.is_empty() {
-            let mut deferred: Vec<&str> = deferred_prs.iter().map(String::as_str).collect();
+            let mut deferred: Vec<String> = deferred_prs.iter().map(|name| strip_newlines(name)).collect();
             deferred.sort_unstable();
             detail.push_str(&format!("; prs deferred on {}", deferred.join(", ")));
         }
