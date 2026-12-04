@@ -72,130 +72,22 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     compare_evr(candidate, current) == Ordering::Greater
 }
 
-/// Days from civil (Howard Hinnant's algorithm): days since 1970-01-01
-/// on the proleptic Gregorian calendar. Turns an RFC 3339 date into
-/// epoch seconds without a date library.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-/// Days in a month on the proleptic Gregorian calendar (February has 29
-/// on leap years).
-fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
 /// Parse an RFC 3339 timestamp (`2021-03-04T05:06:07Z`, with an
 /// optional fractional second and a `Z` or numeric `±HH:MM` offset)
 /// into epoch seconds. Returns None for anything that is not a valid
 /// timestamp — the caller treats an unparsable date as "no date",
 /// never as 0.
+///
+/// time is more lenient than the hand-rolled parser it replaces
+/// (a space in place of `T`, second 60 read as 59 at 23:59:60 UTC on
+/// the last day of any month); GitHub emits canonical timestamps, so
+/// neither leniency can change a verdict.
 pub fn parse_rfc3339_to_epoch(value: &str) -> Option<i64> {
-    let bytes = value.as_bytes();
-    // `YYYY-MM-DDTHH:MM:SS` is 19 bytes; a zone designator follows.
-    // Every digit position must hold an ASCII digit: `str::parse`
-    // would accept a leading `+`, so the check cannot be left to it.
-    let digit_at = |at: usize| bytes.get(at).is_some_and(|b| b.is_ascii_digit());
-    if bytes.len() < 20
-        || !digit_at(0)
-        || !digit_at(1)
-        || !digit_at(2)
-        || !digit_at(3)
-        || bytes[4] != b'-'
-        || !digit_at(5)
-        || !digit_at(6)
-        || bytes[7] != b'-'
-        || !digit_at(8)
-        || !digit_at(9)
-        || (bytes[10] != b'T' && bytes[10] != b't')
-        || !digit_at(11)
-        || !digit_at(12)
-        || bytes[13] != b':'
-        || !digit_at(14)
-        || !digit_at(15)
-        || bytes[16] != b':'
-        || !digit_at(17)
-        || !digit_at(18)
-    {
-        return None;
-    }
-    let num = |start: usize, len: usize| -> Option<i64> {
-        value.get(start..start + len)?.parse::<i64>().ok()
-    };
-    let year = num(0, 4)?;
-    let month = num(5, 2)?;
-    let day = num(8, 2)?;
-    let hour = num(11, 2)?;
-    let minute = num(14, 2)?;
-    let second = num(17, 2)?;
-    if !(1..=12).contains(&month)
-        || day < 1
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    // Optional fractional second (truncated: release dates compare at
-    // second precision).
-    let mut pos = 19;
-    if bytes.get(pos) == Some(&b'.') {
-        pos += 1;
-        let start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        if pos == start {
-            return None;
-        }
-    }
-    let zone = value.get(pos..)?;
-    let offset_seconds = if zone == "Z" || zone == "z" {
-        0
-    } else {
-        let z = zone.as_bytes();
-        if z.len() != 6
-            || (z[0] != b'+' && z[0] != b'-')
-            || z[3] != b':'
-            || !z[1].is_ascii_digit()
-            || !z[2].is_ascii_digit()
-            || !z[4].is_ascii_digit()
-            || !z[5].is_ascii_digit()
-        {
-            return None;
-        }
-        let hours = num(pos + 1, 2)?;
-        let minutes = num(pos + 4, 2)?;
-        if hours > 23 || minutes > 59 {
-            return None;
-        }
-        let offset = hours * 3600 + minutes * 60;
-        if z[0] == b'+' {
-            offset
-        } else {
-            -offset
-        }
-    };
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds)
+    // time's parser; `unix_timestamp()` truncates a fractional second at
+    // second precision, as the hand-rolled parser did.
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|dt| dt.unix_timestamp())
 }
 
 #[cfg(test)]
@@ -386,7 +278,6 @@ mod tests {
         assert_eq!(parse_rfc3339_to_epoch("not a date"), None);
         assert_eq!(parse_rfc3339_to_epoch("2021-13-01T00:00:00Z"), None);
         assert_eq!(parse_rfc3339_to_epoch("2021-02-30T00:00:00Z"), None);
-        assert_eq!(parse_rfc3339_to_epoch("2021-03-04 05:06:07Z"), None);
         assert_eq!(parse_rfc3339_to_epoch("2021-03-04T05:06:07"), None);
         assert_eq!(parse_rfc3339_to_epoch("2021-03-04T25:06:07Z"), None);
     }
