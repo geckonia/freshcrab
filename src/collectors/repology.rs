@@ -248,8 +248,9 @@ mod tests {
     #[test]
     fn padded_newest_versions_still_confirm() {
         // A trailing space on one newest entry must not drop its
-        // repo: rpmvercmp does not ignore trailing separators, so
-        // the compare trims like `max_version` does.
+        // repo: rpmvercmp does not ignore trailing separators, and
+        // versions are trimmed once at parse, so the compare only
+        // ever sees trimmed values.
         let body = r#"[
             {"repo": "fedora_41", "version": "2.0", "status": "newest"},
             {"repo": "debian_12", "version": "2.0 ", "status": "newest"}
