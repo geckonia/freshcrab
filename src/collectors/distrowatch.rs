@@ -192,9 +192,11 @@ struct RowTableFrame {
 /// Tables nest, so row state is a stack of frames, one per open
 /// table; cells are a stack too, tagged with the table depth they
 /// opened at — a cell opened in an outer row stays open across a
-/// nested table, and text inside the nested table is descendant
-/// text of that cell, so character tokens append to every open
-/// cell.
+/// nested table, and text inside the nested table is that table's
+/// cell text, not the outer cell's: character tokens append only
+/// to the innermost open cell, so an outer layout cell cannot
+/// absorb the whole nested table and match its concatenated text
+/// as a version.
 #[derive(Default)]
 struct RowExtractor {
     tables: RefCell<Vec<RowTableFrame>>,
@@ -282,9 +284,15 @@ impl TokenSink for RowExtractor {
                 _ => {}
             },
             Token::CharacterTokens(text) => {
-                // Descendant text of every open cell: text inside a
-                // nested table's cell is text of the outer cell too.
-                for (_, cell) in self.cells.borrow_mut().iter_mut() {
+                // Only the innermost open cell takes the text:
+                // text inside a nested table belongs to that
+                // table's cell, not to an outer layout cell that
+                // happens to stay open across it. Appending to
+                // every open cell let the outer cell absorb the
+                // entire nested table, so a query for the layout
+                // label could match the concatenated blob as the
+                // version instead of missing cleanly.
+                if let Some((_, cell)) = self.cells.borrow_mut().last_mut() {
                     cell.push_str(&text);
                 }
             }
@@ -590,6 +598,18 @@ mod tests {
         // The counterfactual: the package row in the outer table
         // still reads.
         let page = "<table><tr><td class=\"pkg\">foo</td><td>2.0</td></tr></table>";
+        let candidate = parse_distrowatch_page(page, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn outer_layout_cell_does_not_absorb_the_nested_table() {
+        // A layout cell wrapping the package table must not absorb
+        // the nested table's text: querying the layout label reads
+        // a clean miss, never the concatenated blob as a version.
+        let page = "<table><tr><td>Firefox</td><td><table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n</table></td></tr></table>";
+        assert!(parse_distrowatch_page(page, "Firefox").unwrap().is_none());
+        // The package row inside still reads.
         let candidate = parse_distrowatch_page(page, "foo").unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
     }
