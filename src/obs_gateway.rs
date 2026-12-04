@@ -342,9 +342,10 @@ mod tests {
     /// freshcrab's plan: filing in dry-run returns None and the
     /// would-file lines land in `DryRun::plan()`. Deleting the merge
     /// in `file_submit` / `file_maintenance_incident` must fail this.
-    /// The submit target is a devel project, not Factory, so no
-    /// factory check (which needs the network) runs before the
-    /// dry-run guard; the fake HTTP client carries no responses.
+    /// The submit target is a devel project, not Factory, so the
+    /// factory check before the dry-run guard returns
+    /// `SkippedDryRunWithoutCredentials` without credentials (no
+    /// network); the fake HTTP client carries no responses.
     #[test]
     fn dry_run_filing_lines_reach_freshcrab_plan() {
         let http = FakeHttpClient::new();
