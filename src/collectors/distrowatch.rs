@@ -25,9 +25,13 @@
 //! nested table is a new row, not a missing `</tr>`; a row that
 //! never closes before its own table closes, and a table that never
 //! closes, are truncation, read Lost. The tokenizer — not string
-//! scanning — decides what is a tag: a `<tr` inside a `<script>`
-//! block or a comment is character data, never a row, and `<track>`
-//! is a different element, never a row start.
+//! scanning — decides what is a tag: a `<tr` inside a comment is
+//! character data, never a row, and `<track>` is a different
+//! element, never a row start. A `<tr` inside a `<script>` or
+//! `<style>` block is NOT character data — the bare tokenizer
+//! never switches to script/style-data state without a tree
+//! builder driving it — so the sink tracks script/style depth
+//! and ignores every token inside one.
 
 use crate::collectors::{Candidate, Collector};
 use crate::http::{HttpClient, HttpError};
@@ -69,12 +73,16 @@ struct TableFrame {
 /// a `td` opening inside a cell closes the open one (the tree
 /// builder's implied `</td>`), and a `tr` closing inside a cell
 /// closes that cell too. Character tokens are the parser's
-/// decoded text: entities decoded, tags inside script blocks and
-/// comments never tokens. No DOM is built at all. Text inside a
+/// decoded text: entities decoded, tags inside comments never
+/// tokens. Tags inside script/style blocks DO arrive as tokens —
+/// the bare tokenizer never switches to script/style-data state
+/// — so the sink tracks script/style depth and ignores every
+/// token inside one. No DOM is built at all. Text inside a
 /// nested table is that table's cell text, not the outer cell's:
-/// character tokens append only to the innermost open cell, so
-/// an outer layout cell cannot absorb the whole nested table and
-/// match its concatenated text as a version.
+/// character tokens append only to the innermost open cell of
+/// the innermost open table, so an outer layout cell cannot
+/// absorb the whole nested table and match its concatenated
+/// text as a version.
 #[derive(Default)]
 struct PageSink {
     tables: RefCell<Vec<TableFrame>>,
@@ -84,6 +92,10 @@ struct PageSink {
     saw_row: Cell<bool>,
     completed_rows: Cell<usize>,
     error: Cell<Option<&'static str>>,
+    /// Depth inside `<script>`/`<style>` blocks: the bare
+    /// tokenizer emits their content as tag tokens, so tokens
+    /// at depth > 0 are code, never table structure or cell text.
+    script_depth: Cell<usize>,
 }
 
 impl PageSink {
@@ -142,6 +154,21 @@ impl TokenSink for PageSink {
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
         match token {
             Token::TagToken(tag) => match (tag.kind, &*tag.name) {
+                // Raw-text elements: the bare tokenizer never
+                // switches to script/style-data state (no tree
+                // builder drives it), so a tag quoted inside a
+                // `<script>` or `<style>` block arrives as a real
+                // tag token. Track the depth and ignore every
+                // token inside one — a quoted `<tr>` must not open
+                // a row, close a cell, or land as cell text.
+                (TagKind::StartTag, "script" | "style") => {
+                    self.script_depth.set(self.script_depth.get() + 1);
+                }
+                (TagKind::EndTag, "script" | "style") => {
+                    self.script_depth
+                        .set(self.script_depth.get().saturating_sub(1));
+                }
+                _ if self.script_depth.get() > 0 => {}
                 (TagKind::StartTag, "table") => {
                     self.saw_table.set(true);
                     // Layout: a table opening inside an open row
@@ -245,16 +272,30 @@ impl TokenSink for PageSink {
                 _ => {}
             },
             Token::CharacterTokens(text) => {
-                // Only the innermost open cell takes the text:
-                // text inside a nested table belongs to that
-                // table's cell, not to an outer layout cell that
-                // happens to stay open across it. Appending to
-                // every open cell let the outer cell absorb the
-                // entire nested table, so a query for the layout
-                // label could match the concatenated blob as the
-                // version instead of missing cleanly.
-                if let Some((_, cell)) = self.cells.borrow_mut().last_mut() {
-                    cell.push_str(&text);
+                // Tokens inside a script/style block are code, not
+                // cell text: the bare tokenizer emits script
+                // content as character tokens, and a cell open
+                // across the block would otherwise absorb it.
+                if self.script_depth.get() == 0 {
+                    // Only the innermost open cell takes the text:
+                    // text inside a nested table belongs to that
+                    // table's cell, not to an outer layout cell that
+                    // happens to stay open across it. Appending to
+                    // every open cell let the outer cell absorb the
+                    // entire nested table, so a query for the layout
+                    // label could match the concatenated blob as the
+                    // version instead of missing cleanly. A cell
+                    // opened in an outer table is not the innermost
+                    // table's cell: stray text directly inside a
+                    // nested table (not in any of its cells) is
+                    // dropped, like `close_cell` drops a close for
+                    // a cell at another depth.
+                    let depth = self.tables.borrow().len();
+                    if let Some((cell_depth, cell)) = self.cells.borrow_mut().last_mut() {
+                        if *cell_depth == depth {
+                            cell.push_str(&text);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -275,9 +316,11 @@ impl TokenSink for PageSink {
 /// inside a later table) is truncation. Shape is tracked per
 /// table, so a nested table neither hides truncation in a later
 /// table nor reads a well-formed layout as Lost. Anything after
-/// the last table close is ignored, and a `<tr` inside a script
-/// block or a comment never opens a row: the tokenizer emits
-/// those as character data, never a tag token.
+/// the last table close is ignored, and a `<tr` inside a comment
+/// never opens a row: the tokenizer emits it as character data,
+/// never a tag token. A `<tr` inside a script/style block DOES
+/// arrive as a tag token — the sink's script/style-depth tracking
+/// is what keeps it from opening a row.
 fn check_table_shape(sink: &PageSink) -> Result<(), HttpError> {
     if !sink.saw_row.get() && !sink.saw_table.get() {
         return Err(HttpError::Other(
@@ -430,6 +473,40 @@ mod tests {
         // row: the page reads a clean miss, not truncated.
         let page = "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n</table><script>var s='<tr>';</script>";
         assert!(parse_distrowatch_page(page, "qux").unwrap().is_none());
+    }
+
+    #[test]
+    fn script_inside_open_table_quoting_a_row_tag_is_not_a_row() {
+        // A '<tr>' quoted inside a <script> block *inside* an
+        // open table (no cell open) must not open a row: the bare
+        // tokenizer emits it as a tag token, so only the sink's
+        // script-depth tracking keeps it from reading as a row
+        // with a missing </tr>. Without the tracking this page
+        // reads Lost; with it, a clean miss.
+        let page = "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<script>var s='<tr>';</script>\n</table>";
+        assert!(parse_distrowatch_page(page, "qux").unwrap().is_none());
+    }
+
+    #[test]
+    fn script_inside_cell_quoting_tags_is_not_cell_text() {
+        // A script block inside a cell: neither its quoted tags
+        // nor its code text land in the cell — the quoted '<tr>'
+        // must not open a row (which would read Lost) and the
+        // code must not join the version string.
+        let page = "<table>\n<tr><td class=\"pkg\">foo</td><td><script>var s='<tr>';</script>2.0</td></tr>\n</table>";
+        let candidate = parse_distrowatch_page(page, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn stray_text_inside_nested_table_does_not_land_in_outer_cell() {
+        // Text directly inside a nested <table> (not in any of
+        // its cells) is not the outer cell's text: it must not
+        // append to the outer cell, where it could masquerade
+        // as part of the version.
+        let html = "<table>\n<tr><td class=\"pkg\">foo</td><td>1.0<table>9.9<tr><td>x</td></tr></table></td></tr>\n</table>";
+        let candidate = parse_distrowatch_page(html, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "1.0");
     }
 
     #[test]
