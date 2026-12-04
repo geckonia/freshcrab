@@ -2049,4 +2049,44 @@ mod tests {
         assert_eq!(out, "priority_overrides:\n  - vim:security  # pinned low\n");
         assert!(load_config_text(&out).is_ok());
     }
+
+    /// Inputs the old parser rejects, pinned before the serde_yaml
+    /// swap: the new parser must reject them too.
+    #[test]
+    fn subset_rejects_yaml_beyond_the_subset() {
+        // Inline flow syntax is not in the subset (runbook).
+        assert!(load_config_text("packages: [foo, bar]\n").is_err());
+        assert!(load_config_text("observer: {token_cap: 1}\n").is_err());
+        // A `+` sign is not an integer in the subset.
+        assert!(load_config_text("concurrency: +3\n").is_err());
+        // YAML 1.1 booleans are not booleans here.
+        assert!(load_config_text("kill_switch: True\n").is_err());
+        assert!(load_config_text("kill_switch: TRUE\n").is_err());
+        assert!(load_config_text("kill_switch: False\n").is_err());
+        // Non-decimal integers are not integers here.
+        assert!(load_config_text("concurrency: 0x10\n").is_err());
+        assert!(load_config_text("concurrency: 0o17\n").is_err());
+        assert!(load_config_text("concurrency: 0b101\n").is_err());
+        assert!(load_config_text("concurrency: -0x10\n").is_err());
+        // Anchors, aliases, tags and block scalars are not in the subset.
+        assert!(load_config_text("concurrency: &a 3\n").is_err());
+        assert!(load_config_text("packages:\n  - &a foo\n  - *a\n").is_err());
+        assert!(load_config_text("concurrency: !foo 3\n").is_err());
+        assert!(load_config_text("home_project: |\n  home:foo\n").is_err());
+        // Document markers are not in the subset.
+        assert!(load_config_text("---\nconcurrency: 3\n").is_err());
+        assert!(load_config_text("concurrency: 3\n...\n").is_err());
+        // Quoted keys are not in the subset (the parser reads the
+        // quotes as part of the key, so the key is unknown).
+        assert!(load_config_text("\"concurrency\": 3\n").is_err());
+        // An indented line outside a section is not a continuation:
+        // a plain scalar does not fold onto the next line.
+        assert!(
+            load_config_text("bugzilla_search: product:openSUSE\n  Tumbleweed\n").is_err()
+        );
+        // A bare null is not an integer here.
+        assert!(load_config_text("concurrency: null\n").is_err());
+        // A list entry must be a string, not a number.
+        assert!(load_config_text("packages:\n  - 42\n").is_err());
+    }
 }
