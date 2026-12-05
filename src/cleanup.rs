@@ -531,10 +531,19 @@ pub struct HygienePartition {
 /// The reason a stale package qualified, from its failure
 /// evidence: the counting repositories and their codes.
 pub(crate) fn stale_reason(package: &QualifiedStale) -> String {
-    let repos: Vec<String> = package
-        .failures
+    // Sorted: the sweep order of the repositories (and of the
+    // codes within one) is not stable, and the reason is the
+    // notified evidence — the same evidence in a different order
+    // must not re-qualify the entry.
+    let mut failures: Vec<_> = package.failures.iter().collect();
+    failures.sort_by(|a, b| a.repository.cmp(&b.repository));
+    let repos: Vec<String> = failures
         .iter()
-        .map(|failure| format!("{} ({})", failure.repository, failure.codes.join(", ")))
+        .map(|failure| {
+            let mut codes = failure.codes.clone();
+            codes.sort();
+            format!("{} ({})", failure.repository, codes.join(", "))
+        })
         .collect();
     format!(
         "long-broken in {} (no successful build in {} days), never integrated",
@@ -1023,6 +1032,34 @@ mod tests {
         assert_eq!(
             repo.reason,
             "path target gone (path openSUSE:Leap:15.6/standard)"
+        );
+    }
+
+    #[test]
+    fn stale_reason_sorts_repositories_and_codes() {
+        // The sweep order is not stable: the same evidence in a
+        // different order must produce the same reason, or the
+        // entry would re-qualify on unchanged evidence.
+        let stale = QualifiedStale {
+            project: "home:alice".to_string(),
+            package: "broken".to_string(),
+            in_factory: false,
+            failures: vec![
+                RepoFailure {
+                    repository: "openSUSE_Tumbleweed".to_string(),
+                    codes: vec!["failed".to_string()],
+                    last_success_unix: None,
+                },
+                RepoFailure {
+                    repository: "openSUSE_Slowroll".to_string(),
+                    codes: vec!["unresolvable".to_string(), "failed".to_string()],
+                    last_success_unix: None,
+                },
+            ],
+        };
+        assert_eq!(
+            stale_reason(&stale),
+            "long-broken in openSUSE_Slowroll (failed, unresolvable), openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
         );
     }
 
