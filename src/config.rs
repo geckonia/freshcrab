@@ -647,6 +647,8 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
     // numeric spellings trip this: an invalid spelling (`0xZZ`,
     // `0o89`, `0b102`) is a plain string in YAML and the old parser
     // read it as one too, so it falls through to `validate`.
+    // Underscores are not digits in YAML 1.2 — the library reads
+    // `0x1_2` as a string — so a spelling with one never trips this.
     let digits = raw.strip_prefix(['-', '+']).unwrap_or(raw);
     if digits.len() >= 3
         && digits.starts_with('0')
@@ -661,10 +663,7 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
             _ => |c| c == '0' || c == '1',
         };
         let tail = &digits[2..];
-        if !tail.is_empty()
-            && tail.chars().all(|c| is_digit(c) || c == '_')
-            && tail.chars().any(is_digit)
-        {
+        if !tail.is_empty() && tail.chars().all(is_digit) {
             return Err(ConfigError(format!(
                 "line {lineno}: unsupported value syntax: {raw}"
             )));
@@ -2510,6 +2509,20 @@ mod tests {
         assert_eq!(cfg.bugzilla_search, "0b102");
         let cfg = load_config_text("bugzilla_search: 0xG\n").unwrap();
         assert_eq!(cfg.bugzilla_search, "0xG");
+        // Underscores are not digits in YAML 1.2 — the library reads
+        // these as strings, so the guard lets them through.
+        let cfg = load_config_text("bugzilla_search: 0x1_2\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "0x1_2");
+        let cfg = load_config_text("bugzilla_search: 0x1_\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "0x1_");
+        let cfg = load_config_text("bugzilla_search: 0x_1\n").unwrap();
+        assert_eq!(cfg.bugzilla_search, "0x_1");
+        // ...and in a numeric field they fall through to validate.
+        let err = load_config_text("concurrency: 0x1_2\n").unwrap_err();
+        assert!(
+            err.to_string().contains("expected an integer"),
+            "got: {err}"
+        );
         let cfg = load_config_text("packages:\n  - 0xZZ\n").unwrap();
         assert_eq!(cfg.packages, vec!["0xZZ".to_string()]);
         // Valid spellings are still refused, signed or not.
