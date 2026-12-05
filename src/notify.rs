@@ -804,6 +804,20 @@ impl Notifier {
         true
     }
 
+    /// Whether this event was delivered: its dedup key is in the
+    /// sent set (a live flush accepted it on every channel) or in
+    /// the noted set (a dry-run flush previewed it). The hygiene
+    /// enforcement gate reads this: an entry is due only once its
+    /// notification is confirmed delivered, so a failing webhook
+    /// can never let the grace period run untold (see issue #117).
+    /// A note is not a send, but a dry-run preview is the only
+    /// telling a dry run does — counting it keeps the dry-run
+    /// listing identical to the live one.
+    pub fn was_told(&self, event: &NotifyEvent) -> bool {
+        let key = event.dedup_key();
+        lock_or_recover(&self.sent).contains(&key) || lock_or_recover(&self.noted).contains(&key)
+    }
+
     /// Drop the recorded events without sending them. The caller
     /// runs this when the save the events report failed: the
     /// pending set is shared across views of the store, so without

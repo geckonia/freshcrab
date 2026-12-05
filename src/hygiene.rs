@@ -402,6 +402,14 @@ fn map_credentials_error(e: GeectlError) -> GeectlError {
     }
 }
 
+/// The reason for an obsolete repository whose target project
+/// 404'd on an authenticated read: the project is gone, or it is
+/// hidden from these credentials — the two are indistinguishable.
+/// Ambiguous by its own text, so enforcement must never act on it
+/// (notify only); the partition layer matches on this constant.
+pub const AMBIGUOUS_TARGET_PROJECT_REASON: &str =
+    "target project not found or not visible to these credentials";
+
 /// The obsolete-platforms sweep for one project: every repository
 /// path in the project meta whose target project is not found, or
 /// whose target repository is not in the target project. Target
@@ -468,8 +476,7 @@ fn sweep_obsolete_repositories_with_meta(
                         repository: repo.name.clone(),
                         path_project: path_project.clone(),
                         path_repository: path_repository.clone(),
-                        reason: "target project not found or not visible to these credentials"
-                            .to_string(),
+                        reason: AMBIGUOUS_TARGET_PROJECT_REASON.to_string(),
                     });
                 }
             }
