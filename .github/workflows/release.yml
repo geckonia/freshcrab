@@ -120,6 +120,20 @@ jobs:
             fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A [patch.crates-io] section makes `cargo package` strip the patch
+      # from the published manifest, so the published crate would require
+      # registry geectl 0.3.3 that does not exist yet. Tag pushes only:
+      # dispatch runs are dry-run builds that legitimately use the patch.
+      # Checked here — before build, release, or publish — so a tag cut
+      # with the patch active fails before anything is built, signed,
+      # attested, or published. Remove the patch before tagging.
+      - name: Refuse a tag release while a crates-io patch is active
+        if: github.event_name == 'push'
+        run: |
+          if grep -Eq "^[[:space:]]*\[[[:space:]]*[\"']?patch[\"']?[[:space:]]*\.[[:space:]]*[\"']?crates-io[\"']?[[:space:]]*\]" Cargo.toml; then
+            echo "::error::Cargo.toml still carries [patch.crates-io]; remove the temporary geectl git patch before tagging a release" >&2
+            exit 1
+          fi
 
   build:
     needs: check-version
@@ -366,6 +380,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A [patch.crates-io] section makes `cargo package` strip the patch
+      # from the published manifest, so the published crate would require
+      # registry geectl 0.3.3 that does not exist yet. check-version
+      # already refuses a tag release with the patch active; this is the
+      # second line of defence, in case the early check is ever bypassed.
+      # Remove the patch before tagging.
+      - name: Refuse to publish while a crates-io patch is active
+        run: |
+          if grep -Eq "^[[:space:]]*\[[[:space:]]*[\"']?patch[\"']?[[:space:]]*\.[[:space:]]*[\"']?crates-io[\"']?[[:space:]]*\]" Cargo.toml; then
+            echo "::error::Cargo.toml still carries [patch.crates-io]; remove the temporary geectl git patch before tagging a release" >&2
+            exit 1
+          fi
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.

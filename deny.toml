@@ -41,3 +41,7 @@ unknown-git = "deny"
 # No git sources: the geectl library comes from crates.io; its
 # OBS surface (Factory reads, devel lookup, open-SR check, SR filing)
 # lives in geectl.
+# TEMPORARY: allow the geectl git source while [patch.crates-io] in
+# Cargo.toml resolves geectl 0.3.3 from a pinned git rev — remove this line
+# together with that patch once 0.3.3 is published on crates.io.
+allow-git = ["https://github.com/geckonia/geectl"]
