@@ -724,7 +724,15 @@ pub fn execute_cleanup(
             force: false,
             message: Some(delete_message()),
         };
-        match obs.delete_package(&stale.project, &stale.package, &options, &geectl_dry) {
+        // Enforce the devel-project guard (the default): a stale package
+        // in its devel project is refused and reported, never deleted past it.
+        match obs.delete_package(
+            &stale.project,
+            &stale.package,
+            &options,
+            &geectl_dry,
+            geectl::obs::DevelGuardBypass::Enforce,
+        ) {
             Ok(()) => report.deleted_packages.push(key),
             // A package deleted out from under the sweep — or a
             // stale sweep re-attempting an already-landed delete —

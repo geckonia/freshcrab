@@ -80,6 +80,21 @@ fn search_url_for(package: &str) -> String {
     )
 }
 
+/// The devel-package search URL geectl 0.3.3's delete guard reads
+/// (search_packages_by_devel_package): the packages naming the
+/// given project/package as their devel package. A literal, like
+/// search_url_for: geectl builds this URL; the test only needs the
+/// key to can a response under.
+fn devel_package_search_url_for(project: &str, package: &str) -> String {
+    // Geectl's search builder percent-encodes the colon in the
+    // project name (%3A); the package name needs no encoding.
+    format!(
+        "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27{}%27%20and%20devel%2F%40package%3D%27{}%27",
+        project.replace(':', "%3A"),
+        package
+    )
+}
+
 /// A repository in a project meta document: (name, architectures,
 /// paths as (project, repository) pairs).
 type RepoSpec<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
@@ -1266,6 +1281,10 @@ fn execute_cleanup_deletes_due_packages_and_removes_due_repositories() {
     let partition = due_partition();
     let http = FakeHttpClient::new()
         .with(&open_requests_url_for(), &empty_collection())
+        .with(
+            &devel_package_search_url_for("home:alice", "broken"),
+            &empty_collection(),
+        )
         .with_delete(DELETE_URL, "<status code=\"ok\"/>")
         .with(&meta_url("home:alice"), &alice_meta())
         .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
@@ -1343,6 +1362,10 @@ fn execute_cleanup_records_failures_and_continues() {
     // (no canned meta read).
     let http = FakeHttpClient::new()
         .with(&open_requests_url_for(), &empty_collection())
+        .with(
+            &devel_package_search_url_for("home:alice", "broken"),
+            &empty_collection(),
+        )
         .with_delete(DELETE_URL, "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
     let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
@@ -1362,6 +1385,10 @@ fn execute_cleanup_repo_project_gone_is_already_gone() {
     let partition = due_partition();
     let http = FakeHttpClient::new()
         .with(&open_requests_url_for(), &empty_collection())
+        .with(
+            &devel_package_search_url_for("home:alice", "broken"),
+            &empty_collection(),
+        )
         .with_delete(DELETE_URL, "<status code=\"ok\"/>")
         .with_status(&meta_url("home:alice"), 404, "");
     let obs = obs_with_creds(&http);

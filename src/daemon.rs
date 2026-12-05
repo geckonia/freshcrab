@@ -1998,6 +1998,15 @@ mod tests {
         obs.package_requests_search_url("home:alice", "broken")
             .unwrap()
     }
+    /// The devel-package search URL geectl 0.3.3's delete guard reads
+    /// (search_packages_by_devel_package): the packages naming
+    /// home:alice/broken as their devel package. No geectl URL
+    /// builder exists for it, so the URL is literal — it must match
+    /// the match expression geectl builds.
+    fn devel_package_search_url() -> String {
+        "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Aalice%27%20and%20devel%2F%40package%3D%27broken%27"
+            .to_string()
+    }
 
     /// Canned OBS responses for a hygiene sweep of `home:alice`.
     fn hygiene_http() -> FakeHttpClient {
@@ -2033,6 +2042,14 @@ mod tests {
             )
             .with(
                 &accepted_search_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                // The delete guard refuses deleting a package that is
+                // the devel package of another package; empty means
+                // broken is nobody's devel package, so the delete
+                // proceeds.
+                &devel_package_search_url(),
                 "<collection matches=\"0\"></collection>",
             )
             .with(
