@@ -5493,6 +5493,54 @@ mod gate_tests {
         assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
     }
 
+    /// A custom `obs_url` points the default instance at staging
+    /// while the pipeline files to production: reviewer discovery
+    /// records the filing instance as an unknown synthetic
+    /// production instance, and the gate must fail closed on it --
+    /// never PROCEED over production state it never read. The
+    /// record shape is pinned by
+    /// `filing_alias_points_at_staging_not_production`; this pins
+    /// the verdict on that record.
+    #[test]
+    fn gate_fails_closed_on_unknown_production_filing_instance() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![
+                ReviewerDiscoveryInstance {
+                    alias: "default".to_string(),
+                    obs_leg: "known".to_string(),
+                    gitea_leg: "known".to_string(),
+                    complete: true,
+                    ..Default::default()
+                },
+                unknown_discovery_instance(
+                    "production",
+                    "no production OBS instance in the geectl config: the pipeline files to production, but reviewer state there was never read",
+                ),
+            ],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(
+            input.input_errors.iter().any(|e| e.contains("production")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
     /// The reviewer-role self-filter is scoped to the filing
     /// instance: a login that is the user on another instance
     /// never proves a role holder on the filing instance is self.
