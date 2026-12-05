@@ -806,6 +806,13 @@ struct QueueStoreFile {
     /// without the field load with none (scan from the start).
     #[serde(default)]
     scan_cursor: Option<String>,
+    /// When each hygiene entry first qualified (unix seconds, see
+    /// `Queue::hygiene_first_seen`): the key is
+    /// `pkg:<project>/<package>` or
+    /// `repo:<project>/<repository>`. Queue files without the field
+    /// load with none (no entry has qualified).
+    #[serde(default)]
+    cleanup_hygiene_first_seen: BTreeMap<String, u64>,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -856,6 +863,10 @@ pub struct Queue {
     /// at, or None before the first scan. Persisted with the store
     /// (see `QueueStoreFile`).
     scan_cursor: Option<String>,
+    /// When each hygiene entry first qualified (unix seconds), or
+    /// absent when it never qualified or stopped qualifying.
+    /// Persisted with the store (see `QueueStoreFile`).
+    cleanup_hygiene_first_seen: BTreeMap<String, u64>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -906,6 +917,7 @@ impl Queue {
             submission_baseline: None,
             decisions: Vec::new(),
             scan_cursor: None,
+            cleanup_hygiene_first_seen: BTreeMap::new(),
             lock_file: Some(lock_file),
             notifier: Notifier::disabled(),
         };
@@ -947,6 +959,7 @@ impl Queue {
                 submission_baseline: None,
                 decisions: Vec::new(),
                 scan_cursor: None,
+                cleanup_hygiene_first_seen: BTreeMap::new(),
             }
         } else {
             serde_json::from_str(&text)
@@ -966,6 +979,7 @@ impl Queue {
         self.submission_baseline = store.submission_baseline;
         self.decisions = store.decisions;
         self.scan_cursor = store.scan_cursor;
+        self.cleanup_hygiene_first_seen = store.cleanup_hygiene_first_seen;
         Ok(())
     }
 
@@ -1004,6 +1018,7 @@ impl Queue {
             submission_baseline: self.submission_baseline.clone(),
             decisions: self.decisions.clone(),
             scan_cursor: self.scan_cursor.clone(),
+            cleanup_hygiene_first_seen: self.cleanup_hygiene_first_seen.clone(),
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -1861,6 +1876,26 @@ impl Queue {
         self.cleanup_last_run_unix = Some(now);
     }
 
+    /// When each hygiene entry first qualified (unix seconds),
+    /// keyed `pkg:<project>/<package>` or
+    /// `repo:<project>/<repository>`. The enforcement grace period
+    /// runs from the first-seen time.
+    pub fn hygiene_first_seen(&self) -> &BTreeMap<String, u64> {
+        &self.cleanup_hygiene_first_seen
+    }
+
+    /// Record when a hygiene entry first qualified (unix seconds).
+    /// The store persists it on the next save.
+    pub fn set_hygiene_first_seen(&mut self, key: String, now: u64) {
+        self.cleanup_hygiene_first_seen.insert(key, now);
+    }
+
+    /// Forget a hygiene entry's first-qualified time: it stopped
+    /// qualifying, or it was enforced and is gone.
+    pub fn remove_hygiene_first_seen(&mut self, key: &str) {
+        self.cleanup_hygiene_first_seen.remove(key);
+    }
+
     /// Count entries whose SR was filed on the given UTC day (the day
     /// number from [`day_of_epoch`]).
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
@@ -2321,6 +2356,54 @@ mod tests {
         fs::write(&legacy, "[]").unwrap();
         let q3 = Queue::open(&legacy).unwrap();
         assert_eq!(q3.cleanup_last_run(), None);
+        let _ = fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn hygiene_first_seen_roundtrips_through_the_store() {
+        // A fresh store has no first-seen times; a recorded one
+        // survives a save and a reopen, so a daemon restart does
+        // not reset the enforcement grace period — and a removed
+        // one stays removed.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert!(q.hygiene_first_seen().is_empty());
+        q.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), 1_700_000_000);
+        q.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            1_700_000_001,
+        );
+        q.save(&live()).unwrap();
+        drop(q);
+        let mut q2 = Queue::open(&path).unwrap();
+        assert_eq!(
+            q2.hygiene_first_seen().get("pkg:home:alice/broken"),
+            Some(&1_700_000_000)
+        );
+        assert_eq!(
+            q2.hygiene_first_seen()
+                .get("repo:home:alice/openSUSE_Leap_15.6"),
+            Some(&1_700_000_001)
+        );
+        q2.remove_hygiene_first_seen("pkg:home:alice/broken");
+        q2.save(&live()).unwrap();
+        drop(q2);
+        let q3 = Queue::open(&path).unwrap();
+        assert!(!q3
+            .hygiene_first_seen()
+            .contains_key("pkg:home:alice/broken"));
+        assert_eq!(
+            q3.hygiene_first_seen()
+                .get("repo:home:alice/openSUSE_Leap_15.6"),
+            Some(&1_700_000_001)
+        );
+        let _ = fs::remove_file(&path);
+        // A store file without the field (and a legacy bare array)
+        // loads with none.
+        let legacy = tmp_path();
+        fs::write(&legacy, "[]").unwrap();
+        let q4 = Queue::open(&legacy).unwrap();
+        assert!(q4.hygiene_first_seen().is_empty());
         let _ = fs::remove_file(&legacy);
     }
 
