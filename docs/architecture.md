@@ -183,25 +183,28 @@ flowchart TD
 - The planner runs cleanups. The daemon cleans itself up; the
   guard is solid validation of what is stale: a candidate is
   identified by the sweep criteria below, validated against them,
-  and reported — the sweep itself deletes nothing. The daemon's
-  own cleanup is lock reclaim: locks expire, a long-running item
-  returns to the queue after 1 hour, and staleness is judged by
-  progress, not wall-clock time since dispatch. #22 is report-only
-  for now; it auto-enforces after a grace period and notification
-  once detection is trusted — until then the daemon's only acting
-  cleanup is lock reclaim.
+  and reported — the sweep itself deletes nothing. The sweeps
+  feed enforcement: a qualified entry is notified once and
+  first-seen, and removed once it has stayed qualifying through
+  a 7-day grace period; with no notification channel configured,
+  entries are never enforced. The daemon's other acting cleanup is
+  lock reclaim: locks expire, a long-running item returns to
+  the queue after 1 hour, and staleness is judged by progress,
+  not wall-clock time since dispatch.
   [#22](https://github.com/geckonia/freshcrab/issues/22) is the
   hygiene sweep:
-  report-only sweeps for obsolete repositories and long-broken
-  never-integrated packages (90-day threshold; broken means not
-  building anywhere, Tumbleweed counting only for Factory packages;
-  never-integrated means no accepted submit request ever; scope is
-  both devel and home projects — policy decided on the issue,
-  comments 7221694672 and 7221715192).
+  obsolete repositories and long-broken never-integrated packages
+  (90-day threshold; broken means not building anywhere,
+  Tumbleweed counting only for Factory packages; never-integrated
+  means no accepted submit request ever; scope is both devel and
+  home projects — policy decided on the issue, comments
+  7221694672 and 7221715192). The daemon enforces the findings
+  after a 7-day grace period and notification; the CLI sweep
+  stays report-only.
 - [#22](https://github.com/geckonia/freshcrab/issues/22) is a CLI
   sweep (`freshcrab hygiene`), report-only. The planner invokes
-  it on a timer, on a threshold, and manually — all three triggers
-  work. Past a usage threshold the daemon explores what is using
+  the sweeps on a timer and on a threshold. Past a usage threshold
+  the daemon explores what is using
   it, and the user can ask about that.
 
 ### Central observer

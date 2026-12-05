@@ -66,8 +66,7 @@ syntax).
 
 The daemon polls the forges and runs cleanups on the schedule and
 thresholds below. All five keys are optional; the defaults poll no
-forge and run no timed or threshold cleanup (a manual cleanup still
-works).
+forge and run no timed or threshold cleanup.
 
 ```yaml
 # The forges the daemon polls each cycle. An entry may carry the
@@ -98,7 +97,7 @@ bugzilla_assignees:
   - someone@example.com
 
 # The cleanup timer interval in hours. 0 (the default) disables the
-# timer; the threshold and manual triggers still work.
+# timer; the threshold trigger still works.
 cleanup_interval_hours: 168
 
 # The queue-store item count that trips the cleanup threshold
@@ -247,12 +246,26 @@ The watcher prints "kill switch is on: pipeline paused, nothing
 queued." and exits without doing anything. Set it back to `false` to
 resume.
 
-## Project hygiene (report-only)
+## Project hygiene
 
 `freshcrab hygiene` sweeps a project for two kinds of staleness and
-prints the findings as JSON. Report-only: the sweeps read only and
-change nothing on OBS — there is no `--live` flag and nothing is
+prints the findings as JSON. The CLI is report-only: the sweeps read
+only and change nothing on OBS — there is no `--live` flag and nothing is
 deleted or removed. The kill switch pauses the run like the pipeline.
+
+The daemon enforces the same findings on its cleanup triggers
+(timer, threshold): a qualified entry is notified once and
+first-seen, and removed once it has stayed qualifying through a
+7-day grace period — a stale package is deleted (never with force,
+so geectl refuses a delete with open submit requests) and an
+obsolete repository is removed from the project meta. Enforcement
+runs only when the daemon is live (dry-run off and `report_only`
+off); otherwise the due entries are listed and nothing is removed.
+A failure on one entry is logged and the rest still run, and the
+failed entry keeps its first-seen record, so it is retried at the
+next cleanup trigger. Enforcement needs a notification channel:
+with no webhook configured, first-seen is never recorded and
+nothing becomes due, so nothing is enforced.
 
 ```sh
 cargo run -- hygiene --project devel:languages:python

@@ -278,7 +278,7 @@ pub struct Config {
     /// The cleanup timer interval in hours (`src/cleanup.rs`): the
     /// planner runs a cleanup when this long has passed since the
     /// last run. 0 (the default) disables the timer trigger; the
-    /// threshold and manual triggers still work.
+    /// threshold trigger still works.
     pub cleanup_interval_hours: u32,
     /// The queue-store item count that trips the cleanup threshold
     /// trigger. 0 (the default) disables the item-count leg.
