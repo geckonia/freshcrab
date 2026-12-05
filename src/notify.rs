@@ -349,6 +349,14 @@ pub enum NotifyEvent {
         reason: String,
         fingerprint: Option<String>,
     },
+    /// A hygiene entry qualified for removal. `fingerprint` is the
+    /// first-qualified time, so a re-qualification after the record
+    /// was dropped (the entry stopped qualifying and qualified
+    /// again) notifies again while a repeat does not.
+    HygieneCandidate {
+        item: NotifyItem,
+        fingerprint: String,
+    },
 }
 
 impl NotifyEvent {
@@ -411,6 +419,60 @@ impl NotifyEvent {
         }
     }
 
+    /// The hygiene-candidate item: the reference names the project
+    /// and the package or repository, the title carries the reason,
+    /// and the link is the package or project page on the default
+    /// OBS web UI. An unparsable project or name links nothing,
+    /// like `for_package`.
+    fn hygiene_item(project: &str, name: &str, is_package: bool, reason: &str) -> NotifyItem {
+        let url = if is_url_path_segment(project) && is_url_path_segment(name) {
+            Some(if is_package {
+                format!("{OBS_WEB_BASE}/package/show/{project}/{name}")
+            } else {
+                format!("{OBS_WEB_BASE}/project/show/{project}")
+            })
+        } else {
+            None
+        };
+        NotifyItem {
+            instance: "default".to_string(),
+            instance_url: String::new(),
+            reference: format!("{project}/{name}"),
+            title: reason.to_string(),
+            author: String::new(),
+            url,
+        }
+    }
+
+    /// The hygiene-candidate event for a long-broken package. The
+    /// fingerprint is the first-qualified time: a re-qualification
+    /// after the record was dropped notifies again, a repeat of
+    /// the same qualification does not.
+    pub fn hygiene_package(
+        project: &str,
+        package: &str,
+        reason: &str,
+        first_seen_unix: u64,
+    ) -> Self {
+        NotifyEvent::HygieneCandidate {
+            item: Self::hygiene_item(project, package, true, reason),
+            fingerprint: first_seen_unix.to_string(),
+        }
+    }
+
+    /// The hygiene-candidate event for an obsolete repository.
+    pub fn hygiene_repository(
+        project: &str,
+        repository: &str,
+        reason: &str,
+        first_seen_unix: u64,
+    ) -> Self {
+        NotifyEvent::HygieneCandidate {
+            item: Self::hygiene_item(project, repository, false, reason),
+            fingerprint: first_seen_unix.to_string(),
+        }
+    }
+
     /// The event kind, as the dedup key spells it.
     fn kind(&self) -> &'static str {
         match self {
@@ -418,6 +480,7 @@ impl NotifyEvent {
             NotifyEvent::CooldownExpired { .. } => "cooldown-expired",
             NotifyEvent::HotfixArrived { .. } => "hotfix-arrived",
             NotifyEvent::BlockedEscalated { .. } => "blocked-escalated",
+            NotifyEvent::HygieneCandidate { .. } => "hygiene-candidate",
         }
     }
 
@@ -426,7 +489,8 @@ impl NotifyEvent {
         match self {
             NotifyEvent::ReviewQueueItem(item)
             | NotifyEvent::CooldownExpired { item, .. }
-            | NotifyEvent::HotfixArrived { item, .. } => item,
+            | NotifyEvent::HotfixArrived { item, .. }
+            | NotifyEvent::HygieneCandidate { item, .. } => item,
             NotifyEvent::BlockedEscalated { item, .. } => item,
         }
     }
@@ -454,7 +518,8 @@ impl NotifyEvent {
                 ..
             } => (reason.clone(), fingerprint.clone().unwrap_or_default()),
             NotifyEvent::CooldownExpired { fingerprint, .. }
-            | NotifyEvent::HotfixArrived { fingerprint, .. } => {
+            | NotifyEvent::HotfixArrived { fingerprint, .. }
+            | NotifyEvent::HygieneCandidate { fingerprint, .. } => {
                 (String::new(), fingerprint.clone())
             }
             _ => (String::new(), String::new()),
@@ -561,6 +626,9 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
         }
         NotifyEvent::BlockedEscalated { reason, .. } => {
             format!("freshcrab: {reference} escalated — {}", esc(reason))
+        }
+        NotifyEvent::HygieneCandidate { .. } => {
+            format!("freshcrab: hygiene candidate {reference} — qualified for removal")
         }
     };
     if !item.title.is_empty() {
@@ -1114,6 +1182,53 @@ mod tests {
             message,
             "freshcrab: obs:123 escalated — build failed — Update foo by alice (staging)\nhttps://build.opensuse.org/request/show/123"
         );
+    }
+
+    #[test]
+    fn format_message_hygiene_candidate_links_package_and_reason() {
+        let event = NotifyEvent::hygiene_package(
+            "home:alice",
+            "broken",
+            "long-broken, never integrated (no successful build in 90 days)",
+            1_700_000_000,
+        );
+        assert_eq!(
+            format_message(&event),
+            "freshcrab: hygiene candidate home:alice/broken — qualified for removal — long-broken, never integrated (no successful build in 90 days)\nhttps://build.opensuse.org/package/show/home:alice/broken"
+        );
+    }
+
+    #[test]
+    fn format_message_hygiene_repository_links_project_page() {
+        let event = NotifyEvent::hygiene_repository(
+            "home:alice",
+            "openSUSE_Leap_15.6",
+            "path target openSUSE:Leap:15.6/standard gone",
+            1_700_000_000,
+        );
+        let message = format_message(&event);
+        assert!(message.contains(
+            "freshcrab: hygiene candidate home:alice/openSUSE_Leap_15.6 — qualified for removal"
+        ));
+        assert!(message.ends_with("https://build.opensuse.org/project/show/home:alice"));
+    }
+
+    #[test]
+    fn hygiene_candidate_dedup_uses_first_seen_as_fingerprint() {
+        // The same first-seen time is one occurrence: the second
+        // notify is dropped. A new first-seen time (the entry
+        // stopped qualifying and qualified again) is a new
+        // occurrence and notifies again.
+        let (notifier, client) = test_notifier();
+        let first =
+            NotifyEvent::hygiene_package("home:alice", "broken", "long-broken", 1_700_000_000);
+        assert!(notifier.notify(&first));
+        assert!(!notifier.notify(&first));
+        let again =
+            NotifyEvent::hygiene_package("home:alice", "broken", "long-broken", 1_700_000_001);
+        assert!(notifier.notify(&again));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 4);
     }
 
     #[test]
