@@ -771,6 +771,58 @@ pub const DECISION_LEDGER_CAP: usize = 1000;
 /// records, in one file, under one lock, saved atomically together.
 /// A legacy bare-array file (updater entries only, from before the
 /// review records moved in) still loads, as entries with no reviews.
+/// When a hygiene entry first qualified and the reason it was
+/// notified with. The grace period runs from `first_seen`; the
+/// notified reason is the evidence the grace was granted for —
+/// partition re-qualifies the entry (fresh notice, fresh grace)
+/// when the current evidence differs from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneFirstSeen {
+    /// When the entry first qualified (unix seconds).
+    pub first_seen: u64,
+    /// The reason the entry was notified with.
+    #[serde(default)]
+    pub notified_reason: String,
+}
+
+/// A stored first-seen value: the current object form, or a bare
+/// unix time from files written before the reason was stored.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HygieneFirstSeenValue {
+    Current(HygieneFirstSeen),
+    Legacy(u64),
+}
+
+/// Load the first-seen map, accepting bare unix times from older
+/// store files as records with no notified reason: an empty reason
+/// never matches current evidence, so the entry re-qualifies once
+/// with a fresh notice and grace period instead of enforcing on
+/// evidence nobody pinned.
+fn deserialize_hygiene_first_seen<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, HygieneFirstSeen>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, HygieneFirstSeenValue>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key,
+                match value {
+                    HygieneFirstSeenValue::Current(record) => record,
+                    HygieneFirstSeenValue::Legacy(first_seen) => HygieneFirstSeen {
+                        first_seen,
+                        notified_reason: String::new(),
+                    },
+                },
+            )
+        })
+        .collect())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct QueueStoreFile {
     #[serde(default)]
@@ -806,13 +858,17 @@ struct QueueStoreFile {
     /// without the field load with none (scan from the start).
     #[serde(default)]
     scan_cursor: Option<String>,
-    /// When each hygiene entry first qualified (unix seconds, see
-    /// `Queue::hygiene_first_seen`): the key is
+    /// When each hygiene entry first qualified and what it was
+    /// notified with (see `Queue::hygiene_first_seen`): the key is
     /// `pkg:<project>/<package>` or
     /// `repo:<project>/<repository>`. Queue files without the field
-    /// load with none (no entry has qualified).
-    #[serde(default)]
-    cleanup_hygiene_first_seen: BTreeMap<String, u64>,
+    /// load with none (no entry has qualified). Files written
+    /// before the reason was stored carry bare unix times; those
+    /// load with an empty notified reason, so the entry
+    /// re-qualifies once with a fresh notice and grace period
+    /// instead of enforcing on evidence nobody pinned.
+    #[serde(default, deserialize_with = "deserialize_hygiene_first_seen")]
+    cleanup_hygiene_first_seen: BTreeMap<String, HygieneFirstSeen>,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -863,10 +919,10 @@ pub struct Queue {
     /// at, or None before the first scan. Persisted with the store
     /// (see `QueueStoreFile`).
     scan_cursor: Option<String>,
-    /// When each hygiene entry first qualified (unix seconds), or
-    /// absent when it never qualified or stopped qualifying.
-    /// Persisted with the store (see `QueueStoreFile`).
-    cleanup_hygiene_first_seen: BTreeMap<String, u64>,
+    /// When each hygiene entry first qualified and what it was
+    /// notified with, or absent when it never qualified or stopped
+    /// qualifying. Persisted with the store (see `QueueStoreFile`).
+    cleanup_hygiene_first_seen: BTreeMap<String, HygieneFirstSeen>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -1876,18 +1932,28 @@ impl Queue {
         self.cleanup_last_run_unix = now;
     }
 
-    /// When each hygiene entry first qualified (unix seconds),
-    /// keyed `pkg:<project>/<package>` or
+    /// When each hygiene entry first qualified and the reason it
+    /// was notified with, keyed `pkg:<project>/<package>` or
     /// `repo:<project>/<repository>`. The enforcement grace period
-    /// runs from the first-seen time.
-    pub fn hygiene_first_seen(&self) -> &BTreeMap<String, u64> {
+    /// runs from the first-seen time; the notified reason is the
+    /// evidence the grace was granted for — when the evidence
+    /// changes, the entry re-qualifies with a fresh notice and
+    /// grace period instead of enforcing on the old telling.
+    pub fn hygiene_first_seen(&self) -> &BTreeMap<String, HygieneFirstSeen> {
         &self.cleanup_hygiene_first_seen
     }
 
-    /// Record when a hygiene entry first qualified (unix seconds).
-    /// The store persists it on the next save.
-    pub fn set_hygiene_first_seen(&mut self, key: String, now: u64) {
-        self.cleanup_hygiene_first_seen.insert(key, now);
+    /// Record when a hygiene entry first qualified (unix seconds)
+    /// and the reason it was notified with. The store persists it
+    /// on the next save.
+    pub fn set_hygiene_first_seen(&mut self, key: String, now: u64, reason: String) {
+        self.cleanup_hygiene_first_seen.insert(
+            key,
+            HygieneFirstSeen {
+                first_seen: now,
+                notified_reason: reason,
+            },
+        );
     }
 
     /// Forget a hygiene entry's first-qualified time: it stopped
@@ -2368,22 +2434,33 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert!(q.hygiene_first_seen().is_empty());
-        q.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), 1_700_000_000);
+        q.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            1_700_000_000,
+            "long-broken in openSUSE_Tumbleweed (failed)".to_string(),
+        );
         q.set_hygiene_first_seen(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
             1_700_000_001,
+            "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
         );
         q.save(&live()).unwrap();
         drop(q);
         let mut q2 = Queue::open(&path).unwrap();
         assert_eq!(
             q2.hygiene_first_seen().get("pkg:home:alice/broken"),
-            Some(&1_700_000_000)
+            Some(&HygieneFirstSeen {
+                first_seen: 1_700_000_000,
+                notified_reason: "long-broken in openSUSE_Tumbleweed (failed)".to_string(),
+            })
         );
         assert_eq!(
             q2.hygiene_first_seen()
                 .get("repo:home:alice/openSUSE_Leap_15.6"),
-            Some(&1_700_000_001)
+            Some(&HygieneFirstSeen {
+                first_seen: 1_700_000_001,
+                notified_reason: "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
+            })
         );
         q2.remove_hygiene_first_seen("pkg:home:alice/broken");
         q2.save(&live()).unwrap();
@@ -2395,7 +2472,10 @@ mod tests {
         assert_eq!(
             q3.hygiene_first_seen()
                 .get("repo:home:alice/openSUSE_Leap_15.6"),
-            Some(&1_700_000_001)
+            Some(&HygieneFirstSeen {
+                first_seen: 1_700_000_001,
+                notified_reason: "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
+            })
         );
         let _ = fs::remove_file(&path);
         // A store file without the field (and a legacy bare array)
@@ -2404,6 +2484,29 @@ mod tests {
         fs::write(&legacy, "[]").unwrap();
         let q4 = Queue::open(&legacy).unwrap();
         assert!(q4.hygiene_first_seen().is_empty());
+        let _ = fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn hygiene_first_seen_legacy_bare_times_load_with_empty_reason() {
+        // Store files written before the reason was stored carry
+        // bare unix times: they load with an empty notified reason,
+        // so the entry re-qualifies once instead of enforcing on
+        // evidence nobody pinned.
+        let legacy = tmp_path();
+        fs::write(
+            &legacy,
+            "{\"cleanup_hygiene_first_seen\": {\"pkg:home:alice/broken\": 1700000000}}",
+        )
+        .unwrap();
+        let q = Queue::open(&legacy).unwrap();
+        assert_eq!(
+            q.hygiene_first_seen().get("pkg:home:alice/broken"),
+            Some(&HygieneFirstSeen {
+                first_seen: 1_700_000_000,
+                notified_reason: String::new(),
+            })
+        );
         let _ = fs::remove_file(&legacy);
     }
 

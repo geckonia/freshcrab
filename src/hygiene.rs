@@ -324,6 +324,10 @@ pub struct ObsoleteRepository {
     pub path_repository: String,
     /// Why the path is obsolete.
     pub reason: String,
+    /// How many paths the repository has in the swept project meta:
+    /// validation qualifies a repository only when every path is
+    /// obsolete, so it needs the total, not just the dead ones.
+    pub total_paths: usize,
 }
 
 /// One repository's failure evidence for a long-broken package.
@@ -467,6 +471,7 @@ fn sweep_obsolete_repositories_with_meta(
                             path_repository: path_repository.clone(),
                             reason: "target repository does not exist in target project"
                                 .to_string(),
+                            total_paths: repo.paths.len(),
                         });
                     }
                 }
@@ -477,6 +482,7 @@ fn sweep_obsolete_repositories_with_meta(
                         path_project: path_project.clone(),
                         path_repository: path_repository.clone(),
                         reason: AMBIGUOUS_TARGET_PROJECT_REASON.to_string(),
+                        total_paths: repo.paths.len(),
                     });
                 }
             }

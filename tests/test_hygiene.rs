@@ -24,6 +24,7 @@ use freshcrab::hygiene::{
     run_hygiene, sweep_long_broken, sweep_obsolete_repositories, HygieneReport, LongBrokenPackage,
     ObsoleteRepository, ProjectHygiene, RepoFailure, BROKEN_DURATION_SECS,
 };
+use freshcrab::queue::HygieneFirstSeen;
 use geectl::auth::Credentials;
 use geectl::obs::ObsClient;
 
@@ -1186,6 +1187,7 @@ fn due_partition() -> HygienePartition {
                 path_project: "openSUSE:Leap:15.6".to_string(),
                 path_repository: "standard".to_string(),
                 reason: "path target gone".to_string(),
+                total_paths: 1,
             }],
             long_broken_packages: vec![LongBrokenPackage {
                 project: "home:alice".to_string(),
@@ -1201,14 +1203,24 @@ fn due_partition() -> HygienePartition {
     };
     let plan = plan_cleanup(&report, &[]);
     let now = 1_700_000_000;
+    // The records carry the reasons the entries were notified
+    // with: the partition only treats a record as due on the
+    // same evidence.
     let mut first_seen = BTreeMap::new();
     first_seen.insert(
         "pkg:home:alice/broken".to_string(),
-        now - CLEANUP_GRACE_SECS,
+        HygieneFirstSeen {
+            first_seen: now - CLEANUP_GRACE_SECS,
+            notified_reason: "long-broken in openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
+                .to_string(),
+        },
     );
     first_seen.insert(
         "repo:home:alice/openSUSE_Leap_15.6".to_string(),
-        now - CLEANUP_GRACE_SECS,
+        HygieneFirstSeen {
+            first_seen: now - CLEANUP_GRACE_SECS,
+            notified_reason: "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
+        },
     );
     partition_qualified(&plan, &first_seen, now)
 }
@@ -1338,6 +1350,30 @@ fn execute_cleanup_records_failures_and_continues() {
     assert!(report.removed_repositories.is_empty());
     assert_eq!(report.failures.len(), 1);
     assert_eq!(report.failures[0].key, "repo:home:alice/openSUSE_Leap_15.6");
+}
+
+#[test]
+fn execute_cleanup_repo_project_gone_is_already_gone() {
+    // The project was deleted under the sweep: the repository
+    // removal 404s, and that is already-gone, not a failure —
+    // the same already-gone path the package delete has, so the
+    // sweep does not retry the removal as a failure every
+    // trigger. The package delete still runs.
+    let partition = due_partition();
+    let http = FakeHttpClient::new()
+        .with(&open_requests_url_for(), &empty_collection())
+        .with_delete(DELETE_URL, "<status code=\"ok\"/>")
+        .with_status(&meta_url("home:alice"), 404, "");
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    assert_eq!(report.deleted_packages, vec!["pkg:home:alice/broken"]);
+    assert_eq!(
+        report.already_gone,
+        vec!["repo:home:alice/openSUSE_Leap_15.6"]
+    );
+    assert!(report.failures.is_empty());
+    assert!(report.removed_repositories.is_empty());
+    assert!(http.puts().is_empty());
 }
 
 #[test]
