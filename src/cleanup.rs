@@ -38,8 +38,11 @@
 
 use crate::config::Config;
 use crate::dry_run::DryRun;
-use crate::hygiene::{run_hygiene, HygieneReport, ObsoleteRepository, BROKEN_DURATION_DAYS};
-use geectl::error::GeectlError;
+use crate::hygiene::{
+    run_hygiene, HygieneReport, ObsoleteRepository, AMBIGUOUS_TARGET_PROJECT_REASON,
+    BROKEN_DURATION_DAYS,
+};
+use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::{DeletePackageOptions, ObsClient};
 use std::collections::{BTreeMap, HashMap};
 
@@ -429,7 +432,7 @@ pub struct HygienePartition {
 
 /// The reason a stale package qualified, from its failure
 /// evidence: the counting repositories and their codes.
-fn stale_reason(package: &QualifiedStale) -> String {
+pub(crate) fn stale_reason(package: &QualifiedStale) -> String {
     let repos: Vec<String> = package
         .failures
         .iter()
@@ -448,7 +451,14 @@ fn stale_reason(package: &QualifiedStale) -> String {
 /// first-seen keys that no longer qualify (drop them). Entries
 /// seen but still inside the grace period are in neither list:
 /// notified, waiting. Pure: it reads the plan and the first-seen
-/// map, it changes nothing.
+/// map, it changes nothing. One finding per first-seen key:
+/// several paths on one repository share the key, so only the
+/// first is listed — a second notification for the same key would
+/// dedup-drop, and a second removal would re-remove the same
+/// repository. An obsolete repository whose reason is the
+/// ambiguous target-project 404 never becomes due: it is notified
+/// once and held forever (notify only), so a visibility or
+/// permission regression can never delete a live repository.
 pub fn partition_qualified(
     plan: &CleanupReport,
     first_seen: &BTreeMap<String, u64>,
@@ -456,38 +466,64 @@ pub fn partition_qualified(
 ) -> HygienePartition {
     let mut partition = HygienePartition::default();
     let mut qualifying = std::collections::HashSet::new();
+    let mut listed_due_packages = std::collections::HashSet::new();
+    let mut listed_due_repositories = std::collections::HashSet::new();
+    let mut listed_newly_qualified = std::collections::HashSet::new();
     for stale in &plan.stale_packages.qualified {
         let key = stale_package_key(&stale.project, &stale.package);
         qualifying.insert(key.clone());
         match first_seen.get(&key) {
             Some(seen) if now_unix.saturating_sub(*seen) >= CLEANUP_GRACE_SECS => {
-                partition.due_packages.push(stale.clone());
+                if listed_due_packages.insert(key) {
+                    partition.due_packages.push(stale.clone());
+                }
             }
             Some(_) => {}
-            None => partition.newly_qualified.push(NewlyQualified {
-                key,
-                project: stale.project.clone(),
-                name: stale.package.clone(),
-                is_package: true,
-                reason: stale_reason(stale),
-            }),
+            None => {
+                if listed_newly_qualified.insert(key.clone()) {
+                    partition.newly_qualified.push(NewlyQualified {
+                        key,
+                        project: stale.project.clone(),
+                        name: stale.package.clone(),
+                        is_package: true,
+                        reason: stale_reason(stale),
+                    });
+                }
+            }
         }
     }
     for obsolete in &plan.obsolete_repositories {
         let key = obsolete_repository_key(&obsolete.project, &obsolete.repository);
         qualifying.insert(key.clone());
         match first_seen.get(&key) {
-            Some(seen) if now_unix.saturating_sub(*seen) >= CLEANUP_GRACE_SECS => {
-                partition.due_repositories.push(obsolete.clone());
+            Some(seen)
+                if now_unix.saturating_sub(*seen) >= CLEANUP_GRACE_SECS
+                    && obsolete.reason != AMBIGUOUS_TARGET_PROJECT_REASON =>
+            {
+                if listed_due_repositories.insert(key) {
+                    partition.due_repositories.push(obsolete.clone());
+                }
             }
             Some(_) => {}
-            None => partition.newly_qualified.push(NewlyQualified {
-                key,
-                project: obsolete.project.clone(),
-                name: obsolete.repository.clone(),
-                is_package: false,
-                reason: obsolete.reason.clone(),
-            }),
+            None => {
+                if listed_newly_qualified.insert(key.clone()) {
+                    partition.newly_qualified.push(NewlyQualified {
+                        key,
+                        project: obsolete.project.clone(),
+                        name: obsolete.repository.clone(),
+                        is_package: false,
+                        // Name the path target in the notified
+                        // reason: with several paths per
+                        // repository the maintainer cannot tell
+                        // which target is gone from the bare
+                        // reason alone.
+                        reason: format!(
+                            "{} (path {}/{})",
+                            obsolete.reason, obsolete.path_project, obsolete.path_repository
+                        ),
+                    });
+                }
+            }
         }
     }
     for key in first_seen.keys() {
@@ -576,6 +612,11 @@ pub fn execute_cleanup(
         };
         match obs.delete_package(&stale.project, &stale.package, &options, &geectl_dry) {
             Ok(()) => report.deleted_packages.push(key),
+            // A package deleted out from under the sweep — or a
+            // stale sweep re-attempting an already-landed delete —
+            // is already gone, not a failure: the same
+            // already-gone path the repository removal has.
+            Err(e) if e.kind() == ErrorKind::NotFound => report.already_gone.push(key),
             Err(e) => report.failures.push(ExecutionFailure {
                 key,
                 error: e.to_string(),
@@ -866,7 +907,10 @@ mod tests {
             .find(|entry| !entry.is_package)
             .unwrap();
         assert_eq!(repo.key, "repo:home:alice/openSUSE_Leap_15.6");
-        assert_eq!(repo.reason, "path target gone");
+        assert_eq!(
+            repo.reason,
+            "path target gone (path openSUSE:Leap:15.6/standard)"
+        );
     }
 
     #[test]
@@ -952,5 +996,94 @@ mod tests {
         assert_eq!(partition.newly_qualified.len(), 1);
         assert!(!partition.newly_qualified[0].is_package);
         assert!(partition.stale_keys.is_empty());
+    }
+
+    fn plan_with_two_paths_same_repo() -> CleanupReport {
+        let report = HygieneReport {
+            generated_unix: 1000,
+            projects: vec![ProjectHygiene {
+                project: "home:alice".to_string(),
+                obsolete_repositories: vec![
+                    ObsoleteRepository {
+                        project: "home:alice".to_string(),
+                        repository: "openSUSE_Leap_15.6".to_string(),
+                        path_project: "openSUSE:Leap:15.6".to_string(),
+                        path_repository: "standard".to_string(),
+                        reason: "target repository does not exist in target project".to_string(),
+                    },
+                    ObsoleteRepository {
+                        project: "home:alice".to_string(),
+                        repository: "openSUSE_Leap_15.6".to_string(),
+                        path_project: "openSUSE:Leap:15.5".to_string(),
+                        path_repository: "standard".to_string(),
+                        reason: "target repository does not exist in target project".to_string(),
+                    },
+                ],
+                long_broken_packages: vec![],
+            }],
+        };
+        plan_cleanup(&report, &[])
+    }
+
+    #[test]
+    fn partition_dedupes_same_repo_findings_by_key() {
+        // One repository with paths to two missing targets shares
+        // one first-seen key: it is listed once, not once per path
+        // — a second notification for the same key would
+        // dedup-drop, and a second removal would re-remove the
+        // same repository.
+        let plan = plan_with_two_paths_same_repo();
+        let partition = partition_qualified(&plan, &BTreeMap::new(), 1_700_000_000);
+        assert_eq!(partition.newly_qualified.len(), 1);
+        assert_eq!(
+            partition.newly_qualified[0].key,
+            "repo:home:alice/openSUSE_Leap_15.6"
+        );
+        // And once due, it is enforced once.
+        let now = 1_700_000_000;
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            now - CLEANUP_GRACE_SECS - 1,
+        );
+        let partition = partition_qualified(&plan, &first_seen, now);
+        assert_eq!(partition.due_repositories.len(), 1);
+        assert!(partition.newly_qualified.is_empty());
+    }
+
+    #[test]
+    fn partition_never_enforces_ambiguous_target_project() {
+        // A 404 on the target project is ambiguous (gone vs
+        // hidden): the entry is notified once and held forever —
+        // it never becomes due, so a visibility or permission
+        // regression can never delete a live repository.
+        let report = HygieneReport {
+            generated_unix: 1000,
+            projects: vec![ProjectHygiene {
+                project: "home:alice".to_string(),
+                obsolete_repositories: vec![ObsoleteRepository {
+                    project: "home:alice".to_string(),
+                    repository: "openSUSE_Leap_15.6".to_string(),
+                    path_project: "openSUSE:Leap:15.6".to_string(),
+                    path_repository: "standard".to_string(),
+                    reason: AMBIGUOUS_TARGET_PROJECT_REASON.to_string(),
+                }],
+                long_broken_packages: vec![],
+            }],
+        };
+        let plan = plan_cleanup(&report, &[]);
+        let now = 1_700_000_000;
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            now - CLEANUP_GRACE_SECS - 1,
+        );
+        let partition = partition_qualified(&plan, &first_seen, now);
+        assert!(partition.due_repositories.is_empty());
+        assert!(partition.newly_qualified.is_empty());
+        assert!(partition.stale_keys.is_empty());
+        // And it is still notified the first time it qualifies.
+        let partition = partition_qualified(&plan, &BTreeMap::new(), now);
+        assert_eq!(partition.newly_qualified.len(), 1);
     }
 }
