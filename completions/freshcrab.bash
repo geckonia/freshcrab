@@ -173,7 +173,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__hygiene)
-            opts="-h --config --project --packages --help"
+            opts="-h --config --project --enforce --packages --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

@@ -40,6 +40,7 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[path to config.yaml (default\: config.yaml, or the top-level --config when given before hygiene)]:path:_default' \
 '*--project=[sweep this OBS project (repeatable; overrides hygiene_projects in the config)]:project:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'--enforce[run the enforcement sweep instead of the report-only sweeps\: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default; pass --live before hygiene for live enforcement (--live is a top-level flag, not a hygiene flag)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -100,7 +101,7 @@ esac
 (( $+functions[_freshcrab_commands] )) ||
 _freshcrab_commands() {
     local commands; commands=(
-'hygiene:run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON' \
+'hygiene:run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce' \
 'daemon:run the daemon loop\: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent' \
 'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -115,7 +116,7 @@ _freshcrab__subcmd__daemon_commands() {
 (( $+functions[_freshcrab__subcmd__help_commands] )) ||
 _freshcrab__subcmd__help_commands() {
     local commands; commands=(
-'hygiene:run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON' \
+'hygiene:run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce' \
 'daemon:run the daemon loop\: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent' \
 'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows' \
 'help:Print this message or the help of the given subcommand(s)' \
