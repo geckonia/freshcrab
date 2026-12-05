@@ -1521,6 +1521,12 @@ pub const STATUS_ROW_LIMIT_DEFAULT: usize = 40;
 /// (`StatusOpts::max_detail_lookups`) still applies alongside it.
 pub const STATUS_DETAIL_DEADLINE_SECS: u64 = 80;
 
+/// A detail deadline so far out it is no deadline in practice:
+/// the `checked_add` fallback when the configured seconds would
+/// overflow `Instant` addition. A century of seconds adds cleanly
+/// to any monotonic clock reading.
+const STATUS_DETAIL_DEADLINE_FAR_FUTURE_SECS: u64 = 3600 * 24 * 365 * 100;
+
 /// The STALE state of one status row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleState {
@@ -1689,8 +1695,15 @@ pub fn status_view(
     opts: StatusOpts,
 ) -> StatusView {
     let total = summaries.len();
-    let detail_deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(opts.detail_deadline_secs);
+    let detail_deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(opts.detail_deadline_secs))
+        .unwrap_or_else(|| {
+            // Overflow means the caller asked for no practical
+            // deadline: saturate a century out instead of panicking
+            // (`Instant + Duration` panics on overflow).
+            std::time::Instant::now()
+                + std::time::Duration::from_secs(STATUS_DETAIL_DEADLINE_FAR_FUTURE_SECS)
+        });
 
     // 1. Select: declines and the rest, each in server order. No
     // detail work happens here.
@@ -4635,6 +4648,28 @@ mod tests {
         );
         assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
         assert!(view.rows[0].note.contains("detail deadline reached"));
+    }
+
+    #[test]
+    fn status_view_huge_detail_deadline_does_not_panic() {
+        // `Instant + Duration` panics on overflow: a `u64::MAX`
+        // deadline must saturate to far-future, never crash the
+        // run. No CLI/config path feeds such a value today; the
+        // bound is on the pub function, not the input.
+        let source = FakeSource::new();
+        let heads = FakeHeads::new();
+        let view = status_view(
+            &source,
+            &heads,
+            vec![],
+            StatusOpts {
+                row_limit: Some(40),
+                max_detail_lookups: 100,
+                detail_deadline_secs: u64::MAX,
+            },
+        );
+        assert_eq!(view.total, 0);
+        assert_eq!(view.shown, 0);
     }
 
     // -- Dispatch gate -----------------------------------------------
