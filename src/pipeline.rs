@@ -2036,6 +2036,25 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
             filing_alias,
         }
     }
+
+    /// Whether a discovery record instance is in scope for the
+    /// gate: the filing instance when known, every instance when
+    /// the filing instance is unknown — and always the synthetic
+    /// filing instance, aliased "production". Discovery records
+    /// the filing instance as unknown under that alias when no
+    /// enumerated instance matches the production API base; that
+    /// instance is never the filing alias's match, so scoping by
+    /// alias alone would skip it and PROCEED over production
+    /// state that was never read. A real instance aliased
+    /// "production" is either the filing instance (already in
+    /// scope) or mislabeled, where fail-closed is the safe
+    /// direction.
+    fn instance_in_gate_scope(&self, alias: &str) -> bool {
+        match &self.filing_alias {
+            None => true,
+            Some(filing) => alias == filing || alias == "production",
+        }
+    }
 }
 
 impl GateSource for PipelineGateSource<'_, '_> {
@@ -2229,10 +2248,8 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 ));
             }
             for instance in &record.instances {
-                if let Some(filing) = &self.filing_alias {
-                    if &instance.alias != filing {
-                        continue;
-                    }
+                if !self.instance_in_gate_scope(&instance.alias) {
+                    continue;
                 }
                 if !instance.unknown_items.is_empty() {
                     input_errors.push(format!(
@@ -2283,10 +2300,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 record
                     .instances
                     .iter()
-                    .filter(|instance| match &self.filing_alias {
-                        Some(filing) => &instance.alias == filing,
-                        None => true,
-                    })
+                    .filter(|instance| self.instance_in_gate_scope(&instance.alias))
                     .flat_map(|instance| {
                         instance
                             .bucket_a
@@ -2333,10 +2347,8 @@ impl GateSource for PipelineGateSource<'_, '_> {
             if record.status == "terminal" {
                 continue;
             }
-            if let Some(filing) = &self.filing_alias {
-                if &record.instance != filing {
-                    continue;
-                }
+            if !self.instance_in_gate_scope(&record.instance) {
+                continue;
             }
             let Some(binding) = &record.binding else {
                 continue;
@@ -5529,6 +5541,53 @@ mod gate_tests {
             None,
             std::collections::HashMap::new(),
             None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(
+            input.input_errors.iter().any(|e| e.contains("production")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::CheckFailed);
+    }
+
+    /// The same synthetic production instance, but the gate is
+    /// scoped to a filing alias that matches the staging default:
+    /// a custom `obs_url` points the default instance at staging
+    /// while the pipeline files to production. The scoped reads
+    /// must still fail closed on the production instance — never
+    /// PROCEED over staging legs while production state was never
+    /// read.
+    #[test]
+    fn gate_fails_closed_on_unknown_production_filing_instance_with_staging_alias() {
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![
+                ReviewerDiscoveryInstance {
+                    alias: "default".to_string(),
+                    obs_leg: "known".to_string(),
+                    gitea_leg: "known".to_string(),
+                    complete: true,
+                    ..Default::default()
+                },
+                unknown_discovery_instance(
+                    "production",
+                    "no production OBS instance in the geectl config: the pipeline files to production, but reviewer state there was never read",
+                ),
+            ],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            None,
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
         );
         let input = source
             .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
