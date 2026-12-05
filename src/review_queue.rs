@@ -15245,6 +15245,13 @@ mod tests {
         assert!(client.posted().is_empty());
         // The ref is open again: the record reopens without
         // the hotfix membership, and the marker is consumed.
+        // Pin the marker unset before the reopen: the consume
+        // below only proves consumption if it starts false.
+        assert!(
+            !q.find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
         q.upsert(review_record("obs:123"));
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "open");
@@ -15284,6 +15291,13 @@ mod tests {
         assert_eq!(record.hotfix_arrivals, 1);
         assert!(!record.hotfix_arrival_notified);
         assert!(q.mark_terminal("default", "obs:123"));
+        // Pin the marker unset before the reopen: the consume
+        // below only proves consumption if it starts false.
+        assert!(
+            !q.find("default", "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
         // The ref is open again past the deadline: the record
         // reopens without the hotfix membership, and the marker
         // is consumed.
