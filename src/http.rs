@@ -258,11 +258,15 @@ impl HttpClient for UreqClient {
 pub struct FakeHttpClient {
     responses: HashMap<String, (u16, String)>,
     post_responses: HashMap<String, (u16, String)>,
+    put_responses: HashMap<String, (u16, String)>,
+    delete_responses: HashMap<String, (u16, String)>,
     posted: Mutex<Vec<(String, String)>>,
     posted_json: Mutex<Vec<(String, String)>>,
     posted_auth: Mutex<Vec<bool>>,
     authed_gets: Mutex<Vec<String>>,
     gets: Mutex<Vec<String>>,
+    puts: Mutex<Vec<(String, String)>>,
+    deletes: Mutex<Vec<String>>,
 }
 
 impl FakeHttpClient {
@@ -293,6 +297,30 @@ impl FakeHttpClient {
         self
     }
 
+    /// Add a canned response for a PUT to `url`.
+    pub fn with_put(self, url: &str, body: &str) -> Self {
+        self.with_put_status(url, 200, body)
+    }
+
+    /// Add a canned response with an explicit status for a PUT to `url`.
+    pub fn with_put_status(mut self, url: &str, status: u16, body: &str) -> Self {
+        self.put_responses
+            .insert(url.to_string(), (status, body.to_string()));
+        self
+    }
+
+    /// Add a canned response for a DELETE to `url`.
+    pub fn with_delete(self, url: &str, body: &str) -> Self {
+        self.with_delete_status(url, 200, body)
+    }
+
+    /// Add a canned response with an explicit status for a DELETE to `url`.
+    pub fn with_delete_status(mut self, url: &str, status: u16, body: &str) -> Self {
+        self.delete_responses
+            .insert(url.to_string(), (status, body.to_string()));
+        self
+    }
+
     /// The POSTs made through this client, as (url, body) pairs, in
     /// order. Tests assert on this; production never calls it.
     pub fn posted(&self) -> Vec<(String, String)> {
@@ -312,6 +340,18 @@ impl FakeHttpClient {
     /// authenticated; production leaves it unused.
     pub fn posted_auth(&self) -> Vec<bool> {
         self.posted_auth.lock().unwrap().clone()
+    }
+
+    /// The PUTs made through this client, as (url, body) pairs, in
+    /// order. Tests assert on this; production never calls it.
+    pub fn puts(&self) -> Vec<(String, String)> {
+        self.puts.lock().unwrap().clone()
+    }
+
+    /// The DELETE requests made through this client, as URLs, in order.
+    /// Tests assert on this; production never calls it.
+    pub fn deletes(&self) -> Vec<String> {
+        self.deletes.lock().unwrap().clone()
     }
 
     /// The URLs fetched with Basic auth, in order.
@@ -517,9 +557,10 @@ impl geectl::http::HttpClient for FakeHttpClient {
     }
 
     // The remaining methods are unused by freshcrab's OBS flows (the
-    // public reads, the open-SR search, and the filing POST only need
-    // `get`, `get_with`, `get_bytes`, and `post`): they fail with a
-    // clear message instead of silently succeeding.
+    // public reads, the open-SR search, the filing POST, and the
+    // hygiene removals only need `get`, `get_with`, `get_bytes`,
+    // `post`, `put`, and `delete`): they fail with a clear message
+    // instead of silently succeeding.
     fn post_json(&self, url: &str, _body: &str) -> Result<String, geectl::error::GeectlError> {
         Err(geectl::error::GeectlError::new(
             geectl::error::ErrorKind::NetworkError,
@@ -578,13 +619,16 @@ impl geectl::http::HttpClient for FakeHttpClient {
     fn put(
         &self,
         url: &str,
-        _body: &str,
-        _credentials: &geectl::auth::Credentials,
+        body: &str,
+        credentials: &geectl::auth::Credentials,
     ) -> Result<String, geectl::error::GeectlError> {
-        Err(geectl::error::GeectlError::new(
-            geectl::error::ErrorKind::NetworkError,
-            format!("no canned put response for {url}"),
-        ))
+        self.puts
+            .lock()
+            .unwrap()
+            .push((url.to_string(), body.to_string()));
+        let auth = matches!(credentials, geectl::auth::Credentials::Basic { .. });
+        canned(&self.put_responses, url, "no canned put response", auth)
+            .map_err(|e| map_geectl_error(&e))
     }
 
     fn put_file(
@@ -602,12 +646,17 @@ impl geectl::http::HttpClient for FakeHttpClient {
     fn delete(
         &self,
         url: &str,
-        _credentials: &geectl::auth::Credentials,
+        credentials: &geectl::auth::Credentials,
     ) -> Result<String, geectl::error::GeectlError> {
-        Err(geectl::error::GeectlError::new(
-            geectl::error::ErrorKind::NetworkError,
-            format!("no canned delete response for {url}"),
-        ))
+        self.deletes.lock().unwrap().push(url.to_string());
+        let auth = matches!(credentials, geectl::auth::Credentials::Basic { .. });
+        canned(
+            &self.delete_responses,
+            url,
+            "no canned delete response",
+            auth,
+        )
+        .map_err(|e| map_geectl_error(&e))
     }
 
     fn delete_json_with(
