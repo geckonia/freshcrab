@@ -397,6 +397,19 @@ pub fn obsolete_repository_key(project: &str, repository: &str) -> String {
     format!("repo:{project}/{repository}")
 }
 
+/// The reason a qualified obsolete repository is notified with:
+/// the swept reason plus the path target, so the maintainer can
+/// tell which target is gone when several paths share one
+/// repository. The hold rebuilds the same string — the notified
+/// reason must match the checked one, or the delivery check
+/// compares different keys.
+pub(crate) fn obsolete_notify_reason(obsolete: &QualifiedObsolete) -> String {
+    format!(
+        "{} (path {}/{})",
+        obsolete.reason, obsolete.path_project, obsolete.path_repository
+    )
+}
+
 /// One qualified entry that has never been notified: the daemon
 /// notifies the maintainer about it and records its first-seen
 /// time, starting the grace period.
@@ -512,15 +525,7 @@ pub fn partition_qualified(
                         project: obsolete.project.clone(),
                         name: obsolete.repository.clone(),
                         is_package: false,
-                        // Name the path target in the notified
-                        // reason: with several paths per
-                        // repository the maintainer cannot tell
-                        // which target is gone from the bare
-                        // reason alone.
-                        reason: format!(
-                            "{} (path {}/{})",
-                            obsolete.reason, obsolete.path_project, obsolete.path_repository
-                        ),
+                        reason: obsolete_notify_reason(obsolete),
                     });
                 }
             }
