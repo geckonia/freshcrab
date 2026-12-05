@@ -2484,6 +2484,9 @@ mod tests {
         assert!(err.to_string().contains("line 1"), "got: {err}");
         let err = load_config_text("bugzilla_search:foo\n").unwrap_err();
         assert!(err.to_string().contains("line 1"), "got: {err}");
+        // #112: the issue's literal example — a bare `key:value` line.
+        let err = load_config_text("key:value\n").unwrap_err();
+        assert!(err.to_string().contains("line 1"), "got: {err}");
         // The review's example: a `bar:baz` line inside a section.
         let err = load_config_text("observer:\n  budget_file: foo\n  bar:baz\n").unwrap_err();
         assert!(err.to_string().contains("line 3"), "got: {err}");
