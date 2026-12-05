@@ -42,6 +42,7 @@ use crate::hygiene::{
     run_hygiene, HygieneReport, ObsoleteRepository, AMBIGUOUS_TARGET_PROJECT_REASON,
     BROKEN_DURATION_DAYS,
 };
+use crate::queue::HygieneFirstSeen;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::{DeletePackageOptions, ObsClient};
 use std::collections::{BTreeMap, HashMap};
@@ -262,20 +263,25 @@ pub struct StaleValidation {
     pub skipped_obsolete: Vec<SkippedObsolete>,
 }
 
-/// One obsolete repository that passed validation: the sweep
-/// recorded a reason for it.
+/// One obsolete repository that passed validation: every path in
+/// the repository is obsolete (see
+/// [`validate_obsolete_repositories`]), so removing it drops no
+/// live build config. One entry per repository: the reason names
+/// every dead path, so the notified evidence is the whole
+/// repository state — a single path flipping cannot notify one
+/// reason and enforce another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualifiedObsolete {
     /// The swept project.
     pub project: String,
-    /// The repository in the swept project carrying the obsolete path.
+    /// The repository in the swept project whose paths are all obsolete.
     pub repository: String,
-    /// The path's target project.
-    pub path_project: String,
-    /// The path's target repository.
-    pub path_repository: String,
-    /// Why the path is obsolete.
+    /// Why the repository is obsolete: the dead paths, each with
+    /// its reason and target, in path order.
     pub reason: String,
+    /// True when any dead path's target project 404'd ambiguously:
+    /// the repository is notified but never enforced.
+    pub has_ambiguous_path: bool,
 }
 
 /// Validate a hygiene report's long-broken packages before
@@ -314,25 +320,117 @@ pub fn validate_stale_packages(report: &HygieneReport) -> StaleValidation {
 /// Validate a hygiene report's obsolete repositories before
 /// anything acts on them. A candidate qualifies only when the
 /// sweep recorded a reason for it; a reason-less entry is skipped,
-/// never cleaned.
+/// never cleaned. A repository qualifies only when every path in
+/// it is obsolete: one dead path must never delete a repository
+/// that still has live paths — the removal drops the whole
+/// repository, live build config included. A repository with a
+/// live path is skipped by name, never cleaned, and the skip
+/// records how many of its paths are obsolete. The qualified
+/// entries are one per repository, with the reason naming every
+/// dead path: the notified evidence is the whole repository
+/// state, so a path flipping between sweeps re-qualifies the
+/// repository instead of enforcing on the old telling.
 pub fn validate_obsolete_repositories(
     report: &HygieneReport,
-) -> (Vec<QualifiedObsolete>, Vec<ObsoleteRepository>) {
+) -> (Vec<QualifiedObsolete>, Vec<SkippedObsolete>) {
     let mut qualified = Vec::new();
     let mut skipped = Vec::new();
     for project in &report.projects {
+        // Group by repository: the sweep reports one entry per
+        // dead path, and the all-paths check is per repository.
+        let mut by_repository: HashMap<&str, Vec<&ObsoleteRepository>> = HashMap::new();
         for repository in &project.obsolete_repositories {
-            if repository.reason.trim().is_empty() {
-                skipped.push(repository.clone());
-            } else {
-                qualified.push(QualifiedObsolete {
-                    project: project.project.clone(),
-                    repository: repository.repository.clone(),
-                    path_project: repository.path_project.clone(),
-                    path_repository: repository.path_repository.clone(),
-                    reason: repository.reason.clone(),
-                });
+            by_repository
+                .entry(repository.repository.as_str())
+                .or_default()
+                .push(repository);
+        }
+        // Deterministic order: sort the repository keys so the
+        // qualified list does not depend on hash order (the sweep
+        // already sorts findings by repository, so this matches
+        // report order in practice).
+        let mut repositories: Vec<&str> = by_repository.keys().copied().collect();
+        repositories.sort();
+        for repository in repositories {
+            let findings = &by_repository[repository];
+            // A reason-less entry is skipped, never cleaned.
+            let mut reasoned: Vec<&&ObsoleteRepository> = Vec::new();
+            for finding in findings {
+                if finding.reason.trim().is_empty() {
+                    skipped.push(SkippedObsolete {
+                        project: project.project.clone(),
+                        repository: repository.to_string(),
+                        path_project: finding.path_project.clone(),
+                        path_repository: finding.path_repository.clone(),
+                        reason: "no reason recorded for this obsolete repository".to_string(),
+                    });
+                } else {
+                    reasoned.push(finding);
+                }
             }
+            if reasoned.is_empty() {
+                continue;
+            }
+            // Every path obsolete: the dead paths are distinct
+            // (the sweep dedups), so the count of reasoned
+            // findings is the count of dead paths; the total is
+            // what the sweep recorded for the repository — the
+            // largest total in the group, so a disagreeing total
+            // fails closed toward not qualifying.
+            let total_paths = reasoned.iter().map(|f| f.total_paths).max().unwrap_or(0);
+            let mut dead_paths: Vec<(&str, &str)> = reasoned
+                .iter()
+                .map(|finding| {
+                    (
+                        finding.path_project.as_str(),
+                        finding.path_repository.as_str(),
+                    )
+                })
+                .collect();
+            dead_paths.sort();
+            dead_paths.dedup();
+            if total_paths == 0 || dead_paths.len() < total_paths {
+                for finding in &reasoned {
+                    skipped.push(SkippedObsolete {
+                        project: project.project.clone(),
+                        repository: repository.to_string(),
+                        path_project: finding.path_project.clone(),
+                        path_repository: finding.path_repository.clone(),
+                        reason: format!(
+                            "not all repository paths are obsolete ({} of {} paths gone)",
+                            dead_paths.len(),
+                            total_paths
+                        ),
+                    });
+                }
+                continue;
+            }
+            // All paths dead: one qualified entry naming every
+            // dead path, in path order.
+            let mut sorted = reasoned.clone();
+            sorted.sort_by(|a, b| {
+                (a.path_project.as_str(), a.path_repository.as_str())
+                    .cmp(&(b.path_project.as_str(), b.path_repository.as_str()))
+            });
+            let reason = sorted
+                .iter()
+                .map(|finding| {
+                    format!(
+                        "{} (path {}/{})",
+                        finding.reason, finding.path_project, finding.path_repository
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let has_ambiguous_path = sorted
+                .iter()
+                .any(|finding| finding.reason == AMBIGUOUS_TARGET_PROJECT_REASON);
+            qualified.push(QualifiedObsolete {
+                project: project.project.clone(),
+                repository: repository.to_string(),
+                reason,
+                has_ambiguous_path,
+            });
         }
     }
     (qualified, skipped)
@@ -358,16 +456,7 @@ pub struct CleanupReport {
 pub fn plan_cleanup(report: &HygieneReport, usage_items: &[UsageItem]) -> CleanupReport {
     let (obsolete_repositories, skipped_obsolete) = validate_obsolete_repositories(report);
     let mut stale_packages = validate_stale_packages(report);
-    stale_packages.skipped_obsolete = skipped_obsolete
-        .into_iter()
-        .map(|repository| SkippedObsolete {
-            project: repository.project.clone(),
-            repository: repository.repository.clone(),
-            path_project: repository.path_project.clone(),
-            path_repository: repository.path_repository.clone(),
-            reason: "no reason recorded for this obsolete repository".to_string(),
-        })
-        .collect();
+    stale_packages.skipped_obsolete = skipped_obsolete;
     CleanupReport {
         generated_unix: report.generated_unix,
         stale_packages,
@@ -398,16 +487,12 @@ pub fn obsolete_repository_key(project: &str, repository: &str) -> String {
 }
 
 /// The reason a qualified obsolete repository is notified with:
-/// the swept reason plus the path target, so the maintainer can
-/// tell which target is gone when several paths share one
-/// repository. The hold rebuilds the same string — the notified
-/// reason must match the checked one, or the delivery check
-/// compares different keys.
+/// the validated reason, which already names every dead path
+/// with its target. The hold rebuilds the same string — the
+/// notified reason must match the checked one, or the delivery
+/// check compares different keys.
 pub(crate) fn obsolete_notify_reason(obsolete: &QualifiedObsolete) -> String {
-    format!(
-        "{} (path {}/{})",
-        obsolete.reason, obsolete.path_project, obsolete.path_repository
-    )
+    obsolete.reason.clone()
 }
 
 /// One qualified entry that has never been notified: the daemon
@@ -464,17 +549,19 @@ pub(crate) fn stale_reason(package: &QualifiedStale) -> String {
 /// first-seen keys that no longer qualify (drop them). Entries
 /// seen but still inside the grace period are in neither list:
 /// notified, waiting. Pure: it reads the plan and the first-seen
-/// map, it changes nothing. One finding per first-seen key:
-/// several paths on one repository share the key, so only the
-/// first is listed — a second notification for the same key would
-/// dedup-drop, and a second removal would re-remove the same
-/// repository. An obsolete repository whose reason is the
-/// ambiguous target-project 404 never becomes due: it is notified
-/// once and held forever (notify only), so a visibility or
-/// permission regression can never delete a live repository.
+/// map, it changes nothing. The first-seen record pins the
+/// notified evidence: an entry whose evidence changed since it
+/// was notified (a new counting repository, a code flip, a path
+/// flipping between ambiguous and definitive) re-qualifies as
+/// newly qualified — a fresh notice and a fresh grace period —
+/// instead of enforcing on the old telling. An obsolete
+/// repository with an ambiguous target-project 404 path never
+/// becomes due: it is notified once and held forever (notify
+/// only), so a visibility or permission regression can never
+/// delete a live repository.
 pub fn partition_qualified(
     plan: &CleanupReport,
-    first_seen: &BTreeMap<String, u64>,
+    first_seen: &BTreeMap<String, HygieneFirstSeen>,
     now_unix: u64,
 ) -> HygienePartition {
     let mut partition = HygienePartition::default();
@@ -484,22 +571,29 @@ pub fn partition_qualified(
     let mut listed_newly_qualified = std::collections::HashSet::new();
     for stale in &plan.stale_packages.qualified {
         let key = stale_package_key(&stale.project, &stale.package);
+        let reason = stale_reason(stale);
         qualifying.insert(key.clone());
         match first_seen.get(&key) {
-            Some(seen) if now_unix.saturating_sub(*seen) >= CLEANUP_GRACE_SECS => {
+            // Due only on the same evidence the grace was granted
+            // for: a record for different evidence re-qualifies
+            // below with a fresh notice and grace period.
+            Some(record)
+                if record.notified_reason == reason
+                    && now_unix.saturating_sub(record.first_seen) >= CLEANUP_GRACE_SECS =>
+            {
                 if listed_due_packages.insert(key) {
                     partition.due_packages.push(stale.clone());
                 }
             }
-            Some(_) => {}
-            None => {
+            Some(record) if record.notified_reason == reason => {}
+            _ => {
                 if listed_newly_qualified.insert(key.clone()) {
                     partition.newly_qualified.push(NewlyQualified {
                         key,
                         project: stale.project.clone(),
                         name: stale.package.clone(),
                         is_package: true,
-                        reason: stale_reason(stale),
+                        reason,
                     });
                 }
             }
@@ -507,25 +601,31 @@ pub fn partition_qualified(
     }
     for obsolete in &plan.obsolete_repositories {
         let key = obsolete_repository_key(&obsolete.project, &obsolete.repository);
+        let reason = obsolete_notify_reason(obsolete);
         qualifying.insert(key.clone());
         match first_seen.get(&key) {
-            Some(seen)
-                if now_unix.saturating_sub(*seen) >= CLEANUP_GRACE_SECS
-                    && obsolete.reason != AMBIGUOUS_TARGET_PROJECT_REASON =>
+            // Due only on the same evidence the grace was granted
+            // for, and never with an ambiguous path: a record for
+            // different evidence re-qualifies below with a fresh
+            // notice and grace period.
+            Some(record)
+                if record.notified_reason == reason
+                    && now_unix.saturating_sub(record.first_seen) >= CLEANUP_GRACE_SECS
+                    && !obsolete.has_ambiguous_path =>
             {
                 if listed_due_repositories.insert(key) {
                     partition.due_repositories.push(obsolete.clone());
                 }
             }
-            Some(_) => {}
-            None => {
+            Some(record) if record.notified_reason == reason => {}
+            _ => {
                 if listed_newly_qualified.insert(key.clone()) {
                     partition.newly_qualified.push(NewlyQualified {
                         key,
                         project: obsolete.project.clone(),
                         name: obsolete.repository.clone(),
                         is_package: false,
-                        reason: obsolete_notify_reason(obsolete),
+                        reason,
                     });
                 }
             }
@@ -633,6 +733,11 @@ pub fn execute_cleanup(
         match obs.remove_repository(&obsolete.project, &obsolete.repository, &geectl_dry) {
             Ok(true) => report.removed_repositories.push(key),
             Ok(false) => report.already_gone.push(key),
+            // A project deleted under the sweep is already gone,
+            // not a failure: the same already-gone path the
+            // package delete has — without it the sweep retries
+            // the removal as a failure every trigger.
+            Err(e) if e.kind() == ErrorKind::NotFound => report.already_gone.push(key),
             Err(e) => report.failures.push(ExecutionFailure {
                 key,
                 error: e.to_string(),
@@ -793,6 +898,7 @@ mod tests {
                         path_project: "openSUSE:Factory".to_string(),
                         path_repository: "snapshot".to_string(),
                         reason: "path target gone".to_string(),
+                        total_paths: 1,
                     },
                     ObsoleteRepository {
                         project: "home:alice".to_string(),
@@ -800,6 +906,7 @@ mod tests {
                         path_project: "openSUSE:Leap:15.6".to_string(),
                         path_repository: "standard".to_string(),
                         reason: String::new(),
+                        total_paths: 1,
                     },
                 ],
                 long_broken_packages: vec![],
@@ -872,6 +979,7 @@ mod tests {
                     path_project: "openSUSE:Leap:15.6".to_string(),
                     path_repository: "standard".to_string(),
                     reason: "path target gone".to_string(),
+                    total_paths: 1,
                 }],
                 long_broken_packages: vec![LongBrokenPackage {
                     project: "home:alice".to_string(),
@@ -922,14 +1030,22 @@ mod tests {
     fn partition_marks_grace_due_as_due() {
         let plan = plan_with_broken_and_obsolete();
         let now = 1_700_000_000;
+        let pkg_reason = stale_reason(&plan.stale_packages.qualified[0]);
+        let repo_reason = obsolete_notify_reason(&plan.obsolete_repositories[0]);
         let mut first_seen = BTreeMap::new();
         first_seen.insert(
             "pkg:home:alice/broken".to_string(),
-            now - CLEANUP_GRACE_SECS,
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS,
+                notified_reason: pkg_reason,
+            },
         );
         first_seen.insert(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
-            now - CLEANUP_GRACE_SECS - 1,
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS - 1,
+                notified_reason: repo_reason,
+            },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
         // Exactly at the boundary is due (>=).
@@ -948,12 +1064,23 @@ mod tests {
     fn partition_holds_grace_pending_silently() {
         let plan = plan_with_broken_and_obsolete();
         let now = 1_700_000_000;
+        let pkg_reason = stale_reason(&plan.stale_packages.qualified[0]);
+        let repo_reason = obsolete_notify_reason(&plan.obsolete_repositories[0]);
         let mut first_seen = BTreeMap::new();
         first_seen.insert(
             "pkg:home:alice/broken".to_string(),
-            now - CLEANUP_GRACE_SECS + 1,
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS + 1,
+                notified_reason: pkg_reason,
+            },
         );
-        first_seen.insert("repo:home:alice/openSUSE_Leap_15.6".to_string(), now - 60);
+        first_seen.insert(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HygieneFirstSeen {
+                first_seen: now - 60,
+                notified_reason: repo_reason,
+            },
+        );
         let partition = partition_qualified(&plan, &first_seen, now);
         // Seen but inside the grace period: notified, waiting —
         // in neither list.
@@ -967,11 +1094,21 @@ mod tests {
     fn partition_drops_keys_that_stopped_qualifying() {
         let plan = plan_with_broken_and_obsolete();
         let now = 1_700_000_000;
+        let pkg_reason = stale_reason(&plan.stale_packages.qualified[0]);
         let mut first_seen = BTreeMap::new();
-        first_seen.insert("pkg:home:alice/gone".to_string(), now - CLEANUP_GRACE_SECS);
+        first_seen.insert(
+            "pkg:home:alice/gone".to_string(),
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS,
+                notified_reason: String::new(),
+            },
+        );
         first_seen.insert(
             "pkg:home:alice/broken".to_string(),
-            now - CLEANUP_GRACE_SECS + 1,
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS + 1,
+                notified_reason: pkg_reason,
+            },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
         assert_eq!(
@@ -993,7 +1130,14 @@ mod tests {
         // First seen in the future (clock moved back): not due,
         // not newly qualified — the grace period simply has not
         // run yet.
-        first_seen.insert("pkg:home:alice/broken".to_string(), now + 1000);
+        let pkg_reason = stale_reason(&plan.stale_packages.qualified[0]);
+        first_seen.insert(
+            "pkg:home:alice/broken".to_string(),
+            HygieneFirstSeen {
+                first_seen: now + 1000,
+                notified_reason: pkg_reason,
+            },
+        );
         let partition = partition_qualified(&plan, &first_seen, now);
         assert!(partition.due_packages.is_empty());
         // The future-seen package is not re-notified; the
@@ -1015,6 +1159,7 @@ mod tests {
                         path_project: "openSUSE:Leap:15.6".to_string(),
                         path_repository: "standard".to_string(),
                         reason: "target repository does not exist in target project".to_string(),
+                        total_paths: 2,
                     },
                     ObsoleteRepository {
                         project: "home:alice".to_string(),
@@ -1022,6 +1167,7 @@ mod tests {
                         path_project: "openSUSE:Leap:15.5".to_string(),
                         path_repository: "standard".to_string(),
                         reason: "target repository does not exist in target project".to_string(),
+                        total_paths: 2,
                     },
                 ],
                 long_broken_packages: vec![],
@@ -1046,10 +1192,14 @@ mod tests {
         );
         // And once due, it is enforced once.
         let now = 1_700_000_000;
+        let repo_reason = obsolete_notify_reason(&plan.obsolete_repositories[0]);
         let mut first_seen = BTreeMap::new();
         first_seen.insert(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
-            now - CLEANUP_GRACE_SECS - 1,
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS - 1,
+                notified_reason: repo_reason,
+            },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
         assert_eq!(partition.due_repositories.len(), 1);
@@ -1072,16 +1222,21 @@ mod tests {
                     path_project: "openSUSE:Leap:15.6".to_string(),
                     path_repository: "standard".to_string(),
                     reason: AMBIGUOUS_TARGET_PROJECT_REASON.to_string(),
+                    total_paths: 1,
                 }],
                 long_broken_packages: vec![],
             }],
         };
         let plan = plan_cleanup(&report, &[]);
         let now = 1_700_000_000;
+        let repo_reason = obsolete_notify_reason(&plan.obsolete_repositories[0]);
         let mut first_seen = BTreeMap::new();
         first_seen.insert(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
-            now - CLEANUP_GRACE_SECS - 1,
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS - 1,
+                notified_reason: repo_reason,
+            },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
         assert!(partition.due_repositories.is_empty());
@@ -1090,5 +1245,146 @@ mod tests {
         // And it is still notified the first time it qualifies.
         let partition = partition_qualified(&plan, &BTreeMap::new(), now);
         assert_eq!(partition.newly_qualified.len(), 1);
+    }
+
+    fn two_path_repo_report() -> HygieneReport {
+        HygieneReport {
+            generated_unix: 1000,
+            projects: vec![ProjectHygiene {
+                project: "home:alice".to_string(),
+                obsolete_repositories: vec![
+                    ObsoleteRepository {
+                        project: "home:alice".to_string(),
+                        repository: "openSUSE_Leap_15.6".to_string(),
+                        path_project: "openSUSE:Leap:15.6".to_string(),
+                        path_repository: "standard".to_string(),
+                        reason: "target repository does not exist in target project".to_string(),
+                        total_paths: 2,
+                    },
+                    ObsoleteRepository {
+                        project: "home:alice".to_string(),
+                        repository: "openSUSE_Leap_15.6".to_string(),
+                        path_project: "openSUSE:Leap:15.5".to_string(),
+                        path_repository: "standard".to_string(),
+                        reason: AMBIGUOUS_TARGET_PROJECT_REASON.to_string(),
+                        total_paths: 2,
+                    },
+                ],
+                long_broken_packages: vec![],
+            }],
+        }
+    }
+
+    #[test]
+    fn validate_skips_partially_obsolete_repository() {
+        // One dead path and one live path: the repository still
+        // has live build config, so it never qualifies — the
+        // removal would drop the live path with the dead one.
+        let mut report = two_path_repo_report();
+        report.projects[0].obsolete_repositories.truncate(1);
+        let plan = plan_cleanup(&report, &[]);
+        assert!(plan.obsolete_repositories.is_empty());
+        assert_eq!(plan.stale_packages.skipped_obsolete.len(), 1);
+        assert!(plan.stale_packages.skipped_obsolete[0]
+            .reason
+            .contains("not all repository paths are obsolete"));
+        assert!(plan.stale_packages.skipped_obsolete[0]
+            .reason
+            .contains("1 of 2"));
+    }
+
+    #[test]
+    fn validate_qualifies_fully_obsolete_repository_with_combined_reason() {
+        // Both paths dead, one ambiguous: one qualified entry
+        // naming both paths, flagged ambiguous so it never
+        // becomes due.
+        let report = two_path_repo_report();
+        let plan = plan_cleanup(&report, &[]);
+        assert_eq!(plan.obsolete_repositories.len(), 1);
+        let qualified = &plan.obsolete_repositories[0];
+        assert_eq!(qualified.repository, "openSUSE_Leap_15.6");
+        assert!(qualified.has_ambiguous_path);
+        assert!(qualified
+            .reason
+            .contains("path openSUSE:Leap:15.5/standard"));
+        assert!(qualified
+            .reason
+            .contains("path openSUSE:Leap:15.6/standard"));
+        assert!(qualified.reason.contains(AMBIGUOUS_TARGET_PROJECT_REASON));
+    }
+
+    #[test]
+    fn partition_requalifies_package_on_changed_evidence() {
+        // The evidence changed since the entry was notified (a
+        // code flip): the old grace does not carry over — the
+        // entry is newly qualified with a fresh notice and grace
+        // period, not due.
+        let plan = plan_with_broken_and_obsolete();
+        let now = 1_700_000_000;
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert(
+            "pkg:home:alice/broken".to_string(),
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS - 1,
+                notified_reason: "long-broken in openSUSE_Tumbleweed (unresolvable) (no successful build in 90 days), never integrated"
+                    .to_string(),
+            },
+        );
+        let partition = partition_qualified(&plan, &first_seen, now);
+        assert!(partition.due_packages.is_empty());
+        assert_eq!(partition.newly_qualified.len(), 2);
+        assert!(partition
+            .newly_qualified
+            .iter()
+            .any(|entry| entry.is_package));
+    }
+
+    #[test]
+    fn partition_requalifies_repository_on_reason_flip() {
+        // The repository was notified with the ambiguous reason
+        // and is now swept definitive: the old grace does not
+        // carry over — newly qualified, not due.
+        let plan = plan_with_broken_and_obsolete();
+        let now = 1_700_000_000;
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS - 1,
+                notified_reason: format!(
+                    "{} (path openSUSE:Leap:15.6/standard)",
+                    AMBIGUOUS_TARGET_PROJECT_REASON
+                ),
+            },
+        );
+        let partition = partition_qualified(&plan, &first_seen, now);
+        assert!(partition.due_repositories.is_empty());
+        assert!(partition
+            .newly_qualified
+            .iter()
+            .any(|entry| !entry.is_package));
+    }
+
+    #[test]
+    fn partition_mixed_ambiguous_paths_never_due() {
+        // Every path dead but one ambiguous: notified once, held
+        // forever — the ambiguous path's target may only be
+        // hidden, so the repository is never enforced.
+        let report = two_path_repo_report();
+        let plan = plan_cleanup(&report, &[]);
+        let now = 1_700_000_000;
+        let repo_reason = obsolete_notify_reason(&plan.obsolete_repositories[0]);
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS - 1,
+                notified_reason: repo_reason,
+            },
+        );
+        let partition = partition_qualified(&plan, &first_seen, now);
+        assert!(partition.due_repositories.is_empty());
+        assert!(partition.newly_qualified.is_empty());
+        assert!(partition.stale_keys.is_empty());
     }
 }

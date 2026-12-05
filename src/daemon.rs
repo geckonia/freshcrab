@@ -44,7 +44,7 @@ use crate::hygiene::resolve_hygiene_projects_from_env;
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::run_pipeline_once;
-use crate::queue::{now_unix, Queue};
+use crate::queue::{now_unix, HygieneFirstSeen, Queue};
 use crate::review_queue::{
     enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
 };
@@ -623,14 +623,14 @@ fn finish_cycle_save(
 /// one.
 fn hold_undelivered_due(
     partition: &mut HygienePartition,
-    first_seen: &BTreeMap<String, u64>,
+    first_seen: &BTreeMap<String, HygieneFirstSeen>,
     notifier: &Notifier,
     count_noted: bool,
 ) {
     let mut held: Vec<String> = Vec::new();
     partition.due_packages.retain(|stale| {
         let key = stale_package_key(&stale.project, &stale.package);
-        let Some(seen) = first_seen.get(&key) else {
+        let Some(record) = first_seen.get(&key) else {
             held.push(key);
             return false;
         };
@@ -638,7 +638,7 @@ fn hold_undelivered_due(
             &stale.project,
             &stale.package,
             &stale_reason(stale),
-            *seen,
+            record.first_seen,
         );
         if notifier.was_told(&event, count_noted) {
             return true;
@@ -649,7 +649,7 @@ fn hold_undelivered_due(
     });
     partition.due_repositories.retain(|obsolete| {
         let key = obsolete_repository_key(&obsolete.project, &obsolete.repository);
-        let Some(seen) = first_seen.get(&key) else {
+        let Some(record) = first_seen.get(&key) else {
             held.push(key);
             return false;
         };
@@ -657,7 +657,7 @@ fn hold_undelivered_due(
             &obsolete.project,
             &obsolete.repository,
             &obsolete_notify_reason(obsolete),
-            *seen,
+            record.first_seen,
         );
         if notifier.was_told(&event, count_noted) {
             return true;
@@ -774,7 +774,7 @@ pub fn run_cleanup_if_due(
                 // so the entry is re-notified with a fresh
                 // fingerprint at the next trigger instead.
                 if queue.notifier().notify(&event) {
-                    queue.set_hygiene_first_seen(entry.key.clone(), now);
+                    queue.set_hygiene_first_seen(entry.key.clone(), now, entry.reason.clone());
                     newly_recorded.push(entry.key.clone());
                 } else if !queue.notifier().enabled() {
                     eprintln!(
@@ -1899,11 +1899,13 @@ mod tests {
     /// of the dedup key, so a mismatched reason would not match
     /// the hold's rebuilt event. `flush_dry` is the mode to flush
     /// with: live sends (delivered), dry only notes (never sent).
-    fn notify_seeded(queue: &mut Queue, seen: u64, repo_reason: &str, flush_dry: &DryRun) {
-        // The package reason is built with the same helper the
-        // sweep uses, so a wording change in `stale_reason` does
-        // not silently mismatch the hold's rebuilt event.
-        let stale = crate::cleanup::QualifiedStale {
+    /// The package evidence the fixture sweep produces for
+    /// `broken`: the stale reason the hold rebuilds — the
+    /// notified reason a seeded first-seen record must carry, or
+    /// the entry re-qualifies on changed evidence instead of
+    /// going due.
+    fn seeded_stale() -> crate::cleanup::QualifiedStale {
+        crate::cleanup::QualifiedStale {
             project: "home:alice".to_string(),
             package: "broken".to_string(),
             in_factory: false,
@@ -1919,7 +1921,18 @@ mod tests {
                     last_success_unix: None,
                 },
             ],
-        };
+        }
+    }
+
+    fn seeded_package_reason() -> String {
+        stale_reason(&seeded_stale())
+    }
+
+    fn notify_seeded(queue: &mut Queue, seen: u64, repo_reason: &str, flush_dry: &DryRun) {
+        // The package reason is built with the same helper the
+        // sweep uses, so a wording change in `stale_reason` does
+        // not silently mismatch the hold's rebuilt event.
+        let stale = seeded_stale();
         assert!(queue.notifier().notify(&NotifyEvent::hygiene_package(
             "home:alice",
             "broken",
@@ -1985,10 +1998,20 @@ mod tests {
         );
         let first_seen = queue.hygiene_first_seen();
         assert_eq!(first_seen.len(), 2);
-        assert_eq!(first_seen.get("pkg:home:alice/broken"), Some(&HYGIENE_NOW));
+        assert_eq!(
+            first_seen.get("pkg:home:alice/broken"),
+            Some(&HygieneFirstSeen {
+                first_seen: HYGIENE_NOW,
+                notified_reason: seeded_package_reason(),
+            })
+        );
         assert_eq!(
             first_seen.get("repo:home:alice/openSUSE_Leap_15.6"),
-            Some(&HYGIENE_NOW)
+            Some(&HygieneFirstSeen {
+                first_seen: HYGIENE_NOW,
+                notified_reason: "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                    .to_string(),
+            })
         );
         // The notifications were recorded: flushing sends them to
         // both channels.
@@ -2014,10 +2037,13 @@ mod tests {
         queue.set_hygiene_first_seen(
             "pkg:home:alice/broken".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
         );
         queue.set_hygiene_first_seen(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
         );
         // The notifications were delivered at first-seen time: the
         // hold gate enforces only delivered notifications.
@@ -2059,8 +2085,8 @@ mod tests {
     fn rollback_hygiene_first_seen_drops_only_the_given_keys() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut queue = tmp_queue(dir.path());
-        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), 1000);
-        queue.set_hygiene_first_seen("pkg:home:alice/other".to_string(), 1000);
+        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), 1000, String::new());
+        queue.set_hygiene_first_seen("pkg:home:alice/other".to_string(), 1000, String::new());
         rollback_hygiene_first_seen(&mut queue, &["pkg:home:alice/broken".to_string()]);
         assert!(!queue
             .hygiene_first_seen()
@@ -2083,10 +2109,13 @@ mod tests {
         queue.set_hygiene_first_seen(
             "pkg:home:alice/broken".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
         );
         queue.set_hygiene_first_seen(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
         );
         // The notifications were delivered at first-seen time: the
         // hold gate enforces only delivered notifications.
@@ -2130,10 +2159,13 @@ mod tests {
         queue.set_hygiene_first_seen(
             "pkg:home:alice/broken".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
         );
         queue.set_hygiene_first_seen(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
         );
         // The notifications were delivered at first-seen time: the
         // hold gate enforces only delivered notifications.
@@ -2174,10 +2206,13 @@ mod tests {
         queue.set_hygiene_first_seen(
             "pkg:home:alice/broken".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
         );
         queue.set_hygiene_first_seen(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
         );
         // Noted in a dry cycle, never sent to any channel.
         notify_seeded(
@@ -2219,10 +2254,13 @@ mod tests {
         queue.set_hygiene_first_seen(
             "pkg:home:alice/broken".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
         );
         queue.set_hygiene_first_seen(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
         );
         // Noted in a dry cycle, never sent to any channel.
         notify_seeded(
@@ -2265,18 +2303,22 @@ mod tests {
         let (notifier, _client) = test_notifier();
         queue.set_notifier(notifier);
         let seen = HYGIENE_NOW - CLEANUP_GRACE_SECS - 1;
-        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), seen);
-        queue.set_hygiene_first_seen("repo:home:alice/openSUSE_Leap_15.6".to_string(), seen);
-        // Delivered under the ambiguous reason.
-        notify_seeded(
-            &mut queue,
-            seen,
-            &format!(
-                "{} (path openSUSE:Leap:15.6/standard)",
-                crate::hygiene::AMBIGUOUS_TARGET_PROJECT_REASON
-            ),
-            &live(),
+        let ambiguous_repo_reason = format!(
+            "{} (path openSUSE:Leap:15.6/standard)",
+            crate::hygiene::AMBIGUOUS_TARGET_PROJECT_REASON
         );
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            seen,
+            seeded_package_reason(),
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            seen,
+            ambiguous_repo_reason.clone(),
+        );
+        // Delivered under the ambiguous reason.
+        notify_seeded(&mut queue, seen, &ambiguous_repo_reason, &live());
         // The target project is now visible but the repository is
         // missing: the reason flips to the definitive one.
         let http = hygiene_http()
@@ -2322,7 +2364,11 @@ mod tests {
             "long-broken",
             HYGIENE_NOW
         )));
-        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), HYGIENE_NOW);
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            HYGIENE_NOW,
+            String::new(),
+        );
         // The cleanup run set the last-run time before the save, so
         // the save persists it.
         queue.set_cleanup_last_run(Some(HYGIENE_NOW));
@@ -2355,8 +2401,16 @@ mod tests {
             "long-broken",
             HYGIENE_NOW
         )));
-        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), HYGIENE_NOW);
-        queue.set_hygiene_first_seen("pkg:home:alice/other".to_string(), HYGIENE_NOW);
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            HYGIENE_NOW,
+            String::new(),
+        );
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/other".to_string(),
+            HYGIENE_NOW,
+            String::new(),
+        );
         // The save creates the file, so remove it first.
         queue.set_cleanup_last_run(Some(1000));
         queue.save(&live()).unwrap();
@@ -2441,10 +2495,13 @@ mod tests {
         queue.set_hygiene_first_seen(
             "pkg:home:alice/broken".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
         );
         queue.set_hygiene_first_seen(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
             HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
         );
         let http = hygiene_http()
             .with(
@@ -2496,17 +2553,21 @@ mod tests {
         let (notifier, _client) = test_notifier();
         queue.set_notifier(notifier);
         let seen = HYGIENE_NOW - CLEANUP_GRACE_SECS - 1;
-        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), seen);
-        queue.set_hygiene_first_seen("repo:home:alice/openSUSE_Leap_15.6".to_string(), seen);
-        notify_seeded(
-            &mut queue,
-            seen,
-            &format!(
-                "{} (path openSUSE:Leap:15.6/standard)",
-                crate::hygiene::AMBIGUOUS_TARGET_PROJECT_REASON
-            ),
-            &live(),
+        let ambiguous_repo_reason = format!(
+            "{} (path openSUSE:Leap:15.6/standard)",
+            crate::hygiene::AMBIGUOUS_TARGET_PROJECT_REASON
         );
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            seen,
+            seeded_package_reason(),
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            seen,
+            ambiguous_repo_reason.clone(),
+        );
+        notify_seeded(&mut queue, seen, &ambiguous_repo_reason, &live());
         let http = hygiene_http_ambiguous()
             .with(
                 &open_requests_url(),
@@ -2549,8 +2610,17 @@ mod tests {
         let (notifier, _client) = test_notifier();
         queue.set_notifier(notifier);
         let seen = HYGIENE_NOW - CLEANUP_GRACE_SECS - 1;
-        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), seen);
-        queue.set_hygiene_first_seen("repo:home:alice/openSUSE_Leap_15.6".to_string(), seen);
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            seen,
+            seeded_package_reason(),
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            seen,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
+        );
         notify_seeded(
             &mut queue,
             seen,
