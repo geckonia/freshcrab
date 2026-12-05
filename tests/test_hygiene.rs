@@ -1,6 +1,7 @@
 //! Integration tests for the project-hygiene sweeps (issue #22):
-//! the obsolete-platforms sweep and the long-broken sweep, both
-//! report-only, over canned OBS responses through geectl's client.
+//! the obsolete-platforms sweep and the long-broken sweep, and the
+//! enforcement executor that deletes the due entries, over canned
+//! OBS responses through geectl's client.
 //!
 //! These tests pin freshcrab's side of the seam — the sweep logic
 //! over geectl's parsed types — not geectl's parsers or URL building,
@@ -12,11 +13,16 @@
 //! order, so that contract is pinned here through the real client
 //! (fail-first: red until geectl 0.3.0, see the test).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
+use freshcrab::cleanup::{
+    execute_cleanup, partition_qualified, plan_cleanup, HygienePartition, CLEANUP_GRACE_SECS,
+};
+use freshcrab::dry_run::DryRun;
 use freshcrab::http::FakeHttpClient;
 use freshcrab::hygiene::{
-    run_hygiene, sweep_long_broken, sweep_obsolete_repositories, BROKEN_DURATION_SECS,
+    run_hygiene, sweep_long_broken, sweep_obsolete_repositories, HygieneReport, LongBrokenPackage,
+    ObsoleteRepository, ProjectHygiene, RepoFailure, BROKEN_DURATION_SECS,
 };
 use geectl::auth::Credentials;
 use geectl::obs::ObsClient;
@@ -1165,4 +1171,186 @@ fn subcommand_config_beats_top_level_config() {
     assert_eq!(output.status.code(), Some(1));
     let _ = std::fs::remove_file(&kill);
     let _ = std::fs::remove_file(&bad);
+}
+
+/// A partition with one due stale package and one due obsolete
+/// repository, both first seen exactly a grace period ago.
+fn due_partition() -> HygienePartition {
+    let report = HygieneReport {
+        generated_unix: 1000,
+        projects: vec![ProjectHygiene {
+            project: "home:alice".to_string(),
+            obsolete_repositories: vec![ObsoleteRepository {
+                project: "home:alice".to_string(),
+                repository: "openSUSE_Leap_15.6".to_string(),
+                path_project: "openSUSE:Leap:15.6".to_string(),
+                path_repository: "standard".to_string(),
+                reason: "path target gone".to_string(),
+            }],
+            long_broken_packages: vec![LongBrokenPackage {
+                project: "home:alice".to_string(),
+                package: "broken".to_string(),
+                in_factory: false,
+                failures: vec![RepoFailure {
+                    repository: "openSUSE_Tumbleweed".to_string(),
+                    codes: vec!["failed".to_string()],
+                    last_success_unix: None,
+                }],
+            }],
+        }],
+    };
+    let plan = plan_cleanup(&report, &[]);
+    let now = 1_700_000_000;
+    let mut first_seen = BTreeMap::new();
+    first_seen.insert(
+        "pkg:home:alice/broken".to_string(),
+        now - CLEANUP_GRACE_SECS,
+    );
+    first_seen.insert(
+        "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+        now - CLEANUP_GRACE_SECS,
+    );
+    partition_qualified(&plan, &first_seen, now)
+}
+
+/// The delete URL geectl builds for the hygiene delete: the
+/// comment is URL-encoded per geectl's encoder (space `%20`,
+/// `:` `%3A`, `,` `%2C`, `(` `%28`, `)` `%29`).
+const DELETE_URL: &str = "https://api.opensuse.org/source/home:alice/broken?comment=freshcrab%20hygiene%3A%20long-broken%20package%2C%20never%20integrated%20%28no%20successful%20build%20in%2090%20days%29";
+
+/// The open-requests search URL geectl builds for the delete
+/// pre-check. The executor owns the call, geectl owns the URL
+/// shape, so the test asks geectl for the key to can under.
+fn open_requests_url_for() -> String {
+    let http = FakeHttpClient::new();
+    let probe = obs_with_creds(&http);
+    probe
+        .package_requests_search_url("home:alice", "broken")
+        .unwrap()
+}
+
+/// `home:alice` meta with the obsolete repository and one live
+/// repository, for the removal test.
+fn alice_meta() -> String {
+    meta_xml(
+        "home:alice",
+        &[
+            (
+                "openSUSE_Leap_15.6",
+                &["x86_64"][..],
+                &[("openSUSE:Leap:15.6", "standard")][..],
+            ),
+            (
+                "openSUSE_Tumbleweed",
+                &["x86_64"][..],
+                &[("openSUSE:Factory", "snapshot")][..],
+            ),
+        ],
+    )
+}
+
+#[test]
+fn execute_cleanup_deletes_due_packages_and_removes_due_repositories() {
+    let partition = due_partition();
+    let http = FakeHttpClient::new()
+        .with(&open_requests_url_for(), &empty_collection())
+        .with_delete(DELETE_URL, "<status code=\"ok\"/>")
+        .with(&meta_url("home:alice"), &alice_meta())
+        .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    assert_eq!(report.deleted_packages, vec!["pkg:home:alice/broken"]);
+    assert_eq!(
+        report.removed_repositories,
+        vec!["repo:home:alice/openSUSE_Leap_15.6"]
+    );
+    assert!(report.failures.is_empty());
+    assert!(report.skipped_dry_run.is_empty());
+    // The delete carries the hygiene comment and no force flag.
+    assert_eq!(http.deletes(), vec![DELETE_URL.to_string()]);
+    // The rendered meta keeps the live repository and drops the
+    // obsolete one.
+    let puts = http.puts();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].0, meta_url("home:alice"));
+    assert!(puts[0].1.contains("openSUSE_Tumbleweed"));
+    assert!(!puts[0].1.contains("openSUSE_Leap_15.6"));
+}
+
+#[test]
+fn execute_cleanup_dry_run_makes_no_obs_calls() {
+    let partition = due_partition();
+    let http = FakeHttpClient::new();
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(true));
+    assert_eq!(
+        report.skipped_dry_run,
+        vec![
+            "pkg:home:alice/broken".to_string(),
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+        ]
+    );
+    assert!(report.deleted_packages.is_empty());
+    assert!(report.removed_repositories.is_empty());
+    assert!(report.failures.is_empty());
+    assert!(http.authed_gets().is_empty());
+    assert!(http.deletes().is_empty());
+    assert!(http.puts().is_empty());
+}
+
+#[test]
+fn execute_cleanup_open_request_blocks_delete_but_not_removal() {
+    let partition = due_partition();
+    let http = FakeHttpClient::new()
+        .with(
+            &open_requests_url_for(),
+            "<collection matches=\"1\"><request id=\"1398492\" /></collection>",
+        )
+        .with(&meta_url("home:alice"), &alice_meta())
+        .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    // The guard stands: no delete attempted, the failure names
+    // the blocking request.
+    assert!(report.deleted_packages.is_empty());
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].key, "pkg:home:alice/broken");
+    assert!(report.failures[0].error.contains("1398492"));
+    assert!(http.deletes().is_empty());
+    // The repository removal still runs.
+    assert_eq!(
+        report.removed_repositories,
+        vec!["repo:home:alice/openSUSE_Leap_15.6"]
+    );
+}
+
+#[test]
+fn execute_cleanup_records_failures_and_continues() {
+    let partition = due_partition();
+    // The package delete succeeds; the repository removal fails
+    // (no canned meta read).
+    let http = FakeHttpClient::new()
+        .with(&open_requests_url_for(), &empty_collection())
+        .with_delete(DELETE_URL, "<status code=\"ok\"/>");
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    assert_eq!(report.deleted_packages, vec!["pkg:home:alice/broken"]);
+    assert!(report.removed_repositories.is_empty());
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].key, "repo:home:alice/openSUSE_Leap_15.6");
+}
+
+#[test]
+fn execute_cleanup_read_failure_blocks_delete() {
+    let partition = due_partition();
+    // Nothing canned: the open-requests search fails before any
+    // delete is attempted, and the meta read fails too.
+    let http = FakeHttpClient::new();
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    assert_eq!(report.failures.len(), 2);
+    assert!(report.deleted_packages.is_empty());
+    assert!(report.removed_repositories.is_empty());
+    assert!(http.deletes().is_empty());
+    assert!(http.puts().is_empty());
 }

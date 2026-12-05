@@ -37,10 +37,11 @@
 //! user can ask about.
 
 use crate::config::Config;
-use crate::hygiene::{run_hygiene, HygieneReport, ObsoleteRepository};
+use crate::dry_run::DryRun;
+use crate::hygiene::{run_hygiene, HygieneReport, ObsoleteRepository, BROKEN_DURATION_DAYS};
 use geectl::error::GeectlError;
-use geectl::obs::ObsClient;
-use std::collections::HashMap;
+use geectl::obs::{DeletePackageOptions, ObsClient};
+use std::collections::{BTreeMap, HashMap};
 
 /// What triggered a cleanup run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +373,229 @@ pub fn plan_cleanup(report: &HygieneReport, usage_items: &[UsageItem]) -> Cleanu
     }
 }
 
+/// The enforcement grace period: a qualified entry is removed
+/// only once it has stayed qualifying for this long after the
+/// maintainer was notified. Seven days mirrors the
+/// package-maintainer grace period the review queue grants before
+/// acting; it is a named constant, not a config setting, until an
+/// operator asks for it to be tunable.
+pub const CLEANUP_GRACE_DAYS: u64 = 7;
+
+/// The enforcement grace period in seconds.
+pub const CLEANUP_GRACE_SECS: u64 = CLEANUP_GRACE_DAYS * 24 * 60 * 60;
+
+/// The first-seen key for a stale package.
+pub fn stale_package_key(project: &str, package: &str) -> String {
+    format!("pkg:{project}/{package}")
+}
+
+/// The first-seen key for an obsolete repository.
+pub fn obsolete_repository_key(project: &str, repository: &str) -> String {
+    format!("repo:{project}/{repository}")
+}
+
+/// One qualified entry that has never been notified: the daemon
+/// notifies the maintainer about it and records its first-seen
+/// time, starting the grace period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewlyQualified {
+    /// The first-seen key (`pkg:` / `repo:`).
+    pub key: String,
+    /// The swept project.
+    pub project: String,
+    /// The package or repository.
+    pub name: String,
+    /// True for a package, false for a repository.
+    pub is_package: bool,
+    /// Why the entry qualified.
+    pub reason: String,
+}
+
+/// How the qualified entries split: due for enforcement, newly
+/// qualified (notify and record), and first-seen keys that no
+/// longer qualify (drop them — the entry stopped qualifying, so
+/// its grace period ends with it).
+#[derive(Debug, Default)]
+pub struct HygienePartition {
+    /// Stale packages that stayed qualifying through the grace period.
+    pub due_packages: Vec<QualifiedStale>,
+    /// Obsolete repositories that stayed qualifying through the grace period.
+    pub due_repositories: Vec<QualifiedObsolete>,
+    /// Entries that qualified for the first time.
+    pub newly_qualified: Vec<NewlyQualified>,
+    /// First-seen keys that no longer qualify.
+    pub stale_keys: Vec<String>,
+}
+
+/// The reason a stale package qualified, from its failure
+/// evidence: the counting repositories and their codes.
+fn stale_reason(package: &QualifiedStale) -> String {
+    let repos: Vec<String> = package
+        .failures
+        .iter()
+        .map(|failure| format!("{} ({})", failure.repository, failure.codes.join(", ")))
+        .collect();
+    format!(
+        "long-broken in {} (no successful build in {} days), never integrated",
+        repos.join(", "),
+        BROKEN_DURATION_DAYS
+    )
+}
+
+/// Split the plan's qualified entries by grace: due for
+/// enforcement (first seen at least `CLEANUP_GRACE_SECS` ago),
+/// newly qualified (never seen — notify and record), and
+/// first-seen keys that no longer qualify (drop them). Entries
+/// seen but still inside the grace period are in neither list:
+/// notified, waiting. Pure: it reads the plan and the first-seen
+/// map, it changes nothing.
+pub fn partition_qualified(
+    plan: &CleanupReport,
+    first_seen: &BTreeMap<String, u64>,
+    now_unix: u64,
+) -> HygienePartition {
+    let mut partition = HygienePartition::default();
+    let mut qualifying = std::collections::HashSet::new();
+    for stale in &plan.stale_packages.qualified {
+        let key = stale_package_key(&stale.project, &stale.package);
+        qualifying.insert(key.clone());
+        match first_seen.get(&key) {
+            Some(seen) if now_unix.saturating_sub(*seen) >= CLEANUP_GRACE_SECS => {
+                partition.due_packages.push(stale.clone());
+            }
+            Some(_) => {}
+            None => partition.newly_qualified.push(NewlyQualified {
+                key,
+                project: stale.project.clone(),
+                name: stale.package.clone(),
+                is_package: true,
+                reason: stale_reason(stale),
+            }),
+        }
+    }
+    for obsolete in &plan.obsolete_repositories {
+        let key = obsolete_repository_key(&obsolete.project, &obsolete.repository);
+        qualifying.insert(key.clone());
+        match first_seen.get(&key) {
+            Some(seen) if now_unix.saturating_sub(*seen) >= CLEANUP_GRACE_SECS => {
+                partition.due_repositories.push(obsolete.clone());
+            }
+            Some(_) => {}
+            None => partition.newly_qualified.push(NewlyQualified {
+                key,
+                project: obsolete.project.clone(),
+                name: obsolete.repository.clone(),
+                is_package: false,
+                reason: obsolete.reason.clone(),
+            }),
+        }
+    }
+    for key in first_seen.keys() {
+        if !qualifying.contains(key) {
+            partition.stale_keys.push(key.clone());
+        }
+    }
+    partition
+}
+
+/// One enforcement failure: the entry and the error that stopped
+/// it. A failure never stops the other entries, and the entry
+/// keeps its first-seen record so the next cleanup trigger retries
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionFailure {
+    /// The first-seen key of the entry.
+    pub key: String,
+    /// The error, as text.
+    pub error: String,
+}
+
+/// What enforcement did: the removed entries, the entries already
+/// gone, the entries skipped in dry-run, and the failures.
+#[derive(Debug, Default)]
+pub struct ExecutionReport {
+    /// Packages deleted.
+    pub deleted_packages: Vec<String>,
+    /// Repositories removed.
+    pub removed_repositories: Vec<String>,
+    /// Repositories the server had already removed (the removal
+    /// found nothing to do).
+    pub already_gone: Vec<String>,
+    /// Entries not executed because the run is not live.
+    pub skipped_dry_run: Vec<String>,
+    /// Entries that failed, with the error.
+    pub failures: Vec<ExecutionFailure>,
+}
+
+/// The comment recorded on a hygiene package delete: what it is
+/// and why, so the server log names the cause.
+fn delete_message() -> String {
+    format!(
+        "freshcrab hygiene: long-broken package, never integrated (no successful build in {} days)",
+        BROKEN_DURATION_DAYS
+    )
+}
+
+/// Execute the due entries through the geectl leaves: delete the
+/// due stale packages, remove the due obsolete repositories. In
+/// dry-run nothing is executed — the due entries are listed under
+/// `skipped_dry_run` instead, and no OBS call is made (the geectl
+/// leaves would only record plans, so the executor does not even
+/// call them). A failure on one entry is recorded and the rest
+/// still run. Packages are deleted with `force` off: geectl
+/// refuses a delete with open submit requests, and a hygiene
+/// delete must never override that guard.
+pub fn execute_cleanup(
+    obs: &ObsClient,
+    partition: &HygienePartition,
+    dry_run: &DryRun,
+) -> ExecutionReport {
+    let mut report = ExecutionReport::default();
+    if !dry_run.live() {
+        for stale in &partition.due_packages {
+            report
+                .skipped_dry_run
+                .push(stale_package_key(&stale.project, &stale.package));
+        }
+        for obsolete in &partition.due_repositories {
+            report.skipped_dry_run.push(obsolete_repository_key(
+                &obsolete.project,
+                &obsolete.repository,
+            ));
+        }
+        return report;
+    }
+    // The geectl leaves take geectl's DryRun: convert at the seam,
+    // like obs_gateway.rs does.
+    let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+    for stale in &partition.due_packages {
+        let key = stale_package_key(&stale.project, &stale.package);
+        let options = DeletePackageOptions {
+            force: false,
+            message: Some(delete_message()),
+        };
+        match obs.delete_package(&stale.project, &stale.package, &options, &geectl_dry) {
+            Ok(()) => report.deleted_packages.push(key),
+            Err(e) => report.failures.push(ExecutionFailure {
+                key,
+                error: e.to_string(),
+            }),
+        }
+    }
+    for obsolete in &partition.due_repositories {
+        let key = obsolete_repository_key(&obsolete.project, &obsolete.repository);
+        match obs.remove_repository(&obsolete.project, &obsolete.repository, &geectl_dry) {
+            Ok(true) => report.removed_repositories.push(key),
+            Ok(false) => report.already_gone.push(key),
+            Err(e) => report.failures.push(ExecutionFailure {
+                key,
+                error: e.to_string(),
+            }),
+        }
+    }
+    report
+}
+
 /// Run the hygiene sweeps for the planner: both sweeps for each
 /// project, in the order given. This is the actual sweep work — the
 /// sweeps are report-only reads over geectl, they take no `--live`
@@ -589,5 +813,144 @@ mod tests {
         assert!(validation.skipped[0]
             .reason
             .contains("no settled failure evidence"));
+    }
+
+    fn plan_with_broken_and_obsolete() -> CleanupReport {
+        let report = HygieneReport {
+            generated_unix: 1000,
+            projects: vec![ProjectHygiene {
+                project: "home:alice".to_string(),
+                obsolete_repositories: vec![ObsoleteRepository {
+                    project: "home:alice".to_string(),
+                    repository: "openSUSE_Leap_15.6".to_string(),
+                    path_project: "openSUSE:Leap:15.6".to_string(),
+                    path_repository: "standard".to_string(),
+                    reason: "path target gone".to_string(),
+                }],
+                long_broken_packages: vec![LongBrokenPackage {
+                    project: "home:alice".to_string(),
+                    package: "broken".to_string(),
+                    in_factory: false,
+                    failures: vec![RepoFailure {
+                        repository: "openSUSE_Tumbleweed".to_string(),
+                        codes: vec!["failed".to_string()],
+                        last_success_unix: None,
+                    }],
+                }],
+            }],
+        };
+        plan_cleanup(&report, &[])
+    }
+
+    #[test]
+    fn partition_marks_never_seen_as_newly_qualified() {
+        let plan = plan_with_broken_and_obsolete();
+        let partition = partition_qualified(&plan, &BTreeMap::new(), 1_700_000_000);
+        assert!(partition.due_packages.is_empty());
+        assert!(partition.due_repositories.is_empty());
+        assert_eq!(partition.newly_qualified.len(), 2);
+        assert!(partition.stale_keys.is_empty());
+        let package = partition
+            .newly_qualified
+            .iter()
+            .find(|entry| entry.is_package)
+            .unwrap();
+        assert_eq!(package.key, "pkg:home:alice/broken");
+        assert!(package
+            .reason
+            .contains("long-broken in openSUSE_Tumbleweed (failed)"));
+        assert!(package.reason.contains("never integrated"));
+        let repo = partition
+            .newly_qualified
+            .iter()
+            .find(|entry| !entry.is_package)
+            .unwrap();
+        assert_eq!(repo.key, "repo:home:alice/openSUSE_Leap_15.6");
+        assert_eq!(repo.reason, "path target gone");
+    }
+
+    #[test]
+    fn partition_marks_grace_due_as_due() {
+        let plan = plan_with_broken_and_obsolete();
+        let now = 1_700_000_000;
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert(
+            "pkg:home:alice/broken".to_string(),
+            now - CLEANUP_GRACE_SECS,
+        );
+        first_seen.insert(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            now - CLEANUP_GRACE_SECS - 1,
+        );
+        let partition = partition_qualified(&plan, &first_seen, now);
+        // Exactly at the boundary is due (>=).
+        assert_eq!(partition.due_packages.len(), 1);
+        assert_eq!(partition.due_packages[0].package, "broken");
+        assert_eq!(partition.due_repositories.len(), 1);
+        assert_eq!(
+            partition.due_repositories[0].repository,
+            "openSUSE_Leap_15.6"
+        );
+        assert!(partition.newly_qualified.is_empty());
+        assert!(partition.stale_keys.is_empty());
+    }
+
+    #[test]
+    fn partition_holds_grace_pending_silently() {
+        let plan = plan_with_broken_and_obsolete();
+        let now = 1_700_000_000;
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert(
+            "pkg:home:alice/broken".to_string(),
+            now - CLEANUP_GRACE_SECS + 1,
+        );
+        first_seen.insert("repo:home:alice/openSUSE_Leap_15.6".to_string(), now - 60);
+        let partition = partition_qualified(&plan, &first_seen, now);
+        // Seen but inside the grace period: notified, waiting —
+        // in neither list.
+        assert!(partition.due_packages.is_empty());
+        assert!(partition.due_repositories.is_empty());
+        assert!(partition.newly_qualified.is_empty());
+        assert!(partition.stale_keys.is_empty());
+    }
+
+    #[test]
+    fn partition_drops_keys_that_stopped_qualifying() {
+        let plan = plan_with_broken_and_obsolete();
+        let now = 1_700_000_000;
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert("pkg:home:alice/gone".to_string(), now - CLEANUP_GRACE_SECS);
+        first_seen.insert(
+            "pkg:home:alice/broken".to_string(),
+            now - CLEANUP_GRACE_SECS + 1,
+        );
+        let partition = partition_qualified(&plan, &first_seen, now);
+        assert_eq!(
+            partition.stale_keys,
+            vec!["pkg:home:alice/gone".to_string()]
+        );
+        // The still-qualifying entry inside grace is not stale.
+        assert!(partition.due_packages.is_empty());
+        // The repository was never seen, so it is newly qualified.
+        assert_eq!(partition.newly_qualified.len(), 1);
+        assert!(!partition.newly_qualified[0].is_package);
+    }
+
+    #[test]
+    fn partition_tolerates_clock_skew() {
+        let plan = plan_with_broken_and_obsolete();
+        let now = 1_700_000_000;
+        let mut first_seen = BTreeMap::new();
+        // First seen in the future (clock moved back): not due,
+        // not newly qualified — the grace period simply has not
+        // run yet.
+        first_seen.insert("pkg:home:alice/broken".to_string(), now + 1000);
+        let partition = partition_qualified(&plan, &first_seen, now);
+        assert!(partition.due_packages.is_empty());
+        // The future-seen package is not re-notified; the
+        // never-seen repository is.
+        assert_eq!(partition.newly_qualified.len(), 1);
+        assert!(!partition.newly_qualified[0].is_package);
+        assert!(partition.stale_keys.is_empty());
     }
 }
