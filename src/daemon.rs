@@ -1555,9 +1555,10 @@ mod tests {
 
     #[test]
     fn watch_scope_keeps_only_qualified_entries() {
-        let config =
-            load_config_text("packages:\n  - foo\n  - devel:foo/foo\n  - openSUSE:Factory\n")
-                .unwrap();
+        // A bare project name in `packages:` no longer loads: the
+        // pre-pass fails it fast (#116), so only the bare name pins
+        // the filtered-out side here.
+        let config = load_config_text("packages:\n  - foo\n  - devel:foo/foo\n").unwrap();
         let scope = watch_scope(&config);
         assert_eq!(scope.repositories, vec!["devel:foo/foo".to_string()]);
         assert_eq!(scope.limit, None);
