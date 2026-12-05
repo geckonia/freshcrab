@@ -1872,8 +1872,8 @@ impl Queue {
     /// Record the last cleanup run time (unix seconds). The store
     /// persists it on the next save (through the dry-run guard, so
     /// a dry-run records it in memory only).
-    pub fn set_cleanup_last_run(&mut self, now: u64) {
-        self.cleanup_last_run_unix = Some(now);
+    pub fn set_cleanup_last_run(&mut self, now: Option<u64>) {
+        self.cleanup_last_run_unix = now;
     }
 
     /// When each hygiene entry first qualified (unix seconds),
@@ -2344,7 +2344,7 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert_eq!(q.cleanup_last_run(), None);
-        q.set_cleanup_last_run(1_700_000_000);
+        q.set_cleanup_last_run(Some(1_700_000_000));
         q.save(&live()).unwrap();
         drop(q);
         let q2 = Queue::open(&path).unwrap();

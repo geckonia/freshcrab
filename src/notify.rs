@@ -352,7 +352,9 @@ pub enum NotifyEvent {
     /// A hygiene entry qualified for removal. `fingerprint` is the
     /// first-qualified time, so a re-qualification after the record
     /// was dropped (the entry stopped qualifying and qualified
-    /// again) notifies again while a repeat does not.
+    /// again) notifies again while a repeat does not. The reason is
+    /// part of the dedup key (see `dedup_key`): changed evidence
+    /// re-notifies.
     HygieneCandidate {
         item: NotifyItem,
         fingerprint: String,
@@ -509,7 +511,10 @@ impl NotifyEvent {
     /// twice. Both the instance URL and the link are canonicalized
     /// (see `canonical_url`), so a config respelling of the same
     /// instance — `:443` vs a bare host, case — keys the same
-    /// instead of notifying twice.
+    /// instead of notifying twice. The hygiene-candidate reason is
+    /// the notified evidence (the title): a due entry whose reason
+    /// changed is a new telling, so it is held until the new
+    /// evidence is delivered.
     fn dedup_key(&self) -> NotifyKey {
         let (reason, fingerprint) = match self {
             NotifyEvent::BlockedEscalated {
@@ -518,9 +523,18 @@ impl NotifyEvent {
                 ..
             } => (reason.clone(), fingerprint.clone().unwrap_or_default()),
             NotifyEvent::CooldownExpired { fingerprint, .. }
-            | NotifyEvent::HotfixArrived { fingerprint, .. }
-            | NotifyEvent::HygieneCandidate { fingerprint, .. } => {
+            | NotifyEvent::HotfixArrived { fingerprint, .. } => {
                 (String::new(), fingerprint.clone())
+            }
+            NotifyEvent::HygieneCandidate { fingerprint, .. } => {
+                // The reason is the notified evidence (the title):
+                // an entry re-notified on changed evidence is a new
+                // notification, so a due entry whose reason flipped
+                // — an ambiguous 404 to a definitive missing
+                // repository, or changed failure evidence — is held
+                // until the new evidence is delivered, not enforced
+                // on the old telling.
+                (self.item().title.clone(), fingerprint.clone())
             }
             _ => (String::new(), String::new()),
         };
@@ -805,17 +819,23 @@ impl Notifier {
     }
 
     /// Whether this event was delivered: its dedup key is in the
-    /// sent set (a live flush accepted it on every channel) or in
-    /// the noted set (a dry-run flush previewed it). The hygiene
-    /// enforcement gate reads this: an entry is due only once its
-    /// notification is confirmed delivered, so a failing webhook
-    /// can never let the grace period run untold (see issue #117).
-    /// A note is not a send, but a dry-run preview is the only
-    /// telling a dry run does — counting it keeps the dry-run
-    /// listing identical to the live one.
-    pub fn was_told(&self, event: &NotifyEvent) -> bool {
+    /// sent set (a live flush accepted it on every channel), or —
+    /// when `count_noted` — in the noted set (a dry-run flush
+    /// previewed it). The hygiene enforcement gate reads this: an
+    /// entry is due only once its notification is confirmed
+    /// delivered, so a failing webhook can never let the grace
+    /// period run untold (see issue #117). A note is not a send,
+    /// so it counts only when the caller is not about to enforce
+    /// for real: a dry-run preview is the only telling a dry run
+    /// does — counting it keeps the dry-run listing identical to
+    /// the live one — but on a live run a note must never satisfy
+    /// the gate, or a dry-to-live config flip mid-run would
+    /// enforce on a notification that was never sent to any
+    /// channel.
+    pub fn was_told(&self, event: &NotifyEvent, count_noted: bool) -> bool {
         let key = event.dedup_key();
-        lock_or_recover(&self.sent).contains(&key) || lock_or_recover(&self.noted).contains(&key)
+        lock_or_recover(&self.sent).contains(&key)
+            || (count_noted && lock_or_recover(&self.noted).contains(&key))
     }
 
     /// Drop the recorded events without sending them. The caller
@@ -829,6 +849,14 @@ impl Notifier {
     pub fn discard_pending(&self) {
         let mut pending = lock_or_recover(&self.pending);
         pending.clear();
+    }
+
+    /// How many events are queued to send. Test-only: lets a test
+    /// tell a hold that re-queued an entry from one that passed
+    /// it.
+    #[cfg(test)]
+    pub fn pending_len(&self) -> usize {
+        lock_or_recover(&self.pending).len()
     }
 
     /// Send every recorded event, in recording order, once per
