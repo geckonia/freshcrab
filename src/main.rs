@@ -126,27 +126,41 @@ fn main() -> ExitCode {
         }
         status_config = Some(*limit);
     }
-    if let Some(freshcrab::cli::Commands::Hygiene { config, project }) = cli.command {
+    if let Some(freshcrab::cli::Commands::Hygiene {
+        config,
+        project,
+        enforce,
+    }) = cli.command
+    {
         // A `--config` before `hygiene` is the top-level one: it
         // reaches the subcommand when the subcommand has none of its
-        // own. The top-level dry-run flag parses before the
-        // subcommand and is ignored here: hygiene is report-only by
-        // nature, so `--dry-run` changes nothing. Every other
-        // top-level flag hygiene does not consume is refused, same
-        // as `--live` below: silently dropping one would mislead —
-        // a `--review-decide` the user thought was recorded, or a
-        // `--queue` pointing at state hygiene never reads. The check
-        // is presence-based, so a default change cannot drift it.
-        if cli.live {
-            eprintln!("--live has no effect on hygiene: the sweeps are report-only");
+        // own. Without `--enforce` the sweeps are report-only by
+        // nature, so the top-level dry-run flag parses before the
+        // subcommand and is ignored, and `--live` is refused. With
+        // `--enforce` the run is the daemon's enforcement body on
+        // demand: `--live` selects live enforcement (dry-run is the
+        // default), and `--queue` names the queue store the run
+        // reads and writes (first-seen records, last-run time).
+        // Every other top-level flag hygiene does not consume is
+        // refused: silently dropping one would mislead — a
+        // `--review-decide` the user thought was recorded, or a
+        // `--queue` pointing at state the report-only sweeps never
+        // read. The check is presence-based, so a default change
+        // cannot drift it.
+        if cli.live && !enforce {
+            eprintln!(
+                "--live has no effect on hygiene: the sweeps are report-only without --enforce"
+            );
             return ExitCode::from(2);
         }
         if matches.value_source("packages") == Some(ValueSource::CommandLine) {
             eprintln!("--packages has no effect on hygiene: the sweeps read their projects from the config");
             return ExitCode::from(2);
         }
-        if matches.value_source("queue") == Some(ValueSource::CommandLine) {
-            eprintln!("--queue has no effect on hygiene: the sweeps keep no queue state");
+        if matches.value_source("queue") == Some(ValueSource::CommandLine) && !enforce {
+            eprintln!(
+                "--queue has no effect on hygiene: the report-only sweeps keep no queue state"
+            );
             return ExitCode::from(2);
         }
         if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
@@ -162,6 +176,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         let config_path = config.unwrap_or(cli.config);
+        if enforce {
+            // The dry-run mode resolves like the one-shot path:
+            // CLI flag > env var > config.
+            let cli_dry_run = if cli.dry_run {
+                Some(true)
+            } else if cli.live {
+                Some(false)
+            } else {
+                None
+            };
+            return run_hygiene_enforce_cli(config_path, project, cli.queue, cli_dry_run);
+        }
         return run_hygiene_cli(config_path, project);
     }
     // The daemon's --config wins over the top-level one: the
@@ -710,6 +736,181 @@ fn run_prioritize_cli(args: &[std::ffi::OsString]) -> ExitCode {
     println!("{handle}: {}", priority.as_str());
     ExitCode::from(0)
 }
+/// Print an enforcement report as JSON on stdout. A
+/// serialization failure is loud, never a silent empty report.
+fn print_enforcement_report(report: &freshcrab::daemon::EnforcementReport) -> ExitCode {
+    match serde_json::to_string_pretty(report) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::from(0)
+        }
+        Err(e) => {
+            eprintln!("cannot serialize enforcement report: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The `freshcrab hygiene --enforce` starter: run the daemon's
+/// cleanup body on demand over the resolved projects — sweep, plan,
+/// partition by grace, notify the newly qualified entries, and
+/// enforce the due entries — and print what it did as JSON on
+/// stdout. The guards are the daemon path's own: the open-requests
+/// guard (deletes never force), the 7-day grace, and
+/// delivery-gated notifications. Dry-run is the default: the run
+/// sweeps, plans, and lists what it would delete, and executes
+/// nothing. `--live` runs it live. The kill switch pauses the run
+/// before anything is resolved or read, like the pipeline, and
+/// still prints a report (with `ran: false`) so callers always get
+/// JSON. Exit code 1 when the sweep or the queue save fails, or
+/// when any entry failed to enforce; 0 otherwise.
+fn run_hygiene_enforce_cli(
+    config_path: String,
+    projects: Vec<String>,
+    queue_path: String,
+    cli_dry_run: Option<bool>,
+) -> ExitCode {
+    let config = match load_config(&config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    // The mode resolves like the one-shot path (CLI flag > env
+    // var > config) and is logged loudly; `live` adds the daemon's
+    // own gate — `report_only` keeps even an explicit `--live`
+    // dry, the same way it keeps the daemon dry.
+    let env_dry_run = std::env::var("FRESHCRAB_DRY_RUN").ok();
+    let dry_run = match resolve_dry_run(cli_dry_run, env_dry_run, config.dry_run) {
+        Ok(dry_run) => dry_run,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    dry_run.log_mode();
+    let live = dry_run.live() && !config.report_only;
+    if dry_run.live() && config.report_only {
+        eprintln!("report_only is on: enforcement stays dry despite --live");
+    }
+    // The clock is read once, for both the kill-switch report and
+    // the run: a clock that cannot be read fails loudly here instead
+    // of stamping a report with 0.
+    let now_unix = match freshcrab::hygiene::now_unix() {
+        Ok(now_unix) => now_unix,
+        Err(e) => {
+            eprintln!("cannot read the system clock: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if config.kill_switch {
+        eprintln!("kill switch is on: hygiene enforcement paused, nothing swept.");
+        return print_enforcement_report(&freshcrab::daemon::EnforcementReport::paused(!live));
+    }
+    let projects = match freshcrab::hygiene::resolve_hygiene_projects_from_env(&config, &projects) {
+        Ok(projects) => projects,
+        Err(e) => {
+            // The error can name user input (an invalid --project
+            // carries the value), so it is never printed raw: print
+            // a static message per case instead, so no username or
+            // project value reaches the log.
+            if e.starts_with("invalid OSC_USERNAME") {
+                eprintln!("invalid OSC_USERNAME: expected a valid OBS username");
+            } else if e.starts_with("invalid --project") {
+                eprintln!("invalid --project: expected a valid OBS project name");
+            } else {
+                eprintln!("no projects to sweep: pass --project, set hygiene_projects in the config, or set OSC_USERNAME");
+            }
+            return ExitCode::from(1);
+        }
+    };
+    // The OBS client carries the credentials the sweeps need (the
+    // build results and the request search are authenticated reads);
+    // without them the sweeps fail closed. Built the same way as
+    // the pipeline's client.
+    let geectl_http = match geectl::http::UreqClient::new(geectl::http::Timeout::default()) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("cannot build the OBS HTTP client: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let credentials = match obs_credentials_from_env() {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            eprintln!("invalid OBS credentials (OSC_USERNAME/OSC_PASSWORD): {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let obs = match obs_client(&geectl_http, &credentials) {
+        Ok(obs) => obs,
+        Err(e) => {
+            eprintln!("cannot build the OBS client: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    eprintln!(
+        "hygiene enforcement ({}): sweeping {} project(s): {}",
+        if live { "live" } else { "dry run" },
+        projects.len(),
+        projects.join(", ")
+    );
+    // The queue store holds the enforcement state: first-seen
+    // records and the last-run time. The notifier comes from the
+    // environment, like the one-shot path: without a channel the
+    // run notifies nothing, records no first-seen, and enforces
+    // nothing — the daemon path's fail-closed shape.
+    let mut queue = match Queue::open(&queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    queue.set_notifier(Notifier::from_env());
+    let run = freshcrab::daemon::run_cleanup_manual(
+        &obs, &mut queue, now_unix, &dry_run, live, &projects,
+    );
+    let report = freshcrab::daemon::EnforcementReport::from_run(&run, !live);
+    if !run.swept {
+        // The sweep never ran (OBS outage, auth failure): the
+        // report says ran false, and the exit is 1 — a failed
+        // sweep must not read as a successful empty run. Nothing
+        // was recorded, so there is no save to attempt.
+        eprintln!("hygiene sweep failed: no enforcement ran");
+        if print_enforcement_report(&report) != ExitCode::from(0) {
+            return ExitCode::from(1);
+        }
+        return ExitCode::from(1);
+    }
+    // The save persists the first-seen records and the last-run
+    // time; on a failed save the records roll back and the timer
+    // stays due (see `save_after_cleanup`). The report prints
+    // either way: a run that happened but did not persist still
+    // belongs in the operator's JSON.
+    if !freshcrab::daemon::save_after_cleanup(
+        &mut queue,
+        &dry_run,
+        &run.newly_recorded,
+        run.prev_last_run,
+    ) {
+        eprintln!("cannot save the queue: enforcement state not persisted");
+        if print_enforcement_report(&report) != ExitCode::from(0) {
+            return ExitCode::from(1);
+        }
+        return ExitCode::from(1);
+    }
+    if print_enforcement_report(&report) != ExitCode::from(0) {
+        return ExitCode::from(1);
+    }
+    if report.failures.is_empty() {
+        ExitCode::from(0)
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 /// The `freshcrab hygiene` subcommand: run both project-hygiene
 /// sweeps (issue #22) report-only over the resolved projects and
 /// print the findings as JSON on stdout. The kill switch pauses the

@@ -65,7 +65,7 @@ pub struct Cli {
 /// Subcommands.
 #[derive(Debug, clap::Subcommand)]
 pub enum Commands {
-    /// run both project-hygiene sweeps report-only over the resolved projects and print the findings as JSON
+    /// run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce
     // Repeated here even though the root setting propagates to
     // subcommands: a repeated hygiene --config must stay last-wins
     // if the root ever drops it.
@@ -78,6 +78,10 @@ pub enum Commands {
         /// sweep this OBS project (repeatable; overrides hygiene_projects in the config)
         #[arg(long, value_name = "project")]
         project: Vec<String>,
+
+        /// run the enforcement sweep instead of the report-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default; pass --live before hygiene for live enforcement (--live is a top-level flag, not a hygiene flag).
+        #[arg(long)]
+        enforce: bool,
     },
 
     /// run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent
@@ -419,12 +423,69 @@ mod tests {
         assert!(cli.dry_run);
         assert!(!cli.live);
         match cli.command {
-            Some(Commands::Hygiene { config, project }) => {
+            Some(Commands::Hygiene {
+                config,
+                project,
+                enforce,
+            }) => {
                 assert_eq!(config, None);
                 assert!(project.is_empty());
+                assert!(!enforce);
             }
             _ => panic!("expected the hygiene subcommand"),
         }
+    }
+
+    #[test]
+    fn hygiene_enforce_parses() {
+        let cli = Cli::try_parse_from(["freshcrab", "hygiene", "--enforce"]).unwrap();
+        match cli.command {
+            Some(Commands::Hygiene {
+                config,
+                project,
+                enforce,
+            }) => {
+                assert_eq!(config, None);
+                assert!(project.is_empty());
+                assert!(enforce);
+            }
+            _ => panic!("expected the hygiene subcommand"),
+        }
+    }
+
+    #[test]
+    fn hygiene_enforce_with_live_parses() {
+        let cli = Cli::try_parse_from(["freshcrab", "--live", "hygiene", "--enforce"]).unwrap();
+        assert!(cli.live);
+        assert!(!cli.dry_run);
+        match cli.command {
+            Some(Commands::Hygiene { enforce, .. }) => {
+                assert!(enforce);
+            }
+            _ => panic!("expected the hygiene subcommand"),
+        }
+    }
+
+    #[test]
+    fn hygiene_enforce_repeated_idempotent() {
+        let cli = Cli::try_parse_from(["freshcrab", "hygiene", "--enforce", "--enforce"]).unwrap();
+        match cli.command {
+            Some(Commands::Hygiene { enforce, .. }) => {
+                assert!(enforce);
+            }
+            _ => panic!("expected the hygiene subcommand"),
+        }
+    }
+
+    #[test]
+    fn hygiene_enforce_help_lists_the_flag() {
+        let err = Cli::try_parse_from(["freshcrab", "hygiene", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        assert!(help.contains("--enforce"));
+        // --live is a top-level flag: the help must say where it
+        // goes, or `hygiene --enforce --live` is clap-rejected.
+        assert!(help.contains("before hygiene"));
     }
 
     #[test]
@@ -441,9 +502,14 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Some(Commands::Hygiene { config, project }) => {
+            Some(Commands::Hygiene {
+                config,
+                project,
+                enforce,
+            }) => {
                 assert_eq!(config.as_deref(), Some("c.yaml"));
                 assert_eq!(project, ["a", "b"]);
+                assert!(!enforce);
             }
             _ => panic!("expected the hygiene subcommand"),
         }
