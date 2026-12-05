@@ -742,6 +742,11 @@ fn require_list(map: &serde_yaml::Mapping, name: &str) -> Result<Vec<String>, Co
 fn require_targets(map: &serde_yaml::Mapping) -> Result<Vec<Target>, ConfigError> {
     match map.get("targets") {
         None => Ok(vec![Target::Factory]),
+        // A bare `targets:` is Null, not an empty list: it gets the
+        // precise must-list error, not the generic expected-a-list.
+        Some(serde_yaml::Value::Null) => Err(ConfigError(
+            "targets: must list at least one target".to_string(),
+        )),
         Some(serde_yaml::Value::Sequence(items)) => {
             if items.is_empty() {
                 return Err(ConfigError(
@@ -2532,5 +2537,17 @@ mod tests {
         assert!(load_config_text("concurrency: 0b101\n").is_err());
         assert!(load_config_text("concurrency: -0x10\n").is_err());
         assert!(load_config_text("concurrency: +0x10\n").is_err());
+    }
+
+    /// #114: a bare `targets:` parses as Null and must get the
+    /// precise must-list error, not the generic expected-a-list.
+    #[test]
+    fn targets_bare_null_gets_must_list_error() {
+        let err = load_config_text("targets:\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("targets: must list at least one target"),
+            "got: {err}"
+        );
     }
 }
