@@ -199,8 +199,9 @@ flowchart TD
   means no accepted submit request ever; scope is both devel and
   home projects — policy decided on the issue, comments
   7221694672 and 7221715192). The daemon enforces the findings
-  after a 7-day grace period and notification; the CLI sweep
-  stays report-only.
+  after a 7-day grace period and notification, on a weekly timer
+  by default; the CLI sweep is report-only unless
+  `hygiene --enforce` starts the enforcement run on demand.
 - [#22](https://github.com/geckonia/freshcrab/issues/22) is a CLI
   sweep (`freshcrab hygiene`), report-only. The planner invokes
   the sweeps on a timer and on a threshold. Past a usage threshold
@@ -551,12 +552,15 @@ the operation proceeds. The effective mode resolves as CLI flag
 (`--dry-run` / `--live`) > env var (`FRESHCRAB_DRY_RUN`) > config
 (`dry_run`, default `true`) and is logged loudly at startup.
 
-## Project hygiene (report-only)
+## Project hygiene
 
 `src/hygiene.rs` sweeps a project for obsolete repositories and
 long-broken packages, reporting only — the sweeps take no `--live`
 flag and make no mutations. `freshcrab hygiene` (see the runbook)
 runs both sweeps per project and prints the report as JSON.
+`hygiene --enforce` runs the daemon's enforcement body on demand
+instead (dry-run by default, `--live` for live), and the daemon
+runs the same body on its weekly timer by default.
 
 - **Obsolete repositories.** A repository whose build path targets
   a project or repository that is not found. The sweep reads the

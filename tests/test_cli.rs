@@ -140,6 +140,45 @@ fn hygiene_project_equals_form_reaches_usage() {
 }
 
 #[test]
+fn hygiene_enforce_help_lists_the_flag() {
+    // `--enforce` is a hygiene flag: `--help` lists it, and the
+    // help prints to stdout and exits 0 without reading any config
+    // or OBS.
+    let out = freshcrab()
+        .args(["hygiene", "--enforce", "--help"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("--enforce"), "{stdout}");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn hygiene_live_without_enforce_exits_two() {
+    // `--live` is refused without `--enforce`: the sweeps are
+    // report-only then, so live enforcement is not on the table.
+    // The flag goes before the subcommand (it is top-level, so
+    // after `hygiene` clap rejects it as unexpected). The refusal
+    // happens before any config load, so the test needs no fixtures.
+    let out = freshcrab()
+        .args(["--live", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("report-only without --enforce"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
 fn help_lists_the_hygiene_subcommand() {
     // `freshcrab --help` lists hygiene: the subcommand is visible
     // without knowing it exists first.

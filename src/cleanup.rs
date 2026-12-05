@@ -652,7 +652,7 @@ pub fn partition_qualified(
 /// it. A failure never stops the other entries, and the entry
 /// keeps its first-seen record so the next cleanup trigger retries
 /// it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ExecutionFailure {
     /// The first-seen key of the entry.
     pub key: String,
@@ -806,7 +806,7 @@ mod tests {
             &state(Some(1000), 1000 + 168 * 3600, 0, 0)
         ));
         // Interval 0 disables the timer.
-        let config = load_config_text("").unwrap();
+        let config = load_config_text("cleanup_interval_hours: 0\n").unwrap();
         assert!(!should_run(
             CleanupTrigger::Timer,
             &config,

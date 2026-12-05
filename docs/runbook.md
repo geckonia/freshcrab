@@ -96,8 +96,8 @@ bugzilla_search: product:openSUSE Tumbleweed
 bugzilla_assignees:
   - someone@example.com
 
-# The cleanup timer interval in hours. 0 (the default) disables the
-# timer; the threshold trigger still works.
+# The cleanup timer interval in hours. 168 (the default) runs it
+# weekly; 0 disables the timer; the threshold trigger still works.
 cleanup_interval_hours: 168
 
 # The queue-store item count that trips the cleanup threshold
@@ -249,9 +249,17 @@ resume.
 ## Project hygiene
 
 `freshcrab hygiene` sweeps a project for two kinds of staleness and
-prints the findings as JSON. The CLI is report-only: the sweeps read
-only and change nothing on OBS — there is no `--live` flag and nothing is
-deleted or removed. The kill switch pauses the run like the pipeline.
+prints the findings as JSON. The CLI is report-only by default: the
+sweeps read only and change nothing on OBS — nothing is deleted or
+removed. `freshcrab hygiene --enforce` starts the enforcement run on
+demand instead: the same sweep-plan-notify-enforce body the daemon
+runs, dry-run by default (`--live`, before `hygiene`, runs it live). The kill switch
+pauses the run like the pipeline. The enforcement run prints what it
+did as JSON and exits 1 when an entry failed to enforce, or when the
+sweep itself failed to run. A kill-switch pause is not a failure: the run exits 0 with `ran: false`. The run reads and writes the queue store
+(first-seen records, last-run time): pass `--queue` when the daemon
+uses a non-default store, or the starter reads the default
+`queue.json` instead of the daemon's state.
 
 The daemon enforces the same findings on its cleanup triggers
 (timer, threshold): a qualified entry is notified once and
