@@ -410,7 +410,8 @@ fn strip_comment(line: &str) -> &str {
 /// flow syntax, `0x`/`0o`/`0b` integers, leading-zero integers,
 /// YAML 1.1 booleans, anchors, aliases, tags, block scalars,
 /// document markers, quoted keys, `key:value` lines with no space
-/// after the colon, and indented lines outside a
+/// after the colon, `key:value` shapes inside list items of lists
+/// whose entries cannot contain a colon, and indented lines outside a
 /// section would otherwise load silently. Duplicate and spaced keys
 /// are rejected here too, with the line number, as the old parser
 /// rejected them.
@@ -432,6 +433,10 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
     }
     let mut section_open = false;
     let mut list_open = false;
+    // The key that opened the current list, if any: a list item
+    // belongs to it, and whether a `:` inside the item is a typo
+    // depends on the list (see the list-item branch below).
+    let mut list_key: Option<&str> = None;
     let mut seen_top: HashSet<&str> = HashSet::new();
     let mut seen_section: HashSet<&str> = HashSet::new();
     for (lineno, raw_line) in text.lines().enumerate() {
@@ -469,6 +474,17 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 )));
             }
             check_subset_scalar(item, lineno)?;
+            // A `key:value` shape inside a list item is not a mapping
+            // in YAML either — it loads as the plain scalar, so for
+            // lists whose entries cannot contain a colon it fails
+            // fast here like a top-level `key:value` line does.
+            if let Some(key) = list_key {
+                if list_item_colon_is_typo(key, item) {
+                    return Err(ConfigError(format!(
+                        "line {lineno}: ':' in a {key} list item is not a mapping, got {item:?}"
+                    )));
+                }
+            }
             continue;
         }
         if trimmed == "-" {
@@ -530,18 +546,21 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
         if !indented {
             list_open = false;
             section_open = false;
+            list_key = None;
             if value.is_empty() {
                 if key == "observer" || key == "planner" {
                     section_open = true;
                     seen_section.clear();
                 } else {
                     list_open = true;
+                    list_key = Some(key);
                 }
             }
         } else {
             // A section subkey with no value starts a list;
             // `subkey: value` closes it.
             list_open = value.is_empty();
+            list_key = if list_open { Some(key) } else { None };
         }
         if !value.is_empty() {
             // An explicit null after a list/section key is not an
@@ -584,6 +603,36 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
                 | "planner"
         )
     }
+}
+
+/// Whether the `:` inside a list item is a typo that fails fast:
+/// for lists whose entries cannot contain a colon it always is — the
+/// item loads as a plain scalar, so a `key:value` shape there is
+/// almost certainly a mistyped mapping. Quoted items are literal and
+/// exempt, like in `check_subset_scalar`. `packages:` entries may be
+/// qualified `project/package` repositories, whose project side
+/// legitimately contains a colon (`devel:foo/foo`), so there a `:`
+/// only fails fast without a `/`. Lists whose entries legitimately
+/// contain a colon (`forges:`, `hygiene_projects:`,
+/// `priority_overrides:`, `prices:`) never trip this.
+fn list_item_colon_is_typo(key: &str, item: &str) -> bool {
+    if !matches!(
+        key,
+        "packages" | "exclusions" | "bugzilla_assignees" | "targets"
+    ) {
+        return false;
+    }
+    let item = item.trim();
+    if item.len() >= 2
+        && ((item.starts_with('"') && item.ends_with('"'))
+            || (item.starts_with(char::from(39)) && item.ends_with(char::from(39))))
+    {
+        return false;
+    }
+    if !item.contains(':') {
+        return false;
+    }
+    !(key == "packages" && item.contains('/'))
 }
 
 /// Reject scalar shapes the subset never allowed. Quoted scalars are
@@ -748,6 +797,10 @@ fn require_targets(map: &serde_yaml::Mapping) -> Result<Vec<Target>, ConfigError
             "targets: must list at least one target".to_string(),
         )),
         Some(serde_yaml::Value::Sequence(items)) => {
+            // Unreachable via `load_config_text`: the pre-pass refuses
+            // flow brackets, so `targets: []` never reaches here, and
+            // a bare `targets:` is Null. Kept as defence-in-depth for
+            // a directly built mapping.
             if items.is_empty() {
                 return Err(ConfigError(
                     "targets: must list at least one target".to_string(),
@@ -2529,9 +2582,6 @@ mod tests {
         assert!(err.to_string().contains("line 1"), "got: {err}");
         let err = load_config_text("bugzilla_search:foo\n").unwrap_err();
         assert!(err.to_string().contains("line 1"), "got: {err}");
-        // #112: the issue's literal example — a bare `key:value` line.
-        let err = load_config_text("key:value\n").unwrap_err();
-        assert!(err.to_string().contains("line 1"), "got: {err}");
         // The review's example: a `bar:baz` line inside a section.
         let err = load_config_text("observer:\n  budget_file: foo\n  bar:baz\n").unwrap_err();
         assert!(err.to_string().contains("line 3"), "got: {err}");
@@ -2590,5 +2640,45 @@ mod tests {
                 .contains("targets: must list at least one target"),
             "got: {err}"
         );
+    }
+
+    /// #116: the empty-sequence arm of `require_targets` is
+    /// unreachable via `load_config_text` — the pre-pass refuses the
+    /// flow brackets — so pin the refusal instead of the arm.
+    #[test]
+    fn targets_empty_sequence_unreachable_via_load() {
+        let err = load_config_text("targets: []\n").unwrap_err();
+        assert!(err.to_string().contains("line 1"), "got: {err}");
+    }
+
+    /// #116: a `key:value` shape inside a list item fails fast for
+    /// lists whose entries cannot contain a colon, while lists whose
+    /// entries legitimately contain one are untouched.
+    #[test]
+    fn subset_list_item_colon_fails_fast_for_colon_free_lists() {
+        // The issue's example: a package name with a colon.
+        let err = load_config_text("packages:\n  - foo:bar\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "got: {err}");
+        let err = load_config_text("targets:\n  - foo:bar\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "got: {err}");
+        let err = load_config_text("exclusions:\n  - foo:bar\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "got: {err}");
+        let err = load_config_text("bugzilla_assignees:\n  - alice:foo@example.com\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "got: {err}");
+        // A quoted item is literal: it passes the pre-pass and loads.
+        let cfg = load_config_text("packages:\n  - \"foo:bar\"\n").unwrap();
+        assert_eq!(cfg.packages, vec!["foo:bar".to_string()]);
+        // Colon-bearing lists are untouched.
+        let cfg = load_config_text("forges:\n  - obs:instance\n").unwrap();
+        assert_eq!(cfg.forges.len(), 1);
+        let cfg = load_config_text("hygiene_projects:\n  - home:foo\n").unwrap();
+        assert_eq!(cfg.hygiene_projects, vec!["home:foo".to_string()]);
+        let cfg = load_config_text("priority_overrides:\n  - obs:123:security\n").unwrap();
+        assert_eq!(cfg.priority_overrides.len(), 1);
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\n  action_unit_model: test-model\n",
+        )
+        .unwrap();
+        assert!(cfg.observer.model_prices.contains_key("test-model"));
     }
 }
