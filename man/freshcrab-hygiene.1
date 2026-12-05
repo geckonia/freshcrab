@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-hygiene 1  "freshcrab-hygiene 0.1.1" 
 .SH NAME
-freshcrab\-hygiene \- run both project\-hygiene sweeps report\-only over the resolved projects and print the findings as JSON
+freshcrab\-hygiene \- run both project\-hygiene sweeps over the resolved projects and print the findings as JSON; report\-only unless \-\-enforce
 .SH SYNOPSIS
-\fBfreshcrab hygiene\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-project\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBfreshcrab hygiene\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-project\fR] [\fB\-\-enforce\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
-run both project\-hygiene sweeps report\-only over the resolved projects and print the findings as JSON
+run both project\-hygiene sweeps over the resolved projects and print the findings as JSON; report\-only unless \-\-enforce
 .SH OPTIONS
 .TP
 \fB\-\-config\fR \fI<path>\fR
@@ -17,6 +17,9 @@ check only these packages (overrides the config list). Repeatable; each use take
 .TP
 \fB\-\-project\fR \fI<project>\fR
 sweep this OBS project (repeatable; overrides hygiene_projects in the config)
+.TP
+\fB\-\-enforce\fR
+run the enforcement sweep instead of the report\-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open\-requests guard, grace, delivery\-gated notifications). Dry\-run by default; pass \-\-live before hygiene for live enforcement (\-\-live is a top\-level flag, not a hygiene flag)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

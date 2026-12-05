@@ -35,7 +35,7 @@ use std::time::Duration;
 use crate::cleanup::{
     execute_cleanup, obsolete_notify_reason, obsolete_repository_key, partition_qualified,
     plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason, CleanupState,
-    CleanupTrigger, HygienePartition,
+    CleanupTrigger, ExecutionFailure, ExecutionReport, HygienePartition,
 };
 use crate::config::{load_config, Config};
 use crate::dry_run::DryRun;
@@ -557,7 +557,7 @@ fn rollback_hygiene_first_seen(queue: &mut Queue, keys: &[String]) {
     }
 }
 
-/// Save the queue at the end of a cycle: flush the recorded
+/// Save the queue after a cleanup run: flush the recorded
 /// notifications after a successful save, and on a failed save
 /// discard the pending events and roll back the first-seen records
 /// the cleanup just set (see [`rollback_hygiene_first_seen`]) — a
@@ -569,9 +569,10 @@ fn rollback_hygiene_first_seen(queue: &mut Queue, keys: &[String]) {
 /// On a failed save the last-run time is restored to the value the
 /// run replaced, so the next cycle's timer is still due and the
 /// discarded notifications are retried at once instead of waiting
-/// out the interval. Returns whether the queue is clean after this
-/// cycle.
-fn finish_cycle_save(
+/// out the interval. Shared by the daemon cycle and the one-shot
+/// `freshcrab hygiene --enforce` starter, which has no cycle to
+/// end. Returns whether the queue is clean after this save.
+pub fn save_after_cleanup(
     queue: &mut Queue,
     dry_run: &DryRun,
     newly_recorded: &[String],
@@ -674,17 +675,117 @@ fn hold_undelivered_due(
 /// What a cleanup run returns: the first-seen keys it recorded
 /// (the caller rolls them back when the cycle's save fails) and
 /// the last-run time it replaced (the caller restores it when the
-/// save fails, so a failed save never advances the timer).
+/// save fails, so a failed save never advances the timer), plus
+/// what the run did, for the caller's report.
 pub struct CleanupRun {
     pub newly_recorded: Vec<String>,
     pub prev_last_run: Option<u64>,
+    /// The trigger that ran, or None when no trigger fired.
+    pub trigger: Option<CleanupTrigger>,
+    /// Whether the sweep ran. False when the run stopped before
+    /// sweeping (timer not due, project resolution failed, or the
+    /// sweep itself failed): the caller must not report the run
+    /// as a successful empty sweep.
+    pub swept: bool,
+    /// Due entries held on undelivered notification by this run.
+    pub held: usize,
+    /// Entries newly qualified (notified) by this run.
+    pub newly_qualified: usize,
+    /// Entries due for enforcement in this run.
+    pub due: usize,
+    /// What enforcement did.
+    pub execution: ExecutionReport,
 }
 
-/// Run the cleanup sweeps when a trigger fires: sweep, plan,
+impl CleanupRun {
+    /// A run that swept nothing: no trigger fired, or the run
+    /// stopped before sweeping.
+    fn not_run(trigger: Option<CleanupTrigger>, prev_last_run: Option<u64>) -> Self {
+        CleanupRun {
+            newly_recorded: Vec::new(),
+            prev_last_run,
+            trigger,
+            swept: false,
+            held: 0,
+            newly_qualified: 0,
+            due: 0,
+            execution: ExecutionReport::default(),
+        }
+    }
+}
+
+/// What a one-shot enforcement run did, printed as JSON on stdout
+/// by `freshcrab hygiene --enforce`. The counts and the execution
+/// lists are the run's own outcome; `ran` is false when the kill
+/// switch paused the run before sweeping, or when the sweep itself
+/// failed to run.
+#[derive(Debug, serde::Serialize)]
+pub struct EnforcementReport {
+    /// Whether the sweep ran.
+    pub ran: bool,
+    /// The trigger that ran the sweep ("manual" for the CLI starter).
+    pub trigger: Option<&'static str>,
+    /// True when the run was dry: nothing was executed.
+    pub dry_run: bool,
+    /// Entries newly qualified (notified) by this run.
+    pub newly_qualified: usize,
+    /// Entries due for enforcement in this run.
+    pub due: usize,
+    /// Due entries held on undelivered notification in this run.
+    pub held: usize,
+    /// Packages deleted.
+    pub deleted_packages: Vec<String>,
+    /// Repositories removed.
+    pub removed_repositories: Vec<String>,
+    /// Entries already gone when enforcement reached them.
+    pub already_gone: Vec<String>,
+    /// Due entries skipped because the run is not live.
+    pub skipped_dry_run: Vec<String>,
+    /// Entries that failed, with the error.
+    pub failures: Vec<ExecutionFailure>,
+}
+
+impl EnforcementReport {
+    /// Build the report from a finished run.
+    pub fn from_run(run: &CleanupRun, dry_run: bool) -> Self {
+        EnforcementReport {
+            ran: run.swept,
+            trigger: run.trigger.map(|trigger| trigger.as_str()),
+            dry_run,
+            newly_qualified: run.newly_qualified,
+            due: run.due,
+            held: run.held,
+            deleted_packages: run.execution.deleted_packages.clone(),
+            removed_repositories: run.execution.removed_repositories.clone(),
+            already_gone: run.execution.already_gone.clone(),
+            skipped_dry_run: run.execution.skipped_dry_run.clone(),
+            failures: run.execution.failures.clone(),
+        }
+    }
+
+    /// The report for a run the kill switch paused before sweeping.
+    pub fn paused(dry_run: bool) -> Self {
+        EnforcementReport {
+            ran: false,
+            trigger: None,
+            dry_run,
+            newly_qualified: 0,
+            due: 0,
+            held: 0,
+            deleted_packages: Vec::new(),
+            removed_repositories: Vec::new(),
+            already_gone: Vec::new(),
+            skipped_dry_run: Vec::new(),
+            failures: Vec::new(),
+        }
+    }
+}
+
+/// Run the cleanup sweeps for one trigger: sweep, plan,
 /// partition by grace, notify the newly qualified entries, and
 /// enforce the due entries when live. The sweeps are report-only
 /// reads; enforcement is the only mutation, and it runs only when
-/// the cycle is live (`dry_run` live and `report_only` off — the
+/// the run is live (`dry_run` live and `report_only` off — the
 /// caller computes `live`, see `cycle`). A newly qualified entry
 /// is notified once and its first-seen time recorded, starting
 /// the grace period — and only when the notification was recorded:
@@ -700,61 +801,37 @@ pub struct CleanupRun {
 /// `hold_undelivered_due`): a failing webhook holds enforcement
 /// instead of letting the grace period run untold, and a due entry
 /// whose notification was lost to a restart is re-notified rather
-/// than blocked forever. Returns the first-seen keys this run
-/// recorded and the last-run time it replaced: the caller rolls
-/// the keys back when the cycle's save fails, since the
-/// notifications recorded with them were discarded with the
-/// pending events, and restores the last-run time when the save
-/// fails. A sweep that ran sets the last-run time here, before
-/// the save — the save persists it, so the next cycle's reload
-/// reads it back instead of re-running a sweep on the first
-/// cycle. A sweep failure is logged and retried at the next
-/// cycle; cleanup never stops the daemon.
-pub fn run_cleanup_if_due(
+/// than blocked forever. Returns what the run did (see
+/// [`CleanupRun`]): the caller rolls the recorded first-seen keys
+/// back when the save fails, since the notifications recorded
+/// with them were discarded with the pending events, and restores
+/// the last-run time when the save fails. A sweep that ran sets
+/// the last-run time here, before the save — the save persists
+/// it, so the next cycle's reload reads it back instead of
+/// re-running a sweep on the first cycle. A sweep failure is
+/// logged and retried at the next trigger; cleanup never stops
+/// the daemon.
+fn run_cleanup_triggered(
     obs: &ObsClient,
-    config: &Config,
     queue: &mut Queue,
-    queue_path: &str,
     now: u64,
     dry_run: &DryRun,
     live: bool,
+    trigger: CleanupTrigger,
+    projects: &[String],
 ) -> CleanupRun {
+    // The projects are already resolved by the caller: the CLI
+    // starter resolves its --project overrides, the daemon's
+    // trigger resolves the config's list. Resolving again here
+    // with empty overrides would silently enforce in the config's
+    // projects while the log line names the CLI's (issue #120).
     let prev_last_run = queue.cleanup_last_run();
-    let state = CleanupState {
-        last_run_unix: prev_last_run,
-        now_unix: now,
-        // Entries and review records: the store holds both, and
-        // the threshold guards the store's growth, not just the
-        // dispatch queue.
-        item_count: (queue.entries().len() + queue.reviews().len()) as u64,
-        store_bytes: std::fs::metadata(queue_path).map(|m| m.len()).unwrap_or(0),
-    };
-    let timer_due = should_run(CleanupTrigger::Timer, config, &state);
-    let threshold_due = should_run(CleanupTrigger::Threshold, config, &state);
-    if !timer_due && !threshold_due {
-        return CleanupRun {
-            newly_recorded: Vec::new(),
-            prev_last_run,
-        };
-    }
-    let trigger = if timer_due {
-        CleanupTrigger::Timer
-    } else {
-        CleanupTrigger::Threshold
-    };
-    let projects = match resolve_hygiene_projects_from_env(config, &[]) {
-        Ok(projects) => projects,
-        Err(e) => {
-            eprintln!("cleanup skipped: cannot resolve sweep projects: {e}");
-            return CleanupRun {
-                newly_recorded: Vec::new(),
-                prev_last_run,
-            };
-        }
-    };
     let mut newly_recorded = Vec::new();
-    match run_sweeps(obs, &projects, now) {
+    let mut swept = false;
+    let mut outcome = (0usize, 0usize, 0usize, ExecutionReport::default());
+    match run_sweeps(obs, projects, now) {
         Ok(report) => {
+            swept = true;
             let plan = plan_cleanup(&report, &[]);
             let first_seen = queue.hygiene_first_seen();
             let mut partition = partition_qualified(&plan, first_seen, now);
@@ -808,12 +885,15 @@ pub fn run_cleanup_if_due(
             // enforcement is dry itself: counting it on a live run
             // would let a dry-to-live config flip enforce on a
             // notification that was never sent to any channel.
+            let due_before_hold = partition.due_packages.len() + partition.due_repositories.len();
             hold_undelivered_due(
                 &mut partition,
                 first_seen,
                 queue.notifier(),
                 !enforcement_dry_run.live(),
             );
+            let held =
+                due_before_hold - (partition.due_packages.len() + partition.due_repositories.len());
             let execution = execute_cleanup(obs, &partition, enforcement_dry_run);
             for failure in &execution.failures {
                 eprintln!(
@@ -856,8 +936,18 @@ pub fn run_cleanup_if_due(
                 execution.failures.len(),
                 execution.skipped_dry_run.len()
             );
+            // newly_qualified counts only the entries whose
+            // notification was actually recorded: a notify() the
+            // notifier refused (already told, or disabled) records
+            // no first-seen, so it is not a newly qualified entry.
+            outcome = (
+                newly_recorded.len(),
+                partition.due_packages.len() + partition.due_repositories.len(),
+                held,
+                execution,
+            );
             // The last-run time is set here, before the cycle's
-            // save, so the save persists it; `finish_cycle_save`
+            // save, so the save persists it; `save_after_cleanup`
             // restores the previous value when the save fails, so
             // a failed save leaves the timer due and the discarded
             // notifications are retried at once.
@@ -870,9 +960,85 @@ pub fn run_cleanup_if_due(
     CleanupRun {
         newly_recorded,
         prev_last_run,
+        trigger: Some(trigger),
+        swept,
+        held: outcome.2,
+        newly_qualified: outcome.0,
+        due: outcome.1,
+        execution: outcome.3,
     }
 }
 
+/// Run the cleanup sweeps when a trigger fires: the timer
+/// (`cleanup_interval_hours`, weekly by default) or a usage
+/// threshold. The shared body is [`run_cleanup_triggered`]; the
+/// one-shot CLI starter (`freshcrab hygiene --enforce`) runs the
+/// same body with [`CleanupTrigger::Manual`] — see
+/// [`run_cleanup_manual`].
+pub fn run_cleanup_if_due(
+    obs: &ObsClient,
+    config: &Config,
+    queue: &mut Queue,
+    queue_path: &str,
+    now: u64,
+    dry_run: &DryRun,
+    live: bool,
+) -> CleanupRun {
+    let prev_last_run = queue.cleanup_last_run();
+    let state = CleanupState {
+        last_run_unix: prev_last_run,
+        now_unix: now,
+        // Entries and review records: the store holds both, and
+        // the threshold guards the store's growth, not just the
+        // dispatch queue.
+        item_count: (queue.entries().len() + queue.reviews().len()) as u64,
+        store_bytes: std::fs::metadata(queue_path).map(|m| m.len()).unwrap_or(0),
+    };
+    let timer_due = should_run(CleanupTrigger::Timer, config, &state);
+    let threshold_due = should_run(CleanupTrigger::Threshold, config, &state);
+    if !timer_due && !threshold_due {
+        return CleanupRun::not_run(None, prev_last_run);
+    }
+    let trigger = if timer_due {
+        CleanupTrigger::Timer
+    } else {
+        CleanupTrigger::Threshold
+    };
+    let projects = match resolve_hygiene_projects_from_env(config, &[]) {
+        Ok(projects) => projects,
+        Err(e) => {
+            eprintln!("cleanup skipped: cannot resolve sweep projects: {e}");
+            return CleanupRun::not_run(Some(trigger), prev_last_run);
+        }
+    };
+    run_cleanup_triggered(obs, queue, now, dry_run, live, trigger, &projects)
+}
+
+/// Run the cleanup sweeps on demand, for the `freshcrab hygiene
+/// --enforce` starter: the same sweep-plan-notify-enforce body as
+/// the daemon's triggers ([`run_cleanup_if_due`]), with the manual
+/// trigger — always due, so the run happens even when the timer
+/// and the threshold are not due. A manual run counts as a run:
+/// it sets the last-run time, so the daemon's timer restarts from
+/// it instead of re-sweeping at the next cycle.
+pub fn run_cleanup_manual(
+    obs: &ObsClient,
+    queue: &mut Queue,
+    now: u64,
+    dry_run: &DryRun,
+    live: bool,
+    projects: &[String],
+) -> CleanupRun {
+    run_cleanup_triggered(
+        obs,
+        queue,
+        now,
+        dry_run,
+        live,
+        CleanupTrigger::Manual,
+        projects,
+    )
+}
 /// Reload the queue from disk at a cycle start, when the previous
 /// cycle ended with a clean save and this run writes for real. The
 /// daemon holds the queue open for its whole run, so a second
@@ -1006,7 +1172,7 @@ fn cycle(
     // in-memory queue matches the file — the next cycle may reload
     // it. A failure leaves unsaved changes in memory, so the next
     // cycle skips the reload and retries the save instead.
-    let queue_clean = finish_cycle_save(queue, dry_run, &run.newly_recorded, run.prev_last_run);
+    let queue_clean = save_after_cleanup(queue, dry_run, &run.newly_recorded, run.prev_last_run);
     (CycleOutcome::Continue, queue_clean)
 }
 
@@ -2082,6 +2248,231 @@ mod tests {
     }
 
     #[test]
+    fn manual_runs_when_timer_and_threshold_not_due() {
+        // The manual trigger is always due: a starter run sweeps
+        // even when the timer just ran and the store is under
+        // threshold. The run still counts as a run: it sets the
+        // last-run time, so the daemon's timer restarts from it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        // An older last-run: the timer is not due, and the
+        // assertion below can only pass when the manual run
+        // actually advances the last-run time to now.
+        queue.set_cleanup_last_run(Some(HYGIENE_NOW - 1000));
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        let http = hygiene_http();
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
+        assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
+        assert_eq!(run.newly_qualified, 2);
+        assert_eq!(run.due, 0);
+        assert!(run.execution.deleted_packages.is_empty());
+        assert_eq!(queue.hygiene_first_seen().len(), 2);
+        assert_eq!(queue.cleanup_last_run(), Some(HYGIENE_NOW));
+    }
+
+    #[test]
+    fn manual_enforces_the_cli_project_not_the_config_project() {
+        // The --project override selects the swept project: with
+        // the config naming home:bob and the CLI naming home:alice,
+        // the sweep runs in home:alice. If the body re-resolved
+        // with empty overrides it would sweep home:bob (no findings
+        // there) and report nothing qualified — a live run would
+        // then enforce in the wrong project.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        let http = hygiene_http();
+        let obs = obs_with_creds(&http);
+        let config =
+            load_config_text("cleanup_interval_hours: 168\nhygiene_projects:\n  - home:bob\n")
+                .unwrap();
+        let projects =
+            resolve_hygiene_projects_from_env(&config, &["home:alice".to_string()]).unwrap();
+        assert_eq!(projects, vec!["home:alice".to_string()]);
+        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
+        assert!(run.swept);
+        assert_eq!(run.newly_qualified, 2);
+        assert_eq!(queue.hygiene_first_seen().len(), 2);
+    }
+
+    #[test]
+    fn manual_failed_sweep_reports_not_run() {
+        // A sweep that fails (OBS 500) is not a successful empty
+        // run: swept is false, the report says ran false, and
+        // nothing is recorded or timed — the next trigger retries.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        let http =
+            hygiene_http().with_status("https://api.opensuse.org/source/home:alice/_meta", 500, "");
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
+        assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
+        assert!(!run.swept);
+        assert_eq!(run.newly_qualified, 0);
+        assert_eq!(run.due, 0);
+        assert!(queue.hygiene_first_seen().is_empty());
+        assert_eq!(queue.cleanup_last_run(), None);
+        let report = EnforcementReport::from_run(&run, true);
+        assert!(!report.ran);
+    }
+
+    #[test]
+    fn manual_live_enforces_due_entries() {
+        // A live manual run enforces due entries through the same
+        // body as the daemon triggers: deletes and removals land,
+        // first-seen records clear.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
+        );
+        notify_seeded(
+            &mut queue,
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)",
+            &live(),
+        );
+        let http = hygiene_http()
+            .with(
+                &open_requests_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_delete(DELETE_URL, "<status code=\"ok\"/>")
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                "<status code=\"ok\"/>",
+            );
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), true, &projects);
+        assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
+        assert_eq!(run.due, 2);
+        assert_eq!(
+            run.execution.deleted_packages,
+            vec!["pkg:home:alice/broken".to_string()]
+        );
+        assert_eq!(
+            run.execution.removed_repositories,
+            vec!["repo:home:alice/openSUSE_Leap_15.6".to_string()]
+        );
+        assert!(queue.hygiene_first_seen().is_empty());
+        assert_eq!(http.deletes(), vec![DELETE_URL.to_string()]);
+        assert_eq!(http.puts().len(), 1);
+    }
+
+    #[test]
+    fn manual_holds_due_entries_with_undelivered_notifications() {
+        // Both entries are due by grace, but their notifications
+        // were never delivered (no notify, no flush): the manual
+        // run sweeps, holds both, and enforces nothing — the sweep
+        // ran, so the report says ran with held 2, not an empty
+        // success. The held entries keep first-seen.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
+        );
+        let http = hygiene_http()
+            .with(
+                &open_requests_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_delete(DELETE_URL, "<status code=\"ok\"/>")
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                "<status code=\"ok\"/>",
+            );
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), true, &projects);
+        assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
+        assert!(run.swept);
+        assert_eq!(run.held, 2);
+        assert_eq!(run.due, 0);
+        assert!(run.execution.deleted_packages.is_empty());
+        assert!(run.execution.removed_repositories.is_empty());
+        assert!(http.deletes().is_empty());
+        assert!(http.puts().is_empty());
+        assert_eq!(queue.hygiene_first_seen().len(), 2);
+    }
+
+    #[test]
+    fn manual_dry_run_skips_enforcement() {
+        // A dry manual run lists the due entries instead of
+        // executing them: first-seen records stay, so the entries
+        // are still due when live.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            seeded_package_reason(),
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
+                .to_string(),
+        );
+        notify_seeded(
+            &mut queue,
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+            "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)",
+            &live(),
+        );
+        let http = hygiene_http();
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
+        assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
+        assert_eq!(run.due, 2);
+        assert_eq!(run.execution.skipped_dry_run.len(), 2);
+        assert_eq!(queue.hygiene_first_seen().len(), 2);
+        assert!(http.deletes().is_empty());
+        assert!(http.puts().is_empty());
+    }
+
+    #[test]
     fn rollback_hygiene_first_seen_drops_only_the_given_keys() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut queue = tmp_queue(dir.path());
@@ -2352,7 +2743,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_cycle_save_flushes_and_keeps_first_seen_on_success() {
+    fn save_after_cleanup_flushes_and_keeps_first_seen_on_success() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -2372,7 +2763,7 @@ mod tests {
         // The cleanup run set the last-run time before the save, so
         // the save persists it.
         queue.set_cleanup_last_run(Some(HYGIENE_NOW));
-        assert!(finish_cycle_save(
+        assert!(save_after_cleanup(
             &mut queue,
             &live(),
             &["pkg:home:alice/broken".to_string()],
@@ -2387,7 +2778,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_cycle_save_rolls_back_first_seen_on_failure() {
+    fn save_after_cleanup_rolls_back_first_seen_on_failure() {
         // Force the save to fail: the queue path becomes a
         // directory, so the atomic rename fails.
         let dir = tempfile::TempDir::new().unwrap();
@@ -2418,7 +2809,7 @@ mod tests {
         queue.set_cleanup_last_run(Some(HYGIENE_NOW));
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(!finish_cycle_save(
+        assert!(!save_after_cleanup(
             &mut queue,
             &live(),
             &["pkg:home:alice/broken".to_string()],
@@ -2465,7 +2856,7 @@ mod tests {
             false,
         );
         assert_eq!(run.prev_last_run, None);
-        assert!(finish_cycle_save(
+        assert!(save_after_cleanup(
             &mut queue,
             &live(),
             &run.newly_recorded,

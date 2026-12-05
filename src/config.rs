@@ -277,8 +277,8 @@ pub struct Config {
     pub bugzilla_assignees: Vec<String>,
     /// The cleanup timer interval in hours (`src/cleanup.rs`): the
     /// planner runs a cleanup when this long has passed since the
-    /// last run. 0 (the default) disables the timer trigger; the
-    /// threshold trigger still works.
+    /// last run. 168 (the default) runs it weekly; 0 disables the
+    /// timer trigger, and the threshold trigger still works.
     pub cleanup_interval_hours: u32,
     /// The queue-store item count that trips the cleanup threshold
     /// trigger. 0 (the default) disables the item-count leg.
@@ -313,7 +313,7 @@ impl Default for Config {
             forges: Vec::new(),
             bugzilla_search: String::new(),
             bugzilla_assignees: Vec::new(),
-            cleanup_interval_hours: 0,
+            cleanup_interval_hours: 168,
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
             priority_overrides: Vec::new(),
@@ -786,6 +786,7 @@ fn require_int(
         None => Ok(match name {
             "concurrency" => 3,
             "daily_sr_cap" => 10,
+            "cleanup_interval_hours" => 168,
             _ => 0,
         }),
         Some(serde_yaml::Value::Number(n)) => {
@@ -1733,7 +1734,7 @@ mod tests {
         assert!(cfg.forges.is_empty());
         assert_eq!(cfg.bugzilla_search, "");
         assert_eq!(cfg.bugzilla_assignees, Vec::<String>::new());
-        assert_eq!(cfg.cleanup_interval_hours, 0);
+        assert_eq!(cfg.cleanup_interval_hours, 168);
         assert_eq!(cfg.cleanup_usage_items_threshold, 0);
         assert_eq!(cfg.cleanup_usage_bytes_threshold, 0);
     }
