@@ -13,9 +13,9 @@
 //!    submissions as review records (see [`ingest_poll_items`]).
 //! 5. Run one pipeline pass over the queue with the reloaded
 //!    config ([`crate::pipeline`]).
-//! 6. Run the cleanup sweeps when a trigger fires (report-only:
-//!    the plan is logged, nothing is deleted — deleting is
-//!    remaining work, see [`run_cleanup_if_due`]).
+//! 6. Run the cleanup sweeps when a trigger fires: newly
+//!    qualified entries are notified and first-seen, due entries
+//!    are enforced when live (see [`run_cleanup_if_due`]).
 //!
 //! A cycle that fails does not kill the daemon: a failed poll keeps
 //! the queue as-is, a failed pipeline is logged and retried next
@@ -32,12 +32,15 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::cleanup::{plan_cleanup, run_sweeps, should_run, CleanupState, CleanupTrigger};
+use crate::cleanup::{
+    execute_cleanup, partition_qualified, plan_cleanup, run_sweeps, should_run, CleanupState,
+    CleanupTrigger,
+};
 use crate::config::{load_config, Config};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_from_env;
-use crate::notify::Notifier;
+use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::run_pipeline_once;
 use crate::queue::{now_unix, Queue};
@@ -539,23 +542,84 @@ pub fn poll_and_ingest(
     Ok(summary)
 }
 
-/// Run the cleanup sweeps when a trigger fires, and log the plan.
-/// The sweeps and the plan are report-only reads; the plan is
-/// logged and nothing is deleted — deleting stale packages and
-/// obsolete repositories has no executor yet (remaining work), so
-/// a cleanup that only logs is the honest wiring for this phase.
-/// The last-run time lives in the queue store
-/// (`Queue::cleanup_last_run`): a restart reads it back instead of
-/// re-running a sweep on the first cycle, and the cycle's queue
-/// save persists a run. A sweep failure is logged and retried next
-/// cycle; cleanup never stops the daemon.
+/// Drop first-seen records a cleanup run just set, when the
+/// cycle's save failed: the notifications recorded with them were
+/// discarded with the pending events, so a later save must not
+/// persist records for undelivered notifications — the entries
+/// would then become due without ever being notified. The next
+/// trigger re-qualifies them as newly qualified and notifies
+/// again. Mirrors the review queue's marker rollback on a failed
+/// save (see `notify_expired_cooldowns`).
+fn rollback_hygiene_first_seen(queue: &mut Queue, keys: &[String]) {
+    for key in keys {
+        queue.remove_hygiene_first_seen(key);
+    }
+}
+
+/// Save the queue at the end of a cycle: flush the recorded
+/// notifications after a successful save, and on a failed save
+/// discard the pending events and roll back the first-seen records
+/// the cleanup just set (see [`rollback_hygiene_first_seen`]) — a
+/// later save must not persist records for notifications that were
+/// discarded. Returns whether the queue is clean after this cycle.
+fn finish_cycle_save(queue: &mut Queue, dry_run: &DryRun, newly_recorded: &[String]) -> bool {
+    match queue.save(dry_run) {
+        Ok(()) => {
+            // The cleanup may have recorded hygiene notifications
+            // (see `run_cleanup_if_due`): flush them after the save
+            // lands, like the reclaim does — a save that succeeded
+            // must send what it recorded, and a save that failed
+            // must drop the pending events instead of leaving them
+            // to be sent for state that never landed.
+            queue.notifier().flush(dry_run);
+            true
+        }
+        Err(e) => {
+            queue.notifier().discard_pending();
+            // The save failed, so the first-seen records the
+            // cleanup just set never landed: roll them back, or a
+            // later save would persist records for notifications
+            // that were discarded with the pending events.
+            rollback_hygiene_first_seen(queue, newly_recorded);
+            eprintln!("cannot save the queue ({e}): the next cycle retries the save");
+            false
+        }
+    }
+}
+
+/// Run the cleanup sweeps when a trigger fires: sweep, plan,
+/// partition by grace, notify the newly qualified entries, and
+/// enforce the due entries when live. The sweeps are report-only
+/// reads; enforcement is the only mutation, and it runs only when
+/// the cycle is live (`dry_run` live and `report_only` off — the
+/// caller computes `live`, see `cycle`). A newly qualified entry
+/// is notified once and its first-seen time recorded, starting
+/// the grace period — and only when the notification was recorded:
+/// a disabled notifier records nothing, so with no notification
+/// channel configured nothing becomes due and nothing is enforced.
+/// A due entry is deleted or removed, and a failure on one entry
+/// is logged while the rest still run (the failed entry keeps its
+/// first-seen record, so the next cleanup trigger retries it). An
+/// entry that was deleted, removed, or already gone has its
+/// first-seen record cleared. First-seen keys that stopped
+/// qualifying are dropped. Returns the first-seen keys this run
+/// recorded: the caller rolls them back when the cycle's save
+/// fails, since the notifications recorded with them were
+/// discarded with the pending events. The last-run time lives in
+/// the queue store (`Queue::cleanup_last_run`): a restart reads it
+/// back instead of re-running a sweep on the first cycle, and the
+/// cycle's queue save persists a run. A sweep failure is logged
+/// and retried at the next cleanup trigger; cleanup never stops
+/// the daemon.
 pub fn run_cleanup_if_due(
     obs: &ObsClient,
     config: &Config,
     queue: &mut Queue,
     queue_path: &str,
     now: u64,
-) {
+    dry_run: &DryRun,
+    live: bool,
+) -> Vec<String> {
     let state = CleanupState {
         last_run_unix: queue.cleanup_last_run(),
         now_unix: now,
@@ -568,7 +632,7 @@ pub fn run_cleanup_if_due(
     let timer_due = should_run(CleanupTrigger::Timer, config, &state);
     let threshold_due = should_run(CleanupTrigger::Threshold, config, &state);
     if !timer_due && !threshold_due {
-        return;
+        return Vec::new();
     }
     let trigger = if timer_due {
         CleanupTrigger::Timer
@@ -579,24 +643,93 @@ pub fn run_cleanup_if_due(
         Ok(projects) => projects,
         Err(e) => {
             eprintln!("cleanup skipped: cannot resolve sweep projects: {e}");
-            return;
+            return Vec::new();
         }
     };
+    let mut newly_recorded = Vec::new();
     match run_sweeps(obs, &projects, now) {
         Ok(report) => {
             let plan = plan_cleanup(&report, &[]);
+            let first_seen = queue.hygiene_first_seen();
+            let partition = partition_qualified(&plan, first_seen, now);
+            for entry in &partition.newly_qualified {
+                let event = if entry.is_package {
+                    NotifyEvent::hygiene_package(&entry.project, &entry.name, &entry.reason, now)
+                } else {
+                    NotifyEvent::hygiene_repository(&entry.project, &entry.name, &entry.reason, now)
+                };
+                // First-seen is recorded only when the notification
+                // was recorded: the grace period must never run for
+                // an entry the maintainer was not told about. A
+                // disabled notifier (no webhook) records nothing, so
+                // without a notification channel nothing becomes due
+                // and nothing is enforced. A dedup refusal means the
+                // maintainer was already told (or is about to be),
+                // so the entry is re-notified with a fresh
+                // fingerprint at the next trigger instead.
+                if queue.notifier().notify(&event) {
+                    queue.set_hygiene_first_seen(entry.key.clone(), now);
+                    newly_recorded.push(entry.key.clone());
+                } else if !queue.notifier().enabled() {
+                    eprintln!(
+                        "cleanup: notifier disabled, cannot notify about {} — first-seen not recorded, entry will not be enforced",
+                        entry.key
+                    );
+                } else {
+                    eprintln!(
+                        "cleanup: {} already notified, first-seen not recorded",
+                        entry.key
+                    );
+                }
+            }
+            for key in &partition.stale_keys {
+                queue.remove_hygiene_first_seen(key);
+            }
+            // Report-only is dry for enforcement: the executor's
+            // dry-run path lists the due entries instead of
+            // executing them, and makes no OBS calls.
+            let dry = DryRun::new(true);
+            let enforcement_dry_run = if live { dry_run } else { &dry };
+            let execution = execute_cleanup(obs, &partition, enforcement_dry_run);
+            for failure in &execution.failures {
+                eprintln!(
+                    "cleanup enforcement failed for {}: {}",
+                    failure.key, failure.error
+                );
+            }
+            // Entries that landed no longer qualify: clear their
+            // first-seen record, so a stale sweep read cannot
+            // re-attempt an already-landed delete at the next
+            // trigger. Failures and skipped (dry-run) entries keep
+            // theirs, for retry.
+            for key in execution
+                .deleted_packages
+                .iter()
+                .chain(execution.removed_repositories.iter())
+                .chain(execution.already_gone.iter())
+            {
+                queue.remove_hygiene_first_seen(key);
+            }
             eprintln!(
-                "cleanup ({}): {} stale packages, {} obsolete repositories (plan only, nothing deleted)",
+                "cleanup ({}): {} stale packages, {} obsolete repositories; {} newly qualified, {} due ({} deleted, {} removed, {} already gone, {} failed, {} not run)",
                 trigger.as_str(),
                 plan.stale_packages.qualified.len(),
-                plan.obsolete_repositories.len()
+                plan.obsolete_repositories.len(),
+                partition.newly_qualified.len(),
+                partition.due_packages.len() + partition.due_repositories.len(),
+                execution.deleted_packages.len(),
+                execution.removed_repositories.len(),
+                execution.already_gone.len(),
+                execution.failures.len(),
+                execution.skipped_dry_run.len()
             );
             queue.set_cleanup_last_run(now);
         }
         Err(e) => {
-            eprintln!("cleanup sweep failed ({e}): the next cycle retries");
+            eprintln!("cleanup sweep failed ({e}): the next cleanup trigger retries");
         }
     }
+    newly_recorded
 }
 
 /// Reload the queue from disk at a cycle start, when the previous
@@ -727,18 +860,12 @@ fn cycle(
         ),
         Err(e) => eprintln!("pipeline failed ({e}): continuing next cycle"),
     }
-    run_cleanup_if_due(obs, config, queue, queue_path, now);
+    let newly_recorded = run_cleanup_if_due(obs, config, queue, queue_path, now, dry_run, live);
     // The save writes the whole store, so a success here means the
     // in-memory queue matches the file — the next cycle may reload
     // it. A failure leaves unsaved changes in memory, so the next
     // cycle skips the reload and retries the save instead.
-    let queue_clean = match queue.save(dry_run) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("cannot save the queue ({e}): the next cycle retries the save");
-            false
-        }
-    };
+    let queue_clean = finish_cycle_save(queue, dry_run, &newly_recorded);
     (CycleOutcome::Continue, queue_clean)
 }
 
@@ -867,8 +994,11 @@ pub fn run_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cleanup::CLEANUP_GRACE_SECS;
     use crate::config::{load_config_text, ModelPrice, ObserverSettings};
     use crate::http::FakeHttpClient;
+    use crate::hygiene::BROKEN_DURATION_SECS;
+    use geectl::auth::Credentials;
     use std::sync::Arc;
 
     fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
@@ -1444,5 +1574,428 @@ mod tests {
         maybe_reload_queue(&mut queue, true, &DryRun::new(true));
         assert!(queue.find("simulated").is_some());
         assert!(queue.find("external").is_none());
+    }
+
+    /// The `now` for the hygiene wiring tests.
+    const HYGIENE_NOW: u64 = 1_700_000_000;
+
+    /// The config for the hygiene wiring tests: a weekly timer and
+    /// one swept project.
+    fn hygiene_config() -> Config {
+        load_config_text("cleanup_interval_hours: 168\nhygiene_projects:\n  - home:alice\n")
+            .unwrap()
+    }
+
+    /// An OBS client over a fake, with credentials (the sweeps fail
+    /// closed without them).
+    fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
+        ObsClient::with_credentials(
+            http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// `home:alice` meta: one obsolete repository
+    /// (openSUSE_Leap_15.6, path target gone) and two live ones.
+    fn alice_meta() -> String {
+        concat!(
+            "<project name=\"home:alice\">",
+            "<repository name=\"openSUSE_Leap_15.6\">",
+            "<path project=\"openSUSE:Leap:15.6\" repository=\"standard\"/>",
+            "<arch>x86_64</arch></repository>",
+            "<repository name=\"openSUSE_Leap_15.5\">",
+            "<path project=\"openSUSE:Leap:15.5\" repository=\"standard\"/>",
+            "<arch>x86_64</arch></repository>",
+            "<repository name=\"openSUSE_Tumbleweed\">",
+            "<path project=\"openSUSE:Factory\" repository=\"snapshot\"/>",
+            "<arch>x86_64</arch></repository>",
+            "</project>"
+        )
+        .to_string()
+    }
+
+    /// Build results for `home:alice`: `broken` failed in every
+    /// repository, x86_64.
+    fn alice_results() -> String {
+        let mut out = String::from("<resultlist state=\"abc\">");
+        for repo in [
+            "openSUSE_Leap_15.6",
+            "openSUSE_Leap_15.5",
+            "openSUSE_Tumbleweed",
+        ] {
+            out.push_str("<result project=\"home:alice\" repository=\"");
+            out.push_str(repo);
+            out.push_str(
+                "\" arch=\"x86_64\" code=\"published\" state=\"published\" dirty=\"false\">",
+            );
+            out.push_str("<status package=\"broken\" code=\"failed\"/></result>");
+        }
+        out.push_str("</resultlist>");
+        out
+    }
+
+    /// The job-history URL for `broken` in `repo`.
+    fn jobhist_url(repo: &str) -> String {
+        format!(
+            "https://api.opensuse.org/build/home:alice/{repo}/x86_64/_jobhistory?package=broken&limit=200"
+        )
+    }
+
+    /// One old failed job, no success in the threshold.
+    fn jobhist_xml(endtime: u64) -> String {
+        format!(
+            "<jobhistlist><jobhist repository=\"r\" arch=\"x86_64\" package=\"p\" \
+            endtime=\"{endtime}\" code=\"failed\"/></jobhistlist>"
+        )
+    }
+
+    /// The accepted-submit-request search URL for `broken` (the
+    /// never-integrated check).
+    fn accepted_search_url() -> String {
+        "https://api.opensuse.org/search/request?match=source%5B%40package%3D%27broken%27%5D%20and%20state%5B%40name%3D%27accepted%27%5D%20and%20action%5B%40type%3D%27submit%27%5D"
+            .to_string()
+    }
+
+    /// The delete URL geectl builds for the hygiene delete (see
+    /// `tests/test_hygiene.rs` for the encoding).
+    const DELETE_URL: &str = "https://api.opensuse.org/source/home:alice/broken?comment=freshcrab%20hygiene%3A%20long-broken%20package%2C%20never%20integrated%20%28no%20successful%20build%20in%2090%20days%29";
+
+    /// The open-requests search URL geectl builds for the delete
+    /// pre-check.
+    fn open_requests_url() -> String {
+        let http = FakeHttpClient::new();
+        let obs = obs_with_creds(&http);
+        obs.package_requests_search_url("home:alice", "broken")
+            .unwrap()
+    }
+
+    /// Canned OBS responses for a hygiene sweep of `home:alice`.
+    fn hygiene_http() -> FakeHttpClient {
+        let cutoff = HYGIENE_NOW - BROKEN_DURATION_SECS;
+        FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &alice_meta(),
+            )
+            .with(
+                "https://api.opensuse.org/public/source/home:alice",
+                "<directory><entry name=\"broken\"/></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/build/home:alice/_result?multibuild=1&locallink=1",
+                &alice_results(),
+            )
+            .with(
+                &jobhist_url("openSUSE_Leap_15.6"),
+                &jobhist_xml(cutoff - 1000),
+            )
+            .with(
+                &jobhist_url("openSUSE_Leap_15.5"),
+                &jobhist_xml(cutoff - 1000),
+            )
+            .with(
+                &jobhist_url("openSUSE_Tumbleweed"),
+                &jobhist_xml(cutoff - 1000),
+            )
+            .with(
+                &accepted_search_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6/_meta",
+                404,
+                "",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.5/_meta",
+                concat!(
+                    "<project name=\"openSUSE:Leap:15.5\">",
+                    "<repository name=\"standard\">",
+                    "<path project=\"openSUSE:Leap:15.5\" repository=\"standard\"/>",
+                    "<arch>x86_64</arch></repository></project>"
+                ),
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                concat!(
+                    "<project name=\"openSUSE:Factory\">",
+                    "<repository name=\"snapshot\">",
+                    "<path project=\"openSUSE:Factory\" repository=\"snapshot\"/>",
+                    "<arch>x86_64</arch></repository></project>"
+                ),
+            )
+    }
+
+    #[test]
+    fn cleanup_disabled_notifier_records_no_first_seen() {
+        // A disabled notifier records nothing, so with no
+        // notification channel configured nothing becomes due and
+        // nothing is enforced — the grace period must never run
+        // for an entry the maintainer was not told about.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue.set_notifier(Notifier::with_urls(
+            None,
+            None,
+            Arc::new(FakeHttpClient::new()),
+        ));
+        let http = hygiene_http();
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        run_cleanup_if_due(
+            &obs,
+            &config,
+            &mut queue,
+            path.to_str().unwrap(),
+            HYGIENE_NOW,
+            &live(),
+            false,
+        );
+        assert!(queue.hygiene_first_seen().is_empty());
+    }
+
+    #[test]
+    fn cleanup_enabled_notifier_records_first_seen_and_notifies() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, client) = test_notifier();
+        queue.set_notifier(notifier);
+        let http = hygiene_http();
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        run_cleanup_if_due(
+            &obs,
+            &config,
+            &mut queue,
+            path.to_str().unwrap(),
+            HYGIENE_NOW,
+            &live(),
+            false,
+        );
+        let first_seen = queue.hygiene_first_seen();
+        assert_eq!(first_seen.len(), 2);
+        assert_eq!(first_seen.get("pkg:home:alice/broken"), Some(&HYGIENE_NOW));
+        assert_eq!(
+            first_seen.get("repo:home:alice/openSUSE_Leap_15.6"),
+            Some(&HYGIENE_NOW)
+        );
+        // The notifications were recorded: flushing sends them to
+        // both channels.
+        queue.notifier().flush(&live());
+        let posted = client.posted();
+        assert!(posted
+            .iter()
+            .any(|(_, body)| body.contains("home:alice/broken")));
+        assert!(posted
+            .iter()
+            .any(|(_, body)| body.contains("home:alice/openSUSE_Leap_15.6")));
+    }
+
+    #[test]
+    fn cleanup_clears_first_seen_for_enforced_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        // Both entries are due: first seen more than a grace
+        // period ago.
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+        );
+        let http = hygiene_http()
+            .with(
+                &open_requests_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_delete(DELETE_URL, "<status code=\"ok\"/>")
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                "<status code=\"ok\"/>",
+            );
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        run_cleanup_if_due(
+            &obs,
+            &config,
+            &mut queue,
+            path.to_str().unwrap(),
+            HYGIENE_NOW,
+            &live(),
+            true,
+        );
+        // Both landed, so their first-seen records are cleared: a
+        // stale sweep read cannot re-attempt the deletes.
+        assert!(queue.hygiene_first_seen().is_empty());
+        assert_eq!(http.deletes(), vec![DELETE_URL.to_string()]);
+        assert_eq!(http.puts().len(), 1);
+    }
+
+    #[test]
+    fn rollback_hygiene_first_seen_drops_only_the_given_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), 1000);
+        queue.set_hygiene_first_seen("pkg:home:alice/other".to_string(), 1000);
+        rollback_hygiene_first_seen(&mut queue, &["pkg:home:alice/broken".to_string()]);
+        assert!(!queue
+            .hygiene_first_seen()
+            .contains_key("pkg:home:alice/broken"));
+        assert!(queue
+            .hygiene_first_seen()
+            .contains_key("pkg:home:alice/other"));
+    }
+
+    #[test]
+    fn cleanup_failed_entries_keep_first_seen() {
+        // Both entries are due but the enforcement fails (no
+        // canned delete or meta write): the first-seen records
+        // stay, so the next trigger retries them.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+        );
+        let http = hygiene_http().with(
+            &open_requests_url(),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        run_cleanup_if_due(
+            &obs,
+            &config,
+            &mut queue,
+            path.to_str().unwrap(),
+            HYGIENE_NOW,
+            &live(),
+            true,
+        );
+        assert_eq!(queue.hygiene_first_seen().len(), 2);
+        // Enforcement was genuinely attempted (and failed): the
+        // delete and the meta write were both tried.
+        assert!(!http.deletes().is_empty());
+        assert!(!http.puts().is_empty());
+    }
+
+    #[test]
+    fn cleanup_dry_run_keeps_first_seen_for_due_entries() {
+        // Due entries in a dry run are listed, not executed: their
+        // first-seen records stay, so they are still due when live.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, _client) = test_notifier();
+        queue.set_notifier(notifier);
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+        );
+        queue.set_hygiene_first_seen(
+            "repo:home:alice/openSUSE_Leap_15.6".to_string(),
+            HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
+        );
+        let http = hygiene_http();
+        let obs = obs_with_creds(&http);
+        let config = hygiene_config();
+        run_cleanup_if_due(
+            &obs,
+            &config,
+            &mut queue,
+            path.to_str().unwrap(),
+            HYGIENE_NOW,
+            &live(),
+            false,
+        );
+        assert_eq!(queue.hygiene_first_seen().len(), 2);
+        assert!(http.deletes().is_empty());
+        assert!(http.puts().is_empty());
+    }
+
+    #[test]
+    fn finish_cycle_save_flushes_and_keeps_first_seen_on_success() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, client) = test_notifier();
+        queue.set_notifier(notifier);
+        assert!(queue.notifier().notify(&NotifyEvent::hygiene_package(
+            "home:alice",
+            "broken",
+            "long-broken",
+            HYGIENE_NOW
+        )));
+        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), HYGIENE_NOW);
+        assert!(finish_cycle_save(
+            &mut queue,
+            &live(),
+            &["pkg:home:alice/broken".to_string()]
+        ));
+        assert!(!client.posted().is_empty());
+        assert!(queue
+            .hygiene_first_seen()
+            .contains_key("pkg:home:alice/broken"));
+    }
+
+    #[test]
+    fn finish_cycle_save_rolls_back_first_seen_on_failure() {
+        // Force the save to fail: the queue path becomes a
+        // directory, so the atomic rename fails.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let (notifier, client) = test_notifier();
+        queue.set_notifier(notifier);
+        assert!(queue.notifier().notify(&NotifyEvent::hygiene_package(
+            "home:alice",
+            "broken",
+            "long-broken",
+            HYGIENE_NOW
+        )));
+        queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), HYGIENE_NOW);
+        queue.set_hygiene_first_seen("pkg:home:alice/other".to_string(), HYGIENE_NOW);
+        // The save creates the file, so remove it first.
+        queue.save(&live()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!finish_cycle_save(
+            &mut queue,
+            &live(),
+            &["pkg:home:alice/broken".to_string()]
+        ));
+        // The pending event was discarded, not sent, and only the
+        // recorded key was rolled back.
+        assert!(client.posted().is_empty());
+        assert!(!queue
+            .hygiene_first_seen()
+            .contains_key("pkg:home:alice/broken"));
+        assert!(queue
+            .hygiene_first_seen()
+            .contains_key("pkg:home:alice/other"));
+        let _ = std::fs::remove_dir(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.to_str().unwrap()));
     }
 }
