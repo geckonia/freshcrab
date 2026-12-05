@@ -1945,15 +1945,23 @@ impl Queue {
 
     /// Record when a hygiene entry first qualified (unix seconds)
     /// and the reason it was notified with. The store persists it
-    /// on the next save.
-    pub fn set_hygiene_first_seen(&mut self, key: String, now: u64, reason: String) {
+    /// on the next save. Returns the record this replaced, if the
+    /// entry was already first-seen (a re-qualification on changed
+    /// evidence): the caller keeps it so a failed save can restore
+    /// it instead of dropping the entry's history.
+    pub fn set_hygiene_first_seen(
+        &mut self,
+        key: String,
+        now: u64,
+        reason: String,
+    ) -> Option<HygieneFirstSeen> {
         self.cleanup_hygiene_first_seen.insert(
             key,
             HygieneFirstSeen {
                 first_seen: now,
                 notified_reason: reason,
             },
-        );
+        )
     }
 
     /// Forget a hygiene entry's first-qualified time: it stopped

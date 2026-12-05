@@ -543,26 +543,40 @@ pub fn poll_and_ingest(
     Ok(summary)
 }
 
-/// Drop first-seen records a cleanup run just set, when the
-/// cycle's save failed: the notifications recorded with them were
-/// discarded with the pending events, so a later save must not
-/// persist records for undelivered notifications — the entries
-/// would then become due without ever being notified. The next
-/// trigger re-qualifies them as newly qualified and notifies
-/// again. Mirrors the review queue's marker rollback on a failed
-/// save (see `notify_expired_cooldowns`).
-fn rollback_hygiene_first_seen(queue: &mut Queue, keys: &[String]) {
-    for key in keys {
-        queue.remove_hygiene_first_seen(key);
+/// Undo the first-seen changes a cleanup run made, when the
+/// cycle's save failed: a key the run recorded brand-new is
+/// dropped, and a key the run re-qualified gets back the record
+/// it replaced. The notifications recorded with the new records
+/// were discarded with the pending events, so a later save must
+/// not persist records for undelivered notifications — the entries
+/// would then become due without ever being notified. But the
+/// replaced record was already notified and saved: dropping it
+/// would restart the entry's grace and re-notify it from scratch.
+/// The next trigger re-qualifies the dropped keys as newly
+/// qualified and notifies again. Mirrors the review queue's marker
+/// rollback on a failed save (see `notify_expired_cooldowns`).
+fn rollback_hygiene_first_seen(queue: &mut Queue, recorded: &[(String, Option<HygieneFirstSeen>)]) {
+    for (key, replaced) in recorded {
+        match replaced {
+            Some(record) => {
+                queue.set_hygiene_first_seen(
+                    key.clone(),
+                    record.first_seen,
+                    record.notified_reason.clone(),
+                );
+            }
+            None => queue.remove_hygiene_first_seen(key),
+        }
     }
 }
 
 /// Save the queue at the end of a cycle: flush the recorded
 /// notifications after a successful save, and on a failed save
-/// discard the pending events and roll back the first-seen records
-/// the cleanup just set (see [`rollback_hygiene_first_seen`]) — a
-/// later save must not persist records for notifications that were
-/// discarded. The last-run time is set by the cleanup run before
+/// discard the pending events and restore the first-seen records
+/// the cleanup just set or replaced (see
+/// [`rollback_hygiene_first_seen`]) — a later save must not
+/// persist records for notifications that were discarded. The
+/// last-run time is set by the cleanup run before
 /// the save, so the save persists it: the next cycle reloads the
 /// store from disk, and a last-run set only in memory would be
 /// reverted by the reload and the timer would fire every cycle.
@@ -574,7 +588,7 @@ fn rollback_hygiene_first_seen(queue: &mut Queue, keys: &[String]) {
 fn finish_cycle_save(
     queue: &mut Queue,
     dry_run: &DryRun,
-    newly_recorded: &[String],
+    newly_recorded: &[(String, Option<HygieneFirstSeen>)],
     prev_last_run: Option<u64>,
 ) -> bool {
     match queue.save(dry_run) {
@@ -671,12 +685,14 @@ fn hold_undelivered_due(
     }
 }
 
-/// What a cleanup run returns: the first-seen keys it recorded
-/// (the caller rolls them back when the cycle's save fails) and
-/// the last-run time it replaced (the caller restores it when the
-/// save fails, so a failed save never advances the timer).
+/// What a cleanup run returns: the first-seen keys it recorded,
+/// each with the record it replaced if the entry was already
+/// first-seen (the caller restores those when the cycle's save
+/// fails, and drops the brand-new keys) and the last-run time it
+/// replaced (the caller restores it when the save fails, so a
+/// failed save never advances the timer).
 pub struct CleanupRun {
-    pub newly_recorded: Vec<String>,
+    pub newly_recorded: Vec<(String, Option<HygieneFirstSeen>)>,
     pub prev_last_run: Option<u64>,
 }
 
@@ -702,7 +718,8 @@ pub struct CleanupRun {
 /// whose notification was lost to a restart is re-notified rather
 /// than blocked forever. Returns the first-seen keys this run
 /// recorded and the last-run time it replaced: the caller rolls
-/// the keys back when the cycle's save fails, since the
+/// the keys back when the cycle's save fails (restoring the
+/// records they replaced, dropping the brand-new keys), since the
 /// notifications recorded with them were discarded with the
 /// pending events, and restores the last-run time when the save
 /// fails. A sweep that ran sets the last-run time here, before
@@ -774,8 +791,9 @@ pub fn run_cleanup_if_due(
                 // so the entry is re-notified with a fresh
                 // fingerprint at the next trigger instead.
                 if queue.notifier().notify(&event) {
-                    queue.set_hygiene_first_seen(entry.key.clone(), now, entry.reason.clone());
-                    newly_recorded.push(entry.key.clone());
+                    let replaced =
+                        queue.set_hygiene_first_seen(entry.key.clone(), now, entry.reason.clone());
+                    newly_recorded.push((entry.key.clone(), replaced));
                 } else if !queue.notifier().enabled() {
                     eprintln!(
                         "cleanup: notifier disabled, cannot notify about {} — first-seen not recorded, entry will not be enforced",
@@ -2087,13 +2105,51 @@ mod tests {
         let mut queue = tmp_queue(dir.path());
         queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), 1000, String::new());
         queue.set_hygiene_first_seen("pkg:home:alice/other".to_string(), 1000, String::new());
-        rollback_hygiene_first_seen(&mut queue, &["pkg:home:alice/broken".to_string()]);
+        rollback_hygiene_first_seen(&mut queue, &[("pkg:home:alice/broken".to_string(), None)]);
         assert!(!queue
             .hygiene_first_seen()
             .contains_key("pkg:home:alice/broken"));
         assert!(queue
             .hygiene_first_seen()
             .contains_key("pkg:home:alice/other"));
+    }
+
+    #[test]
+    fn rollback_hygiene_first_seen_restores_replaced_record() {
+        // The entry was first-seen long ago for old evidence; the
+        // run re-qualified it on new evidence, replacing the
+        // record. A failed save must put the old record back, not
+        // drop the entry's history: the old notification was
+        // already delivered, and dropping it would restart the
+        // grace and re-notify from scratch.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            1000,
+            "long-broken in openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
+                .to_string(),
+        );
+        let replaced = queue.set_hygiene_first_seen(
+            "pkg:home:alice/broken".to_string(),
+            2000,
+            "long-broken in openSUSE_Slowroll (failed), openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
+                .to_string(),
+        );
+        rollback_hygiene_first_seen(
+            &mut queue,
+            &[("pkg:home:alice/broken".to_string(), replaced)],
+        );
+        assert_eq!(
+            queue
+                .hygiene_first_seen()
+                .get("pkg:home:alice/broken"),
+            Some(&HygieneFirstSeen {
+                first_seen: 1000,
+                notified_reason: "long-broken in openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
+                    .to_string(),
+            })
+        );
     }
 
     #[test]
@@ -2375,7 +2431,7 @@ mod tests {
         assert!(finish_cycle_save(
             &mut queue,
             &live(),
-            &["pkg:home:alice/broken".to_string()],
+            &[("pkg:home:alice/broken".to_string(), None)],
             Some(1000)
         ));
         assert!(!client.posted().is_empty());
@@ -2421,7 +2477,7 @@ mod tests {
         assert!(!finish_cycle_save(
             &mut queue,
             &live(),
-            &["pkg:home:alice/broken".to_string()],
+            &[("pkg:home:alice/broken".to_string(), None)],
             Some(1000),
         ));
         // The pending event was discarded, not sent, and only the
