@@ -14,13 +14,23 @@
 //! area owns all record fields; this module computes verdicts and
 //! the daemon core wires them into the store.
 //!
-//! The check list is the skill's 18 red-able checks, in `gate.sh`
+//! The check list is the skill's 16 red-able checks, in `gate.sh`
 //! order — `target`, `tracked`, `skill-scripts`, `parse-surface`
 //! (never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`, `changes-guard`,
-//! `changes-patches`, `changes-range` (note only), `build-summary`,
-//! `spec-notices`, `spec-header`, `spec-comments`, `patch-tags`,
-//! `changes-entry`, `source-binaries`.
+//! `changes-range` (note only), `build-summary`, `spec-notices`,
+//! `spec-header`, `spec-comments`, `patch-tags`, `changes-entry`.
+//! Two checks the old 18-check inventory carried are gone, and the
+//! inventory is pinned to the merged skill state (skill PR #193
+//! head `0e8a9cf`, re-derived from `gate.sh` there, not from the
+//! `a6b1841` inventory): `changes-patches` left in #193 — the
+//! patch-mention rule is now rule V4 (`PatchesMentionedInChangelog`)
+//! of `geectl changelog validate`, judged by that leaf with target
+//! args — and `source-binaries` left
+//! in skill commit `69f0708` with the gate's `--rpms` flow: a
+//! shipped prebuilt binary is refused by the RPM check over the
+//! built RPMs, which is the stamp's separable RPM-check
+//! sub-record, not a gate check.
 //! A gate that ends UNKNOWN-not-red (host limits: `rpmspec` and
 //! `%prep` execute package code, so without an OS-enforced sandbox
 //! on the host they end UNKNOWN) surfaces as "not proven on this
@@ -74,8 +84,6 @@ pub enum GateCheck {
     ChangelogValidate,
     /// The `.changes` guard (one entry per SR, net change) passes.
     ChangesGuard,
-    /// The `.changes` entries cover the patches.
-    ChangesPatches,
     /// The build summary is clean (only with a build log).
     BuildSummary,
     /// The spec notices (rpmlint notices in the spec) are sound.
@@ -88,8 +96,6 @@ pub enum GateCheck {
     PatchTags,
     /// The `.changes` entry describes the net change.
     ChangesEntry,
-    /// No unexpected binaries in the sources.
-    SourceBinaries,
     /// The parse surface (always rc 0, never red).
     ParseSurface,
     /// The changes range (a note, never red).
@@ -110,20 +116,18 @@ impl GateCheck {
             GateCheck::SpecCleaner => "spec-cleaner",
             GateCheck::ChangelogValidate => "changelog-validate",
             GateCheck::ChangesGuard => "changes-guard",
-            GateCheck::ChangesPatches => "changes-patches",
             GateCheck::BuildSummary => "build-summary",
             GateCheck::SpecNotices => "spec-notices",
             GateCheck::SpecHeader => "spec-header",
             GateCheck::SpecComments => "spec-comments",
             GateCheck::PatchTags => "patch-tags",
             GateCheck::ChangesEntry => "changes-entry",
-            GateCheck::SourceBinaries => "source-binaries",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
     }
 
-    /// True when the check can turn a run RED: the 18 checks. The
+    /// True when the check can turn a run RED: the 16 checks. The
     /// other two never redden a run — `parse-surface` always
     /// passes, `changes-range` is a note only.
     pub fn is_red_able(&self) -> bool {
@@ -132,7 +136,7 @@ impl GateCheck {
 
     /// The full check list, in the skill's (`gate.sh`) order:
     /// `parse-surface` runs 4th, right after `skill-scripts`, and
-    /// `changes-range` runs as a note right after `changes-patches`.
+    /// `changes-range` runs as a note right after `changes-guard`.
     pub fn all() -> Vec<GateCheck> {
         vec![
             GateCheck::Target,
@@ -146,7 +150,6 @@ impl GateCheck {
             GateCheck::SpecCleaner,
             GateCheck::ChangelogValidate,
             GateCheck::ChangesGuard,
-            GateCheck::ChangesPatches,
             GateCheck::ChangesRange,
             GateCheck::BuildSummary,
             GateCheck::SpecNotices,
@@ -154,7 +157,6 @@ impl GateCheck {
             GateCheck::SpecComments,
             GateCheck::PatchTags,
             GateCheck::ChangesEntry,
-            GateCheck::SourceBinaries,
         ]
     }
 }
@@ -771,15 +773,15 @@ mod tests {
     }
 
     #[test]
-    fn check_list_is_the_skills_eighteen_plus_two() {
+    fn check_list_is_the_skills_sixteen_plus_two() {
         let all = GateCheck::all();
-        assert_eq!(all.len(), 20);
-        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 18);
+        assert_eq!(all.len(), 18);
+        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 16);
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right
         // after skill-scripts, and changes-range runs as a note
-        // right after changes-patches.
+        // right after changes-guard.
         assert_eq!(all[3], GateCheck::ParseSurface);
         assert_eq!(all[9], GateCheck::ChangelogValidate);
         assert_eq!(
@@ -787,10 +789,16 @@ mod tests {
                 .position(|c| *c == GateCheck::ChangesRange)
                 .unwrap(),
             all.iter()
-                .position(|c| *c == GateCheck::ChangesPatches)
+                .position(|c| *c == GateCheck::ChangesGuard)
                 .unwrap()
                 + 1
         );
+        // The two checks the old inventory carried are gone:
+        // `changes-patches` is rule V4 of `changelog-validate`
+        // now, and `source-binaries` left with the gate's --rpms
+        // flow — neither name survives in the list.
+        assert!(!all.iter().any(|c| c.name() == "changes-patches"));
+        assert!(!all.iter().any(|c| c.name() == "source-binaries"));
     }
 
     fn gate_files() -> BTreeMap<String, String> {

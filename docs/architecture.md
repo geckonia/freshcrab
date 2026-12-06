@@ -537,9 +537,14 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   are fixed at the cause. Info-severity findings stay informational.
 - Pre-submit checks, one call, one verdict: target, tracked,
   skill-scripts, source_validator, download_files, rpmspec, prep,
-  spec-cleaner, changes-lint, changes-guard, changes-patches,
-  build-summary, spec-notices, spec-header, spec-comments, patch-tags,
-  changes-entry, source-binaries. A check that ends UNKNOWN (host
+  spec-cleaner, changelog-validate, changes-guard, build-summary,
+  spec-notices, spec-header, spec-comments, patch-tags,
+  changes-entry. The list is the skill's `gate.sh` at the merged
+  skill state (PR #193 head `0e8a9cf`): `changes-patches` is gone —
+  the patch-mention rule is rule V4 of `geectl changelog validate`
+  — and `source-binaries` is gone with the gate's `--rpms` flow
+  (a shipped prebuilt binary is refused by the RPM check over the
+  built RPMs). A check that ends UNKNOWN (host
   limits) is "not proven on this host", never green.
 - `rpmspec` and `%prep` run only inside an OS-enforced sandbox (no
   network, read-only inputs, fresh HOME, empty env); without a
