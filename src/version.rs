@@ -72,6 +72,82 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     compare_evr(candidate, current) == Ordering::Greater
 }
 
+/// The `Version:` field of one spec line, when the line sets it.
+/// A trailing comment is not part of the version: the value is the
+/// first whitespace token after the tag. This is the one reader both
+/// the Factory path and the review-queue bump classifier use — the
+/// two readers used to disagree on comments (the Factory reader
+/// kept the whole rest of the line, so `Version: 1.1 # comment`
+/// read as newer than `Version: 1.1` through rpmvercmp).
+/// A value that names the `version` macro (`%{version}` /
+/// `%version`) is returned as-is: it is not a version on its own,
+/// and callers that need a concrete version resolve it through
+/// `spec_version_macro_value` (or treat it as unavailable — see
+/// `is_version_macro_reference`).
+pub fn spec_version_line(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("Version:")?;
+    let version = rest.split('#').next().unwrap_or(rest).trim();
+    let version = version.split_whitespace().next().unwrap_or("");
+    if version.is_empty() {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+/// True for a version value that names the `version` macro
+/// (`%{version}` / `%version`) instead of stating a version.
+pub fn is_version_macro_reference(value: &str) -> bool {
+    value == "%{version}" || value == "%version"
+}
+
+/// The text after the macro name of a `%define` / `%global` line
+/// whose macro name is exactly `version`, or None when the line is
+/// not such a definition. The keyword and the name match
+/// ASCII-casefolded (spec macros are ASCII); the keyword needs a
+/// following space (`%defineversion` is a macro invocation, not a
+/// definition), and a name that merely mentions "version"
+/// (`%define foo_version 1`) does not match.
+fn version_macro_definition_rest(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    // `to_ascii_lowercase` preserves byte length, so offsets in the
+    // lowercased line are offsets in the original.
+    let lower = trimmed.to_ascii_lowercase();
+    let after_keyword = lower
+        .strip_prefix("%define")
+        .or_else(|| lower.strip_prefix("%global"))?;
+    if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_keyword = after_keyword.trim_start();
+    if after_keyword.split_whitespace().next() != Some("version") {
+        return None;
+    }
+    let name_start = trimmed.len() - after_keyword.len();
+    Some(&trimmed[name_start + "version".len()..])
+}
+
+/// True for a `%define` / `%global` whose macro name is exactly
+/// `version` — whether or not it carries a value.
+pub fn is_spec_version_macro(line: &str) -> bool {
+    version_macro_definition_rest(line).is_some()
+}
+
+/// The value of a `%define` / `%global version` definition: the
+/// first whitespace token after the macro name, with a trailing
+/// comment stripped — the same shape as `spec_version_line`.
+/// None when the line does not define the `version` macro, or when
+/// it defines it with no value.
+pub fn spec_version_macro_value(line: &str) -> Option<String> {
+    let rest = version_macro_definition_rest(line)?;
+    let value = rest.split('#').next().unwrap_or(rest).trim();
+    let value = value.split_whitespace().next().unwrap_or("");
+    if value.is_empty() {
+        return None;
+    }
+    Some(value.to_string())
+}
+
 /// Parse an RFC 3339 timestamp (`2021-03-04T05:06:07Z`, with an
 /// optional fractional second and a `Z` or numeric `±HH:MM` offset)
 /// into epoch seconds. Returns None for anything that is not a valid
@@ -280,5 +356,78 @@ mod tests {
         assert_eq!(parse_rfc3339_to_epoch("2021-02-30T00:00:00Z"), None);
         assert_eq!(parse_rfc3339_to_epoch("2021-03-04T05:06:07"), None);
         assert_eq!(parse_rfc3339_to_epoch("2021-03-04T25:06:07Z"), None);
+    }
+
+    #[test]
+    fn spec_version_line_reads_first_token() {
+        assert_eq!(
+            spec_version_line("Version:        1.1").as_deref(),
+            Some("1.1")
+        );
+        assert_eq!(spec_version_line("  Version: 1.1").as_deref(), Some("1.1"));
+        assert_eq!(spec_version_line("Version:").as_deref(), None);
+        assert_eq!(spec_version_line("Name: foo").as_deref(), None);
+    }
+
+    #[test]
+    fn spec_version_line_strips_trailing_comment() {
+        // The Factory reader used to keep the whole rest of the
+        // line, so a commented `Version:` read as newer than the
+        // same uncommented one through rpmvercmp.
+        assert_eq!(
+            spec_version_line("Version:        1.1 # comment").as_deref(),
+            Some("1.1")
+        );
+    }
+
+    #[test]
+    fn spec_version_line_returns_macro_reference_as_is() {
+        // A macro reference is not a version on its own; the
+        // caller resolves it (Factory) or ignores it (review queue).
+        assert_eq!(
+            spec_version_line("Version: %{version}").as_deref(),
+            Some("%{version}")
+        );
+        assert!(is_version_macro_reference("%{version}"));
+        assert!(is_version_macro_reference("%version"));
+        assert!(!is_version_macro_reference("1.1"));
+        assert!(!is_version_macro_reference("1.1%{?dist}"));
+    }
+
+    #[test]
+    fn spec_version_macro_value_reads_define() {
+        assert_eq!(
+            spec_version_macro_value("%define version 1.2").as_deref(),
+            Some("1.2")
+        );
+        assert_eq!(
+            spec_version_macro_value("%global version 1.2 # comment").as_deref(),
+            Some("1.2")
+        );
+        assert_eq!(
+            spec_version_macro_value("  %define   version   1.2").as_deref(),
+            Some("1.2")
+        );
+        assert_eq!(
+            spec_version_macro_value("%DEFINE Version 1.2").as_deref(),
+            Some("1.2")
+        );
+    }
+
+    #[test]
+    fn spec_version_macro_value_rejects_non_version_macros() {
+        assert_eq!(
+            spec_version_macro_value("%define foo_version 1").as_deref(),
+            None
+        );
+        assert_eq!(
+            spec_version_macro_value("%defineversion 1").as_deref(),
+            None
+        );
+        assert_eq!(spec_version_macro_value("%define version").as_deref(), None);
+        assert_eq!(spec_version_macro_value("Version: 1.1").as_deref(), None);
+        // ...but a bare `%define version` still defines the macro.
+        assert!(is_spec_version_macro("%define version"));
+        assert!(!is_spec_version_macro("%define foo_version 1"));
     }
 }

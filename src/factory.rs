@@ -16,14 +16,31 @@ use geectl::obs::ObsClient;
 pub const FACTORY_PROJECT: &str = "openSUSE:Factory";
 
 /// Extract the Version field from a spec file. Returns None if absent.
+/// The field is read through `crate::version::spec_version_line` —
+/// the one `Version:` reader, shared with the review-queue bump
+/// classifier — so a trailing comment is never part of the version.
+/// A `Version:` tag that names the `version` macro resolves against
+/// the spec's own `%define` / `%global version`: the tag names the
+/// macro, the define carries the value. An unresolvable reference
+/// yields None (the version is unavailable), never the literal
+/// `%{version}` — a literal macro reference compares as garbage
+/// through rpmvercmp.
 pub fn parse_spec_version(spec_text: &str) -> Option<String> {
+    // The define may sit anywhere in the file, so it is collected
+    // before the `Version:` tag is read.
+    let macro_version = spec_text
+        .lines()
+        .find_map(crate::version::spec_version_macro_value);
     for line in spec_text.lines() {
-        if let Some(rest) = line.strip_prefix("Version:") {
-            let version = rest.trim().to_string();
-            if !version.is_empty() {
-                return Some(version);
-            }
+        let Some(version) = crate::version::spec_version_line(line) else {
+            continue;
+        };
+        if crate::version::is_version_macro_reference(&version) {
+            // A value that is itself a macro reference is still not
+            // a version.
+            return macro_version.filter(|v| !v.starts_with('%'));
         }
+        return Some(version);
     }
     None
 }
@@ -79,6 +96,48 @@ mod tests {
     fn version_with_tilde() {
         let spec = "Version: 2.0~rc1\n";
         assert_eq!(parse_spec_version(spec), Some("2.0~rc1".to_string()));
+    }
+
+    #[test]
+    fn version_ignores_trailing_comment() {
+        let spec = "Name: foo\nVersion: 1.1 # comment\nRelease: 1\n";
+        assert_eq!(parse_spec_version(spec), Some("1.1".to_string()));
+    }
+
+    #[test]
+    fn version_with_leading_space() {
+        let spec = "Name: foo\n  Version: 1.1\nRelease: 1\n";
+        assert_eq!(parse_spec_version(spec), Some("1.1".to_string()));
+    }
+
+    #[test]
+    fn version_macro_resolves_from_define() {
+        let spec = "%define version 1.2\nName: foo\nVersion: %{version}\nRelease: 1\n";
+        assert_eq!(parse_spec_version(spec), Some("1.2".to_string()));
+    }
+
+    #[test]
+    fn version_macro_resolves_from_global() {
+        let spec = "%global version 1.4\nName: foo\nVersion: %{version}\n";
+        assert_eq!(parse_spec_version(spec), Some("1.4".to_string()));
+    }
+
+    #[test]
+    fn version_macro_unresolvable_is_none() {
+        let spec = "Name: foo\nVersion: %{version}\nRelease: 1\n";
+        assert_eq!(parse_spec_version(spec), None);
+    }
+
+    #[test]
+    fn version_macro_value_that_is_a_macro_is_none() {
+        let spec = "%define version %{major}.0\nName: foo\nVersion: %{version}\n";
+        assert_eq!(parse_spec_version(spec), None);
+    }
+
+    #[test]
+    fn version_macro_defined_after_tag() {
+        let spec = "Name: foo\nVersion: %{version}\n%define version 1.3\n";
+        assert_eq!(parse_spec_version(spec), Some("1.3".to_string()));
     }
 
     #[test]
