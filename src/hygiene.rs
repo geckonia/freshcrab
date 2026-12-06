@@ -37,7 +37,9 @@ use crate::factory::FACTORY_PROJECT;
 use crate::http::map_obs_credentials_error;
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
-use geectl::membership::{MembershipClient, MembershipKind, MembershipsByPerson};
+use geectl::membership::{
+    MembershipClient, MembershipKind, MembershipsByPerson, SkippedMembership,
+};
 use geectl::obs::{
     BuildResult, JobHistoryEntry, ObsClient, PackageBuildStatus, ProjectMeta, Repository, Request,
     RequestAction, RequestSearch, RequestState, ResultsQuery,
@@ -814,6 +816,14 @@ fn lookup_maintained_projects(obs: &ObsClient, login: &str) -> Result<Vec<String
         kind: Some(MembershipKind::Project),
         backend: Some(PersonBackend::Obs),
     })?;
+    // A meta read that 404s skips the project instead of failing
+    // the list: the skip is reported, one stderr line each, like
+    // the pull-request search reports its skipped items — a
+    // vanished project must be visible, never silently missing
+    // from the sweep.
+    for skipped in &list.skipped_items {
+        eprintln!("{}", skipped_maintained_project_line(skipped));
+    }
     Ok(list
         .rows
         .into_iter()
@@ -823,6 +833,18 @@ fn lookup_maintained_projects(obs: &ObsClient, login: &str) -> Result<Vec<String
         .filter(|row| row.kind == MembershipKind::Project)
         .map(|row| row.name)
         .collect())
+}
+
+/// One stderr line for a maintained project skipped on a failed
+/// meta read-back: the reference the search carried and the error
+/// that skipped it. Newlines are stripped, so a server-supplied
+/// reference or error cannot break the log line.
+fn skipped_maintained_project_line(skipped: &SkippedMembership) -> String {
+    format!(
+        "hygiene: skipped maintained project {}: {}",
+        crate::notify::strip_newlines(&skipped.reference),
+        crate::notify::strip_newlines(&skipped.error)
+    )
 }
 
 /// Resolve the projects a hygiene run sweeps (issue #119): the
@@ -1303,6 +1325,61 @@ mod tests {
         let failing = |_: &str| Err(MAINTAINED_PROJECTS_LOOKUP_FAILED.to_string());
         let err = resolve_hygiene_projects(&cfg, &[], Some("bob"), &failing).unwrap_err();
         assert_eq!(err, MAINTAINED_PROJECTS_LOOKUP_FAILED);
+    }
+
+    #[test]
+    fn skipped_maintained_project_line_names_the_reference_and_reason() {
+        let line = skipped_maintained_project_line(&SkippedMembership {
+            reference: "home:gone\n".to_string(),
+            kind: ErrorKind::NotFound,
+            error: "http status: 404 for https://api.opensuse.org/source/home:gone/_meta\n"
+                .to_string(),
+        });
+        assert_eq!(
+            line,
+            "hygiene: skipped maintained project home:gone: http status: 404 for https://api.opensuse.org/source/home:gone/_meta"
+        );
+    }
+
+    #[test]
+    fn lookup_maintained_projects_skips_a_404_project_and_keeps_the_live_one() {
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/project?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                "<collection matches=\"2\"><project name=\"home:bob\"><title>home:bob</title></project><project name=\"home:gone\"><title>home:gone</title></project></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/home:bob/_meta",
+                "<project name=\"home:bob\"><person userid=\"bob\" role=\"maintainer\"/></project>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/home:gone/_meta",
+                404,
+                "",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        // The 404 project is skipped, not failed: the lookup
+        // succeeds with the live project only. The skip itself is
+        // reported on stderr by the lookup (one line per skipped
+        // project); stderr is not captured here, so the line's
+        // shape is pinned by
+        // `skipped_maintained_project_line_names_the_reference_and_reason`
+        // above.
+        assert_eq!(
+            lookup_maintained_projects(&obs, "bob").unwrap(),
+            vec!["home:bob".to_string()]
+        );
     }
 
     #[test]
