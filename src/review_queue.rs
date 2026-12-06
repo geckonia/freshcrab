@@ -167,7 +167,9 @@
 //! `PullRequestClient::comment` library call plus a grace record
 //! on the queue record — a comment and a deadline, never a
 //! merge: the owner gets the grace period to fix the trivial
-//! finding, and the agent follows up after it. The tier is a
+//! finding. The follow-up after the grace is a later stage (7b),
+//! not built here: this stage comments and records the grace,
+//! and nothing consumes `grace_until` yet. The tier is a
 //! read, not a guess: the maintainers of the target package
 //! (`maintainers(project, package)`, the union of the OBS
 //! `_meta` and git `_maintainership.json` indexes) — a
@@ -490,7 +492,8 @@ pub struct ReviewRecord {
     pub cooldown_expired_notified: bool,
     /// The trivial-fix grace deadline for this record (epoch
     /// seconds, like `updated_at`): the owner has until then to
-    /// fix the trivial finding before the agent follows up.
+    /// fix the trivial finding. Nothing consumes the deadline yet
+    /// (the follow-up is stage 7b).
     /// None until the Accept stage starts a grace period for an
     /// `accept-trivial` classification. The grace restarts only
     /// when the classification fingerprint moves (see
@@ -4346,17 +4349,27 @@ fn parse_diff(text: &str) -> DiffSignal {
             }
         });
 
-    // Trivial-only: the diff touches nothing but the changelog.
-    // A changelog-only diff changes wording and format only, by
-    // construction — but only when the whole diff was inspected
-    // (a truncated diff may hide anything in its tail) and no
-    // CVE is named (a changelog entry naming a CVE it does not
-    // fix is a content claim, not wording). The `files` check
-    // covers spec, patch, and new-file changes: a touched spec,
-    // patch, or new file never ends in `.changes`.
+    // Trivial-only: the diff touches nothing but the changelog,
+    // and only adds to it. A changelog-only diff changes wording
+    // and format only, by construction — but only when the whole
+    // diff was inspected (a truncated diff may hide anything in
+    // its tail), no CVE is named (a changelog entry naming a CVE
+    // it does not fix is a content claim, not wording), and every
+    // changed changelog line is an addition: a deletion removes
+    // content, it does not reword it — and a removed line naming
+    // a CVE is never scanned (CVEs are collected from added
+    // lines only). The `files` check covers spec and patch
+    // changes; a new `.changes` file is not trivial-only either
+    // (its content is new, not a wording tweak of existing
+    // entries).
     let trivial_only = changelog_changed
         && !files.is_empty()
         && files.iter().all(|f| f.ends_with(".changes"))
+        && !new_files.iter().any(|f| f.ends_with(".changes"))
+        && changed
+            .iter()
+            .filter(|(path, _, _, _)| path.ends_with(".changes"))
+            .all(|(_, added, _, _)| *added)
         && cve_ids.is_empty()
         && !tarball_changed
         && !truncated;
@@ -6124,13 +6137,6 @@ impl ArmSummary<AcceptInstanceReport> for AcceptReport {
     }
 }
 
-/// Grace days for the package tier: the package maintainer gets
-/// a week to fix a trivial finding.
-const GRACE_DAYS_PACKAGE: u64 = 7;
-/// Grace days for the factory tier: no package maintainer
-/// exists, so the factory maintainer gets a day.
-const GRACE_DAYS_FACTORY: u64 = 1;
-
 /// The executor id the review stages lock records under: the
 /// assignment lock names the executor holding the item.
 const REVIEWER_EXECUTOR: &str = "reviewer";
@@ -7337,18 +7343,21 @@ fn act_accept_trivial_with_scan(
 
 /// Resolve the trivial-fix grace tier for a snapshot from the
 /// authority indexes: the maintainers of the target package.
-/// Returns the tier and its days: a non-empty maintainer list
-/// is the package tier (7 days), an empty list the factory tier
-/// (1 day). The project tier (3 days) is unreachable through
-/// this read — the maintainer read cannot tell a project
-/// maintainer from a package one — so a project-maintained
-/// package gets the package tier, never a shorter grace.
-/// The error names why the tier could not be resolved: a
-/// target that does not split into project/package, or a failed
-/// maintainer read. Both fail closed in the caller.
+/// Returns the tier and its days from the record's
+/// `GracePeriods` (package 7, project 3, factory 1): a
+/// non-empty maintainer list is the package tier, an empty list
+/// the factory tier. The days live in one place — the record's
+/// grace periods — never in stage constants. The project tier
+/// (3 days) is unreachable through this read — the maintainer
+/// read cannot tell a project maintainer from a package one —
+/// so a project-maintained package gets the package tier, never
+/// a shorter grace. The error names why the tier could not be
+/// resolved: a target that does not split into project/package,
+/// or a failed maintainer read. Both fail closed in the caller.
 fn resolve_grace_tier(
     source: &dyn PullRequestSource,
     snapshot: &SignalSnapshot,
+    grace_periods: &GracePeriods,
 ) -> Result<(&'static str, u64), String> {
     let Some((project, package)) = split_project_package(&snapshot.target_repository) else {
         return Err(format!(
@@ -7359,9 +7368,9 @@ fn resolve_grace_tier(
     match source.maintainers(project, package) {
         Ok(maintainers) => {
             if maintainers.is_empty() {
-                Ok(("factory", GRACE_DAYS_FACTORY))
+                Ok(("factory", grace_periods.factory_maintainer_days))
             } else {
-                Ok(("package", GRACE_DAYS_PACKAGE))
+                Ok(("package", grace_periods.package_maintainer_days))
             }
         }
         Err(e) => Err(format!("maintainer read failed: {e}")),
@@ -7619,7 +7628,7 @@ pub fn accept_trivial_on(
             report.escalated += 1;
             continue;
         }
-        let (tier, days) = match resolve_grace_tier(source, &snapshot) {
+        let (tier, days) = match resolve_grace_tier(source, &snapshot, &record.grace_periods) {
             Ok(tier) => tier,
             Err(reason) => {
                 eprintln!(
@@ -7631,8 +7640,9 @@ pub fn accept_trivial_on(
             }
         };
         let base_body = triage_comment_body(&snapshot, &verdict);
+        let day_word = if days == 1 { "day" } else { "days" };
         let body = format!(
-            "{base_body}\ngrace: the owner has {days} days ({tier} maintainer) to fix the trivial finding before the agent follows up."
+            "{base_body}\ngrace: the owner has {days} {day_word} ({tier} maintainer) to fix the trivial finding."
         );
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
@@ -8015,6 +8025,9 @@ mod tests {
         /// exercised by failing the second `show` only.
         show_calls: std::cell::Cell<usize>,
         fail_show_on_call: std::cell::Cell<Option<usize>>,
+        /// Whether `comment` fails: the failed-post path is
+        /// exercised by failing the post itself.
+        fail_comment: std::cell::Cell<bool>,
     }
 
     impl FakeSource {
@@ -8038,11 +8051,17 @@ mod tests {
                 requested_reviews: std::cell::RefCell::new(Vec::new()),
                 show_calls: std::cell::Cell::new(0),
                 fail_show_on_call: std::cell::Cell::new(None),
+                fail_comment: std::cell::Cell::new(false),
             }
         }
 
         fn with_fail_show_on_call(self, call: usize) -> Self {
             self.fail_show_on_call.set(Some(call));
+            self
+        }
+
+        fn with_fail_comment(self) -> Self {
+            self.fail_comment.set(true);
             self
         }
 
@@ -8240,6 +8259,12 @@ mod tests {
             body: &str,
             dry_run: &geectl::obs::DryRun,
         ) -> Result<Option<ReviewComment>, GeectlError> {
+            if self.fail_comment.get() {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "fake source fails comment",
+                ));
+            }
             if dry_run.enabled() {
                 return Ok(None);
             }
@@ -11526,6 +11551,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_diff_trivial_only_needs_added_lines() {
+        // A deletion-only changelog diff is not wording/format:
+        // it removes content. The CVE named only in a removed
+        // line is never scanned, so the added-only arm is what
+        // keeps it out of the trivial path.
+        let deleted = parse_diff(
+            "diff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,6 +1,3 @@\n -------------------------------------------------------------------\n Tue Nov 24 2026 someone@example.com\n \n-- Fix CVE-2026-12345: heap overflow\n--\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n",
+        );
+        assert_eq!(deleted.files, vec!["foo.changes"]);
+        assert!(deleted.changelog_changed);
+        assert!(!deleted.trivial_only);
+    }
+
+    #[test]
+    fn parse_diff_trivial_only_excludes_new_changes_file() {
+        // A brand-new .changes file is new content, not a wording
+        // tweak of existing entries.
+        let diff = parse_diff(
+            "diff --git a/foo.changes b/foo.changes\nnew file mode 100644\nindex 000..444\n--- /dev/null\n+++ b/foo.changes\n@@ -0,0 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- New package.\n+\n",
+        );
+        assert_eq!(diff.files, vec!["foo.changes"]);
+        assert_eq!(diff.new_files, vec!["foo.changes"]);
+        assert!(diff.changelog_changed);
+        assert!(!diff.trivial_only);
+    }
+
+    #[test]
     fn parse_diff_spec_plus_patch_is_not_a_bump() {
         let diff = parse_diff(PATCH_DIFF);
         assert!(diff.spec_changed);
@@ -14527,7 +14579,7 @@ mod tests {
         assert!(source.posted()[0]
             .1
             .body
-            .contains("grace: the owner has 1 days (factory maintainer)"));
+            .contains("grace: the owner has 1 day (factory maintainer)"));
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("factory"));
         assert_eq!(record.grace_until.as_deref(), Some("87400"));
@@ -14694,7 +14746,7 @@ mod tests {
         let snapshot = trivial_snapshot();
         let verdict = classify(&ruleset, &snapshot);
         let body = format!(
-            "{}\ngrace: the owner has 7 days (package maintainer) to fix the trivial finding before the agent follows up.",
+            "{}\ngrace: the owner has 7 days (package maintainer) to fix the trivial finding.",
             triage_comment_body(&snapshot, &verdict)
         );
         let server_comment = ReviewComment {
@@ -14733,6 +14785,215 @@ mod tests {
         assert_eq!(record.action_history.len(), 1);
         assert_eq!(record.action_history[0].id, "99");
         assert_eq!(record.grace_tier.as_deref(), Some("package"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_restarts_grace_when_fingerprint_moves() {
+        let path = tmp_path("accept-fingerprint-move");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let first = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(first.graces_started, 1);
+        let first_fingerprint = queue
+            .find("default", "obs:123")
+            .unwrap()
+            .grace_fingerprint
+            .clone();
+        // The submission changes (a version appears in the
+        // snapshot): the verdict is still accept-trivial, but the
+        // fingerprint moves, so the comment posts again and the
+        // grace restarts instead of being skipped as unchanged.
+        let mut moved = trivial_snapshot();
+        moved.diff.new_version = Some("1.0".to_string());
+        queue.set_signal_snapshot("default", "obs:123", serde_json::to_value(moved).unwrap());
+        let second = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            2000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(second.posted, 1);
+        assert_eq!(second.skipped_unchanged, 0);
+        assert_eq!(second.graces_started, 1);
+        assert_eq!(source.posted().len(), 2);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_until.as_deref(), Some("606800"));
+        assert_ne!(record.grace_fingerprint, first_fingerprint);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_failed_post_starts_no_grace() {
+        let path = tmp_path("accept-post-fail");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_fail_comment();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.failed, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "triaged");
+        assert!(record.grace_until.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_skips_stale_verdict() {
+        let path = tmp_path("accept-stale");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // The stored verdict no longer matches the ruleset (the
+        // rule was renamed since classification): the stage
+        // skips, never acts on a stale verdict.
+        assert!(queue.set_classification(
+            "default",
+            "obs:123",
+            "auto",
+            "accept-trivial",
+            Some("clean-bump"),
+            "2"
+        ));
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_skips_closed_request() {
+        let path = tmp_path("accept-closed");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let pr = fake_pr(
+            PullRequestRef::Obs(123),
+            PullRequestStatus::Merged,
+            "devel:foo/foo",
+            None,
+        );
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(pr))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_skips_not_refreshed() {
+        let path = tmp_path("accept-not-refreshed");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            Some("run-token"),
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.skipped_not_refreshed, 1);
+        assert!(source.posted().is_empty());
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
