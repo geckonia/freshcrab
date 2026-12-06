@@ -5823,6 +5823,10 @@ pub enum ReviewStage {
     Comment,
     RequestChanges,
     Accept,
+    /// The grace-expiry follow-up (stage 7b): acts on records
+    /// whose trivial-fix grace expired, after a human approved
+    /// the exact reviewed revision.
+    FollowUp,
 }
 
 impl ReviewStage {
@@ -5832,14 +5836,16 @@ impl ReviewStage {
             ReviewStage::Comment => "comment",
             ReviewStage::RequestChanges => "request-changes",
             ReviewStage::Accept => "accept",
+            ReviewStage::FollowUp => "follow-up",
         }
     }
 }
 
 /// True when a review stage is ready to run: its config flag is
 /// on, every earlier stage is on too (stages start in order:
-/// comment, then request-changes, then accept), and `report_only`
-/// is off. Off is the normal state, not an error: it returns
+/// comment, then request-changes, then accept, then follow-up),
+/// and `report_only` is off. Off is the normal state, not an
+/// error: it returns
 /// `Ok(false)` and the caller runs nothing. A later stage on
 /// while an earlier one is off is a misconfiguration: it refuses
 /// the run with an error — and the ordering check runs before the
@@ -5864,13 +5870,26 @@ pub fn review_stage_ready(config: &Config, stage: ReviewStage) -> Result<bool, R
                 "comment"
             },
         ),
+        ReviewStage::FollowUp => (
+            config.review_follow_up_stage,
+            config.review_comment_stage
+                && config.review_request_changes_stage
+                && config.review_accept_stage,
+            if !config.review_comment_stage {
+                "comment"
+            } else if !config.review_request_changes_stage {
+                "request-changes"
+            } else {
+                "accept"
+            },
+        ),
     };
     if !on {
         return Ok(false);
     }
     if !earlier_on {
         return Err(ReviewQueueError(format!(
-            "review {} stage is on but the {earlier} stage is off: stages start in order (comment, then request-changes, then accept); switch the {earlier} stage on first",
+            "review {} stage is on but the {earlier} stage is off: stages start in order (comment, then request-changes, then accept, then follow-up); switch the {earlier} stage on first",
             stage.name()
         )));
     }
@@ -14011,6 +14030,27 @@ mod tests {
         config.review_accept_stage = true;
         let err = review_stage_ready(&config, ReviewStage::Accept).unwrap_err();
         assert!(err.0.contains("comment stage is off"), "{}", err.0);
+        // Follow-up on while accept is on but comment is off:
+        // refused — follow-up needs every earlier stage, and the
+        // error names the first-off stage.
+        config.review_follow_up_stage = true;
+        let err = review_stage_ready(&config, ReviewStage::FollowUp).unwrap_err();
+        assert!(err.0.contains("comment stage is off"), "{}", err.0);
+        // With every earlier stage on, follow-up is ready.
+        config.review_comment_stage = true;
+        config.review_request_changes_stage = true;
+        config.review_accept_stage = true;
+        assert!(review_stage_ready(&config, ReviewStage::FollowUp).unwrap());
+        // Follow-up on while accept is off: refused, naming accept.
+        config.review_accept_stage = false;
+        let err = review_stage_ready(&config, ReviewStage::FollowUp).unwrap_err();
+        assert!(err.0.contains("accept stage is off"), "{}", err.0);
+        // Follow-up on while request-changes is off (accept on):
+        // refused, naming request-changes.
+        config.review_accept_stage = true;
+        config.review_request_changes_stage = false;
+        let err = review_stage_ready(&config, ReviewStage::FollowUp).unwrap_err();
+        assert!(err.0.contains("request-changes stage is off"), "{}", err.0);
     }
 
     #[test]
@@ -14022,12 +14062,14 @@ mod tests {
             review_comment_stage: true,
             review_request_changes_stage: true,
             review_accept_stage: true,
+            review_follow_up_stage: true,
             ..Config::default()
         };
         assert!(config.report_only);
         assert!(!review_stage_ready(&config, ReviewStage::Comment).unwrap());
         assert!(!review_stage_ready(&config, ReviewStage::RequestChanges).unwrap());
         assert!(!review_stage_ready(&config, ReviewStage::Accept).unwrap());
+        assert!(!review_stage_ready(&config, ReviewStage::FollowUp).unwrap());
         // The misorder check still fires under `report_only`:
         // the ordering error is about the config, not the run.
         config.review_comment_stage = false;
