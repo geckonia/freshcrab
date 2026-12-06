@@ -415,6 +415,43 @@ pub struct ReviewRecord {
     /// `updated_at`). None when no human has acted.
     #[serde(default)]
     pub human_decision_at: Option<String>,
+    /// The human approval read from the server for the follow-up
+    /// write (stage 7b): the login that approved on the forge.
+    /// None until the follow-up stage reads an approval. This is
+    /// the forge approval, not the operator's `--review-decide`:
+    /// a CLI decision moves the record to terminal, while a
+    /// server approval authorizes the follow-up and the record
+    /// stays actionable for it.
+    #[serde(default)]
+    pub approval_approver: Option<String>,
+    /// The server-side review-event id of the approval. None:
+    /// geectl 0.3.3 exposes no review-event id anywhere on the
+    /// pull-request surface (`ReviewOpinion` carries reviewer +
+    /// state + comment + time only; the Gitea review id and
+    /// commit id are dropped in `GiteaReview`), so no 0.3.3 read
+    /// can surface one. Never invented: until geectl exposes it
+    /// this stays None, and the stage authorizes on approver +
+    /// state + exact-revision binding + fresh snapshot instead.
+    #[serde(default)]
+    pub approval_review_id: Option<String>,
+    /// The snapshot hash (classification fingerprint) of the exact
+    /// reviewed revision the approval was read at. None until the
+    /// follow-up stage reads an approval. An approval whose
+    /// snapshot does not match the current fingerprint authorizes
+    /// nothing: the head moved since the approval.
+    #[serde(default)]
+    pub approval_snapshot: Option<String>,
+    /// The head commit the approval was read at. Must equal the
+    /// recorded binding's source commit: the approval binds to
+    /// the exact reviewed revision, never to a later head.
+    #[serde(default)]
+    pub approval_head: Option<String>,
+    /// When the approval was given (the review's server
+    /// timestamp). Together with the approver and the head this
+    /// is the approval's event key, in the absence of a
+    /// server-side review-event id.
+    #[serde(default)]
+    pub approval_at: Option<String>,
     #[serde(default)]
     pub binding: Option<ReviewBinding>,
     /// The recorded review verdict (incoming-review.sh stamp
@@ -597,6 +634,11 @@ impl ReviewRecord {
             escalation_fingerprint: None,
             human_decision: None,
             human_decision_at: None,
+            approval_approver: None,
+            approval_review_id: None,
+            approval_snapshot: None,
+            approval_head: None,
+            approval_at: None,
             binding,
             verdict: None,
             verdict_role: String::new(),
@@ -971,6 +1013,14 @@ impl Default for ReviewSignal {
 pub struct ReviewEntry {
     pub reviewer: String,
     pub state: String,
+    /// When the review was given (the server timestamp, as geectl
+    /// reads it). None for snapshots written before the field
+    /// existed, or when the server carries none. Together with
+    /// the reviewer and the head commit the review was read at,
+    /// this is the approval's event key (see the approval
+    /// evidence on the record).
+    #[serde(default)]
+    pub when: Option<String>,
 }
 
 /// The diff-scope signal: what the submission changes, parsed from
@@ -1246,6 +1296,19 @@ pub(crate) const TERMINAL_RETENTION_DAYS: u64 = 90;
 /// store and persists the whole file. A view borrows the store
 /// mutably, so at most one view is live at a time, and the store
 /// is never read in two generations at once.
+/// The approval evidence `record_approval` stores (stage 7b):
+/// the approver identity, the snapshot hash of the exact reviewed
+/// revision, the head commit it was read at, and the review's
+/// timestamp. The server-side review-event id rides along when
+/// geectl exposes one; it is None on geectl 0.3.3, never invented.
+pub struct ApprovalEvidence<'a> {
+    pub approver: &'a str,
+    pub review_id: Option<&'a str>,
+    pub snapshot: &'a str,
+    pub head: &'a str,
+    pub at: Option<&'a str>,
+}
+
 pub struct ReviewQueue<'a> {
     store: &'a mut Queue,
     records: Vec<ReviewRecord>,
@@ -1515,6 +1578,16 @@ impl<'a> ReviewQueue<'a> {
                     existing.grace_until = None;
                     existing.grace_tier = None;
                     existing.grace_fingerprint = None;
+                    // The approval was read for the old content's
+                    // snapshot, so it goes with the grace: an
+                    // approval for content nobody reviewed must
+                    // never authorize a follow-up on the new
+                    // binding.
+                    existing.approval_approver = None;
+                    existing.approval_review_id = None;
+                    existing.approval_snapshot = None;
+                    existing.approval_head = None;
+                    existing.approval_at = None;
                     existing.hold = false;
                     // The hotfix membership rested on the dropped
                     // verdict, so it goes with it. Leaving it past
@@ -1727,11 +1800,17 @@ impl<'a> ReviewQueue<'a> {
                     if action != "accept-trivial"
                         && (existing.grace_until.is_some()
                             || existing.grace_tier.is_some()
-                            || existing.grace_fingerprint.is_some())
+                            || existing.grace_fingerprint.is_some()
+                            || existing.approval_approver.is_some())
                     {
                         existing.grace_until = None;
                         existing.grace_tier = None;
                         existing.grace_fingerprint = None;
+                        existing.approval_approver = None;
+                        existing.approval_review_id = None;
+                        existing.approval_snapshot = None;
+                        existing.approval_head = None;
+                        existing.approval_at = None;
                         existing.audit_log.push(format!(
                             "{now}: classification left accept-trivial; grace dropped"
                         ));
@@ -1780,6 +1859,20 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_until = Some(grace_until.to_string());
                 existing.grace_tier = Some(tier.to_string());
                 existing.grace_fingerprint = Some(fingerprint.to_string());
+                // A fresh grace starts a fresh cycle: an approval
+                // recorded for the old content must not survive
+                // onto the new grace for the follow-up stage to
+                // read. The evidence is re-recorded from the fresh
+                // snapshot when the follow-up acts; the cleared
+                // fields are never gating state (see
+                // `record_approval`). The grace is cleared, not
+                // the approval, once the follow-up lands: the
+                // evidence is the audit trail of that write.
+                existing.approval_approver = None;
+                existing.approval_review_id = None;
+                existing.approval_snapshot = None;
+                existing.approval_head = None;
+                existing.approval_at = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -2290,6 +2383,40 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_until = None;
                 existing.grace_tier = None;
                 existing.grace_fingerprint = None;
+                existing.last_checked = now.clone();
+                existing.updated_at = now;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Record a human approval read from the server on a review
+    /// item (stage 7b): the approver identity, the snapshot hash
+    /// of the exact reviewed revision, the head commit it was read
+    /// at, and the review's timestamp. The server-side review-
+    /// event id is recorded when geectl exposes one; geectl 0.3.3
+    /// exposes none, so `review_id` is None until the surface
+    /// lands (see the field doc — never invented). The record
+    /// stays actionable: the approval authorizes the follow-up
+    /// stage, it does not close the item. The caller saves after
+    /// recording (the evidence is queue state). Returns false
+    /// when the record does not exist.
+    pub fn record_approval(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        evidence: ApprovalEvidence<'_>,
+    ) -> Result<bool, ReviewQueueError> {
+        let now = now_iso();
+        match self.position(instance, reference) {
+            Some(i) => {
+                let existing = &mut self.records[i];
+                existing.approval_approver = Some(evidence.approver.to_string());
+                existing.approval_review_id = evidence.review_id.map(str::to_string);
+                existing.approval_snapshot = Some(evidence.snapshot.to_string());
+                existing.approval_head = Some(evidence.head.to_string());
+                existing.approval_at = evidence.at.map(str::to_string);
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 Ok(true)
@@ -3931,6 +4058,7 @@ fn review_state(pr: &PullRequest) -> ReviewSignal {
         .map(|r| ReviewEntry {
             reviewer: r.reviewer.clone(),
             state: r.state.as_str().to_string(),
+            when: r.when.clone(),
         })
         .collect();
     let state = if reviews
@@ -11640,6 +11768,7 @@ mod tests {
                 reviews: vec![ReviewEntry {
                     reviewer: "alice".to_string(),
                     state: "approved".to_string(),
+                    when: None,
                 }],
                 head_commit: Some("srcmd5".to_string()),
                 reason: None,
@@ -11740,6 +11869,26 @@ mod tests {
         assert_eq!(signal.head_commit.as_deref(), Some("srcmd5"));
         let none = obs_pr_with_reviews(vec![]);
         assert_eq!(review_state(&none).state, "none");
+    }
+
+    #[test]
+    fn review_state_carries_the_review_timestamp() {
+        // The timestamp is the approval's event key component
+        // alongside reviewer + head (there is no server-side
+        // review-event id in geectl 0.3.3): dropping it would
+        // leave the follow-up stage nothing to key the approval
+        // on.
+        let mut opinion = review_opinion("alice", OpinionState::Approved);
+        opinion.when = Some("2026-12-06T10:00:00Z".to_string());
+        let pr = obs_pr_with_reviews(vec![opinion]);
+        let signal = review_state(&pr);
+        assert_eq!(
+            signal.reviews[0].when.as_deref(),
+            Some("2026-12-06T10:00:00Z")
+        );
+        // An opinion without a timestamp keeps None.
+        let pr = obs_pr_with_reviews(vec![review_opinion("bob", OpinionState::Approved)]);
+        assert_eq!(review_state(&pr).reviews[0].when, None);
     }
 
     #[test]
@@ -13407,6 +13556,66 @@ mod tests {
         assert!(record.grace_until.is_none());
         assert!(record.grace_tier.is_none());
         assert!(record.grace_fingerprint.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_approval_keeps_the_record_actionable() {
+        // Unlike the CLI decision, a server approval does not
+        // close the item: it authorizes the follow-up stage, and
+        // the record stays actionable for it.
+        let path = tmp_path("approval");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert!(queue
+            .record_approval(
+                "default",
+                "obs:123",
+                ApprovalEvidence {
+                    approver: "alice",
+                    review_id: None,
+                    snapshot: "fp-snapshot",
+                    head: "srcmd5",
+                    at: Some("2026-12-06T10:00:00Z"),
+                },
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_ne!(record.status, "terminal");
+        assert_eq!(record.approval_approver.as_deref(), Some("alice"));
+        // No review-event id exists in geectl 0.3.3: the field
+        // stays None and is never invented.
+        assert_eq!(record.approval_review_id, None);
+        assert_eq!(record.approval_snapshot.as_deref(), Some("fp-snapshot"));
+        assert_eq!(record.approval_head.as_deref(), Some("srcmd5"));
+        assert_eq!(record.approval_at.as_deref(), Some("2026-12-06T10:00:00Z"));
+        // A fresh grace starts a fresh cycle: the approval
+        // recorded for the old content goes with the old grace.
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.approval_approver.is_none());
+        assert!(record.approval_snapshot.is_none());
+        assert!(record.approval_head.is_none());
+        assert!(record.approval_at.is_none());
+        assert!(!queue
+            .record_approval(
+                "default",
+                "obs:999",
+                ApprovalEvidence {
+                    approver: "alice",
+                    review_id: None,
+                    snapshot: "fp-snapshot",
+                    head: "srcmd5",
+                    at: None,
+                },
+            )
+            .unwrap());
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
