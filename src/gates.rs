@@ -57,18 +57,22 @@
 //! review for HEAD's exact tree and base, and the route opens or
 //! updates a PR and never merges.
 //!
-//! The pool route trusts no stamp this module builds: there is no
-//! pool-stamp record here, and [`pool_route`] persists nothing. The
-//! daemon core must persist a pool-stamp record keyed by
-//! [`pool_stamp_key`] before the route can be trusted —
-//! `build_green` and `review_pass` are verdicts read from that
-//! stamp, and a `true` not read from it is caller misuse (see
-//! [`PoolGateInput`]). Until the core owns that record, the route
-//! is a pure routing decision over caller-supplied verdicts, not
-//! proof the tree is proven.
+//! The pool route trusts no stamp this module builds:
+//! [`pool_route`] persists nothing, and its verdicts come only
+//! from the pool-stamp record the daemon core holds in the single
+//! store, read through [`pool_gate_input`]. The worker binds that
+//! record at filing time, when the filed base is resolved, via
+//! [`record_pool_stamp_from_gate`]: the gate stamp's verdicts
+//! (build GREEN for a `log`/`obs` kind, review PASS) for the
+//! stamp's exact tree, keyed by [`pool_stamp_key`] over that tree
+//! and the filed base. A `true` not read from the store record is
+//! caller misuse (see [`PoolGateInput`]). With no record for the
+//! tree and base, the route has no proof and reads NotReady — the
+//! gate stamp alone never authorizes a filing.
 
+use crate::dry_run::DryRun;
 use crate::notify::strip_newlines;
-use crate::queue::QueueEntry;
+use crate::queue::{GateBuild, Queue, QueueEntry};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -565,16 +569,22 @@ impl PoolRefusal {
 ///
 /// The stamp key is part of the contract: `build_green` and
 /// `review_pass` are the verdicts stored under [`pool_stamp_key`]
-/// for this tree and base — the caller reads them from the stamp
-/// the daemon core persists in the single store (the queue area
-/// owns the record fields) and [`pool_route`] persists nothing
-/// itself. A `true` that was not read from that stamp is caller
-/// misuse: the route would open a PR on an unproven tree.
+/// for this tree and base — read from the pool-stamp record the
+/// daemon core holds in the single store (see
+/// [`pool_gate_input`]), never caller-supplied, and
+/// [`pool_route`] persists nothing itself. A `true` that was not
+/// read from that stamp is caller misuse: the route would open a
+/// PR on an unproven tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolGateInput {
-    /// HEAD's exact tree hash.
+    /// HEAD's exact tree: the gate stamp's tree key (the gate.sh
+    /// sha256-over-md5s key), the exact-tree identity the daemon
+    /// holds.
     pub tree: String,
-    /// The base (a `leap-16.x` base).
+    /// The filed PR base: the pool branch the target resolves
+    /// (e.g. `slfo-1.2` for a `leap-16.0` entry) — never the
+    /// entry's target, which names the release, not the branch
+    /// the PR lands on.
     pub base: String,
     /// True when HEAD's exact tree has a GREEN build for this base.
     pub build_green: bool,
@@ -615,9 +625,14 @@ pub enum PoolRoute {
     Refused { reasons: Vec<PoolRefusal> },
 }
 
-/// The stamp key for a pool gate: the full git tree hash plus the
-/// base, `<tree>-<base>` — a different stamp scheme from the
-/// `gate.sh` sha256-over-md5s key, not the same store.
+/// The stamp key for a pool gate: `<tree>-<base>`, where `tree`
+/// is the gate stamp's tree key — the exact-tree identity the
+/// daemon holds (the `gate.sh` sha256-over-md5s key), not a git
+/// tree hash: the daemon has no git tree hash, and a key over one
+/// could never match a record the daemon wrote. A different key
+/// from the gate.sh tree key alone (which carries no base), not
+/// the same record: the pool stamp binds the tree's verdicts to
+/// one base.
 pub fn pool_stamp_key(tree: &str, base: &str) -> String {
     format!("{tree}-{base}")
 }
@@ -630,8 +645,8 @@ pub fn pool_stamp_key(tree: &str, base: &str) -> String {
 /// halves, so no verdict can be read from a stamp for it. A refusal
 /// from the refusal set blocks the route outright. The build and
 /// review verdicts are the ones stored under the input's
-/// [`PoolGateInput::stamp_key`]; the caller persists the stamp,
-/// this function only routes on it.
+/// [`PoolGateInput::stamp_key`] in the pool-stamp store (see
+/// [`pool_gate_input`]); this function only routes on them.
 pub fn pool_route(input: &PoolGateInput) -> PoolRoute {
     if !input.refusals.is_empty() {
         return PoolRoute::Refused {
@@ -652,6 +667,90 @@ pub fn pool_route(input: &PoolGateInput) -> PoolRoute {
     } else {
         PoolRoute::Open
     }
+}
+
+/// Bind an entry's gate stamp to a pool base in the pool-stamp
+/// store: record the pool stamp for `pool_stamp_key(stamp.tree, base)`
+/// from the stamp's build (GREEN only for a `log`/`obs` kind — an
+/// invalid kind, including one hand-edited into the store, reads
+/// not-green) and review (PASS) sub-records. A carried build still
+/// proves the build half: it was recorded for the same tree except
+/// `.changes`, which does not affect the build (the review, unlike
+/// the build, is never carried). The worker calls this at filing
+/// time, when the filed base is resolved from the pool target, and
+/// then routes on the store record via [`pool_gate_input`]: the
+/// route trusts no stamp the store does not hold, and the same gate
+/// stamp never yields proof for another base — each base binds
+/// under its own key. False when the entry carries no gate stamp
+/// (no proof for the tree at all). A stamp without the build or the
+/// review binds `false` for that half, so the route reads NotReady.
+/// Re-binding replaces the verdicts for the key; a red run drops
+/// the gate stamp, so a later tree binds under a new key and the
+/// old pool stamp is never read again. In dry-run the record is a
+/// would-do and nothing is written.
+pub fn record_pool_stamp_from_gate(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    base: &str,
+    dry_run: &DryRun,
+) -> bool {
+    let Some(stamp) = entry.gate_stamp.as_ref() else {
+        return false;
+    };
+    let build_green = stamp
+        .build
+        .as_ref()
+        .is_some_and(|build| GateBuild::is_valid_kind(&build.kind));
+    let review_pass = stamp
+        .review
+        .as_ref()
+        .is_some_and(|review| review.verdict == "PASS");
+    let key = pool_stamp_key(&stamp.tree, base);
+    queue
+        .record_pool_stamp(&key, build_green, review_pass, dry_run)
+        .is_ok()
+}
+
+/// Derive the exact-tree pool-gate input from the pool-stamp
+/// record for this tree and base: the tree is the gate stamp's
+/// tree key, the build and review verdicts are the ones stored
+/// under [`PoolGateInput::stamp_key`]. None when the entry
+/// carries no gate stamp, or when the store holds no pool stamp
+/// for the key: no record means no proof for this tree and base,
+/// so the route cannot be read from it. The worker binds the
+/// record first, at filing time when the filed base is resolved
+/// — see [`record_pool_stamp_from_gate`].
+///
+/// `own_open_pr_on_base` is caller knowledge, not stamp state:
+/// the worker passes false — no own PR known open — because the
+/// gateway exposes no pull-request search to ask. A route that
+/// opens when one is already open fails at the create: geectl
+/// maps the create's 409 to `AlreadyExists`, and the worker
+/// escalates it as a duplicate for human triage instead of
+/// filing twice (see `is_open_gitea_pr_duplicate` in
+/// `crate::worker`). The Update arm — updating the already-open
+/// own PR instead of opening a new one — needs that search read;
+/// until the gateway exposes it, the route only ever opens.
+/// The input carries no refusals: the daemon evaluates none of
+/// the skill's local-worktree guards (there is no worktree), and
+/// the forge-side refusals (another open PR on the base, two of
+/// your own) need the same search read.
+pub fn pool_gate_input(
+    queue: &Queue,
+    entry: &QueueEntry,
+    base: &str,
+    own_open_pr_on_base: bool,
+) -> Option<PoolGateInput> {
+    let stamp = entry.gate_stamp.as_ref()?;
+    let pool = queue.pool_stamp(&pool_stamp_key(&stamp.tree, base))?;
+    Some(PoolGateInput {
+        tree: stamp.tree.clone(),
+        base: base.to_string(),
+        build_green: pool.build_green,
+        review_pass: pool.review_pass,
+        own_open_pr_on_base,
+        refusals: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -1312,5 +1411,173 @@ mod tests {
             refusals: vec![],
         };
         assert_eq!(input.stamp_key(), "abc123-leap-16.0");
+    }
+
+    fn test_queue() -> Queue {
+        // A process-wide counter (not just the clock) makes the
+        // path unique: parallel tests can otherwise share a
+        // nanosecond and collide on the same queue file.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = format!(
+            "{}/freshcrab-gate-test-queue-{}-{n}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        Queue::open(&path).expect("test queue")
+    }
+
+    fn stamped_entry() -> QueueEntry {
+        use crate::queue::UpdateKind;
+        use crate::target::Target;
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.0",
+            "1.1",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        entry
+    }
+
+    fn stamp_tree(entry: &QueueEntry) -> String {
+        entry
+            .gate_stamp
+            .as_ref()
+            .expect("stamped entry")
+            .tree
+            .clone()
+    }
+
+    #[test]
+    fn pool_gate_input_is_none_without_a_stamp() {
+        use crate::queue::UpdateKind;
+        use crate::target::Target;
+        let queue = test_queue();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.0",
+            "1.1",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(pool_gate_input(&queue, &entry, "slfo-1.2", false).is_none());
+    }
+
+    #[test]
+    fn pool_gate_input_is_none_without_a_pool_stamp() {
+        // A gate stamp alone proves nothing for the route: the
+        // verdicts come from the pool-stamp record, and with no
+        // record for this tree and base the input is None.
+        let queue = test_queue();
+        let entry = stamped_entry();
+        assert!(pool_gate_input(&queue, &entry, "slfo-1.2", false).is_none());
+    }
+
+    #[test]
+    fn pool_gate_input_reads_verdicts_from_the_pool_stamp() {
+        let mut queue = test_queue();
+        let dry = DryRun::new(false);
+        let mut entry = stamped_entry();
+        // A fresh stamp carries neither sub-record: binding it
+        // records both halves false, and the route reads NotReady.
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert_eq!(input.tree, stamp_tree(&entry));
+        assert_eq!(input.base, "slfo-1.2");
+        assert!(!input.build_green);
+        assert!(!input.review_pass);
+        // The build sub-record proves the build half only.
+        assert!(entry.record_gate_build("log"));
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert!(input.build_green);
+        assert!(!input.review_pass);
+        // The review PASS proves the review half.
+        let tree = stamp_tree(&entry);
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert!(input.build_green);
+        assert!(input.review_pass);
+        assert_eq!(pool_route(&input), PoolRoute::Open);
+        // The own-open-PR flag rides through: with one open the
+        // same proven tree updates instead of opening.
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", true).expect("bound stamp");
+        assert_eq!(pool_route(&input), PoolRoute::Update);
+        // A stamp bound to one base does not authorize another:
+        // the record for (tree, leap-16.0) is a different key,
+        // and none was ever bound for it.
+        assert!(pool_gate_input(&queue, &entry, "leap-16.0", false).is_none());
+    }
+
+    #[test]
+    fn pool_gate_input_reads_an_invalid_build_kind_as_not_green() {
+        // A build kind outside log/obs — e.g. hand-edited into the
+        // store before record_gate_build refused it — binds as
+        // not-green, never as proof.
+        let mut queue = test_queue();
+        let dry = DryRun::new(false);
+        let mut entry = stamped_entry();
+        assert!(entry.record_gate_build("log"));
+        entry
+            .gate_stamp
+            .as_mut()
+            .unwrap()
+            .build
+            .as_mut()
+            .unwrap()
+            .kind = "bogus".to_string();
+        let tree = stamp_tree(&entry);
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert!(!input.build_green);
+        assert!(input.review_pass);
+    }
+
+    #[test]
+    fn pool_gate_input_keeps_a_carried_build_and_drops_the_review() {
+        // A .changes-only diff carries the build to the new tree
+        // but never the review: the carried build still proves
+        // the build half, and the review half stays unproven
+        // until a review is recorded for the new tree.
+        let mut queue = test_queue();
+        let dry = DryRun::new(false);
+        let mut entry = stamped_entry();
+        assert!(entry.record_gate_build("log"));
+        let old_tree = stamp_tree(&entry);
+        assert!(entry.record_gate_review(&old_tree[..12], &"e".repeat(64)));
+        let mut changed = gate_files();
+        changed.insert("foo.changes".to_string(), "d".repeat(32));
+        assert!(entry.record_gate_green(changed));
+        let new_tree = stamp_tree(&entry);
+        assert_ne!(new_tree, old_tree);
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert!(input.build_green, "carried build proves the build half");
+        assert!(!input.review_pass, "review is never carried");
+        assert!(entry.record_gate_review(&new_tree[..12], &"e".repeat(64)));
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert!(input.build_green);
+        assert!(input.review_pass);
+        assert_eq!(pool_route(&input), PoolRoute::Open);
     }
 }

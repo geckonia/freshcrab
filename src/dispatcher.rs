@@ -752,7 +752,7 @@ impl<'a> Dispatcher<'a> {
             // used to do this inline; the shared cleanup is the same
             // pattern for every arm.
             let outcome_result: Result<(), QueueError> = (|| {
-                match self.worker.run(entry) {
+                match self.worker.run(entry, queue) {
                     WorkerOutcome::Skipped { reason } => {
                         // Already handled (devel already new, or an open SR
                         // targets it): nothing to file, mark done. The cap

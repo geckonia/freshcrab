@@ -51,7 +51,7 @@ use crate::cve::{changelog_names_cve, CveId};
 use crate::dry_run::DryRun;
 use crate::http::map_obs_credentials_error;
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
-use crate::queue::{now_unix, QueueEntry, UpdateKind};
+use crate::queue::{now_unix, Queue, QueueEntry, UpdateKind};
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
 use geectl::auth::Credentials;
@@ -444,11 +444,14 @@ impl<'a> Worker<'a> {
 
     /// Drive one queue entry through the pipeline. See the module docs
     /// for the steps and the dry-run / live boundary.
-    pub fn run(&self, entry: &QueueEntry) -> WorkerOutcome {
+    pub fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
         // Leap entries file maintenance updates, not submit
         // requests: a different lookup, payload, and filing path.
+        // The queue is the single store the maintenance arm reads
+        // its pool-stamp proof from (and binds it into); the
+        // Factory path never touches it.
         if entry.target.is_leap() {
-            return self.run_maintenance(entry);
+            return self.run_maintenance(entry, queue);
         }
         // 1. Resolve the devel project (public API read) against
         // Factory, the target the lookup reads.
@@ -631,7 +634,7 @@ impl<'a> Worker<'a> {
     /// the pool repo with the gateway's `maintenance_branch_gitea`
     /// and the fix branch is created by the live executor's apply
     /// step under the conventional name before filing.
-    fn run_maintenance(&self, entry: &QueueEntry) -> WorkerOutcome {
+    fn run_maintenance(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
         // 1. Route the forge by release (`Target::maintenance_route`,
         // one helper shared with the executor's branch step, so the
         // two can never route the same release to different forges).
@@ -768,6 +771,74 @@ impl<'a> Worker<'a> {
                         reason: format!("maintenance target not built for {}", entry.package),
                     };
                 };
+                // Exact-tree pool gate (#42): a Leap pool PR opens
+                // only with a GREEN build + PASS review for HEAD's
+                // exact tree and base. The gate binds to the filed
+                // PR base: the pool branch the target resolves
+                // (slfo-1.2 for a leap-16.0 entry), not the entry's
+                // target (leap-16.0), which names the release, not
+                // the branch the PR lands on. The gate stamp's
+                // verdicts are bound to that base in the pool-stamp
+                // store and the route reads the store record — the
+                // gate stamp alone never authorizes a filing. No
+                // stamp, or a stamp without the build or the
+                // review, escalates instead of filing. The OBS
+                // arm files maintenance incidents, not pool PRs, so
+                // the gate does not apply there. The own-open-PR
+                // flag is false — no own PR known open — because
+                // the gateway exposes no pull-request search to
+                // ask; a route that opens when one is already open
+                // fails at the create, and the duplicate refusal
+                // escalates for human triage instead of filing
+                // twice (see `is_open_gitea_pr_duplicate` below).
+                if let MaintenanceTarget::Gitea { options, .. } = &target {
+                    let base = options.base.clone();
+                    if !crate::gates::record_pool_stamp_from_gate(queue, entry, &base, self.dry_run)
+                    {
+                        return WorkerOutcome::Escalated {
+                            reason: format!(
+                                "no gate stamp for {}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
+                                entry.package
+                            ),
+                        };
+                    }
+                    let Some(input) = crate::gates::pool_gate_input(queue, entry, &base, false)
+                    else {
+                        return WorkerOutcome::Escalated {
+                            reason: format!(
+                                "no pool stamp for {} on {base}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
+                                entry.package
+                            ),
+                        };
+                    };
+                    match crate::gates::pool_route(&input) {
+                        crate::gates::PoolRoute::Open | crate::gates::PoolRoute::Update => {}
+                        crate::gates::PoolRoute::NotReady {
+                            build_green,
+                            review_pass,
+                        } => {
+                            return WorkerOutcome::Escalated {
+                                reason: format!(
+                                    "pool gate not met for {} on {base}: build_green={build_green}, review_pass={review_pass}",
+                                    entry.package
+                                ),
+                            };
+                        }
+                        crate::gates::PoolRoute::Refused { reasons } => {
+                            return WorkerOutcome::Escalated {
+                                reason: format!(
+                                    "pool gate refused for {} on {base}: {}",
+                                    entry.package,
+                                    reasons
+                                        .iter()
+                                        .map(crate::gates::PoolRefusal::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                            };
+                        }
+                    }
+                }
                 // Live: file the maintenance update. The filing is
                 // gated by the dry-run guard inside the gateway, so
                 // this path only files when the mode is really live.
@@ -1306,7 +1377,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         assert!(matches!(
-            worker.run(&entry("foo")),
+            worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Skipped { .. }
         ));
     }
@@ -1318,7 +1389,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         assert!(matches!(
-            worker.run(&entry("foo")),
+            worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Skipped { .. }
         ));
     }
@@ -1334,7 +1405,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         assert!(matches!(
-            worker.run(&entry("foo")),
+            worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::AuthRejected { .. }
         ));
     }
@@ -1349,7 +1420,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         assert!(matches!(
-            worker.run(&entry("foo")),
+            worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Escalated { .. }
         ));
     }
@@ -1375,7 +1446,7 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         assert!(matches!(
-            worker.run(&entry("foo")),
+            worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::AuthRejected { .. }
         ));
     }
@@ -1387,7 +1458,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         assert!(matches!(
-            worker.run(&entry("foo")),
+            worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::NoDevelProject
         ));
     }
@@ -1398,7 +1469,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo")) {
+        match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { plan, payload } => {
                 assert_eq!(plan.package, "foo");
                 let payload = payload.expect("payload built in dry-run");
@@ -1443,7 +1514,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo")) {
+        match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { plan, payload } => {
                 assert_eq!(plan.package, "foo");
                 assert!(matches!(payload, Some(FilingPayload::Submit(_))));
@@ -1459,7 +1530,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         assert!(matches!(
-            worker.run(&entry("foo")),
+            worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Escalated { .. }
         ));
     }
@@ -1482,7 +1553,7 @@ mod tests {
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo")) {
+        match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Filed { sr_id, plan } => {
                 assert_eq!(sr_id, "1400001");
                 assert_eq!(plan.package, "foo");
@@ -1501,7 +1572,7 @@ mod tests {
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo")) {
+        match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(reason.contains("devel version check failed"));
             }
@@ -1518,7 +1589,7 @@ mod tests {
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo")) {
+        match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(reason.contains("open-SR check failed"));
             }
@@ -1551,7 +1622,7 @@ mod tests {
         ));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo")) {
+        match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(reason.contains("open-SR check failed"), "{reason}");
                 // The geectl no-credentials error names GEECTL_OBS_*;
@@ -1694,6 +1765,22 @@ mod tests {
         }
     }
 
+    /// A fresh single store for one `run`: a unique temp path so
+    /// parallel tests never share a queue file (and its flock).
+    /// The store file itself is never saved by a `run`, so only
+    /// the empty lock file is left behind in the temp dir.
+    fn test_queue() -> Queue {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = format!(
+            "{}/freshcrab-worker-test-queue-{}-{n}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        Queue::open(&path).expect("test queue")
+    }
+
     /// A Leap 16.0 security entry for `package`: the git-maintained
     /// release, so `run_maintenance` routes it to the Gitea arm.
     fn leap_16_entry(package: &str) -> QueueEntry {
@@ -1709,6 +1796,35 @@ mod tests {
         );
         e.cves = vec!["CVE-2026-12345".to_string()];
         e
+    }
+
+    /// A Leap 16.0 entry whose tree carries a GREEN gate stamp with
+    /// the build and the review recorded: the worker binds the
+    /// build and the review from this stamp to the filed base in
+    /// the pool-stamp store, and the exact-tree pool gate reads
+    /// the store record.
+    fn stamped_leap_16_entry(package: &str) -> QueueEntry {
+        let mut entry = leap_16_entry(package);
+        let files = std::collections::BTreeMap::from([
+            (
+                "foo.spec".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+            (
+                "foo.changes".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+        ]);
+        assert!(entry.record_gate_green(files));
+        let tree = entry
+            .gate_stamp
+            .as_ref()
+            .expect("stamped entry")
+            .tree
+            .clone();
+        assert!(entry.record_gate_build("log"));
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        entry
     }
 
     /// A canned gateway for a Leap 16.0 `foo`: the pool resolution
@@ -1775,7 +1891,7 @@ mod tests {
         let gateway = gateway_for_leap_foo();
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { plan, payload } => {
                 assert_eq!(plan.package, "foo");
                 assert_eq!(plan.devel_project, None);
@@ -1843,7 +1959,7 @@ mod tests {
         }));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Filed { sr_id, plan } => {
                 assert_eq!(sr_id, "1400002");
                 assert_eq!(plan.package, "foo");
@@ -1862,7 +1978,7 @@ mod tests {
         let gateway = gateway_for_leap_16_foo();
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_16_entry("foo")) {
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { plan, payload } => {
                 assert_eq!(plan.package, "foo");
                 let payload = payload.expect("target built in dry-run");
@@ -1904,7 +2020,10 @@ mod tests {
     #[test]
     fn run_maintenance_gitea_files_live_handle() {
         // Live filing on the Gitea arm returns the backend-neutral
-        // handle (`gitea:owner/repo#number`), not a bare id.
+        // handle (`gitea:owner/repo#number`), not a bare id. The
+        // entry carries a GREEN gate stamp with the build and the
+        // review recorded, so the exact-tree pool gate lets the
+        // filing through.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -1930,7 +2049,15 @@ mod tests {
         }));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_16_entry("foo")) {
+        let entry = stamped_leap_16_entry("foo");
+        let tree = entry
+            .gate_stamp
+            .as_ref()
+            .expect("stamped entry")
+            .tree
+            .clone();
+        let mut queue = test_queue();
+        match worker.run(&entry, &mut queue) {
             WorkerOutcome::Filed { sr_id, plan } => {
                 assert_eq!(sr_id, "gitea:scarabeus_iv/foo#12");
                 assert_eq!(plan.package, "foo");
@@ -1945,6 +2072,110 @@ mod tests {
             matches!(&filed[0], MaintenanceTarget::Gitea { owner, repo, .. } if owner == "pool" && repo == "foo"),
             "expected a Gitea target for pool/foo, got {filed:?}"
         );
+        // The pool stamp binds the gate stamp's verdicts to the
+        // FILED base (the pool branch slfo-1.2), not the entry's
+        // target (leap-16.0): the route read the store record for
+        // (tree, slfo-1.2), and no record exists for leap-16.0.
+        let key = crate::gates::pool_stamp_key(&tree, "slfo-1.2");
+        let stamp = queue
+            .pool_stamp(&key)
+            .expect("pool stamp bound to the filed base");
+        assert!(stamp.build_green);
+        assert!(stamp.review_pass);
+        assert!(
+            queue
+                .pool_stamp(&crate::gates::pool_stamp_key(&tree, "leap-16.0"))
+                .is_none(),
+            "no pool stamp for the entry target"
+        );
+    }
+
+    #[test]
+    fn run_maintenance_gitea_without_gate_stamp_escalates_without_filing() {
+        // No gate stamp means no proof for the tree: the pool gate
+        // escalates instead of filing, and the gateway is never
+        // called.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed)
+            }
+        }
+        let dry = DryRun::new(false);
+        let gateway = gateway_for_leap_16_foo();
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Escalated { reason } => {
+                assert!(
+                    reason.contains("no gate stamp"),
+                    "escalation names the missing stamp: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert!(gateway.file_maintenance_update_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_gitea_without_proven_build_escalates_without_filing() {
+        // A stamp without the build sub-record proves nothing
+        // about the build: the pool gate reads NotReady and the
+        // worker escalates instead of filing.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed)
+            }
+        }
+        let dry = DryRun::new(false);
+        let gateway = gateway_for_leap_16_foo();
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut entry = leap_16_entry("foo");
+        let files = std::collections::BTreeMap::from([
+            (
+                "foo.spec".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+            (
+                "foo.changes".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+        ]);
+        assert!(entry.record_gate_green(files));
+        let tree = entry
+            .gate_stamp
+            .as_ref()
+            .expect("stamped entry")
+            .tree
+            .clone();
+        // The review is recorded but the build is not.
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        match worker.run(&entry, &mut test_queue()) {
+            WorkerOutcome::Escalated { reason } => {
+                assert!(
+                    reason.contains("pool gate not met"),
+                    "escalation names the unmet gate: {reason}"
+                );
+                assert!(
+                    reason.contains("build_green=false"),
+                    "escalation names the missing build: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert!(gateway.file_maintenance_update_calls().is_empty());
     }
 
     #[test]
@@ -1957,7 +2188,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_16_entry("foo")) {
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { payload, .. } => {
                 assert!(payload.is_none(), "{payload:?}");
             }
@@ -2001,7 +2232,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::NotMaintained { reason } => {
                 assert!(
                     reason.contains("no maintained instance for foo on leap-15.6"),
@@ -2022,7 +2253,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         assert!(matches!(
-            worker.run(&leap_entry("foo")),
+            worker.run(&leap_entry("foo"), &mut test_queue()),
             WorkerOutcome::NotMaintained { .. }
         ));
     }
@@ -2083,7 +2314,7 @@ mod tests {
         e.target = Target::Leap {
             version: "16.0".to_string(),
         };
-        match worker.run(&e) {
+        match worker.run(&e, &mut test_queue()) {
             WorkerOutcome::Planned { payload, .. } => {
                 assert!(payload.is_none(), "{payload:?}");
             }
@@ -2108,7 +2339,7 @@ mod tests {
         e.target = Target::Leap {
             version: "15.5".to_string(),
         };
-        match worker.run(&e) {
+        match worker.run(&e, &mut test_queue()) {
             WorkerOutcome::NotMaintained { reason } => {
                 assert!(reason.contains("leap-15.5"), "{reason}");
             }
@@ -2158,7 +2389,7 @@ mod tests {
         gateway.gitea_login = Ok("scarabeus_iv".to_string());
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_16_entry("foo")) {
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(
                     reason.contains("maintenance target build failed"),
@@ -2182,7 +2413,7 @@ mod tests {
         ));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_16_entry("foo")) {
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Gitea);
                 assert!(reason.contains("GEECTL_GITEA_TOKEN"), "{reason}");
@@ -2216,7 +2447,10 @@ mod tests {
         ));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_16_entry("foo")) {
+        // The entry carries a proven tree, so the pool gate lets
+        // the filing call run and the create's 409 is what
+        // escalates.
+        match worker.run(&stamped_leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(
                     reason.contains("maintenance pull request already open for foo"),
@@ -2250,7 +2484,9 @@ mod tests {
         ));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_16_entry("foo")) {
+        // The entry carries a proven tree, so the pool gate lets
+        // the filing call run and the 401 is what rejects.
+        match worker.run(&stamped_leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Gitea);
                 assert!(reason.contains("GEECTL_GITEA_TOKEN"), "{reason}");
@@ -2282,7 +2518,7 @@ mod tests {
         ));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
                 assert!(reason.contains("OSC_USERNAME"), "{reason}");
@@ -2305,7 +2541,7 @@ mod tests {
         gateway.maintained_instances = Ok(vec![instance_15_6, leap_15_5_instance()]);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { payload, .. } => {
                 let payload = payload.expect("payload built in dry-run");
                 match &payload {
@@ -2357,7 +2593,7 @@ mod tests {
         ));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(reason.contains("already open"), "{reason}");
                 assert!(reason.contains("1399001"), "{reason}");
@@ -2391,7 +2627,7 @@ mod tests {
         ));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(
                     reason.contains("maintenance update filing failed"),
@@ -2428,7 +2664,7 @@ mod tests {
         let gateway = gateway_for_leap_foo();
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { payload, .. } => {
                 assert!(matches!(payload, Some(FilingPayload::Maintenance(_))));
             }
@@ -2446,7 +2682,7 @@ mod tests {
             Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(
                     reason.contains("maintained-instances lookup failed for foo"),
@@ -2470,7 +2706,7 @@ mod tests {
         ));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo")) {
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(
                     reason.contains("maintained-instances lookup failed for foo"),
