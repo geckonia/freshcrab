@@ -22,7 +22,10 @@
 //!   decline is fixed. A FOREIGN-DECLINED older forward means ask,
 //!   never supersede.
 
-use geectl::obs::{NamedRole, Owner};
+use geectl::obs::Owner;
+
+#[cfg(test)]
+use geectl::obs::NamedRole;
 
 /// The forward verdict for one package, by the skill's spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -260,18 +263,34 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// `project_maintainers` on the git `_maintainership.json`), and
 /// the reviewer role the caller read. Only package-scoped entries
 /// feed the package legs: the caller holds maintainer on the
-/// package only when a package-scoped entry names them with role
-/// `maintainer`; a bugowner or reviewer login is not a maintainer,
+/// package only when a package-scoped entry names them as a person
+/// with role `maintainer`; a bugowner or reviewer login is not a
+/// maintainer,
 /// and a project-level entry never feeds this leg — the flattened
 /// `maintainers` union cannot tell the two apart, so a
 /// project-only caller would read as a package maintainer. The
 /// package has a maintainer when a package-scoped entry names
 /// anyone with role `maintainer` — no package-scoped maintainer
-/// leaves the second eligibility leg open. Within an entry the
-/// persons and groups flatten with no discriminator (see the
-/// author signal in the review queue): a group id equal to the
-/// caller's login reads as the caller, the same limitation the
-/// author signal carries.
+/// leaves the second eligibility leg open. Identity matches
+/// person entries only: a group id equal to the caller's login
+/// never grants the first leg — groups carry no identity here,
+/// even before any wiring. Groups still count for the
+/// has-any-maintainer check, which needs no identity: a group
+/// maintainer means the package has a maintainer. (The persons
+/// and groups arrive as separate lists on `Owner`; the author
+/// signal in the review queue flattens them and carries that as
+/// a documented limitation. This gate simply never matches
+/// identity against the group half.)
+/// This function takes pre-read data and cannot resolve
+/// memberships itself. The surface to expand through is
+/// geectl's `ObsClient::group_members` (geectl 0.3.3): the
+/// wiring step that calls this function must resolve each
+/// group entry's members and expand the resolved member
+/// logins into the `Owner.persons` passed in, carrying the
+/// group's role — no new parameter. An actual member then
+/// grants through the person entry, while the group id
+/// itself still never grants. The gate has no production
+/// callers yet.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_input_from_authority(
     project: &str,
@@ -290,11 +309,24 @@ pub fn gate_input_from_authority(
     // walks the devel ancestry, so a package-scoped entry in a
     // devel project is still package maintainership of this
     // package — the project is not matched, the package is.
-    let package_roles: Vec<&NamedRole> = owners
+    let package_entries: Vec<&Owner> = owners
         .iter()
         .filter(|owner| owner.package.as_deref() == Some(package))
-        .flat_map(|owner| owner.persons.iter().chain(owner.groups.iter()))
         .collect();
+    // Identity matches person entries only: a group id equal to
+    // the caller's login never grants — groups carry no identity
+    // here, even before any wiring expands their members into
+    // persons.
+    let caller_package_maintainer = package_entries
+        .iter()
+        .flat_map(|owner| owner.persons.iter())
+        .any(|role| role.role == "maintainer" && role.name == caller);
+    // Existence needs no identity: a group maintainer still
+    // means the package has a maintainer.
+    let package_has_any_maintainer = package_entries
+        .iter()
+        .flat_map(|owner| owner.persons.iter().chain(owner.groups.iter()))
+        .any(|role| role.role == "maintainer");
     AutoforwardInput {
         project: project.to_string(),
         package: package.to_string(),
@@ -302,11 +334,9 @@ pub fn gate_input_from_authority(
         devel,
         link_exception,
         reviewer_role,
-        caller_package_maintainer: package_roles
-            .iter()
-            .any(|role| role.role == "maintainer" && role.name == caller),
+        caller_package_maintainer,
         caller_project_maintainer: project_maintainers.iter().any(|name| name == caller),
-        package_has_any_maintainer: package_roles.iter().any(|role| role.role == "maintainer"),
+        package_has_any_maintainer,
     }
 }
 
@@ -1164,6 +1194,19 @@ mod tests {
         }
     }
 
+    /// One owner entry carrying group roles only: the groups
+    /// flatten with the persons and no discriminator tells them
+    /// apart.
+    fn owner_groups(package: Option<&str>, groups: &[NamedRole]) -> Owner {
+        Owner {
+            root_project: "openSUSE:Factory".to_string(),
+            project: "devel:languages:python".to_string(),
+            package: package.map(str::to_string),
+            persons: Vec::new(),
+            groups: groups.to_vec(),
+        }
+    }
+
     fn authority_input(
         owners: &[Owner],
         project_maintainers: &[String],
@@ -1238,6 +1281,50 @@ mod tests {
                 Some("foo"),
                 &[named_role("alice", "maintainer")],
             )],
+            &[],
+            ReviewerRole::None,
+        );
+        assert!(input.caller_package_maintainer);
+        assert!(input.package_has_any_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+    }
+
+    #[test]
+    fn group_id_equal_to_caller_login_does_not_grant() {
+        // Identity matches person entries only: a group id equal
+        // to the caller's login never grants the first leg. The
+        // group still counts for the has-any-maintainer check, so
+        // a maintainer group closes the second leg too.
+        let input = authority_input(
+            &[owner_groups(
+                Some("foo"),
+                &[named_role("alice", "maintainer")],
+            )],
+            &[],
+            ReviewerRole::None,
+        );
+        assert!(!input.caller_package_maintainer);
+        assert!(input.package_has_any_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
+        let input = authority_input(
+            &[owner_groups(
+                Some("foo"),
+                &[named_role("alice", "bugowner")],
+            )],
+            &[],
+            ReviewerRole::None,
+        );
+        assert!(!input.caller_package_maintainer);
+        assert!(!input.package_has_any_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
+        // The wiring-time expansion still grants: a member
+        // expanded into persons matches, even with the colliding
+        // group entry still present.
+        let input = authority_input(
+            &[
+                owner(Some("foo"), &[named_role("alice", "maintainer")]),
+                owner_groups(Some("foo"), &[named_role("alice", "maintainer")]),
+            ],
             &[],
             ReviewerRole::None,
         );
