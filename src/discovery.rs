@@ -330,16 +330,16 @@ pub fn reviewer_discovery_split(
         row_limit,
         packages,
         &mut discovery,
-        &mut |user, summary, discovery| {
+        &mut |acting_user, summary, leg_discovery| {
             classify_obs(
                 obs_source,
                 meta,
-                user,
+                acting_user,
                 summary,
                 &mut lookups,
                 max_detail_lookups,
                 packages,
-                discovery,
+                leg_discovery,
             );
         },
     );
@@ -350,15 +350,15 @@ pub fn reviewer_discovery_split(
         row_limit,
         packages,
         &mut discovery,
-        &mut |user, summary, discovery| {
+        &mut |acting_user, summary, leg_discovery| {
             classify_gitea(
                 gitea_source,
-                user,
+                acting_user,
                 summary,
                 &mut lookups,
                 max_detail_lookups,
                 packages,
-                discovery,
+                leg_discovery,
             );
         },
     );
