@@ -149,10 +149,22 @@ impl<'a> GeectlObsGateway<'a> {
 /// The failure a Gitea-arm operation returns when no Gitea client
 /// is wired into the gateway.
 fn missing_gitea_arm() -> GeectlError {
-    GeectlError::new(
-        ErrorKind::ConfigError,
-        "no Gitea client configured for maintenance: no Gitea instance is wired into the gateway",
-    )
+    GeectlError::new(ErrorKind::ConfigError, MISSING_GITEA_ARM_MESSAGE)
+}
+
+/// The wording of the missing-Gitea-arm refusal, kept next to the
+/// constructor that produces it so the matcher below cannot desync
+/// from it: the kind alone does not identify the refusal
+/// (`ConfigError` also covers other misconfiguration).
+const MISSING_GITEA_ARM_MESSAGE: &str =
+    "no Gitea client configured for maintenance: no Gitea instance is wired into the gateway";
+
+/// True when `err` is the gateway missing-Gitea-arm refusal: no
+/// Gitea client is wired into the gateway, so no Gitea operation
+/// can run. The worker fail-closed branches match on this, never
+/// on the message text directly.
+pub(crate) fn is_missing_gitea_arm(err: &GeectlError) -> bool {
+    err.kind() == ErrorKind::ConfigError && err.to_string().contains(MISSING_GITEA_ARM_MESSAGE)
 }
 
 impl ObsGateway for GeectlObsGateway<'_> {
