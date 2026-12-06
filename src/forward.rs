@@ -53,6 +53,13 @@ pub enum ForwardVerdict {
     NewInFactory,
     /// Due: file the forward.
     Due,
+    /// A FIXABLE review verdict holds the forward: the target
+    /// still equals the reviewed source (or always, for a PR
+    /// hold — see `fixable_holds` in the review queue). Freshcrab-
+    /// native: the skill's forward-check.py has no hold verdict,
+    /// so this spelling is ours, not the skill's. Nothing is filed
+    /// on HOLD.
+    Hold,
     /// A maintainer must decide (a reviewer role blocks the gate,
     /// or the caller holds no maintainership the gate accepts).
     Maintainers,
@@ -78,6 +85,7 @@ impl ForwardVerdict {
             ForwardVerdict::WrongDevel => "WRONG-DEVEL",
             ForwardVerdict::NewInFactory => "NEW-IN-FACTORY",
             ForwardVerdict::Due => "DUE",
+            ForwardVerdict::Hold => "HOLD",
             ForwardVerdict::Maintainers => "MAINTAINERS",
             ForwardVerdict::Unknown => "UNKNOWN",
         }
@@ -275,6 +283,16 @@ pub struct ForwardInput {
     pub maintainer_decision_needed: bool,
     /// The autoforward gate's verdict for the package.
     pub gate: AutoforwardVerdict,
+    /// True when a FIXABLE review verdict holds this package's
+    /// forward (the review record's `hold`, set by
+    /// `record_verdict` while the target still equals the
+    /// reviewed source — see `fixable_holds`). No production
+    /// caller feeds it yet: `decide_forward` has no callers
+    /// outside its tests — the submitter wiring (issue #43)
+    /// passes the record's `hold`. Until then the hold is
+    /// decided here but never consulted in production; without
+    /// the feed, DUE would file past a FIXABLE verdict.
+    pub fixable_hold: bool,
 }
 
 /// Decide the forward verdict for one package. Pure: the same
@@ -293,7 +311,8 @@ pub struct ForwardInput {
 /// check could not be read), then the fixed-decline fold (a fixed
 /// decline files only when the package is otherwise DUE), then DUE:
 /// with an ELIGIBLE gate, a Factory package with older files is DUE
-/// on the gate alone.
+/// on the gate alone, unless a FIXABLE hold applies: a held
+/// package never files (HOLD), whatever else decided.
 /// An older foreign declined forward means FOREIGN-DECLINED, but
 /// only once the package is otherwise DUE — a BLOCKED gate yields
 /// MAINTAINERS first, and a new-to-Factory package whose first
@@ -365,8 +384,13 @@ pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
     // The fixed-decline fold, after the new-to-Factory guard: a
     // fixed decline files only when the package is otherwise DUE —
     // the skill reaches DUE for an older own declined forward only
-    // after `yours_new()` succeeds.
+    // after `yours_new()` succeeds. A FIXABLE hold blocks the
+    // fold too: the hold is checked here as well as before the
+    // final DUE, because this fold returns DUE directly.
     if matches!(input.forward, ForwardState::DeclinedOwn { fixed: true }) {
+        if input.fixable_hold {
+            return ForwardVerdict::Hold;
+        }
         return ForwardVerdict::Due;
     }
     // An older foreign declined forward: ask, never supersede —
@@ -374,6 +398,14 @@ pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
     // DUE.
     if matches!(input.forward, ForwardState::DeclinedForeign) {
         return ForwardVerdict::ForeignDeclined;
+    }
+    // A FIXABLE verdict holds the forward: the target still equals
+    // the reviewed source (or always, for a PR hold). The hold is
+    // checked last so it never masks a more specific verdict — a
+    // gone package is GONE, a declined forward asks — but a held
+    // package never files, whatever else decided.
+    if input.fixable_hold {
+        return ForwardVerdict::Hold;
     }
     ForwardVerdict::Due
 }
@@ -415,6 +447,7 @@ mod tests {
             submitted_not_landed: false,
             maintainer_decision_needed: false,
             gate: AutoforwardVerdict::Eligible,
+            fixable_hold: false,
         }
     }
 
@@ -592,6 +625,53 @@ mod tests {
     }
 
     #[test]
+    fn fixable_hold_blocks_an_otherwise_due_forward() {
+        // A FIXABLE verdict holds the forward: the target still
+        // equals the reviewed source, so the forward never files
+        // while the hold applies.
+        let mut input = forward_input();
+        input.fixable_hold = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Hold);
+        assert_eq!(ForwardVerdict::Hold.as_str(), "HOLD");
+        assert!(!may_file(ForwardVerdict::Hold));
+        assert!(ForwardVerdict::Hold.blocks_due());
+        // Without the hold the same input files.
+        let input = forward_input();
+        assert_eq!(decide_forward(&input), ForwardVerdict::Due);
+    }
+
+    #[test]
+    fn fixable_hold_blocks_a_fixed_decline() {
+        // A fixed decline files only when the package is otherwise
+        // DUE — and a held package is never DUE.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.fixable_hold = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Hold);
+    }
+
+    #[test]
+    fn foreign_declined_still_asks_when_held() {
+        // The hold is checked last so it never masks a more
+        // specific verdict: an older foreign declined forward
+        // asks, never supersedes, held or not.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedForeign;
+        input.fixable_hold = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::ForeignDeclined);
+    }
+
+    #[test]
+    fn fixable_hold_does_not_mask_a_gone_package() {
+        // The hold sits after the early verdicts: a gone package
+        // is GONE, held or not.
+        let mut input = forward_input();
+        input.package_exists = false;
+        input.fixable_hold = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Gone);
+    }
+
+    #[test]
     fn blocks_due_is_the_complement_of_may_file() {
         // Every verdict except DUE blocks DUE: the predicate is
         // `may_file`'s complement, so no blocking state is ever
@@ -609,6 +689,7 @@ mod tests {
             ForwardVerdict::WrongDevel,
             ForwardVerdict::NewInFactory,
             ForwardVerdict::Due,
+            ForwardVerdict::Hold,
             ForwardVerdict::Maintainers,
             ForwardVerdict::Unknown,
         ] {
