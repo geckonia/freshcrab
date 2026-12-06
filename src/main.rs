@@ -815,15 +815,12 @@ fn run_hygiene_enforce_cli(
         eprintln!("report_only is on: enforcement stays dry despite --live");
     }
     // The clock is read once, for both the kill-switch report and
-    // the run: a clock that cannot be read fails loudly here instead
-    // of stamping a report with 0.
-    let now_unix = match freshcrab::hygiene::now_unix() {
-        Ok(now_unix) => now_unix,
-        Err(e) => {
-            eprintln!("cannot read the system clock: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    // the run. One clock helper for the whole daemon
+    // (`queue::now_unix`): an unreadable clock reports 0, like in
+    // the dispatcher and worker paths — the fail-loudly read here
+    // was a second decision of the same question, and a pre-epoch
+    // clock never happens in practice.
+    let now_unix = freshcrab::queue::now_unix();
     if config.kill_switch {
         eprintln!("kill switch is on: hygiene enforcement paused, nothing swept.");
         return print_enforcement_report(&freshcrab::daemon::EnforcementReport::paused(!live));
@@ -940,15 +937,12 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
         }
     };
     // The clock is read once, for both the kill-switch report and
-    // the run: a clock that cannot be read fails loudly here instead
-    // of stamping a report with 0.
-    let now_unix = match freshcrab::hygiene::now_unix() {
-        Ok(now_unix) => now_unix,
-        Err(e) => {
-            eprintln!("cannot read the system clock: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    // the run. One clock helper for the whole daemon
+    // (`queue::now_unix`): an unreadable clock reports 0, like in
+    // the dispatcher and worker paths — the fail-loudly read here
+    // was a second decision of the same question, and a pre-epoch
+    // clock never happens in practice.
+    let now_unix = freshcrab::queue::now_unix();
     // The kill switch runs first: before project resolution and
     // before any OBS read, so a paused run needs no projects and no
     // credentials. It still prints an empty report on stdout, so

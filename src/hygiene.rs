@@ -47,7 +47,6 @@ use geectl::obs::{
 use geectl::person::PersonBackend;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
 /// Days a package must fail everywhere that counts before it is
 /// long-broken.
@@ -923,13 +922,6 @@ pub fn resolve_hygiene_projects_for_obs(
                 .map_err(|_| MAINTAINED_PROJECTS_LOOKUP_FAILED.to_string())
         },
     )
-}
-/// The current unix time, for stamping a run. A clock that cannot
-/// be read (before the epoch) fails instead of reporting 0.
-pub fn now_unix() -> Result<u64, SystemTimeError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
 }
 
 #[cfg(test)]

@@ -55,6 +55,7 @@
 
 use crate::config::{ModelPrice, ObserverSettings, MICROS_PER_MILLION};
 use crate::dry_run::DryRun;
+use crate::queue::now_unix;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -386,14 +387,6 @@ fn day_key(year: u32, month: u32, day: u32) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// The current Unix time in seconds, for reservation leases.
-fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// The central observer: the budget settings, the persisted ledger,
 /// and the in-memory reservations.
 #[derive(Debug)]
@@ -524,7 +517,7 @@ impl Observer {
     /// caps; `reserved` also filters expired holds without
     /// mutating.
     fn prune_expired_reservations(&mut self) {
-        let now = now_unix_secs();
+        let now = now_unix();
         self.reservations.retain(|r| !r.is_expired(now));
     }
 
@@ -622,7 +615,7 @@ impl Observer {
     /// Expired holds are not counted: a leaked reservation stops
     /// shrinking the allowance at the end of its lease.
     pub fn reserved(&self) -> (u64, u64) {
-        let now = now_unix_secs();
+        let now = now_unix();
         self.reservations
             .iter()
             .filter(|r| !r.is_expired(now))
@@ -756,7 +749,7 @@ impl Observer {
             model: model.to_string(),
             estimate,
             estimate_micros,
-            created_secs: now_unix_secs(),
+            created_secs: now_unix(),
         };
         self.next_reservation += 1;
         self.reservations.push(reservation.clone());
@@ -1714,7 +1707,7 @@ mod tests {
                 output: 0,
             },
             estimate_micros: 0,
-            created_secs: now_unix_secs().saturating_sub(RESERVATION_TTL_SECS + 1),
+            created_secs: now_unix().saturating_sub(RESERVATION_TTL_SECS + 1),
         });
         // Drop the model's price: the commit can no longer account
         // the actual spend, so it must fail with the ledger still
@@ -1821,7 +1814,7 @@ mod tests {
         let dir = tmpdir();
         let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
         let dry = DryRun::new(false);
-        let now = now_unix_secs();
+        let now = now_unix();
         // A hold granted over an hour ago: leaked, expired.
         observer.reservations.push(Reservation {
             id: 99,
