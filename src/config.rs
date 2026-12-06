@@ -59,6 +59,7 @@ const KNOWN_KEYS: &[&str] = &[
     "review_comment_stage",
     "review_request_changes_stage",
     "review_accept_stage",
+    "review_follow_up_stage",
     "hygiene_projects",
     "observer",
     "planner",
@@ -232,11 +233,13 @@ pub struct Config {
     /// default and starts only on an explicit go-ahead: the
     /// comment-only stage first, then request-changes (which needs
     /// the comment stage on), then trivial-fix accept (which needs
-    /// the request-changes stage on). The kill switch pauses every
-    /// stage. Default: all false.
+    /// the request-changes stage on), then the grace-expiry
+    /// follow-up (which needs the accept stage on). The kill
+    /// switch pauses every stage. Default: all false.
     pub review_comment_stage: bool,
     pub review_request_changes_stage: bool,
     pub review_accept_stage: bool,
+    pub review_follow_up_stage: bool,
     /// The OBS projects the hygiene sweeps skip (issue #119): an
     /// explicit exclusion list for exceptions. The swept projects
     /// come from the authenticated user's project-level
@@ -309,6 +312,7 @@ impl Default for Config {
             review_comment_stage: false,
             review_request_changes_stage: false,
             review_accept_stage: false,
+            review_follow_up_stage: false,
             hygiene_projects: Vec::new(),
             observer: ObserverSettings::default(),
             planner: PlannerSettings::default(),
@@ -907,6 +911,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         review_comment_stage: require_bool(map, "review_comment_stage", false)?,
         review_request_changes_stage: require_bool(map, "review_request_changes_stage", false)?,
         review_accept_stage: require_bool(map, "review_accept_stage", false)?,
+        review_follow_up_stage: require_bool(map, "review_follow_up_stage", false)?,
         hygiene_projects: validate_hygiene_projects(require_list(map, "hygiene_projects")?)?,
         observer: require_observer(map)?,
         planner: require_planner(map)?,
@@ -1701,13 +1706,15 @@ mod tests {
         assert!(!cfg.review_comment_stage);
         assert!(!cfg.review_request_changes_stage);
         assert!(!cfg.review_accept_stage);
+        assert!(!cfg.review_follow_up_stage);
         let cfg = load_config_text(
-            "review_comment_stage: true\nreview_request_changes_stage: true\nreview_accept_stage: true\n",
+            "review_comment_stage: true\nreview_request_changes_stage: true\nreview_accept_stage: true\nreview_follow_up_stage: true\n",
         )
         .unwrap();
         assert!(cfg.review_comment_stage);
         assert!(cfg.review_request_changes_stage);
         assert!(cfg.review_accept_stage);
+        assert!(cfg.review_follow_up_stage);
         assert!(load_config_text("review_comment_stage: yes\n").is_err());
     }
 
