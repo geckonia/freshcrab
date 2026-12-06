@@ -539,13 +539,13 @@ jobs:
           # Stage only the version surfaces: the bump script ran
           # third-party build code (cargo), and anything else it touched
           # must fail the job rather than ride along in a version-bump PR.
-          git add Cargo.toml Cargo.lock man/freshcrab.1
-          # Exactly the three version surfaces, staged as modifications,
+          git add Cargo.toml Cargo.lock man/*.1
+          # Exactly the version surfaces (the two manifests plus every man page), staged as modifications,
           # may be present — nothing else. The old `^[AMD] ` filter let
           # staged adds/deletes through; renames (`R` lines) fell
           # outside its vocabulary too (failing closed, noisily). An
           # exact allowlist fails closed on any of those.
-          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/freshcrab\.1$' || true)
+          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/[^/]*\.1$' || true)
           if [ -n "$stray" ]; then
             echo "::error::the bump changed files outside the version surfaces:" >&2
             echo "$stray" >&2
