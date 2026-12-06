@@ -1902,7 +1902,14 @@ mod tests {
             }
             other => panic!("expected Planned, got {other:?}"),
         }
-        assert_eq!(gateway.maintenance_branch_gitea_calls(), vec!["foo"]);
+        assert_eq!(
+            gateway.maintenance_branch_gitea_calls(),
+            vec![("foo".to_string(), "leap-16.0".to_string())]
+        );
+        assert_eq!(
+            gateway.maintenance_pool_calls(),
+            vec![("foo".to_string(), "leap-16.0".to_string())]
+        );
         assert!(gateway.maintenance_branch_calls().is_empty());
     }
 
@@ -1964,7 +1971,10 @@ mod tests {
         // the missing arm instead of escalating: the fake's
         // defaults are the real no-arm combination (all three
         // Gitea reads fail closed), so this pins the real path.
-        assert_eq!(gateway.maintenance_branch_gitea_calls(), vec!["foo"]);
+        assert_eq!(
+            gateway.maintenance_branch_gitea_calls(),
+            vec![("foo".to_string(), "leap-16.0".to_string())]
+        );
     }
 
     #[test]

@@ -307,10 +307,14 @@ pub struct FakeObsGateway {
     /// (test pin: the executor's Leap branch step must request the
     /// branch for the plan's package).
     pub maintenance_branch_calls: std::cell::RefCell<Vec<String>>,
-    /// Packages `maintenance_branch_gitea` was called for, in call order
-    /// (test pin: the executor's Gitea branch step must request the
-    /// branch for the plan's package).
-    pub maintenance_branch_gitea_calls: std::cell::RefCell<Vec<String>>,
+    /// (package, release) pairs `maintenance_branch_gitea` was called
+    /// for, in call order (test pin: the executor Gitea branch step
+    /// must request the branch for the plan package on the plan release — a wrong-codestream bug must fail the test).
+    pub maintenance_branch_gitea_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// (package, release) pairs `maintenance_pool` was called for, in
+    /// call order (test pin: the pool resolution must be requested
+    /// for the plan package on the plan release).
+    pub maintenance_pool_calls: std::cell::RefCell<Vec<(String, String)>>,
     /// Reject the credentials for this package only (a
     /// test-injected auth failure); `None` answers every package
     /// from `has_open_sr`.
@@ -342,6 +346,7 @@ impl FakeObsGateway {
             maintained_instances_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
+            maintenance_pool_calls: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -363,9 +368,14 @@ impl FakeObsGateway {
         self.maintenance_branch_calls.borrow().clone()
     }
 
-    /// Packages `maintenance_branch_gitea` was called for, in call order.
-    pub fn maintenance_branch_gitea_calls(&self) -> Vec<String> {
+    /// (package, release) pairs `maintenance_branch_gitea` was called for, in call order.
+    pub fn maintenance_branch_gitea_calls(&self) -> Vec<(String, String)> {
         self.maintenance_branch_gitea_calls.borrow().clone()
+    }
+
+    /// (package, release) pairs `maintenance_pool` was called for, in call order.
+    pub fn maintenance_pool_calls(&self) -> Vec<(String, String)> {
+        self.maintenance_pool_calls.borrow().clone()
     }
 }
 
@@ -446,9 +456,12 @@ impl ObsGateway for FakeObsGateway {
 
     fn maintenance_pool(
         &self,
-        _package: &str,
-        _release: &str,
+        package: &str,
+        release: &str,
     ) -> Result<PoolResolution, GeectlError> {
+        self.maintenance_pool_calls
+            .borrow_mut()
+            .push((package.to_string(), release.to_string()));
         self.maintenance_pool.clone()
     }
 
@@ -471,13 +484,13 @@ impl ObsGateway for FakeObsGateway {
     fn maintenance_branch_gitea(
         &self,
         package: &str,
-        _release: &str,
+        release: &str,
         _options: &GiteaMaintenanceBranchOptions,
         _dry_run: &DryRun,
     ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError> {
         self.maintenance_branch_gitea_calls
             .borrow_mut()
-            .push(package.to_string());
+            .push((package.to_string(), release.to_string()));
         self.maintenance_branch_gitea.clone()
     }
 
