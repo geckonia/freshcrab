@@ -253,41 +253,24 @@ impl UpdateExecutor for DryRunExecutor {
     }
 }
 
-/// Map an OBS-call failure to the outcome: an auth failure is a
+/// Map a geectl failure to the outcome: an auth failure is a
 /// run-level failure ([`WorkerOutcome::AuthRejected`]), anything else
-/// escalates the package. Geectl's no-credentials error names its own
+/// escalates the package. `what` names the step ("open-SR check failed
+/// for foo", "SR filing failed", "maintenance incident filing failed").
+/// The variant is preserved: an auth failure at filing time stays
+/// distinguishable so the dispatcher fails the run loudly instead of
+/// escalating the package. Geectl's no-credentials error names its own
 /// `GEECTL_OBS_*` variables; the error is mapped first so the reason
 /// names freshcrab's `OSC_*` variables instead (see
 /// [`map_obs_credentials_error`]). The kind is preserved, so the
 /// auth/escalate decision is unaffected.
-fn obs_failure(e: &GeectlError, what: &str) -> WorkerOutcome {
+fn map_failure_to_outcome(e: &GeectlError, what: &str) -> WorkerOutcome {
     let mapped = map_obs_credentials_error(e);
     let reason = format!("{what}: {mapped}");
     if mapped.kind() == ErrorKind::AuthFailed {
         WorkerOutcome::AuthRejected { reason }
     } else {
         WorkerOutcome::Escalated { reason }
-    }
-}
-
-/// Map a filing failure to the outcome. `what` names the filing
-/// ("SR filing failed", "maintenance incident filing failed").
-/// Preserve the variant: an auth failure at filing time must stay
-/// distinguishable so the dispatcher fails the run loudly instead
-/// of escalating the package. The error is mapped first so the
-/// reason names freshcrab's `OSC_*` variables instead of geectl's
-/// `GEECTL_OBS_*` (see [`map_obs_credentials_error`]); the kind is
-/// preserved.
-fn filing_failure(e: &GeectlError, what: &str) -> WorkerOutcome {
-    let mapped = map_obs_credentials_error(e);
-    if mapped.kind() == ErrorKind::AuthFailed {
-        WorkerOutcome::AuthRejected {
-            reason: format!("{what}: {mapped}"),
-        }
-    } else {
-        WorkerOutcome::Escalated {
-            reason: format!("{what}: {mapped}"),
-        }
     }
 }
 
@@ -398,7 +381,7 @@ impl<'a> Worker<'a> {
             Ok(Some((project, _devel_package))) => project,
             Ok(None) => return WorkerOutcome::NoDevelProject,
             Err(e) => {
-                return obs_failure(
+                return map_failure_to_outcome(
                     &e,
                     &format!("devel project lookup failed for {}", entry.package),
                 );
@@ -418,7 +401,7 @@ impl<'a> Worker<'a> {
             }
             Ok(None) => {}
             Err(e) => {
-                return obs_failure(
+                return map_failure_to_outcome(
                     &e,
                     &format!("devel version check failed for {}", entry.package),
                 );
@@ -433,7 +416,10 @@ impl<'a> Worker<'a> {
             }
             Ok(false) => {}
             Err(e) => {
-                return obs_failure(&e, &format!("open-SR check failed for {}", entry.package));
+                return map_failure_to_outcome(
+                    &e,
+                    &format!("open-SR check failed for {}", entry.package),
+                );
             }
         }
         // 4. Resolve the branch project (may be None; see the field docs).
@@ -505,7 +491,7 @@ impl<'a> Worker<'a> {
                         plan,
                         payload: Some(FilingPayload::Submit(payload)),
                     },
-                    Err(e) => filing_failure(&e, "SR filing failed"),
+                    Err(e) => map_failure_to_outcome(&e, "SR filing failed"),
                 }
             }
         }
@@ -578,7 +564,7 @@ impl<'a> Worker<'a> {
         {
             Ok(instances) => instances,
             Err(e) => {
-                return obs_failure(
+                return map_failure_to_outcome(
                     &e,
                     &format!("maintained-instances lookup failed for {}", entry.package),
                 );
@@ -680,7 +666,7 @@ impl<'a> Worker<'a> {
                                 ),
                             }
                         } else {
-                            filing_failure(&e, "maintenance incident filing failed")
+                            map_failure_to_outcome(&e, "maintenance incident filing failed")
                         }
                     }
                 }
@@ -1369,15 +1355,17 @@ mod tests {
     }
 
     #[test]
-    fn obs_failure_maps_geectl_credential_names_and_preserves_kind() {
+    fn map_failure_to_outcome_maps_geectl_credential_names_and_preserves_kind() {
         // A fake geectl error naming GEECTL_OBS_* variables: the
         // outcome reason names freshcrab's OSC_* variables instead,
-        // and the kind still decides auth-reject vs escalate.
+        // and the kind still decides auth-reject vs escalate. One
+        // mapping serves both the OBS-check and the filing paths;
+        // only `what` differs.
         let err = GeectlError::new(
             ErrorKind::ConfigError,
             "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
         );
-        match obs_failure(&err, "open-SR check failed for foo") {
+        match map_failure_to_outcome(&err, "open-SR check failed for foo") {
             WorkerOutcome::Escalated { reason } => {
                 assert!(reason.contains("open-SR check failed for foo"), "{reason}");
                 assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
@@ -1385,30 +1373,7 @@ mod tests {
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
-        let auth_err = GeectlError::new(
-            ErrorKind::AuthFailed,
-            "set GEECTL_OBS_USERNAME and GEECTL_OBS_PASSWORD",
-        );
-        match obs_failure(&auth_err, "open-SR check failed for foo") {
-            WorkerOutcome::AuthRejected { reason } => {
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
-            }
-            other => panic!("expected AuthRejected, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn filing_failure_maps_geectl_credential_names_and_preserves_kind() {
-        // Same mapping at the filing arm, with the variant preserved:
-        // an auth failure stays an auth rejection, anything else
-        // escalates.
-        let err = GeectlError::new(
-            ErrorKind::ConfigError,
-            "filing requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-        );
-        match filing_failure(&err, "SR filing failed") {
+        match map_failure_to_outcome(&err, "SR filing failed") {
             WorkerOutcome::Escalated { reason } => {
                 assert!(reason.contains("SR filing failed"), "{reason}");
                 assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
@@ -1420,7 +1385,15 @@ mod tests {
             ErrorKind::AuthFailed,
             "set GEECTL_OBS_USERNAME and GEECTL_OBS_PASSWORD",
         );
-        match filing_failure(&auth_err, "SR filing failed") {
+        match map_failure_to_outcome(&auth_err, "open-SR check failed for foo") {
+            WorkerOutcome::AuthRejected { reason } => {
+                assert!(reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
+                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
+        match map_failure_to_outcome(&auth_err, "SR filing failed") {
             WorkerOutcome::AuthRejected { reason } => {
                 assert!(reason.contains("OSC_USERNAME"), "{reason}");
                 assert!(reason.contains("OSC_PASSWORD"), "{reason}");
@@ -1780,7 +1753,7 @@ mod tests {
     #[test]
     fn run_maintenance_live_nonduplicate_invalid_input_is_filing_failure() {
         // An InvalidInput that is NOT the open-incident dedup refusal
-        // (e.g. payload validation) must take the filing_failure
+        // (e.g. payload validation) must take the map_failure_to_outcome
         // branch, not the duplicate branch: the matcher keys on the
         // dedup wording, not on the kind alone.
         struct CompletedExecutor;
