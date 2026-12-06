@@ -291,6 +291,19 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// grants through the person entry, while the group id
 /// itself still never grants. The gate has no production
 /// callers yet.
+///
+/// The inputs are reads that succeeded, and empty means
+/// proven-absent: an empty `owners` means the owner search ran
+/// and found no owner entries, an empty `project_maintainers`
+/// means the maintainership file was read and names no
+/// maintainer, and `ReviewerRole::None` means the reviewer-role
+/// read ran and found no reviewer role. Never substitute an
+/// empty input for a failed read: an empty owner list opens the
+/// second eligibility leg, and a missing reviewer role unblocks
+/// the gate, so a failed read passed as empty would grant on
+/// nothing read. When any of these reads fails, the caller must
+/// fail closed — escalate, never call this function with a
+/// guessed input.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_input_from_authority(
     project: &str,
