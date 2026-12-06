@@ -648,7 +648,17 @@ pub fn evaluate_forward(
         | ForwardVerdict::Declined
         | ForwardVerdict::Maintainers
         | ForwardVerdict::NewInFactory => ForwardFiling::Ask,
-        _ => ForwardFiling::Nothing,
+        // Exhaustive, no wildcard: the next verdict gets an
+        // explicit decision instead of silently filing nothing.
+        ForwardVerdict::Forwarded
+        | ForwardVerdict::MineOpen
+        | ForwardVerdict::InFactory
+        | ForwardVerdict::MineDeclined
+        | ForwardVerdict::NotLanded
+        | ForwardVerdict::DevelDeclined
+        | ForwardVerdict::Gone
+        | ForwardVerdict::WrongDevel
+        | ForwardVerdict::Unknown => ForwardFiling::Nothing,
     };
     ForwardDecision { verdict, filing }
 }
@@ -1086,6 +1096,28 @@ mod tests {
         let decision = evaluate(&input, &ForwardProof::default());
         assert_eq!(decision.verdict, ForwardVerdict::Due);
         assert_eq!(decision.filing, ForwardFiling::File);
+    }
+
+    #[test]
+    fn declined_and_unlanded_verdicts_file_nothing() {
+        // The exhaustive Nothing arm: a declined or unlanded
+        // forward files nothing and asks nothing — each verdict
+        // named, so the next verdict gets an explicit decision.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: false };
+        let decision = evaluate(&input, &proof());
+        assert_eq!(decision.verdict, ForwardVerdict::MineDeclined);
+        assert_eq!(decision.filing, ForwardFiling::Nothing);
+        let mut input = forward_input();
+        input.devel_declined = true;
+        let decision = evaluate(&input, &proof());
+        assert_eq!(decision.verdict, ForwardVerdict::DevelDeclined);
+        assert_eq!(decision.filing, ForwardFiling::Nothing);
+        let mut input = forward_input();
+        input.submitted_not_landed = true;
+        let decision = evaluate(&input, &proof());
+        assert_eq!(decision.verdict, ForwardVerdict::NotLanded);
+        assert_eq!(decision.filing, ForwardFiling::Nothing);
     }
 
     #[test]
