@@ -245,13 +245,29 @@ All signals are read through geectl:
   the expected head (the approved revision) and uses
   expected-revision or compare-and-swap where the forge offers it. A
   head that moved since the approval stops the write — the item
-  re-classifies and escalates, it never writes onto a newer head.
+  is skipped for the run and re-classifies on the next refresh, it
+  never writes onto a newer head; escalation on the move is
+  deferred (a post-approval move is indistinguishable from a
+  during-grace move on OBS, where reviews carry no revision).
+  The revisions the write pins are resolved at write time: the
+  binding's recorded revision when geectl supplied one, else the
+  package's current revision read live (the listing's `srcmd5`) —
+  geectl supplies no target revision for an OBS request. The
+  request is re-read immediately before the write, and the write
+  proceeds only on the same Open request with the exact recorded
+  binding and a fresh non-self approval. A `.changes` file over
+  1 MiB is refused, and an approval timestamp must fall inside
+  the freshness window around the running grace (300 s of clock
+  skew either way), or the item waits for a fresh approval.
 - Trivial means changelog wording and format only. Every other
   checklist finding changes what gets built or shipped and is
   non-trivial.
 - Gitea: after the human approval, the agent fixes the trivial item
   directly — push to the PR branch where it has access, or a
-  follow-up PR.
+  follow-up PR. (Not yet: the accept stage escalates every Gitea
+  record — the grace tier is unresolvable there — so no Gitea
+  record reaches the follow-up with a grace; the direct fix waits
+  on tier resolution.)
 - OBS: the agent cannot rewrite another author's request, so the
   trivial fix lands after the human approval: the agent commits it
   directly to the accepted package, bound to the pinned reviewed

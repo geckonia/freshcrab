@@ -7,7 +7,7 @@
 //! User-Agent that links to the project repository, as Repology requires
 //! for bulk clients.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 
@@ -260,6 +260,11 @@ pub struct FakeHttpClient {
     post_responses: HashMap<String, (u16, String)>,
     put_responses: HashMap<String, (u16, String)>,
     delete_responses: HashMap<String, (u16, String)>,
+    /// URLs whose header read fails as non-UTF-8: the fake's model
+    /// of geectl's strict-UTF-8 transport refusal. The byte path
+    /// still serves the canned body, so a caller that falls back
+    /// to bytes on a UTF-8 failure can be tested.
+    invalid_utf8: Mutex<HashSet<String>>,
     posted: Mutex<Vec<(String, String)>>,
     posted_json: Mutex<Vec<(String, String)>>,
     posted_auth: Mutex<Vec<bool>>,
@@ -282,6 +287,16 @@ impl FakeHttpClient {
     pub fn with_status(mut self, url: &str, status: u16, body: &str) -> Self {
         self.responses
             .insert(url.to_string(), (status, body.to_string()));
+        self
+    }
+
+    /// Mark `url` as a non-UTF-8 body for the header read: a
+    /// `get_with_headers` on it fails with the transport's
+    /// strict-UTF-8 refusal, while the byte path still serves the
+    /// canned body. Models a legacy-encoded file, which the
+    /// header read refuses but the byte read returns.
+    pub fn with_invalid_utf8(self, url: &str) -> Self {
+        self.invalid_utf8.lock().unwrap().insert(url.to_string());
         self
     }
 
@@ -365,6 +380,45 @@ impl FakeHttpClient {
     pub fn gets(&self) -> Vec<String> {
         self.gets.lock().unwrap().clone()
     }
+}
+
+/// Truncate `body` to the `Range: bytes=0-N` header's range (an
+/// inclusive end, so N + 1 bytes): the fake's model of a server
+/// answering 206 to a ranged read. A missing, malformed, or
+/// non-zero-based Range leaves the body whole. A cut that lands
+/// mid-character fails with the transport's strict-UTF-8 refusal
+/// instead of rounding: production's header read fails the whole
+/// read on invalid UTF-8, so rounding would model a body the
+/// server never sends.
+fn truncate_to_range(
+    body: &str,
+    headers: &[(&str, &str)],
+) -> Result<String, geectl::error::GeectlError> {
+    let Some(range) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+        .map(|(_, value)| *value)
+    else {
+        return Ok(body.to_string());
+    };
+    let Some(end) = range
+        .strip_prefix("bytes=0-")
+        .and_then(|n| n.parse::<usize>().ok())
+    else {
+        return Ok(body.to_string());
+    };
+    let limit = end.saturating_add(1);
+    if limit >= body.len() {
+        return Ok(body.to_string());
+    }
+    if !body.is_char_boundary(limit) {
+        let err = std::str::from_utf8(&body.as_bytes()[..limit]).unwrap_err();
+        return Err(geectl::error::GeectlError::new(
+            geectl::error::ErrorKind::ServerError,
+            format!("response body is not valid UTF-8: {err}"),
+        ));
+    }
+    Ok(body[..limit].to_string())
 }
 
 /// Turn a canned (status, body) pair into the `HttpClient` result:
@@ -552,6 +606,35 @@ impl geectl::http::HttpClient for FakeHttpClient {
             .map(|body| body.into_bytes())
     }
 
+    fn get_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<String, geectl::error::GeectlError> {
+        // A Range read models the server's 206: the canned body is
+        // truncated to the requested byte range, so a caller that
+        // bounds its read cannot pass on a full body the server
+        // would never have sent. Any other header set reads the
+        // whole canned body, exactly as the trait default does.
+        // A URL marked non-UTF-8 fails the header read with the
+        // transport's strict-UTF-8 refusal (the byte path still
+        // serves the canned body, see `with_invalid_utf8`); a
+        // Range cut that lands mid-character fails the same way.
+        if self.invalid_utf8.lock().unwrap().contains(url) {
+            self.gets.lock().unwrap().push(url.to_string());
+            return Err(geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::ServerError,
+                "response body is not valid UTF-8: invalid utf-8 sequence of 1 bytes from index 0",
+            ));
+        }
+        let body = <Self as geectl::http::HttpClient>::get_with(
+            self,
+            url,
+            &geectl::auth::Credentials::None,
+        )?;
+        truncate_to_range(&body, headers)
+    }
+
     fn post(
         &self,
         url: &str,
@@ -693,6 +776,48 @@ mod tests {
             basic_auth_header("martin", "secret"),
             "Basic bWFydGluOnNlY3JldA=="
         );
+    }
+
+    #[test]
+    fn get_with_headers_truncates_to_range() {
+        // A Range read models the server's 206: the canned body
+        // is truncated to the requested range; a cut that lands
+        // mid-character fails with the transport's strict-UTF-8
+        // refusal; any other header set, or a malformed Range,
+        // reads the whole body.
+        let http = FakeHttpClient::new().with("https://example.com/f", "0123456789");
+        let ranged = <FakeHttpClient as geectl::http::HttpClient>::get_with_headers(
+            &http,
+            "https://example.com/f",
+            &[("Range", "bytes=0-3")],
+        )
+        .unwrap();
+        assert_eq!(ranged, "0123");
+        let whole = <FakeHttpClient as geectl::http::HttpClient>::get_with_headers(
+            &http,
+            "https://example.com/f",
+            &[("Accept", "application/xml")],
+        )
+        .unwrap();
+        assert_eq!(whole, "0123456789");
+        let malformed = <FakeHttpClient as geectl::http::HttpClient>::get_with_headers(
+            &http,
+            "https://example.com/f",
+            &[("Range", "bytes=5-9")],
+        )
+        .unwrap();
+        assert_eq!(malformed, "0123456789");
+        let unicode = FakeHttpClient::new().with("https://example.com/u", "héllo");
+        let cut = <FakeHttpClient as geectl::http::HttpClient>::get_with_headers(
+            &unicode,
+            "https://example.com/u",
+            &[("Range", "bytes=0-1")],
+        );
+        // A cut that lands mid-character fails like production's
+        // strict-UTF-8 read, instead of rounding to a boundary
+        // the server never sends.
+        let err = cut.unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"));
     }
 
     #[test]
