@@ -461,6 +461,17 @@ fn map_geectl_error(e: &HttpError) -> geectl::error::GeectlError {
 /// unchanged. Used at the seams where freshcrab consumes geectl's
 /// no-credentials error for display (the open-SR check in `main`, the
 /// worker's OBS failure paths).
+///
+/// Coupling: the rename matches geectl's exact no-credentials wording
+/// by string replacement, so if geectl rewords that error the rename
+/// silently stops matching and freshcrab shows `GEECTL_OBS_*` to its
+/// users again. There is no structured form in-tree — a typed
+/// no-credentials error would have to come from geectl. The coupling
+/// is bounded by the pinning tests — `obs_credentials_error_names_osc_vars`
+/// in `http.rs` (both parentheticals) and
+/// `map_failure_to_outcome_maps_geectl_credential_names_and_preserves_kind`
+/// in `worker.rs` (the API-key parenthetical) — so a geectl reword
+/// fails the tests instead of passing silently.
 pub fn map_obs_credentials_error(e: &geectl::error::GeectlError) -> geectl::error::GeectlError {
     use geectl::error::GeectlError;
     // The parenthetical is geectl's fixed no-credentials wording

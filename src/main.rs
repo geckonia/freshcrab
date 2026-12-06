@@ -751,6 +751,26 @@ fn print_enforcement_report(report: &freshcrab::daemon::EnforcementReport) -> Ex
     }
 }
 
+/// Report a swept-projects resolution failure without printing the
+/// error raw: the error can name user input (an invalid --project
+/// carries the value), so a static message is printed per case
+/// instead, and no username or project value reaches the log.
+fn report_resolution_error(e: &str) {
+    if e.starts_with("invalid OSC_USERNAME") {
+        eprintln!("invalid OSC_USERNAME: expected a valid OBS username");
+    } else if e.starts_with("invalid --project") {
+        eprintln!("invalid --project: expected a valid OBS project name");
+    } else if e == "missing OBS credentials" {
+        eprintln!("project hygiene needs OBS credentials (OSC_USERNAME + OSC_PASSWORD)");
+    } else if e == freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED {
+        eprintln!(
+            "cannot list maintained projects: the OBS membership lookup failed; nothing was swept"
+        );
+    } else {
+        eprintln!("cannot resolve the swept projects");
+    }
+}
+
 /// The `freshcrab hygiene --enforce` starter: run the daemon's
 /// cleanup body on demand over the resolved projects — sweep, plan,
 /// partition by grace, notify the newly qualified entries, and
@@ -837,29 +857,14 @@ fn run_hygiene_enforce_cli(
     // The resolution lists the authenticated user's maintained
     // projects through the client above, so the client is built
     // before it.
-    let projects = match freshcrab::hygiene::resolve_hygiene_projects_for_obs(
-        &config, &projects, &obs,
-    ) {
-        Ok(projects) => projects,
-        Err(e) => {
-            // The error can name user input (an invalid --project
-            // carries the value), so it is never printed raw: print
-            // a static message per case instead, so no username or
-            // project value reaches the log.
-            if e.starts_with("invalid OSC_USERNAME") {
-                eprintln!("invalid OSC_USERNAME: expected a valid OBS username");
-            } else if e.starts_with("invalid --project") {
-                eprintln!("invalid --project: expected a valid OBS project name");
-            } else if e == "missing OBS credentials" {
-                eprintln!("project hygiene needs OBS credentials (OSC_USERNAME + OSC_PASSWORD)");
-            } else if e == freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED {
-                eprintln!("cannot list maintained projects: the OBS membership lookup failed; nothing was swept");
-            } else {
-                eprintln!("cannot resolve the swept projects");
+    let projects =
+        match freshcrab::hygiene::resolve_hygiene_projects_for_obs(&config, &projects, &obs) {
+            Ok(projects) => projects,
+            Err(e) => {
+                report_resolution_error(&e);
+                return ExitCode::from(1);
             }
-            return ExitCode::from(1);
-        }
-    };
+        };
     eprintln!(
         "hygiene enforcement ({}): sweeping {} project(s): {}",
         if live { "live" } else { "dry run" },
@@ -992,29 +997,14 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
     // The resolution lists the authenticated user's maintained
     // projects through the client above, so the client is built
     // before it.
-    let projects = match freshcrab::hygiene::resolve_hygiene_projects_for_obs(
-        &config, &projects, &obs,
-    ) {
-        Ok(projects) => projects,
-        Err(e) => {
-            // The error can name user input (an invalid --project
-            // carries the value), so it is never printed raw: print
-            // a static message per case instead, so no username or
-            // project value reaches the log.
-            if e.starts_with("invalid OSC_USERNAME") {
-                eprintln!("invalid OSC_USERNAME: expected a valid OBS username");
-            } else if e.starts_with("invalid --project") {
-                eprintln!("invalid --project: expected a valid OBS project name");
-            } else if e == "missing OBS credentials" {
-                eprintln!("project hygiene needs OBS credentials (OSC_USERNAME + OSC_PASSWORD)");
-            } else if e == freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED {
-                eprintln!("cannot list maintained projects: the OBS membership lookup failed; nothing was swept");
-            } else {
-                eprintln!("cannot resolve the swept projects");
+    let projects =
+        match freshcrab::hygiene::resolve_hygiene_projects_for_obs(&config, &projects, &obs) {
+            Ok(projects) => projects,
+            Err(e) => {
+                report_resolution_error(&e);
+                return ExitCode::from(1);
             }
-            return ExitCode::from(1);
-        }
-    };
+        };
     eprintln!(
         "hygiene (report-only): sweeping {} project(s): {}",
         projects.len(),
