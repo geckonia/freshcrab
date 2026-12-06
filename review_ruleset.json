@@ -1,5 +1,5 @@
 {
-  "version": "1",
+  "version": "2",
   "rules": [
     {
       "name": "failed-read",
@@ -256,6 +256,42 @@
       ],
       "action": "comment",
       "message": "Version bump only, changelog updated, build green on Tumbleweed and Leap 16, no review outstanding."
+    },
+    {
+      "name": "trivial-changelog-only",
+      "when": [
+        {
+          "op": "eq",
+          "path": "build.status",
+          "value": "all_green"
+        },
+        {
+          "op": "in",
+          "path": "review.state",
+          "value": [
+            "none",
+            "approved"
+          ]
+        },
+        {
+          "op": "eq",
+          "path": "server.status",
+          "value": "open"
+        },
+        {
+          "op": "eq",
+          "path": "server.draft",
+          "value": false
+        },
+        {
+          "op": "eq",
+          "path": "diff.trivial_only",
+          "value": true
+        }
+      ],
+      "action": "accept-trivial",
+      "message": "Only the changelog changed (wording/format); no other file, no CVE named, no tarball change, build green, no review outstanding. The owner gets the grace period to fix it.",
+      "question": "The submission changes only the changelog — does the grace period run, or does a human need to look?"
     }
   ]
 }
