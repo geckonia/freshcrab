@@ -32,12 +32,13 @@ use crate::review_queue::{
     compact_review_records, repair_review_records, ReviewRecord, TERMINAL_RETENTION_DAYS,
 };
 use crate::target::Target;
-use crate::version::is_newer;
+use crate::version::{compare_evr, is_newer};
 use crate::waits::WaitState;
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -1050,10 +1051,7 @@ impl Queue {
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
             return Ok(());
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = now_unix();
         let cutoff = now.saturating_sub(TERMINAL_RETENTION_DAYS * 86_400);
         let reviews: Vec<ReviewRecord> = self
             .reviews
@@ -1249,7 +1247,16 @@ impl Queue {
         // upstream version is a new update and refreshes the entry
         // below (clearing the old escalation).
         if let Some(existing) = self.entries.iter().find(|e| e.package == entry.package) {
-            if existing.status == "escalated" && existing.upstream_version == entry.upstream_version
+            // Same update by rpmvercmp, not by spelling: "1.01" vs
+            // "1.1" stays parked instead of re-escalating.
+            // `compare_evr` (not raw `rpmvercmp`) because it is the
+            // comparator `is_newer` uses below: raw `rpmvercmp`
+            // folds the epoch into the version segments, so it can
+            // call epoch-bearing versions Equal where `compare_evr`
+            // reads them newer.
+            if existing.status == "escalated"
+                && compare_evr(&existing.upstream_version, &entry.upstream_version)
+                    == Ordering::Equal
             {
                 let reason = existing
                     .escalation_reason
@@ -3653,6 +3660,61 @@ mod tests {
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
         assert_eq!(entry.escalation_reason.as_deref(), Some("no devel project"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalated_entry_stays_parked_for_rpmvercmp_equal_version() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.0",
+                "1.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "no devel project", &live()).unwrap();
+        // "1.01" is the same version as "1.1" by rpmvercmp
+        // (leading zeros ignored): the entry stays parked instead
+        // of re-escalating for the same update.
+        use std::cell::Cell;
+        let called = Cell::new(false);
+        let devel = |_pkg: &str| {
+            called.set(true);
+            Some("1.0".to_string())
+        };
+        let has_open_sr = |_pkg: &str| -> Result<bool, GeectlError> {
+            called.set(true);
+            Ok(false)
+        };
+        assert!(q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.0",
+                    "1.01",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks {
+                    devel_version: Some(&devel),
+                    has_open_sr: Some(&has_open_sr),
+                },
+                &live(),
+            )
+            .unwrap()
+            .is_none());
+        assert!(!called.get());
+        assert_eq!(q.find("foo").unwrap().status, "escalated");
         drop(q);
         let _ = fs::remove_file(&path);
     }

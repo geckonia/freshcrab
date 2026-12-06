@@ -45,7 +45,7 @@ use crate::cve::{changelog_names_cve, CveId};
 use crate::dry_run::DryRun;
 use crate::http::map_obs_credentials_error;
 use crate::obs_gateway::ObsGateway;
-use crate::queue::{QueueEntry, UpdateKind};
+use crate::queue::{now_unix, QueueEntry, UpdateKind};
 use crate::target::Target;
 use crate::version::is_newer;
 use geectl::auth::Credentials;
@@ -852,7 +852,7 @@ fn maintenance_incident_payload_from_plan(
 /// A Leap entry is a backport, not a version bump: it says so
 /// (Release bump, no version change) and never claims a version bump.
 fn changes_entry_for(upstream_version: &str, cves: &[CveId], target: &Target) -> String {
-    let date = format_changes_date(now_epoch_secs());
+    let date = format_changes_date(now_unix());
     let body = if cves.is_empty() {
         match target {
             Target::Factory => format!("- Update to version {upstream_version}."),
@@ -908,14 +908,6 @@ fn description_for(
         text.push_str(&format!("\n\nSecurity fix for {list}."));
     }
     text
-}
-
-/// Current time as epoch seconds.
-fn now_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// Format an epoch-seconds timestamp as an OBS `.changes` date:

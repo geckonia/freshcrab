@@ -188,7 +188,7 @@
 use crate::config::{Config, Priority};
 use crate::dry_run::DryRun;
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
-use crate::queue::{ItemLock, Queue, QueueEntry, ReclaimReport};
+use crate::queue::{now_unix, ItemLock, Queue, QueueEntry, ReclaimReport};
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
@@ -568,6 +568,26 @@ pub struct ObsStampAction {
     pub options: Vec<(String, String)>,
 }
 
+/// One forge stamp key: sha256 over the canonical JSON of the
+/// payload, hex-encoded. The payload construction differs per
+/// forge (mirroring `incoming-review.sh` `derive_obs` /
+/// `derive_gitea`); the kind tag and the hash-and-hex step are
+/// one. The key must stay byte-identical to the skill's vectors
+/// (see `stamp_keys_match_skill_vectors`).
+fn stamp_key(kind: &str, payload: serde_json::Value) -> String {
+    let mut payload = payload;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("kind".to_string(), serde_json::json!(kind));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_json(&payload).as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// The OBS stamp key (`incoming-review.sh` `derive_obs`): sha256
 /// over canonical JSON of kind, id, creator, actions, source
 /// (srcmd5, files with md5s) and target (exists, files with
@@ -600,20 +620,13 @@ pub fn obs_stamp_key(
         })
         .collect();
     let payload = serde_json::json!({
-        "kind": "obs",
         "id": id,
         "creator": creator,
         "actions": actions,
         "source": {"srcmd5": source_srcmd5, "files": source_files},
         "target": {"exists": target_exists, "files": target_files},
     });
-    let mut hasher = Sha256::new();
-    hasher.update(canonical_json(&payload).as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    stamp_key("obs", payload)
 }
 
 /// The Gitea stamp key (`incoming-review.sh` `derive_gitea`):
@@ -642,7 +655,6 @@ pub fn gitea_stamp_key(
             .collect::<BTreeMap<String, serde_json::Value>>()
     };
     let payload = serde_json::json!({
-        "kind": "gitea",
         "id": id,
         "creator": creator,
         "head": head,
@@ -652,13 +664,7 @@ pub fn gitea_stamp_key(
         "files": tree(files),
         "base_files": tree(base_files),
     });
-    let mut hasher = Sha256::new();
-    hasher.update(canonical_json(&payload).as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    stamp_key("gitea", payload)
 }
 
 /// Whether a FIXABLE stamp still holds the Factory forward
@@ -1317,6 +1323,7 @@ impl<'a> ReviewQueue<'a> {
                         && Self::cooldown_deadline_passed(
                             &self.records[i],
                             now.parse::<u64>().unwrap_or(0),
+                            false,
                         ));
                 self.records.remove(i);
                 let mut record = record;
@@ -1384,7 +1391,11 @@ impl<'a> ReviewQueue<'a> {
                     // without notifying: the period was never
                     // waited out.
                     if existing.hotfix
-                        && Self::cooldown_deadline_passed(existing, now.parse::<u64>().unwrap_or(0))
+                        && Self::cooldown_deadline_passed(
+                            existing,
+                            now.parse::<u64>().unwrap_or(0),
+                            false,
+                        )
                     {
                         existing.cooldown_expired_notified = true;
                     }
@@ -1456,6 +1467,7 @@ impl<'a> ReviewQueue<'a> {
                             && Self::cooldown_deadline_passed(
                                 existing,
                                 now.parse::<u64>().unwrap_or(0),
+                                false,
                             )
                         {
                             existing.cooldown_expired_notified = true;
@@ -1674,13 +1686,14 @@ impl<'a> ReviewQueue<'a> {
     /// unreadable cooldown time counts as still active (fail-closed:
     /// the reviewer waits).
     pub fn cooldown_active(record: &ReviewRecord, now: u64) -> bool {
+        // The hotfix guard stays here, not in the helper: active
+        // is the negation of passed, so the helper's hotfix
+        // exclusion would invert into an active cooldown for
+        // hotfix records.
         if record.hotfix || !record.self_filed {
             return false;
         }
-        match &record.cooldown_until {
-            Some(until) => until.parse::<u64>().map_or(true, |t| now < t),
-            None => false,
-        }
+        record.cooldown_until.is_some() && !Self::cooldown_deadline_passed(record, now, true)
     }
 
     /// True when the record's cooldown has run out: it was
@@ -1692,13 +1705,7 @@ impl<'a> ReviewQueue<'a> {
         let Some(record) = self.find(instance, reference) else {
             return false;
         };
-        if record.hotfix || !record.self_filed {
-            return false;
-        }
-        match &record.cooldown_until {
-            Some(until) => until.parse::<u64>().is_ok_and(|t| now >= t),
-            None => false,
-        }
+        Self::cooldown_deadline_passed(record, now, true)
     }
 
     /// Notify once when the record's cooldown has expired, if
@@ -2085,15 +2092,26 @@ impl<'a> ReviewQueue<'a> {
 
     /// True when the record's cooldown deadline has passed: the
     /// record was self-filed, a cooldown was recorded, and `now`
-    /// is at or past it. Used when a record leaves hotfix
-    /// membership: the period was never waited out, so the expiry
-    /// marker is consumed without notifying (see `record_verdict`).
-    fn cooldown_deadline_passed(record: &ReviewRecord, now_secs: u64) -> bool {
-        record.self_filed
-            && record
-                .cooldown_until
-                .as_ref()
-                .is_some_and(|until| until.parse::<u64>().is_ok_and(|t| now_secs >= t))
+    /// is at or past it. An unreadable cooldown time counts as
+    /// not passed. When `exclude_hotfix` is set, a hotfix record
+    /// never counts as passed (its cooldown never held it back);
+    /// when clear, the hotfix flag is ignored — the leave-hotfix
+    /// call sites already guard on it, and the helper must not
+    /// check the flag it is clearing. Used when a record leaves
+    /// hotfix membership: the period was never waited out, so the
+    /// expiry marker is consumed without notifying (see
+    /// `record_verdict`).
+    fn cooldown_deadline_passed(record: &ReviewRecord, now: u64, exclude_hotfix: bool) -> bool {
+        if !record.self_filed {
+            return false;
+        }
+        if exclude_hotfix && record.hotfix {
+            return false;
+        }
+        record
+            .cooldown_until
+            .as_ref()
+            .is_some_and(|until| until.parse::<u64>().is_ok_and(|t| now >= t))
     }
 
     /// Record a review verdict on the record for (`instance`,
@@ -2178,6 +2196,7 @@ impl<'a> ReviewQueue<'a> {
                             && Self::cooldown_deadline_passed(
                                 existing,
                                 now.parse::<u64>().unwrap_or(0),
+                                false,
                             )
                         {
                             existing.cooldown_expired_notified = true;
@@ -2213,7 +2232,7 @@ impl<'a> ReviewQueue<'a> {
                 // there is no waiting-out to report.
                 if was_hotfix && !existing.hotfix {
                     let now_secs = now.parse::<u64>().unwrap_or(0);
-                    if Self::cooldown_deadline_passed(existing, now_secs) {
+                    if Self::cooldown_deadline_passed(existing, now_secs, false) {
                         existing.cooldown_expired_notified = true;
                     }
                 }
@@ -5539,10 +5558,7 @@ impl ActionBudget {
         if self.used_this_run.get() >= self.per_run_limit {
             return false;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = now_unix();
         let day_start = now - (now % 86_400);
         let today = queue
             .entries()
@@ -14877,6 +14893,50 @@ mod tests {
         assert_eq!(q.actionable(1000).len(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn cooldown_deadline_passed_ignores_hotfix_only_when_asked() {
+        // The one predicate, with the hotfix question as a
+        // parameter: a hotfix record past its deadline counts as
+        // passed for the leave-hotfix sites (which already guard
+        // on the flag) and never counts for the active/expired
+        // readers. An unreadable cooldown time counts as not
+        // passed either way.
+        let mut record = review_record("obs:123");
+        record.self_filed = true;
+        record.cooldown_until = Some("87400".to_string());
+        record.hotfix = true;
+        assert!(ReviewQueue::cooldown_deadline_passed(
+            &record,
+            1000 + 86_400,
+            false
+        ));
+        assert!(!ReviewQueue::cooldown_deadline_passed(
+            &record,
+            1000 + 86_400,
+            true
+        ));
+        assert!(!ReviewQueue::cooldown_deadline_passed(&record, 1000, false));
+        record.cooldown_until = Some("not-a-time".to_string());
+        assert!(!ReviewQueue::cooldown_deadline_passed(
+            &record,
+            1000 + 86_400,
+            false
+        ));
+        assert!(!ReviewQueue::cooldown_deadline_passed(
+            &record,
+            1000 + 86_400,
+            true
+        ));
+        record.hotfix = false;
+        record.cooldown_until = Some("87400".to_string());
+        assert!(ReviewQueue::cooldown_deadline_passed(
+            &record,
+            1000 + 86_400,
+            true
+        ));
+        assert!(!ReviewQueue::cooldown_deadline_passed(&record, 1000, true));
     }
 
     #[test]
