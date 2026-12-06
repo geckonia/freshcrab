@@ -197,6 +197,15 @@ impl ObsGateway for GeectlObsGateway<'_> {
         target: &MaintenanceTarget,
         dry_run: &DryRun,
     ) -> Result<Option<Submitted>, GeectlError> {
+        // The Gitea arm needs a Gitea client on the gateway; refuse
+        // locally with the shared missing-arm wording instead of
+        // letting geectl refuse with its own message, which the
+        // worker fail-closed branches would not recognise as the
+        // missing arm. The OBS arm files without one (the dry-run
+        // test below files an incident with no client wired).
+        if matches!(target, MaintenanceTarget::Gitea { .. }) {
+            self.gitea.ok_or_else(missing_gitea_arm)?;
+        }
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
         let filing = PullRequestClient::new(Some(self.obs), self.gitea);
         let result = filing.submit_maintenance(target, &geectl_dry);
@@ -493,6 +502,7 @@ impl ObsGateway for FakeObsGateway {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use geectl::gitea::PrCreateOptions;
     use geectl::obs::{MaintenanceIncidentPayload, ObsClient};
 
     /// The gateway merges geectl's dry-run filing lines into
@@ -620,6 +630,38 @@ mod tests {
                 .any(|l| l.contains("file delete request for")),
             "delete filing line missing from plan: {:?}",
             dry.plan()
+        );
+    }
+
+    /// A Gitea maintenance target with no Gitea client wired fails
+    /// closed locally with the missing-arm refusal: the trait doc
+    /// promises the Gitea arm fails closed without one, and the
+    /// refusal must match the shared `is_missing_gitea_arm`
+    /// predicate (geectl fails closed itself, but with a different
+    /// message the worker fail-closed branches would not
+    /// recognise). The OBS arm is unaffected: the dry-run test
+    /// above files an incident with no client wired.
+    #[test]
+    fn file_maintenance_update_gitea_target_without_client_fails_closed() {
+        let http = FakeHttpClient::new();
+        let obs = ObsClient::new(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let dry = DryRun::new(true);
+        let options =
+            PrCreateOptions::new("scarabeus_iv:foo-leap-16.0", "slfo-1.2", "Backport foo").unwrap();
+        let target = MaintenanceTarget::Gitea {
+            owner: "pool".to_string(),
+            repo: "foo".to_string(),
+            options,
+        };
+        let err = gateway
+            .file_maintenance_update(&target, &dry)
+            .expect_err("Gitea target without a client must fail");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string()
+                .contains("no Gitea client configured for maintenance"),
+            "expected missing-arm refusal, got {err}"
         );
     }
 }
