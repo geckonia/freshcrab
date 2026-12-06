@@ -611,7 +611,11 @@ impl PoolGateInput {
 pub enum PoolRoute {
     /// Open a new PR for HEAD's exact tree and base.
     Open,
-    /// Update the already-open own PR on the base.
+    /// Update the already-open own PR on the base. Unsupported
+    /// today: the worker files via create and the Update arm
+    /// falls through to it — the update path needs the gateway
+    /// to expose a pull-request search/update API first (see
+    /// [`pool_gate_input`]).
     Update,
     /// The gate is not met: no GREEN build + PASS review for
     /// HEAD's exact tree and base yet.
