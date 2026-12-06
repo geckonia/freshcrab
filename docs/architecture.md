@@ -175,6 +175,17 @@ flowchart TD
   package, where DUE rests on gate ELIGIBLE alone. WRONG-DEVEL (the
   project is not Factory's devel project for the package) files
   nothing. FOREIGN-DECLINED means ask, never supersede.
+- The forward verdict is evaluated by `forward::evaluate_forward`
+  (verdict + filing disposition, with the DUE proof rule) and
+  recorded on the review record (`ReviewRecord::forward_verdict`);
+  the submitter queue files on a recorded DUE with its proof
+  (except the Factory-older case, which files on gate ELIGIBLE
+  alone). A
+  FIXABLE verdict holds the forward (HOLD, fed from the record's
+  `hold`). The MINE-DECLINED second case stays unimplemented: what
+  proves the decline is fixed is undefined by design, so the
+  decision files a fixed decline only when the package is otherwise
+  DUE — and the proof of the fix itself is not decided here.
 - [#15](https://github.com/geckonia/freshcrab/pull/15) reworks Leap
   maintenance-request filing to go through geectl only.
 

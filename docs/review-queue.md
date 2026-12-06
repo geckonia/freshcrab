@@ -399,7 +399,10 @@ reviewers decline.
   escalated, inconclusive, terminal), tier, signal snapshot, ruleset version,
   binding (source srcmd5 at a pinned rev, target srcmd5, or PR head
   and base — see Binding), approval evidence (approver identity,
-  review-event id, approved snapshot hash — see Binding),
+  review-event id, approved snapshot hash — see Binding), forward
+  verdict (the `ForwardVerdict` spelling decided by
+  `forward::evaluate_forward`, with its decision time — submitter
+  input, not an act: a recorded DUE files nothing by itself),
   last-checked, action history (each posted comment or review with
   its server-side id).
 - `inconclusive` means reconciliation could not determine whether a

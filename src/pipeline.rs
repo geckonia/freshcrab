@@ -2675,7 +2675,10 @@ impl GateSource for PipelineGateSource<'_, '_> {
             foreign_in_flight,
             landed,
             // Forward-state evaluation lands with #43 (submitter
-            // forward rules): until then the gate never returns
+            // forward rules): the verdict is recorded on the
+            // review record (`ReviewRecord::forward_verdict`),
+            // and the gate reads it once the submitter queue
+            // evaluates per run. Until then the gate never returns
             // FORWARD, and a stranded devel update is not detected
             // here.
             stranded_forward: false,
