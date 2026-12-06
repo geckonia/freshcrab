@@ -412,9 +412,141 @@ pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
 
 /// True when the verdict files a forward: only DUE. The second
 /// filing case (MINE-DECLINED once the decline is fixed) is folded
-/// into DUE by [`decide_forward`], so it files here too.
+/// into DUE by [`decide_forward`], so it files here too. This is
+/// the verdict-level predicate — whether this verdict ever files.
+/// Whether a DUE files *now* is [`evaluate_forward`]: a DUE still
+/// needs its proof (or Factory already holding the package).
 pub fn may_file(verdict: ForwardVerdict) -> bool {
     verdict == ForwardVerdict::Due
+}
+
+/// The approval evidence a DUE filing needs: the approver identity,
+/// the snapshot hash of the exact reviewed revision, and the head
+/// commit it was read at — the review record's `approval_*` fields,
+/// which land with #139 (see `record_approval` in the review queue).
+/// The server-side
+/// review-event id rides along when geectl exposes one; geectl
+/// 0.3.3 exposes none, so it is never required here — until the
+/// surface lands, the proof binds on approver + snapshot + head,
+/// and the missing id stays a reported geectl gap, never an
+/// invented value.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ForwardProof {
+    /// The login that approved on the forge.
+    pub approver: Option<String>,
+    /// The server-side review-event id, when geectl exposes one.
+    pub review_id: Option<String>,
+    /// The snapshot hash (classification fingerprint) of the exact
+    /// reviewed revision the approval was read at.
+    pub snapshot: Option<String>,
+    /// The head commit the approval was read at.
+    pub head: Option<String>,
+}
+
+/// True when the approval evidence proves an accepted own request
+/// bound to the exact reviewed revision: an approver is named, the
+/// acting login is known (non-empty), the approver is not the acting
+/// account (a self-authored submission needs an independent human
+/// approval), the snapshot hash equals the current classification
+/// fingerprint, and the head equals the binding's source commit.
+/// The review-event id is not required:
+/// geectl exposes none, so requiring it would refuse every proof;
+/// it joins the check when the surface lands.
+pub fn proof_binds(
+    proof: &ForwardProof,
+    current_fingerprint: &str,
+    binding_head: &str,
+    acting_login: &str,
+) -> bool {
+    // An unknown acting identity binds nothing: a self-authored
+    // submission must never pass on an unknown identity.
+    if acting_login.is_empty() {
+        return false;
+    }
+    let Some(approver) = proof.approver.as_deref() else {
+        return false;
+    };
+    if approver.is_empty() || approver == acting_login {
+        return false;
+    }
+    let Some(snapshot) = proof.snapshot.as_deref() else {
+        return false;
+    };
+    if snapshot.is_empty() || snapshot != current_fingerprint {
+        return false;
+    }
+    let Some(head) = proof.head.as_deref() else {
+        return false;
+    };
+    if head.is_empty() {
+        return false;
+    }
+    head == binding_head
+}
+
+/// What the submitter queue may do with a forward verdict. The
+/// gate decides; this is the filing disposition, not the act: the
+/// submitter queue files, this never files anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardFiling {
+    /// File the forward.
+    File,
+    /// DUE but unproven: wait for proof of an accepted own request
+    /// bound to the exact reviewed revision.
+    WaitForProof,
+    /// A FIXABLE verdict holds the forward: file nothing.
+    Hold,
+    /// Ask a human: a declined forward, a maintainer decision, or
+    /// a new-to-Factory package that is not yours to file.
+    Ask,
+    /// Nothing to file and nothing to ask: already forwarded, open,
+    /// in Factory, gone, wrong devel, or undecidable.
+    Nothing,
+}
+
+/// The forward decision for one package: the verdict and what the
+/// submitter queue may do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardDecision {
+    pub verdict: ForwardVerdict,
+    pub filing: ForwardFiling,
+}
+
+/// Decide the forward verdict and the filing disposition for one
+/// package: the verdict from [`decide_forward`], then the filing
+/// rule. A DUE files only on proof of an accepted own request
+/// bound to the exact reviewed revision — except when Factory
+/// already holds the package with older files, where DUE rests on
+/// gate ELIGIBLE alone (a DUE there passed the gate: a
+/// non-ELIGIBLE gate returns MAINTAINERS or UNKNOWN before DUE is
+/// reachable). A DUE without its proof waits: it never files on
+/// an unproven approval, and the proof is never invented.
+pub fn evaluate_forward(
+    input: &ForwardInput,
+    proof: &ForwardProof,
+    current_fingerprint: &str,
+    binding_head: &str,
+    acting_login: &str,
+) -> ForwardDecision {
+    let verdict = decide_forward(input);
+    let filing = match verdict {
+        ForwardVerdict::Due => {
+            if (input.in_factory && input.factory_files_older)
+                || proof_binds(proof, current_fingerprint, binding_head, acting_login)
+            {
+                ForwardFiling::File
+            } else {
+                ForwardFiling::WaitForProof
+            }
+        }
+        ForwardVerdict::Hold => ForwardFiling::Hold,
+        ForwardVerdict::ForeignDeclined
+        | ForwardVerdict::Declined
+        | ForwardVerdict::Maintainers
+        | ForwardVerdict::NewInFactory => ForwardFiling::Ask,
+        _ => ForwardFiling::Nothing,
+    };
+    ForwardDecision { verdict, filing }
 }
 
 #[cfg(test)]
@@ -823,5 +955,122 @@ mod tests {
         let mut input = forward_input();
         input.gate = AutoforwardVerdict::NotYours;
         assert_eq!(decide_forward(&input), ForwardVerdict::Maintainers);
+    }
+
+    fn proof() -> ForwardProof {
+        ForwardProof {
+            approver: Some("plusky".to_string()),
+            review_id: None,
+            snapshot: Some("fp-1".to_string()),
+            head: Some("abc123".to_string()),
+        }
+    }
+
+    fn evaluate(input: &ForwardInput, proof: &ForwardProof) -> ForwardDecision {
+        evaluate_forward(input, proof, "fp-1", "abc123", "freshcrab")
+    }
+
+    #[test]
+    fn due_files_on_gate_alone_when_factory_holds_older_files() {
+        // Factory already holds the package with older files: DUE
+        // rests on gate ELIGIBLE alone, no proof needed — and no
+        // proof is read.
+        let mut input = forward_input();
+        input.in_factory = true;
+        input.factory_files_older = true;
+        input.first_revision_by_own_accepted = None;
+        let decision = evaluate(&input, &ForwardProof::default());
+        assert_eq!(decision.verdict, ForwardVerdict::Due);
+        assert_eq!(decision.filing, ForwardFiling::File);
+    }
+
+    #[test]
+    fn due_waits_for_proof_otherwise() {
+        // A new-to-Factory DUE files only on proof of an accepted
+        // own request bound to the exact reviewed revision.
+        let input = forward_input();
+        let decision = evaluate(&input, &ForwardProof::default());
+        assert_eq!(decision.verdict, ForwardVerdict::Due);
+        assert_eq!(decision.filing, ForwardFiling::WaitForProof);
+        let decision = evaluate(&input, &proof());
+        assert_eq!(decision.filing, ForwardFiling::File);
+    }
+
+    #[test]
+    fn proof_binds_only_on_the_exact_reviewed_revision() {
+        assert!(proof_binds(&proof(), "fp-1", "abc123", "freshcrab"));
+        // No approver: nothing to bind.
+        let mut p = proof();
+        p.approver = None;
+        assert!(!proof_binds(&p, "fp-1", "abc123", "freshcrab"));
+        // The approver is the acting account: a self-authored
+        // submission needs an independent human approval.
+        let mut p = proof();
+        p.approver = Some("freshcrab".to_string());
+        assert!(!proof_binds(&p, "fp-1", "abc123", "freshcrab"));
+        // An unknown acting identity binds nothing: an empty
+        // acting login never passes, even for a real approver.
+        assert!(!proof_binds(&proof(), "fp-1", "abc123", ""));
+        // The snapshot moved since the approval: the head moved.
+        assert!(!proof_binds(&proof(), "fp-2", "abc123", "freshcrab"));
+        // The head is not the binding's source commit.
+        assert!(!proof_binds(&proof(), "fp-1", "def456", "freshcrab"));
+        // The review-event id is not required: geectl exposes
+        // none, so requiring it would refuse every proof. It
+        // rides along and joins the check when the surface lands.
+        let mut p = proof();
+        p.review_id = Some("review-7".to_string());
+        assert!(proof_binds(&p, "fp-1", "abc123", "freshcrab"));
+        // An empty snapshot or head binds nothing, even when the
+        // compared value is empty too.
+        let mut p = proof();
+        p.snapshot = Some(String::new());
+        assert!(!proof_binds(&p, "", "abc123", "freshcrab"));
+        let mut p = proof();
+        p.head = Some(String::new());
+        assert!(!proof_binds(&p, "fp-1", "", "freshcrab"));
+    }
+
+    #[test]
+    fn fixed_decline_files_only_with_proof() {
+        // The MINE-DECLINED second case folds into DUE — and a DUE
+        // that is not Factory-older still needs its proof.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        let decision = evaluate(&input, &ForwardProof::default());
+        assert_eq!(decision.verdict, ForwardVerdict::Due);
+        assert_eq!(decision.filing, ForwardFiling::WaitForProof);
+        let decision = evaluate(&input, &proof());
+        assert_eq!(decision.filing, ForwardFiling::File);
+    }
+
+    #[test]
+    fn filing_dispositions_follow_the_verdict() {
+        // HOLD files nothing.
+        let mut input = forward_input();
+        input.fixable_hold = true;
+        let decision = evaluate(&input, &proof());
+        assert_eq!(decision.verdict, ForwardVerdict::Hold);
+        assert_eq!(decision.filing, ForwardFiling::Hold);
+        // Declined forwards and maintainer decisions ask a human.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedForeign;
+        assert_eq!(evaluate(&input, &proof()).filing, ForwardFiling::Ask);
+        let mut input = forward_input();
+        input.gate = AutoforwardVerdict::Blocked;
+        assert_eq!(evaluate(&input, &proof()).filing, ForwardFiling::Ask);
+        let mut input = forward_input();
+        input.first_revision_by_own_accepted = Some(false);
+        assert_eq!(evaluate(&input, &proof()).filing, ForwardFiling::Ask);
+        // The rest file nothing and ask nothing.
+        let mut input = forward_input();
+        input.forward = ForwardState::Forwarded;
+        assert_eq!(evaluate(&input, &proof()).filing, ForwardFiling::Nothing);
+        let mut input = forward_input();
+        input.package_exists = false;
+        assert_eq!(evaluate(&input, &proof()).filing, ForwardFiling::Nothing);
+        let mut input = forward_input();
+        input.gate = AutoforwardVerdict::Unreadable;
+        assert_eq!(evaluate(&input, &proof()).filing, ForwardFiling::Nothing);
     }
 }
