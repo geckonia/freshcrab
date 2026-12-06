@@ -50,7 +50,7 @@
 use crate::cve::{changelog_names_cve, CveId};
 use crate::dry_run::DryRun;
 use crate::http::map_obs_credentials_error;
-use crate::obs_gateway::ObsGateway;
+use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{now_unix, QueueEntry, UpdateKind};
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
@@ -359,18 +359,6 @@ fn is_open_maintenance_incident_duplicate(e: &GeectlError) -> bool {
 /// below.
 fn is_open_gitea_pr_duplicate(e: &GeectlError) -> bool {
     e.kind() == ErrorKind::AlreadyExists && e.to_string().contains("/pulls")
-}
-
-/// Whether `e` is the gateway's missing-Gitea-arm refusal: no
-/// Gitea client is wired into the gateway, so no Gitea operation
-/// can run. The kind alone does not identify it (`ConfigError`
-/// also covers other misconfiguration), so the message is matched
-/// — the gateway's wording for this refusal, pinned by the
-/// no-Gitea-arm test below.
-fn is_missing_gitea_arm(e: &GeectlError) -> bool {
-    e.kind() == ErrorKind::ConfigError
-        && e.to_string()
-            .contains("no Gitea client configured for maintenance")
 }
 
 /// The outcome of driving one queue entry through the worker.
