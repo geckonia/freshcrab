@@ -346,12 +346,13 @@ pub struct ForwardInput {
     /// True when a FIXABLE review verdict holds this package's
     /// forward (the review record's `hold`, set by
     /// `record_verdict` while the target still equals the
-    /// reviewed source — see `fixable_holds`). No production
-    /// caller feeds it yet: `decide_forward` has no callers
-    /// outside its tests — the submitter wiring (issue #43)
-    /// passes the record's `hold`. Until then the hold is
-    /// decided here but never consulted in production; without
-    /// the feed, DUE would file past a FIXABLE verdict.
+    /// reviewed source — see `fixable_holds`). The feed is the
+    /// submitter wiring: `evaluate_forward` takes the record's
+    /// `hold` here, and `record_forward_verdict` stores the
+    /// verdict. The per-run caller is the submitter queue (a
+    /// separate build); until it runs, the hold is decided here
+    /// but never consulted in production — without the feed, DUE
+    /// would file past a FIXABLE verdict.
     pub fixable_hold: bool,
 }
 

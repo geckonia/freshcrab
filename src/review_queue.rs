@@ -225,6 +225,7 @@
 
 use crate::config::{Config, Priority};
 use crate::dry_run::DryRun;
+use crate::forward::ForwardDecision;
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
 use crate::queue::{now_unix, ItemLock, Queue, QueueEntry, ReclaimReport};
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
@@ -442,6 +443,19 @@ pub struct ReviewRecord {
     /// hold outlives the record's terminal state.
     #[serde(default)]
     pub hold: bool,
+    /// The forward verdict decided for this record's package
+    /// (issue #43): the `ForwardVerdict` spelling (`DUE`,
+    /// `HOLD`, `FOREIGN-DECLINED`, ...). None until the submitter
+    /// wiring evaluates it. The verdict is submitter input, not
+    /// an act: a DUE here files nothing by itself — the submitter
+    /// queue files on it, and only with the filing proof (see
+    /// `forward::evaluate_forward`).
+    #[serde(default)]
+    pub forward_verdict: Option<String>,
+    /// When the forward verdict was decided (epoch seconds, like
+    /// `updated_at`). None until a verdict is recorded.
+    #[serde(default)]
+    pub forward_decided_at: Option<String>,
     /// The audit trail for state resets on this record (a binding
     /// change resetting the classification, an alias rebind
     /// dropping the record): `"<epoch>: <what happened>"` entries,
@@ -588,6 +602,8 @@ impl ReviewRecord {
             verdict_role: String::new(),
             stamp_key: None,
             hold: false,
+            forward_verdict: None,
+            forward_decided_at: None,
             audit_log: Vec::new(),
             grace_periods: GracePeriods::default(),
             last_checked: now.clone(),
@@ -2404,6 +2420,35 @@ impl<'a> ReviewQueue<'a> {
                 Ok(true)
             }
             None => Ok(false),
+        }
+    }
+
+    /// Record the forward verdict decided for a review item
+    /// (issue #43): the `ForwardDecision` from
+    /// `forward::evaluate_forward`, stored as its spelling with
+    /// the decision time. The verdict is submitter input, not an
+    /// act: recording files nothing, and a recorded DUE is never
+    /// acted on without a fresh evaluation — the submitter queue
+    /// re-evaluates from the live state before filing. The caller
+    /// saves after recording (the verdict is queue state).
+    /// Returns false when no such record exists.
+    pub fn record_forward_verdict(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        decision: &ForwardDecision,
+    ) -> bool {
+        let now = now_iso();
+        match self.position(instance, reference) {
+            Some(i) => {
+                let existing = &mut self.records[i];
+                existing.forward_verdict = Some(decision.verdict.as_str().to_string());
+                existing.forward_decided_at = Some(now.clone());
+                existing.last_checked = now.clone();
+                existing.updated_at = now;
+                true
+            }
+            None => false,
         }
     }
 
@@ -8873,6 +8918,56 @@ mod tests {
         assert!(queue
             .record_verdict("default", "obs:42", "contributor", "MAYBE", &"a".repeat(64))
             .is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_forward_verdict_stores_the_decision_spelling() {
+        use crate::forward::{ForwardFiling, ForwardVerdict};
+        let path = tmp_path("forward-verdict");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        // No such record: false, not an error.
+        assert!(!queue.record_forward_verdict(
+            "default",
+            "obs:999",
+            &ForwardDecision {
+                verdict: ForwardVerdict::Due,
+                filing: ForwardFiling::WaitForProof,
+            },
+        ));
+        // The verdict is stored as its spelling with the decision
+        // time; a re-decision replaces it.
+        assert!(queue.record_forward_verdict(
+            "default",
+            "obs:42",
+            &ForwardDecision {
+                verdict: ForwardVerdict::Due,
+                filing: ForwardFiling::WaitForProof,
+            },
+        ));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+        assert!(record.forward_decided_at.is_some());
+        assert!(queue.record_forward_verdict(
+            "default",
+            "obs:42",
+            &ForwardDecision {
+                verdict: ForwardVerdict::Hold,
+                filing: ForwardFiling::Hold,
+            },
+        ));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.forward_verdict.as_deref(), Some("HOLD"));
+        // A record that never had a verdict loads with None: the
+        // fields default on old queue files.
+        let fresh = ReviewRecord::new("obs:43", "default", "obs", "bump bar", "someone", None);
+        assert_eq!(fresh.forward_verdict, None);
+        assert_eq!(fresh.forward_decided_at, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
