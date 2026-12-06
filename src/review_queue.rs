@@ -1469,12 +1469,14 @@ impl<'a> ReviewQueue<'a> {
                 // classification: reset the tier, the decided
                 // action, the matching rule, the ruleset version,
                 // the snapshot (it describes the old binding),
-                // the escalation, the lock (it belongs to the
-                // old content's worker, not the new binding), and
-                // the attempt count (it was earned on the old
-                // content), and record the reset as an audit
-                // event. A legacy record with no binding that
-                // discovery first supplies one for is a change too.
+                // the escalation, the forward verdict (it was
+                // decided for the old content), the lock (it
+                // belongs to the old content's worker, not the
+                // new binding), and the attempt count (it was
+                // earned on the old content), and record the
+                // reset as an audit event. A legacy record with
+                // no binding that discovery first supplies one
+                // for is a change too.
                 if existing.binding != record.binding {
                     // A changed binding is a moved key: the stamp
                     // was bound to the old content, so it goes with
@@ -1493,6 +1495,15 @@ impl<'a> ReviewQueue<'a> {
                     existing.verdict = None;
                     existing.verdict_role = String::new();
                     existing.stamp_key = None;
+                    // The forward verdict was decided for the old
+                    // content, so it goes with the classification:
+                    // a DUE decided for content nobody reviewed
+                    // must never survive onto the new binding for
+                    // the submitter queue to read. The decision
+                    // time goes with it.
+                    let had_forward_verdict = existing.forward_verdict.is_some();
+                    existing.forward_verdict = None;
+                    existing.forward_decided_at = None;
                     // The grace was started for the old content's
                     // classification, so it goes with it: a
                     // deadline for content nobody reviewed must
@@ -1536,6 +1547,11 @@ impl<'a> ReviewQueue<'a> {
                         existing
                             .audit_log
                             .push(format!("{now}: binding changed; stamp dropped (key moved)"));
+                    }
+                    if had_forward_verdict {
+                        existing.audit_log.push(format!(
+                            "{now}: binding changed; forward verdict dropped (decided for the old content)"
+                        ));
                     }
                     if had_grace {
                         existing.audit_log.push(format!(
@@ -10207,6 +10223,17 @@ mod tests {
             Some("clean-bump"),
             "1"
         ));
+        // A forward verdict decided for the old content must go
+        // with the classification.
+        use crate::forward::{ForwardDecision, ForwardFiling, ForwardVerdict};
+        assert!(q.record_forward_verdict(
+            "default",
+            "obs:123",
+            &ForwardDecision {
+                verdict: ForwardVerdict::Due,
+                filing: ForwardFiling::WaitForProof,
+            },
+        ));
         let mut moved = fake_pr_binding();
         moved.source_commit = Some("other-rev".to_string());
         record.binding = Some(moved);
@@ -10219,8 +10246,11 @@ mod tests {
         assert_eq!(record.ruleset_version, None);
         assert!(record.signal_snapshot.is_none());
         assert_eq!(record.escalation_reason, None);
-        assert_eq!(record.audit_log.len(), 1);
+        assert_eq!(record.forward_verdict, None);
+        assert_eq!(record.forward_decided_at, None);
+        assert_eq!(record.audit_log.len(), 2);
         assert!(record.audit_log[0].contains("binding changed"));
+        assert!(record.audit_log[1].contains("binding changed; forward verdict dropped"));
         // A legacy record with no binding that discovery first
         // supplies one for resets the same way.
         let mut legacy =
