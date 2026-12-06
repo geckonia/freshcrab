@@ -22,6 +22,8 @@
 //!   decline is fixed. A FOREIGN-DECLINED older forward means ask,
 //!   never supersede.
 
+use geectl::obs::{NamedRole, Owner};
+
 /// The forward verdict for one package, by the skill's spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ForwardVerdict {
@@ -248,6 +250,64 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
         return AutoforwardVerdict::Eligible;
     }
     AutoforwardVerdict::NotYours
+}
+
+/// Build the autoforward gate's input from the package's owners:
+/// the owner entries geectl's `owners` reads for the package
+/// (`GET /search/owner`, one entry per level, each carrying the
+/// project and — when the ownership is package-scoped — the
+/// package), the project's maintainer logins (via geectl's
+/// `project_maintainers` on the git `_maintainership.json`), and
+/// the reviewer role the caller read. Only package-scoped entries
+/// feed the package legs: the caller holds maintainer on the
+/// package only when a package-scoped entry names them with role
+/// `maintainer`; a bugowner or reviewer login is not a maintainer,
+/// and a project-level entry never feeds this leg — the flattened
+/// `maintainers` union cannot tell the two apart, so a
+/// project-only caller would read as a package maintainer. The
+/// package has a maintainer when a package-scoped entry names
+/// anyone with role `maintainer` — no package-scoped maintainer
+/// leaves the second eligibility leg open. Within an entry the
+/// persons and groups flatten with no discriminator (see the
+/// author signal in the review queue): a group id equal to the
+/// caller's login reads as the caller, the same limitation the
+/// author signal carries.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_input_from_authority(
+    project: &str,
+    package: &str,
+    readable: bool,
+    devel: DevelRelation,
+    link_exception: bool,
+    caller: &str,
+    owners: &[Owner],
+    project_maintainers: &[String],
+    reviewer_role: ReviewerRole,
+) -> AutoforwardInput {
+    // Only package-scoped owner entries feed the package legs: an
+    // entry scopes the package it names (`package == Some`), a
+    // project-level entry carries no package. The owner search
+    // walks the devel ancestry, so a package-scoped entry in a
+    // devel project is still package maintainership of this
+    // package — the project is not matched, the package is.
+    let package_roles: Vec<&NamedRole> = owners
+        .iter()
+        .filter(|owner| owner.package.as_deref() == Some(package))
+        .flat_map(|owner| owner.persons.iter().chain(owner.groups.iter()))
+        .collect();
+    AutoforwardInput {
+        project: project.to_string(),
+        package: package.to_string(),
+        readable,
+        devel,
+        link_exception,
+        reviewer_role,
+        caller_package_maintainer: package_roles
+            .iter()
+            .any(|role| role.role == "maintainer" && role.name == caller),
+        caller_project_maintainer: project_maintainers.iter().any(|name| name == caller),
+        package_has_any_maintainer: package_roles.iter().any(|role| role.role == "maintainer"),
+    }
 }
 
 /// The input to the forward decision, as the store knows it.
@@ -1072,5 +1132,155 @@ mod tests {
         let mut input = forward_input();
         input.gate = AutoforwardVerdict::Unreadable;
         assert_eq!(evaluate(&input, &proof()).filing, ForwardFiling::Nothing);
+    }
+
+    fn named_role(name: &str, role: &str) -> NamedRole {
+        NamedRole {
+            name: name.to_string(),
+            role: role.to_string(),
+            email: None,
+            realname: None,
+        }
+    }
+
+    /// One owner entry as geectl's `owners` reads it: `package`
+    /// `Some` for package-scoped ownership, `None` for a
+    /// project-level entry.
+    fn owner(package: Option<&str>, persons: &[NamedRole]) -> Owner {
+        owner_in("devel:languages:python", package, persons)
+    }
+
+    /// One owner entry in the given project: the search walks the
+    /// devel ancestry, so entries arrive from projects other than
+    /// the input project too.
+    fn owner_in(project: &str, package: Option<&str>, persons: &[NamedRole]) -> Owner {
+        Owner {
+            root_project: "openSUSE:Factory".to_string(),
+            project: project.to_string(),
+            package: package.map(str::to_string),
+            persons: persons.to_vec(),
+            groups: Vec::new(),
+        }
+    }
+
+    fn authority_input(
+        owners: &[Owner],
+        project_maintainers: &[String],
+        reviewer_role: ReviewerRole,
+    ) -> AutoforwardInput {
+        gate_input_from_authority(
+            "devel:languages:python",
+            "foo",
+            true,
+            DevelRelation::FactoryDevel,
+            false,
+            "alice",
+            owners,
+            project_maintainers,
+            reviewer_role,
+        )
+    }
+
+    #[test]
+    fn gate_input_from_package_owners() {
+        // A package-scoped entry names the caller with role
+        // maintainer: the first eligibility leg.
+        let input = authority_input(
+            &[owner(Some("foo"), &[named_role("alice", "maintainer")])],
+            &[],
+            ReviewerRole::None,
+        );
+        assert!(input.caller_package_maintainer);
+        assert!(input.package_has_any_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+        // No package maintainer at all plus project
+        // maintainership: the second leg.
+        let input = authority_input(&[], &["alice".to_string()], ReviewerRole::None);
+        assert!(!input.caller_package_maintainer);
+        assert!(!input.package_has_any_maintainer);
+        assert!(input.caller_project_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+        // A project maintainer is not enough when the package has
+        // a maintainer of its own — and the owner list the gate
+        // feeds on names the project-level entry too, as the real
+        // search does: leg 1 must not fire for a caller the
+        // package-scoped entries never name.
+        let input = authority_input(
+            &[
+                owner(Some("foo"), &[named_role("bob", "maintainer")]),
+                owner(None, &[named_role("alice", "maintainer")]),
+            ],
+            &["alice".to_string()],
+            ReviewerRole::None,
+        );
+        assert!(!input.caller_package_maintainer);
+        assert!(input.package_has_any_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
+        // A project-level-only maintainer leaves the second leg
+        // open: the package has no maintainer of its own, so
+        // project maintainership is enough.
+        let input = authority_input(
+            &[owner(None, &[named_role("alice", "maintainer")])],
+            &["alice".to_string()],
+            ReviewerRole::None,
+        );
+        assert!(!input.caller_package_maintainer);
+        assert!(!input.package_has_any_maintainer);
+        assert!(input.caller_project_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+        // A package-scoped entry in another project still counts:
+        // the search walks the devel ancestry, so the project is
+        // not matched — the package is.
+        let input = authority_input(
+            &[owner_in(
+                "devel:languages:python:devel",
+                Some("foo"),
+                &[named_role("alice", "maintainer")],
+            )],
+            &[],
+            ReviewerRole::None,
+        );
+        assert!(input.caller_package_maintainer);
+        assert!(input.package_has_any_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+    }
+
+    #[test]
+    fn bugowner_is_not_a_maintainer_for_the_gate() {
+        // A bugowner login is not a package maintainer, and a
+        // bugowner-only package entry leaves the second leg open:
+        // the package has no maintainer role.
+        let input = authority_input(
+            &[owner(Some("foo"), &[named_role("alice", "bugowner")])],
+            &["alice".to_string()],
+            ReviewerRole::None,
+        );
+        assert!(!input.caller_package_maintainer);
+        assert!(!input.package_has_any_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+        // With no project maintainership either, the gate refuses.
+        let input = authority_input(
+            &[owner(Some("foo"), &[named_role("alice", "bugowner")])],
+            &[],
+            ReviewerRole::None,
+        );
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
+    }
+
+    #[test]
+    fn gate_input_from_authority_blocks_on_any_reviewer_role() {
+        for role in [
+            ReviewerRole::Package,
+            ReviewerRole::Project,
+            ReviewerRole::Group,
+            ReviewerRole::ScmsyncWorkflow,
+        ] {
+            let input = authority_input(
+                &[owner(Some("foo"), &[named_role("alice", "maintainer")])],
+                &[],
+                role,
+            );
+            assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Blocked);
+        }
     }
 }
