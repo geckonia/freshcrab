@@ -37,10 +37,12 @@ use crate::factory::FACTORY_PROJECT;
 use crate::http::map_obs_credentials_error;
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
+use geectl::membership::{MembershipClient, MembershipKind, MembershipsByPerson};
 use geectl::obs::{
     BuildResult, JobHistoryEntry, ObsClient, PackageBuildStatus, ProjectMeta, Repository, Request,
     RequestAction, RequestSearch, RequestState, ResultsQuery,
 };
+use geectl::person::PersonBackend;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
@@ -51,6 +53,13 @@ pub const BROKEN_DURATION_DAYS: u64 = 90;
 
 /// The same threshold in seconds, for comparing unix timestamps.
 pub const BROKEN_DURATION_SECS: u64 = BROKEN_DURATION_DAYS * 24 * 60 * 60;
+
+/// The static error a failed maintained-projects lookup resolves
+/// to: the lookup's own error can name the login (the OBS search
+/// URL carries it) and the error is logged, so the lookup never
+/// surfaces its own error — a failed lookup fails the resolution
+/// with this string, and the caller prints a static message for it.
+pub const MAINTAINED_PROJECTS_LOOKUP_FAILED: &str = "cannot list maintained projects";
 
 /// How many job-history entries to read per repository when dating
 /// the last success. The entries arrive newest-first — geectl's
@@ -789,17 +798,53 @@ pub fn run_hygiene(
     Ok(report)
 }
 
-/// Resolve the projects a hygiene run sweeps: the `--project` flags
-/// first, then `hygiene_projects` from the config, then the home
-/// project (`home_project` from the config, else `home:{OSC_USERNAME}`).
-/// Duplicates are kept here; `run_hygiene` dedupes them.
-/// `osc_username` is the `OSC_USERNAME` value (None when unset);
-/// taking it as a parameter keeps the resolution hermetically
-/// testable instead of depending on the ambient environment.
+/// List the OBS projects where `login` is a project-level
+/// maintainer, through geectl's membership list (issue #119): the
+/// role filter keeps maintainer rows and the kind filter keeps
+/// projects, so package-level maintainership never qualifies a
+/// project. Group-held roles resolve inside the list. A search or
+/// meta failure fails the whole list; a 404 skips the item with a
+/// report — the list's own fail-closed shape, which the resolution
+/// below turns into "enforce nothing this cycle".
+fn lookup_maintained_projects(obs: &ObsClient, login: &str) -> Result<Vec<String>, GeectlError> {
+    let client = MembershipClient::new(Some(obs), None);
+    let list = client.list(&MembershipsByPerson {
+        login: login.to_string(),
+        roles: vec!["maintainer".to_string()],
+        kind: Some(MembershipKind::Project),
+        backend: Some(PersonBackend::Obs),
+    })?;
+    Ok(list
+        .rows
+        .into_iter()
+        // The query already filters to projects; the retain
+        // re-checks the invariant at this seam, so a project
+        // list can never carry a package row.
+        .filter(|row| row.kind == MembershipKind::Project)
+        .map(|row| row.name)
+        .collect())
+}
+
+/// Resolve the projects a hygiene run sweeps (issue #119): the
+/// `--project` flags first, then the authenticated user's
+/// project-level maintainerships from OBS, minus the
+/// `hygiene_projects` exclusion list from the config. Duplicates
+/// are kept here; `run_hygiene` dedupes them.
+/// `login` is the authenticated OBS username (None when the client
+/// carries no Basic credentials); `maintained_projects` lists that
+/// login's maintained projects and runs only when no CLI override
+/// is given and a login exists — taking it as a parameter keeps
+/// the resolution hermetically testable instead of depending on
+/// the ambient environment or the network. A failed lookup fails
+/// the resolution (fail closed): the daemon skips the cycle and
+/// the report command exits, instead of sweeping a guessed subset.
+/// The lookup runs once per resolution — once per daemon cycle —
+/// with no cache: the list is small and freshness beats staleness.
 pub fn resolve_hygiene_projects(
     config: &crate::config::Config,
     cli_projects: &[String],
-    osc_username: Option<&str>,
+    login: Option<&str>,
+    maintained_projects: &dyn Fn(&str) -> Result<Vec<String>, String>,
 ) -> Result<Vec<String>, String> {
     if !cli_projects.is_empty() {
         // CLI values are user input like the config entries: validate
@@ -815,49 +860,48 @@ pub fn resolve_hygiene_projects(
         }
         return Ok(cli_projects.to_vec());
     }
-    if !config.hygiene_projects.is_empty() {
-        return Ok(config.hygiene_projects.clone());
+    let Some(login) = login.filter(|v| !v.trim().is_empty()) else {
+        return Err("missing OBS credentials".to_string());
+    };
+    let login = login.trim();
+    // The login is a credential: validate it like the old
+    // OSC_USERNAME path did, so a value that breaks the project
+    // name fails here instead of reaching a URL. The value never
+    // goes into the error: it is a credential, and the error is
+    // logged — a static message keeps the login out of every log.
+    if login.contains(':') || !crate::collectors::valid_obs_name(login) {
+        return Err("invalid OSC_USERNAME: expected a valid OBS username".to_string());
     }
-    if !config.home_project.is_empty() {
-        return Ok(vec![config.home_project.clone()]);
-    }
-    match osc_username.filter(|v| !v.trim().is_empty()) {
-        Some(username) => {
-            let username = username.trim();
-            // The derived home project is user input through the
-            // environment: validate the username like a configured
-            // home project, so a value that breaks the project name
-            // fails here instead of reaching a URL.
-            if username.contains(':') || !crate::collectors::valid_obs_name(username) {
-                // The value never goes into the error: it is a
-                // credential, and the error is logged — a static
-                // message keeps the username out of every log.
-                return Err(
-                    "invalid OSC_USERNAME: expected a valid OBS username".to_string(),
-                );
-            }
-            Ok(vec![format!("home:{username}")])
-        }
-        None => Err(
-            "no projects to sweep: pass --project, set hygiene_projects in the config, or set OSC_USERNAME"
-                .to_string(),
-        ),
-    }
+    let maintained = maintained_projects(login)?;
+    Ok(maintained
+        .into_iter()
+        .filter(|project| !config.hygiene_projects.contains(project))
+        .collect())
 }
 
-/// The same resolution with the `OSC_USERNAME` value read from the
-/// environment. Thin wrapper over `resolve_hygiene_projects`.
-pub fn resolve_hygiene_projects_from_env(
+/// The same resolution with the maintained projects listed from
+/// OBS for the authenticated user: the login comes from the OBS
+/// client's credentials, never from the environment, so the
+/// resolution stays hermetic — the daemon and the CLI commands pass
+/// the client they already built. A lookup failure resolves to the
+/// static [`MAINTAINED_PROJECTS_LOOKUP_FAILED`]: the lookup's own
+/// error can name the login (the OBS search URL carries it) and the
+/// error is logged, so it never surfaces.
+pub fn resolve_hygiene_projects_for_obs(
     config: &crate::config::Config,
     cli_projects: &[String],
+    obs: &ObsClient,
 ) -> Result<Vec<String>, String> {
     resolve_hygiene_projects(
         config,
         cli_projects,
-        std::env::var("OSC_USERNAME").ok().as_deref(),
+        obs.credentials().username(),
+        &|login| {
+            lookup_maintained_projects(obs, login)
+                .map_err(|_| MAINTAINED_PROJECTS_LOOKUP_FAILED.to_string())
+        },
     )
 }
-
 /// The current unix time, for stamping a run. A clock that cannot
 /// be read (before the epoch) fails instead of reporting 0.
 pub fn now_unix() -> Result<u64, SystemTimeError> {
@@ -1197,74 +1241,103 @@ mod tests {
     }
 
     #[test]
-    fn resolve_projects_prefers_cli_then_config_then_home() {
+    fn resolve_projects_prefers_cli_then_lookup_minus_exclusions() {
         use crate::config::load_config_text;
-        // CLI wins over everything.
+        // CLI wins over everything — and the lookup never runs.
         let cfg = load_config_text(
             "hygiene_projects:\n  - devel:languages:python\nhome_project: home:bob\n",
         )
         .unwrap();
+        let never_called = |_: &str| -> Result<Vec<String>, String> {
+            Err("lookup must not run for a CLI override".to_string())
+        };
         assert_eq!(
-            resolve_hygiene_projects(&cfg, &["home:bob".to_string()], None).unwrap(),
+            resolve_hygiene_projects(&cfg, &["home:bob".to_string()], None, &never_called).unwrap(),
             vec!["home:bob".to_string()]
         );
-        // Config hygiene_projects next.
+        // Otherwise the lookup supplies the list and the config
+        // list excludes from it; the login reaches the lookup
+        // trimmed.
+        let lookup = |login: &str| {
+            assert_eq!(login, "bob");
+            Ok(vec![
+                "home:bob".to_string(),
+                "devel:languages:python".to_string(),
+            ])
+        };
         assert_eq!(
-            resolve_hygiene_projects(&cfg, &[], None).unwrap(),
-            vec!["devel:languages:python".to_string()]
-        );
-        // Then home_project.
-        let cfg = load_config_text("home_project: home:bob\n").unwrap();
-        assert_eq!(
-            resolve_hygiene_projects(&cfg, &[], None).unwrap(),
+            resolve_hygiene_projects(&cfg, &[], Some("  bob  "), &lookup).unwrap(),
             vec!["home:bob".to_string()]
         );
-        // Then home:{OSC_USERNAME}.
-        let cfg = load_config_text("").unwrap();
-        assert_eq!(
-            resolve_hygiene_projects(&cfg, &[], Some("bob")).unwrap(),
-            vec!["home:bob".to_string()]
-        );
+        // An empty lookup sweeps nothing: a valid empty answer, not
+        // a reason to fall back to the home project.
+        let empty = |_: &str| Ok(Vec::new());
+        assert!(resolve_hygiene_projects(&cfg, &[], Some("bob"), &empty)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn resolve_projects_rejects_an_invalid_cli_project() {
         use crate::config::load_config_text;
         let cfg = load_config_text("").unwrap();
+        let never_called = |_: &str| -> Result<Vec<String>, String> {
+            Err("lookup must not run for a rejected CLI project".to_string())
+        };
         for bad in ["..", "."] {
-            let err = resolve_hygiene_projects(&cfg, &[bad.to_string()], None).unwrap_err();
+            let err = resolve_hygiene_projects(&cfg, &[bad.to_string()], None, &never_called)
+                .unwrap_err();
             assert!(err.contains(bad), "invalid CLI project was not rejected");
         }
         // A valid CLI project still resolves.
         assert_eq!(
-            resolve_hygiene_projects(&cfg, &["home:bob".to_string()], None).unwrap(),
+            resolve_hygiene_projects(&cfg, &["home:bob".to_string()], None, &never_called).unwrap(),
             vec!["home:bob".to_string()]
         );
     }
 
     #[test]
-    fn resolve_projects_rejects_an_invalid_derived_username() {
+    fn resolve_projects_fails_closed_when_the_lookup_fails() {
         use crate::config::load_config_text;
         let cfg = load_config_text("").unwrap();
+        let failing = |_: &str| Err(MAINTAINED_PROJECTS_LOOKUP_FAILED.to_string());
+        let err = resolve_hygiene_projects(&cfg, &[], Some("bob"), &failing).unwrap_err();
+        assert_eq!(err, MAINTAINED_PROJECTS_LOOKUP_FAILED);
+    }
+
+    #[test]
+    fn resolve_projects_rejects_an_invalid_login() {
+        use crate::config::load_config_text;
+        let cfg = load_config_text("").unwrap();
+        let never_called = |_: &str| -> Result<Vec<String>, String> {
+            Err("lookup must not run for a rejected login".to_string())
+        };
         // The rejection stays; the value never reaches the error:
         // it is a credential, and the error is logged — the message
-        // names the variable, never the username.
+        // names the variable, never the login.
         for bad in ["foo/bar", "foo:bar"] {
-            let err = resolve_hygiene_projects(&cfg, &[], Some(bad)).unwrap_err();
+            let err = resolve_hygiene_projects(&cfg, &[], Some(bad), &never_called).unwrap_err();
             assert_eq!(err, "invalid OSC_USERNAME: expected a valid OBS username");
-            assert!(!err.contains(bad), "error leaks the invalid username");
+            assert!(!err.contains(bad), "error leaks the invalid login");
         }
     }
 
     #[test]
-    fn resolve_projects_errors_with_no_source() {
+    fn resolve_projects_errors_with_no_login() {
         use crate::config::load_config_text;
         let cfg = load_config_text("").unwrap();
-        // No CLI, no config, no OSC_USERNAME: an error, not a
-        // guessed project. Hermetic: the username is passed
-        // explicitly, so the ambient environment cannot change it.
-        assert!(resolve_hygiene_projects(&cfg, &[], None).is_err());
-        // A blank username is the same as unset.
-        assert!(resolve_hygiene_projects(&cfg, &[], Some("   ")).is_err());
+        let never_called = |_: &str| -> Result<Vec<String>, String> {
+            Err("lookup must not run without a login".to_string())
+        };
+        // No login: an error, not a guessed project. Hermetic: the
+        // login is passed explicitly, so the ambient environment
+        // cannot change it.
+        assert!(resolve_hygiene_projects(&cfg, &[], None, &never_called).is_err());
+        // A blank login is the same as unset.
+        assert!(resolve_hygiene_projects(&cfg, &[], Some("   "), &never_called).is_err());
+        // The home project is no fallback either: the lookup is the
+        // only source once the CLI is empty.
+        let cfg = load_config_text("home_project: home:bob\n").unwrap();
+        assert!(resolve_hygiene_projects(&cfg, &[], None, &never_called).is_err());
     }
 }

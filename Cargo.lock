@@ -403,7 +403,8 @@ dependencies = [
 [[package]]
 name = "geectl"
 version = "0.3.3"
-source = "git+https://github.com/geckonia/geectl?rev=1e6922a66b0faf871b6c6c23caa9c371fdb7ce50#1e6922a66b0faf871b6c6c23caa9c371fdb7ce50"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a62903996821a4a4707912f08fee9c832d066edffd4216034bba2b9caa38535"
 dependencies = [
  "base64",
  "chardetng",

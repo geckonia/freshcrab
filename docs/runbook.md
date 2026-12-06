@@ -279,9 +279,12 @@ nothing becomes due, so nothing is enforced.
 cargo run -- hygiene --project devel:languages:python
 ```
 
-With no `--project` flag the projects come from `hygiene_projects`
-in `config.yaml`, else the home project (`home_project`, or
-`home:{OSC_USERNAME}`). The sweeps need OBS credentials
+With no `--project` flag the projects come from the authenticated
+user's project-level maintainerships on OBS, listed once per run
+through geectl's membership list, minus the `hygiene_projects`
+exclusion list in `config.yaml` (empty by default: nothing is
+excluded). On a lookup failure nothing is swept that run.
+The sweeps need OBS credentials
 (`OSC_USERNAME` / `OSC_PASSWORD`): the build results and the request
 search are authenticated reads, and without them the run fails closed.
 The package list comes from geectl's public read, so a project that

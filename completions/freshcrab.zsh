@@ -38,7 +38,7 @@ _freshcrab() {
             (hygiene)
 _arguments "${_arguments_options[@]}" : \
 '--config=[path to config.yaml (default\: config.yaml, or the top-level --config when given before hygiene)]:path:_default' \
-'*--project=[sweep this OBS project (repeatable; overrides hygiene_projects in the config)]:project:_default' \
+'*--project=[sweep this OBS project (repeatable; overrides the auto-populated project list)]:project:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
 '--enforce[run the enforcement sweep instead of the report-only sweeps\: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default; pass --live before hygiene for live enforcement (--live is a top-level flag, not a hygiene flag)]' \
 '-h[Print help]' \

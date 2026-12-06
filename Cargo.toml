@@ -68,7 +68,6 @@ regex = "1"
 # check, and SR filing all come from geectl. Taken from crates.io
 # (0.3.3); Dependabot's weekly cargo updates propose each new geectl
 # release as its own PR — bump by changing the version in a reviewed PR.
-# Patched to a pinned geectl git rev until 0.3.3 is on crates.io — see [patch.crates-io] below.
 geectl = "0.3.3"
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
@@ -87,7 +86,3 @@ all = { level = "warn", priority = -1 }
 # nits).
 pedantic = { level = "allow", priority = -1 }
 
-# TEMPORARY: resolve geectl from a pinned git rev until 0.3.3 is published on crates.io,
-# then REMOVE this section — the release must come from the registry, never git.
-[patch.crates-io]
-geectl = { git = "https://github.com/geckonia/geectl", rev = "1e6922a66b0faf871b6c6c23caa9c371fdb7ce50" }
