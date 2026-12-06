@@ -14,6 +14,17 @@
 //! area owns all record fields; this module computes verdicts and
 //! the daemon core wires them into the store.
 //!
+//! Geectl floor: the gate consumes 0.3.3-only leaves — the
+//! `changelog validate` target args ([`validate_changelog`]) and
+//! the `pull-request submit` leaf the pool route files through —
+//! so the Cargo requirement (`geectl = "0.3.3"`) is the floor and
+//! cargo refuses anything older. An older geectl has no
+//! patch-mention check and no submit leaf, and running the gate
+//! without them would be a silent coverage loss. The build
+//! enforces the floor (the leaves do not exist in older geectl);
+//! the runtime capability surface is a geectl item (G-193-1),
+//! not this module.
+//!
 //! The check list is the skill's 16 red-able checks, in `gate.sh`
 //! order — `target`, `tracked`, `skill-scripts`, `parse-surface`
 //! (never red), `source_validator`, `download_files`, `rpmspec`,
@@ -26,7 +37,7 @@
 //! `a6b1841` inventory): `changes-patches` left in #193 — the
 //! patch-mention rule is now rule V4 (`PatchesMentionedInChangelog`)
 //! of `geectl changelog validate`, judged by that leaf with target
-//! args — and `source-binaries` left
+//! args (see [`validate_changelog`]) — and `source-binaries` left
 //! in skill commit `69f0708` with the gate's `--rpms` flow: a
 //! shipped prebuilt binary is refused by the RPM check over the
 //! built RPMs, which is the stamp's separable RPM-check
@@ -56,8 +67,11 @@
 //! is a pure routing decision over caller-supplied verdicts, not
 //! proof the tree is proven.
 
+use crate::notify::strip_newlines;
 use crate::queue::QueueEntry;
+use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// One pre-submit check, by the skill's spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -375,6 +389,130 @@ pub fn record_gate_run(
         }
         GateVerdict::NotProven { .. } => GateRecord::LeftUntouched,
     }
+}
+
+/// The changelog target for [`validate_changelog`]: the target
+/// snapshot the validate leaf judges the local tree against, or
+/// the reason none could be resolved.
+///
+/// The target is supplied, never resolved here: the
+/// target-resolution precedence (explicit `--git-base`, then OBS
+/// target, then link origin, then committed copy for direct
+/// commits only, then upstream ref) is a geectl leaf to build
+/// (G-193-2); #42 consumes the leaf when it exists and never
+/// reimplements the precedence in Rust. An unresolvable target
+/// is UNKNOWN, never targetless-green — the skill's fail-closed
+/// target rule (`notarget`, rc 2).
+#[derive(Debug, Clone)]
+pub enum ChangelogTarget {
+    /// The resolved target snapshot: the target's files, read
+    /// from OBS, a git ref, or a directory.
+    Snapshot(PackageSnapshot),
+    /// No target could be resolved, with the reason.
+    Unresolved { reason: String },
+}
+
+/// Run the `changelog-validate` check through geectl's validate
+/// leaf (`geectl::changelog::validate::validate`, 0.3.3): the local package
+/// directory judged against the explicitly-provided target
+/// snapshot. The patch-mention rule V4
+/// (`PatchesMentionedInChangelog`) is judged by the leaf when a
+/// target is present — it is not a separate check anymore.
+///
+/// The outcome mapping follows the leaf's contract and the
+/// skill's fail-closed target rule:
+/// - an unresolvable target is Unknown ("no resolvable changelog
+///   target"), never green: without a target the V4 rule cannot
+///   be judged, so the check proves nothing;
+/// - a local directory that cannot be read is Unknown, not a
+///   verdict on the tree;
+/// - any finding is Fail, naming the rules that failed and the
+///   rules the leaf skipped;
+/// - no findings is Pass, but only when no rule was skipped: a
+///   skipped rule is unjudged, so no findings with skips reads
+///   Note, naming the skipped rules the way the geectl CLI
+///   prints them (`skipped <rule>: <reason>`) — the caller may
+///   supply releases and identity through `options` to judge
+///   those rules instead of skipping them. A Note leaves the
+///   run NOT-PROVEN, never GREEN: the CLI passes with skips
+///   noted in its output, but this check does not read an
+///   unjudged rule as proven.
+pub fn validate_changelog(
+    local_dir: &Path,
+    target: &ChangelogTarget,
+    options: ValidateOptions<'_>,
+) -> CheckOutcome {
+    let target_snapshot = match target {
+        ChangelogTarget::Snapshot(snapshot) => snapshot,
+        ChangelogTarget::Unresolved { reason } => {
+            return CheckOutcome::Unknown {
+                reason: format!("no resolvable changelog target: {}", strip_newlines(reason)),
+            };
+        }
+    };
+    let local = match PackageSnapshot::from_dir(local_dir) {
+        Ok(local) => local,
+        Err(err) => {
+            return CheckOutcome::Unknown {
+                reason: strip_newlines(&format!(
+                    "cannot read the package directory {}: {err}",
+                    local_dir.display()
+                )),
+            };
+        }
+    };
+    let report = geectl::changelog::validate::validate(&local, Some(target_snapshot), &options);
+    // Skipped rules are exposed, never dropped: the CLI prints
+    // `skipped <rule>: <reason>` lines alongside its pass/fail
+    // verdict, and this check names them in its outcome too.
+    let mut skipped: Vec<&str> = report.skipped.iter().map(|skip| skip.rule.id()).collect();
+    skipped.sort_unstable();
+    skipped.dedup();
+    if report.findings.is_empty() {
+        if skipped.is_empty() {
+            return CheckOutcome::Pass;
+        }
+        // No findings but skips: the skipped rules are unjudged,
+        // so the check is not proven — Note, never Pass.
+        // Sorted like the Fail suffix, so the same rules read
+        // in the same order from either outcome.
+        let mut skipped_notes: Vec<String> = report
+            .skipped
+            .iter()
+            .map(|skip| format!("{}: {}", skip.rule.id(), strip_newlines(&skip.reason)))
+            .collect();
+        skipped_notes.sort_unstable();
+        return CheckOutcome::Note {
+            detail: format!("skipped {}", skipped_notes.join("; ")),
+        };
+    }
+    let mut rules: Vec<&str> = report
+        .findings
+        .iter()
+        .map(|finding| finding.rule.id())
+        .collect();
+    rules.sort_unstable();
+    rules.dedup();
+    // The sampled message belongs to the first rule in the sorted
+    // list: sampling findings[0] could quote a later rule's
+    // message under an earlier rule's name.
+    let first_rule = rules[0];
+    let first = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule.id() == first_rule)
+        .expect("the first sorted rule has a finding");
+    let mut reason = format!(
+        "{} ({} finding{}): {}",
+        rules.join(", "),
+        report.findings.len(),
+        if report.findings.len() == 1 { "" } else { "s" },
+        strip_newlines(&first.message),
+    );
+    if !skipped.is_empty() {
+        reason.push_str(&format!("; skipped {}", skipped.join(", ")));
+    }
+    CheckOutcome::Fail { reason }
 }
 
 /// Why a pool PR may not open: the skill's refusal set, plus the
@@ -863,6 +1001,236 @@ mod tests {
             GateRecord::Dropped
         );
         assert!(entry.gate_stamp.is_none());
+    }
+
+    fn changelog_fixture_dir(name: &str) -> std::path::PathBuf {
+        // Tests run in parallel in one process (one pid), so the
+        // dir needs a per-call counter, not just the pid.
+        static FIXTURE_COUNTER: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let n = FIXTURE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("freshcrab-gate-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        dir
+    }
+
+    fn write_fixture(dir: &std::path::Path, name: &str, content: &str) {
+        std::fs::write(dir.join(name), content).expect("fixture file");
+    }
+
+    fn validate_options() -> ValidateOptions<'static> {
+        ValidateOptions {
+            entries: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Options with every skippable rule judged: releases fetched
+    /// and the submitter identity resolved, so a clean tree reads
+    /// Pass instead of Note.
+    fn validate_options_full() -> ValidateOptions<'static> {
+        ValidateOptions {
+            entries: 1,
+            releases: Some(geectl::changelog::UpstreamReleases::Fetched {
+                releases: vec![geectl::changelog::Release {
+                    version: "1.1".to_string(),
+                    tag: "1.1".to_string(),
+                    date: None,
+                    flagged: false,
+                    object: false,
+                }],
+                tag_prefix: None,
+            }),
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        }
+    }
+
+    fn target_spec() -> &'static str {
+        "Name:           foo\n\
+         Version:        1.0\n\
+         Release:        0\n\
+         Summary:        Foo test package\n\
+         License:        MIT\n\
+         Source0:        foo-1.0.tar.gz\n\
+         \n\
+         %description\n\
+         Foo test package.\n\
+         \n\
+         %changelog\n"
+    }
+
+    fn target_changes() -> &'static str {
+        "-------------------------------------------------------------------\n\
+         Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+         \n\
+         - Update to 1.0.\n"
+    }
+
+    fn local_spec() -> &'static str {
+        "Name:           foo\n\
+         Version:        1.1\n\
+         Release:        0\n\
+         Summary:        Foo test package\n\
+         License:        MIT\n\
+         Source0:        foo-1.1.tar.gz\n\
+         Patch0:         foo-crash.patch\n\
+         \n\
+         %description\n\
+         Foo test package.\n\
+         \n\
+         %changelog\n"
+    }
+
+    fn local_changes(patch_mentioned: bool) -> String {
+        let patch_line = if patch_mentioned {
+            "Fix the crash when opening an empty file (foo-crash.patch)."
+        } else {
+            "Fix the crash when opening an empty file."
+        };
+        format!(
+            "-------------------------------------------------------------------\n\
+             Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+             \n\
+             - Update to 1.1.\n\
+             - {patch_line}\n\
+             \n\
+             -------------------------------------------------------------------\n\
+             Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+             \n\
+             - Update to 1.0.\n"
+        )
+    }
+
+    fn changelog_pair(patch_mentioned: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+        let target_dir = changelog_fixture_dir("target");
+        write_fixture(&target_dir, "foo.spec", target_spec());
+        write_fixture(&target_dir, "foo.changes", target_changes());
+        let local_dir = changelog_fixture_dir("local");
+        write_fixture(&local_dir, "foo.spec", local_spec());
+        write_fixture(&local_dir, "foo.changes", &local_changes(patch_mentioned));
+        write_fixture(
+            &local_dir,
+            "foo-crash.patch",
+            "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-foo\n+bar\n",
+        );
+        (local_dir, target_dir)
+    }
+
+    #[test]
+    fn validate_changelog_passes_a_clean_tree_with_a_mentioned_patch() {
+        let (local_dir, target_dir) = changelog_pair(true);
+        let target = ChangelogTarget::Snapshot(
+            PackageSnapshot::from_dir(&target_dir).expect("target snapshot"),
+        );
+        assert_eq!(
+            validate_changelog(&local_dir, &target, validate_options_full()),
+            CheckOutcome::Pass
+        );
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn validate_changelog_notes_a_clean_tree_with_skipped_rules() {
+        // No releases fetched, no identity resolved: the leaf
+        // skips those rules, so the check reads Note — not
+        // proven — naming the skipped rules, never a bare Pass.
+        let (local_dir, target_dir) = changelog_pair(true);
+        let target = ChangelogTarget::Snapshot(
+            PackageSnapshot::from_dir(&target_dir).expect("target snapshot"),
+        );
+        match validate_changelog(&local_dir, &target, validate_options()) {
+            CheckOutcome::Note { detail } => {
+                assert!(
+                    detail.contains("UpstreamReleases"),
+                    "note names the skipped releases rule: {detail}"
+                );
+                assert!(
+                    detail.contains("EntryAuthorMatchesSubmitter"),
+                    "note names the skipped identity rule: {detail}"
+                );
+            }
+            other => panic!("expected Note on the skipped rules, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn validate_changelog_fails_an_unmentioned_patch() {
+        let (local_dir, target_dir) = changelog_pair(false);
+        let target = ChangelogTarget::Snapshot(
+            PackageSnapshot::from_dir(&target_dir).expect("target snapshot"),
+        );
+        match validate_changelog(&local_dir, &target, validate_options()) {
+            CheckOutcome::Fail { reason } => {
+                // V4 is the only finding: the reason names the
+                // rule and the count, so a second rule firing on
+                // this fixture would fail the test, not hide
+                // behind the V4 mention.
+                assert!(
+                    reason.starts_with("PatchesMentionedInChangelog (1 finding):"),
+                    "V4 is the only finding: {reason}"
+                );
+                // The skipped rules are named too, sorted like the
+                // Note detail: the fixture supplies neither releases
+                // nor an identity, so both rules skip.
+                assert!(
+                    reason.contains("; skipped EntryAuthorMatchesSubmitter, UpstreamReleases"),
+                    "Fail names the skipped rules: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the unmentioned patch, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn validate_changelog_is_unknown_without_a_target() {
+        // No target means the V4 rule cannot be judged: the leaf
+        // would pass with the target-relative rules skipped, so
+        // the check reads UNKNOWN here instead — never
+        // targetless-green.
+        let (local_dir, target_dir) = changelog_pair(true);
+        let target = ChangelogTarget::Unresolved {
+            reason: "no OBS target resolves for this tree".to_string(),
+        };
+        match validate_changelog(&local_dir, &target, validate_options()) {
+            CheckOutcome::Unknown { reason } => {
+                assert!(
+                    reason.contains("no resolvable changelog target"),
+                    "unknown names the missing target: {reason}"
+                );
+            }
+            other => panic!("expected Unknown without a target, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn validate_changelog_is_unknown_for_an_unreadable_directory() {
+        let missing =
+            std::env::temp_dir().join(format!("freshcrab-gate-missing-{}", std::process::id()));
+        // The test proves the unreadable case only when the
+        // directory is actually absent: a leftover from an
+        // earlier run would make from_dir succeed.
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(!missing.exists(), "missing fixture dir must not exist");
+        let target = ChangelogTarget::Snapshot(PackageSnapshot::default());
+        match validate_changelog(&missing, &target, validate_options()) {
+            CheckOutcome::Unknown { reason } => {
+                assert!(
+                    reason.contains("cannot read the package directory"),
+                    "unknown names the unreadable directory: {reason}"
+                );
+            }
+            other => panic!("expected Unknown for an unreadable directory, got {other:?}"),
+        }
     }
 
     #[test]
