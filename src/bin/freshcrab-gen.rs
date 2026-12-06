@@ -41,7 +41,7 @@ use freshcrab::cli::cli_command;
 /// Render one man page. The file name is derived from the title here, so
 /// the call site never re-derives it: the file is `{title}.1`. The
 /// source line is set from the title and the crate version, so a leaf
-/// page reads `freshcrab-hygiene 0.1.1` instead of the default
+/// page reads `freshcrab-hygiene <version>` instead of the default
 /// `hygiene ` (a subcommand carries no version of its own).
 fn render_man(man_dir: &Path, cmd: clap::Command, title: &str) -> Result<(), Box<dyn Error>> {
     let mut rendered = Vec::new();
