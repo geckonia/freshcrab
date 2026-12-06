@@ -89,7 +89,7 @@ impl Target {
     /// are maintained on the pool repos. The allowlist is explicit:
     /// a future git-maintained release is added here, never inferred
     /// from the absence of an update project.
-    pub fn is_git_maintained(&self) -> bool {
+    fn is_git_maintained(&self) -> bool {
         matches!(self, Target::Leap { version } if version == "16.0" || version == "16.1")
     }
 
