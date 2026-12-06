@@ -327,6 +327,9 @@ pub struct FakeObsGateway {
     /// call order (test pin: the pool resolution must be requested
     /// for the plan package on the plan release).
     pub maintenance_pool_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// Maintenance targets `file_maintenance_update` was called with, in call order
+    /// (test pin: the filed forge must be pinnable — a Gitea plan must file a Gitea target).
+    pub file_maintenance_update_calls: std::cell::RefCell<Vec<MaintenanceTarget>>,
     /// Reject the credentials for this package only (a
     /// test-injected auth failure); `None` answers every package
     /// from `has_open_sr`.
@@ -359,6 +362,7 @@ impl FakeObsGateway {
             maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_pool_calls: std::cell::RefCell::new(Vec::new()),
+            file_maintenance_update_calls: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -388,6 +392,11 @@ impl FakeObsGateway {
     /// (package, release) pairs `maintenance_pool` was called for, in call order.
     pub fn maintenance_pool_calls(&self) -> Vec<(String, String)> {
         self.maintenance_pool_calls.borrow().clone()
+    }
+
+    /// Maintenance targets `file_maintenance_update` was called with, in call order.
+    pub fn file_maintenance_update_calls(&self) -> Vec<MaintenanceTarget> {
+        self.file_maintenance_update_calls.borrow().clone()
     }
 }
 
@@ -460,9 +469,12 @@ impl ObsGateway for FakeObsGateway {
 
     fn file_maintenance_update(
         &self,
-        _target: &MaintenanceTarget,
+        target: &MaintenanceTarget,
         _dry_run: &DryRun,
     ) -> Result<Option<Submitted>, GeectlError> {
+        self.file_maintenance_update_calls
+            .borrow_mut()
+            .push(target.clone());
         self.file_maintenance_update.clone()
     }
 

@@ -1937,6 +1937,14 @@ mod tests {
             }
             other => panic!("expected Filed, got {other:?}"),
         }
+        // The filed forge is pinnable: the fake recorded the Gitea
+        // target the worker filed, not just the returned handle.
+        let filed = gateway.file_maintenance_update_calls();
+        assert_eq!(filed.len(), 1);
+        assert!(
+            matches!(&filed[0], MaintenanceTarget::Gitea { owner, repo, .. } if owner == "pool" && repo == "foo"),
+            "expected a Gitea target for pool/foo, got {filed:?}"
+        );
     }
 
     #[test]
