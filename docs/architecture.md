@@ -450,12 +450,17 @@ processes or machines
    (geectl's `SrPayload` — validated, well-formed OBS request XML),
    executes the update through the executor, and files the SR to the
    devel project via geectl. A Leap entry takes the maintenance
-   path instead: the maintained instances are listed, the incident
-   payload is built from the matching instance (source package is
-   the branch package name), and the maintenance incident is filed
-   to `openSUSE:Maintenance` via geectl — see `docs/leap-and-cve.md`.
-   The live executor creates the Leap branch with
-   `ObsClient::maintenance_branch`, never a plain branch. The executor
+   path instead, routed by release: for 15.6 the maintained instances
+   are listed, the incident payload is built from the matching
+   instance (source package is the branch package name), and the
+   maintenance incident is filed to `openSUSE:Maintenance`; for
+   git-maintained 16.x the update files as a Gitea pull request
+   against the pool repo's codestream branch — both through geectl's
+   one maintenance operation, see `docs/leap-and-cve.md`. The live
+   executor creates the Leap branch with
+   `ObsClient::maintenance_branch` (OBS arm) or forks the pool repo
+   with the gateway's `maintenance_branch_gitea` (Gitea arm), never
+   a plain branch. The executor
    is the `UpdateExecutor` trait: the dry-run executor logs the plan
    and returns `Planned`; the live executor performs the branch, bump,
    spec-cleaner, OBS build, rpmcrab and audit, following

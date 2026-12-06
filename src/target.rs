@@ -83,6 +83,48 @@ impl Target {
             Target::Leap { .. } => None,
         }
     }
+
+    /// Whether this release is maintained on git (Gitea), not OBS:
+    /// 16.0 and 16.1 have no `:Update` project (verified live) and
+    /// are maintained on the pool repos. The allowlist is explicit:
+    /// a future git-maintained release is added here, never inferred
+    /// from the absence of an update project.
+    pub fn is_git_maintained(&self) -> bool {
+        matches!(self, Target::Leap { version } if version == "16.0" || version == "16.1")
+    }
+
+    /// Which forge a maintenance update for this target files to.
+    /// One helper, shared by `run_maintenance` and the executor's
+    /// branch step, so the two can never route the same release to
+    /// different forges: a known update project means OBS, a
+    /// git-maintained release means Gitea, anything else is not
+    /// maintained (15.5/15.4 are end-of-life; an unknown version
+    /// has no maintenance to file to). Factory is not maintained
+    /// either — it files submit requests, never maintenance updates.
+    pub fn maintenance_route(&self) -> MaintenanceRoute {
+        if let Some(update_project) = self.update_project() {
+            MaintenanceRoute::Obs { update_project }
+        } else if self.is_git_maintained() {
+            MaintenanceRoute::Gitea
+        } else {
+            MaintenanceRoute::NotMaintained
+        }
+    }
+}
+
+/// Which forge a Leap maintenance update files to, decided once
+/// from the release: a release with a known update project files
+/// an OBS incident; a git-maintained release files a Gitea pull
+/// request; anything else is not maintained — no listing lookup,
+/// no Gitea filing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintenanceRoute {
+    /// File an OBS incident into this update project.
+    Obs { update_project: String },
+    /// File a Gitea pull request against the pool repo.
+    Gitea,
+    /// Not a maintained release: refuse, do not file anywhere.
+    NotMaintained,
 }
 
 /// A Leap release number: `major.minor`, e.g. `"16.0"`, `"15.6"`.
@@ -213,6 +255,47 @@ mod tests {
             }
             .update_project(),
             None
+        );
+    }
+
+    #[test]
+    fn maintenance_route() {
+        // 15.6 files an OBS incident into its update project.
+        assert_eq!(
+            Target::Leap {
+                version: "15.6".to_string()
+            }
+            .maintenance_route(),
+            MaintenanceRoute::Obs {
+                update_project: "openSUSE:Leap:15.6:Update".to_string()
+            }
+        );
+        // 16.0/16.1 are allowlisted for Gitea.
+        for version in ["16.0", "16.1"] {
+            assert_eq!(
+                Target::Leap {
+                    version: version.to_string()
+                }
+                .maintenance_route(),
+                MaintenanceRoute::Gitea
+            );
+        }
+        // Anything else with no update project is not maintained:
+        // 15.5/15.4 are end-of-life, an unknown version has no
+        // maintenance to file to — and none of them may fall
+        // through to the Gitea arm.
+        for version in ["15.5", "15.4", "99.9"] {
+            assert_eq!(
+                Target::Leap {
+                    version: version.to_string()
+                }
+                .maintenance_route(),
+                MaintenanceRoute::NotMaintained
+            );
+        }
+        assert_eq!(
+            Target::Factory.maintenance_route(),
+            MaintenanceRoute::NotMaintained
         );
     }
 

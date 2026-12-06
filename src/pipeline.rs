@@ -40,8 +40,9 @@ use crate::queue::{
 use crate::review_queue::{
     acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
     freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
-    notify_expired_cooldowns, notify_hotfix_arrivals, own_sr_ids, post_comments, refresh_signals,
-    request_changes, review_stage_ready, ActionBudget, PullRequestSource, ReviewStage,
+    notify_expired_cooldowns, notify_hotfix_arrivals, own_filings, post_comments, refresh_signals,
+    request_changes, review_stage_ready, ActionBudget, Instance, InstanceScan, PullRequestSource,
+    ReviewStage,
 };
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
@@ -106,6 +107,103 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
             }
         }
     }
+}
+
+/// Choose the Gitea client for the maintenance Gitea arm from an
+/// instance scan: the one instance whose Gitea client builds.
+/// Logged loudly, because the choice is silent otherwise: a run
+/// that files a Gitea maintenance pull request must say which
+/// instance it files to. None when no instance carries buildable
+/// Gitea credentials — the gateway then stays OBS-only and the
+/// Gitea arm fails closed. More than one buildable instance is
+/// also None, logged loudly: picking the first would silently file
+/// to whichever instance happens to sort first, and the pool host
+/// is the selection that matters — until pool-host selection
+/// lands, refuse rather than guess.
+fn select_maintenance_gitea_client<'a>(
+    scan: &InstanceScan,
+    geectl_http: &'a dyn geectl::http::HttpClient,
+) -> Option<geectl::gitea::GiteaClient<'a>> {
+    let mut buildable: Vec<(&Instance, geectl::gitea::GiteaClient<'a>)> = Vec::new();
+    let mut failed = 0usize;
+    for instance in &scan.instances {
+        if instance.gitea_credentials.is_none() {
+            continue;
+        }
+        let clients = instance_clients(geectl_http, instance);
+        match clients.gitea {
+            Some(gitea) => buildable.push((instance, gitea)),
+            None => {
+                failed += 1;
+                eprintln!(
+                    "maintenance Gitea client: instance {} ({}) carries Gitea credentials but no client could be built{}",
+                    strip_newlines(&instance.alias),
+                    strip_newlines(&instance.url),
+                    clients
+                        .gitea_error
+                        .as_deref()
+                        .map(|e| format!(": {}", strip_newlines(e)))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
+    match buildable.len() {
+        0 => {
+            if failed > 0 {
+                eprintln!(
+                    "maintenance Gitea client: all {failed} Gitea instance(s) failed to build a client; the maintenance Gitea arm is unavailable"
+                );
+            } else {
+                eprintln!("maintenance Gitea client: no Gitea instance configured; the maintenance Gitea arm is unavailable");
+            }
+            None
+        }
+        1 => {
+            let (instance, gitea) = buildable
+                .into_iter()
+                .next()
+                .expect("one buildable instance");
+            eprintln!(
+                "maintenance Gitea client: using instance {} ({})",
+                strip_newlines(&instance.alias),
+                strip_newlines(&instance.url)
+            );
+            Some(gitea)
+        }
+        n => {
+            eprintln!(
+                "maintenance Gitea client: {n} Gitea instances are buildable ({}); refusing to pick one — pool-host selection is not implemented, so the maintenance Gitea arm is unavailable",
+                buildable
+                    .iter()
+                    .map(|(instance, _)| format!(
+                        "{} ({})",
+                        strip_newlines(&instance.alias),
+                        strip_newlines(&instance.url)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            None
+        }
+    }
+}
+
+/// The Gitea client for the maintenance Gitea arm: from the same
+/// instance scan the review queue uses (see
+/// [`select_maintenance_gitea_client`]). None when the scan fails —
+/// the gateway then stays OBS-only and the Gitea arm fails closed.
+fn maintenance_gitea_client<'a>(
+    geectl_http: &'a dyn geectl::http::HttpClient,
+) -> Option<geectl::gitea::GiteaClient<'a>> {
+    let scan = match enumerate_instances() {
+        Ok(scan) => scan,
+        Err(e) => {
+            eprintln!("maintenance Gitea client: cannot enumerate geectl instances: {e}");
+            return None;
+        }
+    };
+    select_maintenance_gitea_client(&scan, geectl_http)
 }
 
 /// Run one full pipeline pass over `queue` with `config`.
@@ -279,25 +377,36 @@ pub fn run_pipeline_once(
     // The review queue discovers submissions across all configured
     // instances on every run (report-only: it reads and records,
     // posts nothing). It runs after the update queue is saved, so
-    // the sr_ids it matches freshcrab's own filings against are
-    // current. Own filings are keyed by the filing instance (the
-    // effective OBS URL the pipeline files to) plus the SR id, so
-    // the same number on another OBS instance is never treated as
-    // freshcrab's own. The review queue reads through geectl's
-    // pull-request surface with geectl's own credentials
-    // (GEECTL_*), not the update pipeline's OSC_* pair. A
-    // discovery failure is logged loudly and the run continues:
-    // the review records live in the same store as the update
-    // queue, so a corrupt store fails the run at open, but a
-    // discovery failure or a malformed geectl config must not
+    // the own filings it matches against are current. Own filings
+    // are keyed by the filing instance (the effective OBS URL the
+    // pipeline files to, and the maintenance Gitea instance URL)
+    // plus the filing id, so the same number on another instance
+    // is never treated as freshcrab's own. The review queue reads
+    // through geectl's pull-request surface with geectl's own
+    // credentials (GEECTL_*), not the update pipeline's OSC_*
+    // pair. A discovery failure is logged loudly and the run
+    // continues: the review records live in the same store as the
+    // update queue, so a corrupt store fails the run at open, but
+    // a discovery failure or a malformed geectl config must not
     // break the update pipeline or its stdout JSON.
+    // The Gitea client for the maintenance Gitea arm is built here,
+    // before discovery: own filings are keyed by the instance they
+    // were filed to, so the Gitea URL must be known before the
+    // filings are computed. "" when no client is configured — the
+    // Gitea arm then stays unavailable, and an own Gitea filing
+    // keyed to "" matches nothing.
+    let gitea_client = maintenance_gitea_client(geectl_http);
+    let gitea_url = gitea_client
+        .as_ref()
+        .map(|c| c.base_url().to_string())
+        .unwrap_or_default();
     let filing_url = effective_obs_url().unwrap_or_else(|e| {
         eprintln!(
             "review queue: cannot read the effective OBS URL ({e}); own filings will not match"
         );
         String::new()
     });
-    let sr_ids = own_sr_ids(queue.entries(), &filing_url);
+    let own_filings = own_filings(queue.entries(), &filing_url, &gitea_url);
     // One freshness token for this run, shared by the signal
     // refresh and the classification: only snapshots this run
     // refreshed are classified, so a failed refresh never hands
@@ -311,7 +420,7 @@ pub fn run_pipeline_once(
     // request-changes stages: the per-run and per-day caps bound
     // both stages together, with pacing between posts.
     let action_budget = ActionBudget::new();
-    match discover(config, &sr_ids, geectl_http, &mut *queue, dry_run) {
+    match discover(config, &own_filings, geectl_http, &mut *queue, dry_run) {
         Ok(report) => {
             let scanned = report.instances.iter().filter(|i| !i.skipped).count();
             eprintln!(
@@ -386,7 +495,7 @@ pub fn run_pipeline_once(
         std::collections::HashSet::new();
     match refresh_signals(
         config,
-        &sr_ids,
+        &own_filings,
         geectl_http,
         &mut *queue,
         dry_run,
@@ -601,7 +710,7 @@ pub fn run_pipeline_once(
     }
     match post_comments(
         config,
-        &sr_ids,
+        &own_filings,
         geectl_http,
         &mut *queue,
         review_ruleset_path,
@@ -669,7 +778,7 @@ pub fn run_pipeline_once(
     }
     match request_changes(
         config,
-        &sr_ids,
+        &own_filings,
         geectl_http,
         &mut *queue,
         review_ruleset_path,
@@ -737,8 +846,15 @@ pub fn run_pipeline_once(
     let executor = DryRunExecutor;
     // The worker drives OBS through the gateway (geectl behind it);
     // the Factory collector keeps the raw ObsClient (its public
-    // reads are geectl calls, not freshcrab OBS logic).
-    let gateway = crate::obs_gateway::GeectlObsGateway::new(obs);
+    // reads are geectl calls, not freshcrab OBS logic). The gateway
+    // also carries the Gitea client for the maintenance Gitea arm
+    // (built above, before discovery, so own filings can key Gitea
+    // filings by its URL); none configured means the Gitea arm
+    // fails closed (see `maintenance_gitea_client`).
+    let mut gateway = crate::obs_gateway::GeectlObsGateway::new(obs);
+    if let Some(gitea) = gitea_client.as_ref() {
+        gateway = gateway.with_gitea(gitea);
+    }
     let worker = Worker::new(
         &gateway,
         &executor,
@@ -3424,6 +3540,74 @@ mod discovery_tests {
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 2);
         assert!(fresh.instances.iter().all(|instance| !instance.complete));
+    }
+
+    fn gitea_instance(alias: &str, url: &str) -> Instance {
+        Instance {
+            alias: alias.to_string(),
+            url: url.to_string(),
+            obs_credentials: None,
+            gitea_credentials: Some(Credentials::Bearer {
+                token: "test-token".to_string(),
+            }),
+            obs_error: None,
+            gitea_error: None,
+        }
+    }
+
+    fn obs_only_instance(alias: &str, url: &str) -> Instance {
+        Instance {
+            alias: alias.to_string(),
+            url: url.to_string(),
+            obs_credentials: Some(Credentials::Basic {
+                username: "scarabeusiv".to_string(),
+                password: "test-password".to_string(),
+            }),
+            gitea_credentials: None,
+            obs_error: None,
+            gitea_error: None,
+        }
+    }
+
+    #[test]
+    fn maintenance_gitea_client_selects_the_one_buildable_instance() {
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![
+                obs_only_instance("default", "https://api.opensuse.org"),
+                gitea_instance("default", "https://src.opensuse.org"),
+            ],
+            unscannable: Vec::new(),
+        };
+        let client =
+            select_maintenance_gitea_client(&scan, &http).expect("one buildable Gitea instance");
+        assert_eq!(client.base_url(), "https://src.opensuse.org");
+    }
+
+    #[test]
+    fn maintenance_gitea_client_is_none_without_a_gitea_instance() {
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![obs_only_instance("default", "https://api.opensuse.org")],
+            unscannable: Vec::new(),
+        };
+        assert!(select_maintenance_gitea_client(&scan, &http).is_none());
+    }
+
+    #[test]
+    fn maintenance_gitea_client_fails_closed_on_two_buildable_instances() {
+        // Two buildable Gitea instances: picking the first would
+        // silently file to whichever sorts first, and the pool host
+        // is the selection that matters — refuse rather than guess.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![
+                gitea_instance("default", "https://src.opensuse.org"),
+                gitea_instance("other", "https://gitea.example.com"),
+            ],
+            unscannable: Vec::new(),
+        };
+        assert!(select_maintenance_gitea_client(&scan, &http).is_none());
     }
 
     #[test]

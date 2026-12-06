@@ -1,24 +1,33 @@
-//! The OBS gateway: the seam between freshcrab and geectl.
+//! The gateway: the seam between freshcrab and geectl.
 //!
-//! The worker drives OBS through this trait, never through geectl's
-//! types directly and never through raw HTTP: every OBS operation the
+//! The worker drives the forges through this trait, never through geectl's
+//! types directly and never through raw HTTP: every forge operation the
 //! worker needs is a typed method here. The shipped implementation
-//! delegates to geectl's `ObsClient`/`SrFiling`; tests use a fake
+//! delegates to geectl's `ObsClient`/`SrFiling` and to the unified
+//! pull-request surface for maintenance filing; tests use a fake
 //! that returns canned values, so no test pins geectl's HTTP shapes
 //! (URLs, bodies) — geectl's behaviour is tested in geectl, and
 //! freshcrab tests only its own logic.
 
 use crate::dry_run::DryRun;
-use geectl::error::GeectlError;
+use geectl::error::{ErrorKind, GeectlError};
+use geectl::gitea::{
+    GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution,
+};
 use geectl::obs::{
     ChangeDevelPayload, DeletePayload, FiledRequest, MaintainedInstance, MaintenanceBranchOptions,
-    MaintenanceBranchResult, MaintenanceIncidentPayload, ObsClient, SrFiling, SrPayload,
+    MaintenanceBranchResult, ObsClient, SrFiling, SrPayload,
 };
+use geectl::pull_request::{MaintenanceTarget, PullRequestClient, Submitted};
 
-/// The OBS operations the worker needs, as typed methods. The filing
+/// The forge operations the worker needs, as typed methods. The filing
 /// methods take freshcrab's [`DryRun`]: in dry-run they record the
 /// would-do plan (via geectl's own dry-run guard) and file nothing;
-/// in live mode they file and return the new request id.
+/// in live mode they file and return the filed submission. Maintenance
+/// filing is one operation over both forges: the caller names the
+/// forge in the target (OBS incident or Gitea pull request) and the
+/// gateway files it through geectl's unified maintenance submission;
+/// there is no silent fallback between forges.
 pub trait ObsGateway {
     fn devel_project(
         &self,
@@ -37,11 +46,29 @@ pub trait ObsGateway {
         payload: &SrPayload,
         dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, GeectlError>;
-    fn file_maintenance_incident(
+    /// File one maintenance update through geectl's unified
+    /// maintenance submission: an OBS incident for a
+    /// `MaintenanceTarget::Obs` target, a Gitea pull request for a
+    /// `MaintenanceTarget::Gitea` target. Returns the filed
+    /// submission (backend-neutral handle) in live mode, None in
+    /// dry-run. The Gitea arm needs a Gitea client on the gateway
+    /// (see `GeectlObsGateway::with_gitea`); without one it fails
+    /// closed.
+    fn file_maintenance_update(
         &self,
-        payload: &MaintenanceIncidentPayload,
+        target: &MaintenanceTarget,
         dry_run: &DryRun,
-    ) -> Result<Option<String>, GeectlError>;
+    ) -> Result<Option<Submitted>, GeectlError>;
+    /// Resolve the pool repo and codestream branch a Leap release
+    /// is maintained on (`pool/<package>` at e.g. `slfo-1.2` for
+    /// leap-16.0). A read: it runs in dry-run too. Needs the Gitea
+    /// arm; without one it fails closed.
+    fn maintenance_pool(&self, package: &str, release: &str)
+        -> Result<PoolResolution, GeectlError>;
+    /// The login the Gitea token belongs to: the fork owner a
+    /// maintenance pull request is filed from. A read: it runs in
+    /// dry-run too. Needs the Gitea arm; without one it fails closed.
+    fn gitea_login(&self) -> Result<String, GeectlError>;
     /// Branch `package` into its maintenance branch project and
     /// return where it landed (None in dry-run: nothing branched).
     /// The branch project defaults to the server-derived
@@ -56,6 +83,22 @@ pub trait ObsGateway {
         options: &MaintenanceBranchOptions,
         dry_run: &DryRun,
     ) -> Result<Option<MaintenanceBranchResult>, GeectlError>;
+    /// Branch `package` for a git-maintained Leap release: fork the
+    /// pool repo and set up the OBS package behind it (scmsync).
+    /// The fix branch itself is created separately, by the live
+    /// executor's apply step under the conventional name, before
+    /// filing — this call does not create it. Returns where the
+    /// fork landed (None in dry-run: nothing branched). Needs the
+    /// Gitea arm; without one it fails closed. The live executor's
+    /// branch step for a git-maintained Leap plan goes through here,
+    /// never through geectl's `GiteaClient` directly.
+    fn maintenance_branch_gitea(
+        &self,
+        package: &str,
+        release: &str,
+        options: &GiteaMaintenanceBranchOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError>;
     /// File `payload` as a change-devel request: move the devel
     /// project of a package. Returns the new request id in live mode,
     /// None in dry-run. The admin operation from geectl #18; no
@@ -80,15 +123,36 @@ pub trait ObsGateway {
     ) -> Result<Option<String>, GeectlError>;
 }
 
-/// The shipped gateway: every operation delegates to geectl.
+/// The shipped gateway: every operation delegates to geectl. The
+/// Gitea arm is optional: without it the OBS operations work and
+/// every Gitea operation fails closed (see `with_gitea`).
 pub struct GeectlObsGateway<'a> {
     obs: &'a ObsClient<'a>,
+    gitea: Option<&'a GiteaClient<'a>>,
 }
 
 impl<'a> GeectlObsGateway<'a> {
     pub fn new(obs: &'a ObsClient<'a>) -> Self {
-        GeectlObsGateway { obs }
+        GeectlObsGateway { obs, gitea: None }
     }
+
+    /// Attach the Gitea client the maintenance Gitea arm files and
+    /// reads through. The pipeline wires the sole buildable Gitea
+    /// instance here; without it the Gitea arm fails closed instead
+    /// of filing to the wrong forge.
+    pub fn with_gitea(mut self, gitea: &'a GiteaClient<'a>) -> Self {
+        self.gitea = Some(gitea);
+        self
+    }
+}
+
+/// The failure a Gitea-arm operation returns when no Gitea client
+/// is wired into the gateway.
+fn missing_gitea_arm() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ConfigError,
+        "no Gitea client configured for maintenance: no Gitea instance is wired into the gateway",
+    )
 }
 
 impl ObsGateway for GeectlObsGateway<'_> {
@@ -128,18 +192,30 @@ impl ObsGateway for GeectlObsGateway<'_> {
         result
     }
 
-    fn file_maintenance_incident(
+    fn file_maintenance_update(
         &self,
-        payload: &MaintenanceIncidentPayload,
+        target: &MaintenanceTarget,
         dry_run: &DryRun,
-    ) -> Result<Option<String>, GeectlError> {
+    ) -> Result<Option<Submitted>, GeectlError> {
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(self.obs, &geectl_dry);
-        let result = filing.file_maintenance_incident(payload);
+        let filing = PullRequestClient::new(Some(self.obs), self.gitea);
+        let result = filing.submit_maintenance(target, &geectl_dry);
         dry_run.merge_plan(&geectl_dry.plan());
-        // geectl 0.3.2 files a typed incident (id plus superseded
-        // ids); the gateway contract stays the bare request id.
-        result.map(|opt| opt.map(|filed| filed.id))
+        result
+    }
+
+    fn maintenance_pool(
+        &self,
+        package: &str,
+        release: &str,
+    ) -> Result<PoolResolution, GeectlError> {
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        gitea.pool_resolve(package, release)
+    }
+
+    fn gitea_login(&self) -> Result<String, GeectlError> {
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        Ok(gitea.whoami()?.login)
     }
 
     fn maintenance_branch(
@@ -150,6 +226,20 @@ impl ObsGateway for GeectlObsGateway<'_> {
     ) -> Result<Option<MaintenanceBranchResult>, GeectlError> {
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
         let result = self.obs.maintenance_branch(package, options, &geectl_dry);
+        dry_run.merge_plan(&geectl_dry.plan());
+        result
+    }
+
+    fn maintenance_branch_gitea(
+        &self,
+        package: &str,
+        release: &str,
+        options: &GiteaMaintenanceBranchOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError> {
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+        let result = gitea.maintenance_branch(self.obs, package, release, options, &geectl_dry);
         dry_run.merge_plan(&geectl_dry.plan());
         result
     }
@@ -193,14 +283,25 @@ pub struct FakeObsGateway {
     pub has_open_sr: Result<bool, GeectlError>,
     pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
-    pub file_maintenance_incident: Result<Option<String>, GeectlError>,
+    pub file_maintenance_update: Result<Option<Submitted>, GeectlError>,
+    pub maintenance_pool: Result<PoolResolution, GeectlError>,
+    pub gitea_login: Result<String, GeectlError>,
     pub maintenance_branch: Result<Option<MaintenanceBranchResult>, GeectlError>,
+    pub maintenance_branch_gitea: Result<Option<GiteaMaintenanceBranchResult>, GeectlError>,
     pub file_change_devel: Result<Option<String>, GeectlError>,
     pub file_delete_request: Result<Option<String>, GeectlError>,
+    /// Packages `maintained_instances` was called for, in call order
+    /// (test pin: routing must refuse a not-maintained release before
+    /// any listing lookup, so no round-trip is spent on it).
+    pub maintained_instances_calls: std::cell::RefCell<Vec<String>>,
     /// Packages `maintenance_branch` was called for, in call order
     /// (test pin: the executor's Leap branch step must request the
     /// branch for the plan's package).
     pub maintenance_branch_calls: std::cell::RefCell<Vec<String>>,
+    /// Packages `maintenance_branch_gitea` was called for, in call order
+    /// (test pin: the executor's Gitea branch step must request the
+    /// branch for the plan's package).
+    pub maintenance_branch_gitea_calls: std::cell::RefCell<Vec<String>>,
     /// Reject the credentials for this package only (a
     /// test-injected auth failure); `None` answers every package
     /// from `has_open_sr`.
@@ -220,13 +321,18 @@ impl FakeObsGateway {
             has_open_sr: Ok(false),
             maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
-            file_maintenance_incident: Ok(None),
+            file_maintenance_update: Ok(None),
+            maintenance_pool: Err(missing_gitea_arm()),
+            gitea_login: Err(missing_gitea_arm()),
             maintenance_branch: Ok(None),
+            maintenance_branch_gitea: Err(missing_gitea_arm()),
             file_change_devel: Ok(None),
             file_delete_request: Ok(None),
             auth_reject_for: None,
             has_open_sr_calls: std::cell::RefCell::new(Vec::new()),
+            maintained_instances_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
+            maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -238,9 +344,19 @@ impl FakeObsGateway {
         self.has_open_sr_calls.borrow().clone()
     }
 
+    /// Packages `maintained_instances` was called for, in call order.
+    pub fn maintained_instances_calls(&self) -> Vec<String> {
+        self.maintained_instances_calls.borrow().clone()
+    }
+
     /// Packages `maintenance_branch` was called for, in call order.
     pub fn maintenance_branch_calls(&self) -> Vec<String> {
         self.maintenance_branch_calls.borrow().clone()
+    }
+
+    /// Packages `maintenance_branch_gitea` was called for, in call order.
+    pub fn maintenance_branch_gitea_calls(&self) -> Vec<String> {
+        self.maintenance_branch_gitea_calls.borrow().clone()
     }
 }
 
@@ -282,9 +398,12 @@ impl ObsGateway for FakeObsGateway {
 
     fn maintained_instances(
         &self,
-        _package: &str,
+        package: &str,
         _options: &MaintenanceBranchOptions,
     ) -> Result<Vec<MaintainedInstance>, GeectlError> {
+        self.maintained_instances_calls
+            .borrow_mut()
+            .push(package.to_string());
         self.maintained_instances.clone()
     }
 
@@ -308,12 +427,24 @@ impl ObsGateway for FakeObsGateway {
         }
     }
 
-    fn file_maintenance_incident(
+    fn file_maintenance_update(
         &self,
-        _payload: &MaintenanceIncidentPayload,
+        _target: &MaintenanceTarget,
         _dry_run: &DryRun,
-    ) -> Result<Option<String>, GeectlError> {
-        self.file_maintenance_incident.clone()
+    ) -> Result<Option<Submitted>, GeectlError> {
+        self.file_maintenance_update.clone()
+    }
+
+    fn maintenance_pool(
+        &self,
+        _package: &str,
+        _release: &str,
+    ) -> Result<PoolResolution, GeectlError> {
+        self.maintenance_pool.clone()
+    }
+
+    fn gitea_login(&self) -> Result<String, GeectlError> {
+        self.gitea_login.clone()
     }
 
     fn maintenance_branch(
@@ -326,6 +457,19 @@ impl ObsGateway for FakeObsGateway {
             .borrow_mut()
             .push(package.to_string());
         self.maintenance_branch.clone()
+    }
+
+    fn maintenance_branch_gitea(
+        &self,
+        package: &str,
+        _release: &str,
+        _options: &GiteaMaintenanceBranchOptions,
+        _dry_run: &DryRun,
+    ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError> {
+        self.maintenance_branch_gitea_calls
+            .borrow_mut()
+            .push(package.to_string());
+        self.maintenance_branch_gitea.clone()
     }
 
     fn file_change_devel(
@@ -349,12 +493,12 @@ impl ObsGateway for FakeObsGateway {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
-    use geectl::obs::ObsClient;
+    use geectl::obs::{MaintenanceIncidentPayload, ObsClient};
 
     /// The gateway merges geectl's dry-run filing lines into
     /// freshcrab's plan: filing in dry-run returns None and the
     /// would-file lines land in `DryRun::plan()`. Deleting the merge
-    /// in `file_submit` / `file_maintenance_incident` must fail this.
+    /// in `file_submit` / `file_maintenance_update` must fail this.
     /// The submit target is a devel project, not Factory, so the
     /// factory check before the dry-run guard returns
     /// `SkippedDryRunWithoutCredentials` without credentials (no
@@ -393,7 +537,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            gateway.file_maintenance_incident(&incident, &dry).unwrap(),
+            gateway
+                .file_maintenance_update(&MaintenanceTarget::Obs(incident), &dry)
+                .unwrap(),
             None
         );
         assert!(

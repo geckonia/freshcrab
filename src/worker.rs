@@ -19,12 +19,18 @@
 //!    (geectl's `SrFiling` behind it).
 //!
 //! A Leap entry takes a different path (`Worker::run_maintenance`):
-//! the maintained instances are listed, the incident payload is
-//! built from the matching instance, and the maintenance incident
-//! is filed through the gateway (`SrFiling::file_maintenance_incident`
-//! behind it) instead of a submit request. There is no devel project, no
-//! devel-version check, and no open-SR check on that path — the
-//! open-incident dedup lives in geectl's filing path.
+//! the forge is routed by release (`Target::maintenance_route`, one
+//! helper shared by the filing and the executor's branch step) — an
+//! OBS incident for a release with a known update project (the
+//! maintained instances are listed, the incident payload is built
+//! from the matching instance), a Gitea pull request for a
+//! git-maintained release (the pool repo and fix branch name the
+//! target), and NotMaintained for anything else — and the update is
+//! filed through the gateway's one maintenance operation (geectl's
+//! unified maintenance submission behind it) instead of a submit
+//! request. There is no devel project, no devel-version check, and
+//! no open-SR check on that path — the open-incident dedup lives in
+//! geectl's filing path.
 //!
 //! The update steps themselves (branch, bump, spec-cleaner, OBS build,
 //! rpmcrab, adversarial audit) are performed by the executor. Only the
@@ -46,13 +52,15 @@ use crate::dry_run::DryRun;
 use crate::http::map_obs_credentials_error;
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{now_unix, QueueEntry, UpdateKind};
-use crate::target::Target;
+use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
+use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
 use geectl::obs::{
     MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, SrPayload,
 };
+use geectl::pull_request::{MaintenanceTarget, PullRequestRef};
 use std::fmt;
 
 /// The packager identity used for `.changes` entries (see
@@ -102,13 +110,14 @@ pub struct UpdatePlan {
 }
 
 /// The filing payload a plan carries: a submit request for Factory,
-/// a maintenance incident for Leap. The dispatcher treats both the
+/// a maintenance target for Leap (OBS incident or Gitea pull
+/// request, routed by release). The dispatcher treats both the
 /// same (a filed id marks the entry done); only the worker builds
 /// and files them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilingPayload {
     Submit(SrPayload),
-    Maintenance(MaintenanceIncidentPayload),
+    Maintenance(MaintenanceTarget),
 }
 
 /// What the executor did with the plan.
@@ -135,11 +144,14 @@ pub trait UpdateExecutor {
     /// branches with the gateway's `maintenance_branch` into
     /// `plan.branch_project` (the server-derived maintenance branch)
     /// — never a plain branch, and never from a devel project, which
-    /// a Leap plan does not have. Land it in `plan.branch_project`:
+    /// a Leap plan does not have — or, for a git-maintained Leap
+    /// release, with the gateway's `maintenance_branch_gitea`, which
+    /// forks the pool repo and sets up the OBS package behind it.
+    /// Land it in `plan.branch_project`:
     /// pass `MaintenanceBranchOptions::with_target_project` for it,
     /// or verify `MaintenanceBranchResult.target_project` equals it.
     /// The gateway is passed in so the branch step goes through the
-    /// OBS seam (`ObsGateway`), never through geectl's `ObsClient`
+    /// gateway seam (`ObsGateway`), never through geectl's clients
     /// directly.
     fn execute(
         &self,
@@ -180,38 +192,77 @@ impl UpdateExecutor for DryRunExecutor {
             // its branch is the server-derived maintenance branch
             // (from the maintained project, not a devel project).
             Target::Leap { .. } => {
-                // The branch is the server-derived maintenance branch:
-                // request it through the gateway (never through geectl
-                // directly). In dry-run the gateway records the
-                // would-branch line and returns None; a Some result
-                // (a live executor only) must land in the plan's
-                // branch project.
-                match &plan.branch_project {
-                    Some(branch_project) => {
-                        let options = MaintenanceBranchOptions::new()
-                            .with_target_project(branch_project)
-                            .map_err(|e| e.to_string())?;
-                        let landed = gateway
-                            .maintenance_branch(&plan.package, &options, dry_run)
-                            .map_err(|e| e.to_string())?;
-                        if let Some(result) = landed {
-                            if result.target_project != *branch_project {
-                                return Err(format!(
-                                    "maintenance branch for {} landed in {}, not the plan's branch project {}",
-                                    plan.package, result.target_project, branch_project
-                                ));
+                // The branch step routes by release, like the filing
+                // (`Target::maintenance_route`, one helper shared
+                // with `run_maintenance`): a NotMaintained target
+                // never reaches here through `run_maintenance` (it
+                // refuses first), so fail closed rather than
+                // branching a release with no maintenance.
+                let route = plan.target.maintenance_route();
+                if matches!(route, MaintenanceRoute::Obs { .. }) {
+                    match &plan.branch_project {
+                        Some(branch_project) => {
+                            let options = MaintenanceBranchOptions::new()
+                                .with_target_project(branch_project)
+                                .map_err(|e| e.to_string())?;
+                            let landed = gateway
+                                .maintenance_branch(&plan.package, &options, dry_run)
+                                .map_err(|e| e.to_string())?;
+                            if let Some(result) = landed {
+                                if result.target_project != *branch_project {
+                                    return Err(format!(
+                                        "maintenance branch for {} landed in {}, not the plan's branch project {}",
+                                        plan.package, result.target_project, branch_project
+                                    ));
+                                }
                             }
                         }
+                        None => {
+                            // No branch project resolved: the branch
+                            // cannot be requested. The OBS route
+                            // always carries a matched instance
+                            // through `run_maintenance`, so this is
+                            // unreachable there — fail closed rather
+                            // than planning update steps with nowhere
+                            // to branch.
+                            return Err(format!(
+                                "no branch project resolved for {} on {}: no maintenance branch can be requested",
+                                plan.package, plan.target
+                            ));
+                        }
                     }
-                    None => {
-                        // No branch project resolved: the branch
-                        // cannot be requested — name the target, not
-                        // a project, in the note.
-                        dry_run.note(&format!(
-                            "would branch maintained {} for {} into {}",
-                            plan.package, plan.target, branch
-                        ));
+                } else if matches!(route, MaintenanceRoute::Gitea) {
+                    // No Gitea arm wired: the branch cannot be
+                    // requested — the target build already planned
+                    // with a note for this (see `run_maintenance`
+                    // step 4), so note it here too and continue
+                    // instead of escalating a dry-run that has
+                    // nothing to execute. Any other branch failure
+                    // propagates like the OBS arm's.
+                    match gateway.maintenance_branch_gitea(
+                        &plan.package,
+                        &plan.target.to_string(),
+                        &GiteaMaintenanceBranchOptions::default(),
+                        dry_run,
+                    ) {
+                        Ok(_) => {}
+                        Err(e) if is_missing_gitea_arm(&e) => {
+                            dry_run.note(&format!(
+                                "would fork pool/{} for {} (no Gitea client configured)",
+                                plan.package, plan.target
+                            ));
+                        }
+                        Err(e) => return Err(e.to_string()),
                     }
+                } else {
+                    // NotMaintained: no branch can be requested for
+                    // a release with no maintenance — fail closed
+                    // rather than planning update steps for a
+                    // target that can never be filed.
+                    return Err(format!(
+                        "{} is not a maintained Leap release: no maintenance branch can be requested for it",
+                        plan.target
+                    ));
                 }
                 dry_run.note(&format!(
                     "would apply the Leap update for {} (backport patch + Release bump + one .changes entry)",
@@ -253,22 +304,33 @@ impl UpdateExecutor for DryRunExecutor {
     }
 }
 
+/// Which forge an auth failure names. The dispatcher renders the
+/// remediation from it: OBS failures name `OSC_*`, Gitea failures
+/// name the Gitea token — a Gitea failure must never render as an
+/// OBS credential failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthForge {
+    Obs,
+    Gitea,
+}
+
 /// Map a geectl failure to the outcome: an auth failure is a
 /// run-level failure ([`WorkerOutcome::AuthRejected`]), anything else
 /// escalates the package. `what` names the step ("open-SR check failed
 /// for foo", "SR filing failed", "maintenance incident filing failed").
-/// The variant is preserved: an auth failure at filing time stays
-/// distinguishable so the dispatcher fails the run loudly instead of
-/// escalating the package. Geectl's no-credentials error names its own
-/// `GEECTL_OBS_*` variables; the error is mapped first so the reason
-/// names freshcrab's `OSC_*` variables instead (see
-/// [`map_obs_credentials_error`]). The kind is preserved, so the
-/// auth/escalate decision is unaffected.
-fn map_failure_to_outcome(e: &GeectlError, what: &str) -> WorkerOutcome {
+/// `forge` names the forge the call ran against, so the auth outcome
+/// carries the right remediation. The variant is preserved: an auth
+/// failure at filing time stays distinguishable so the dispatcher
+/// fails the run loudly instead of escalating the package. Geectl's
+/// no-credentials error names its own `GEECTL_OBS_*` variables; the
+/// error is mapped first so the reason names freshcrab's `OSC_*`
+/// variables instead (see [`map_obs_credentials_error`]). The kind is
+/// preserved, so the auth/escalate decision is unaffected.
+fn map_failure_to_outcome(e: &GeectlError, what: &str, forge: AuthForge) -> WorkerOutcome {
     let mapped = map_obs_credentials_error(e);
     let reason = format!("{what}: {mapped}");
     if mapped.kind() == ErrorKind::AuthFailed {
-        WorkerOutcome::AuthRejected { reason }
+        WorkerOutcome::AuthRejected { reason, forge }
     } else {
         WorkerOutcome::Escalated { reason }
     }
@@ -284,6 +346,31 @@ fn is_open_maintenance_incident_duplicate(e: &GeectlError) -> bool {
     e.kind() == ErrorKind::InvalidInput
         && e.to_string()
             .contains("an open maintenance_incident request already targets")
+}
+
+/// Whether `e` is geectl's open-Gitea-PR dedup refusal (live filing
+/// only): a pull request already exists for the same head/base.
+/// Geectl's HTTP layer maps the create's 409 to `AlreadyExists`, and
+/// the message carries the create URL
+/// (`.../repos/{owner}/{repo}/pulls`), which is the only `/pulls`
+/// call in the Gitea filing path — so the kind plus the URL
+/// identifies the duplicate without depending on Gitea's own wording
+/// for it (unverifiable from here). Pinned by the duplicate test
+/// below.
+fn is_open_gitea_pr_duplicate(e: &GeectlError) -> bool {
+    e.kind() == ErrorKind::AlreadyExists && e.to_string().contains("/pulls")
+}
+
+/// Whether `e` is the gateway's missing-Gitea-arm refusal: no
+/// Gitea client is wired into the gateway, so no Gitea operation
+/// can run. The kind alone does not identify it (`ConfigError`
+/// also covers other misconfiguration), so the message is matched
+/// — the gateway's wording for this refusal, pinned by the
+/// no-Gitea-arm test below.
+fn is_missing_gitea_arm(e: &GeectlError) -> bool {
+    e.kind() == ErrorKind::ConfigError
+        && e.to_string()
+            .contains("no Gitea client configured for maintenance")
 }
 
 /// The outcome of driving one queue entry through the worker.
@@ -314,11 +401,14 @@ pub enum WorkerOutcome {
     /// invalid, or live mode lacks its executor). Escalate with the
     /// reason.
     Escalated { reason: String },
-    /// The OBS API rejected the credentials (401/403) on a check or on
+    /// The forge API rejected the credentials (401/403) on a check or on
     /// filing. This is a run-level failure — bad or rotated
     /// credentials: the dispatcher stops the batch and fails the run
-    /// loudly. The entry stays pending for the next run.
-    AuthRejected { reason: String },
+    /// loudly. The entry stays pending for the next run. `forge`
+    /// names the forge whose credentials failed, so the dispatcher
+    /// renders that forge's remediation (OBS: `OSC_*`; Gitea: the
+    /// Gitea token) instead of always naming OBS.
+    AuthRejected { reason: String, forge: AuthForge },
     /// Live: the SR was filed. Carries the OBS request id.
     Filed { sr_id: String, plan: UpdatePlan },
 }
@@ -367,7 +457,7 @@ impl<'a> Worker<'a> {
     /// Drive one queue entry through the pipeline. See the module docs
     /// for the steps and the dry-run / live boundary.
     pub fn run(&self, entry: &QueueEntry) -> WorkerOutcome {
-        // Leap entries file maintenance incidents, not submit
+        // Leap entries file maintenance updates, not submit
         // requests: a different lookup, payload, and filing path.
         if entry.target.is_leap() {
             return self.run_maintenance(entry);
@@ -384,6 +474,7 @@ impl<'a> Worker<'a> {
                 return map_failure_to_outcome(
                     &e,
                     &format!("devel project lookup failed for {}", entry.package),
+                    AuthForge::Obs,
                 );
             }
         };
@@ -404,6 +495,7 @@ impl<'a> Worker<'a> {
                 return map_failure_to_outcome(
                     &e,
                     &format!("devel version check failed for {}", entry.package),
+                    AuthForge::Obs,
                 );
             }
         }
@@ -419,6 +511,7 @@ impl<'a> Worker<'a> {
                 return map_failure_to_outcome(
                     &e,
                     &format!("open-SR check failed for {}", entry.package),
+                    AuthForge::Obs,
                 );
             }
         }
@@ -491,29 +584,40 @@ impl<'a> Worker<'a> {
                         plan,
                         payload: Some(FilingPayload::Submit(payload)),
                     },
-                    Err(e) => map_failure_to_outcome(&e, "SR filing failed"),
+                    Err(e) => map_failure_to_outcome(&e, "SR filing failed", AuthForge::Obs),
                 }
             }
         }
     }
 
     /// Drive one Leap queue entry through the maintenance pipeline:
-    /// list the maintained instances (the read that proves the
-    /// package is maintained on this target and names the branch
-    /// project), build the plan and the incident payload, execute
-    /// the update steps, and file the maintenance incident.
+    /// route the forge by release, build the plan and the maintenance
+    /// target, execute the update steps, and file the maintenance
+    /// update through the gateway's one filing operation.
+    ///
+    /// Routing: a release with a known update project (15.6) files
+    /// an OBS incident — the maintained instances are listed (the
+    /// read that proves the package is maintained on this target
+    /// and names the branch project) and the incident payload is
+    /// built from the matching instance. A git-maintained release
+    /// (16.0/16.1, no `:Update` project) files a Gitea pull request
+    /// against the pool repo's codestream branch, from a fix branch
+    /// in the token owner's fork (see `gitea_fix_branch_name`).
+    /// Anything else is not maintained and is refused before any
+    /// listing lookup (`Target::maintenance_route`). The caller names
+    /// the forge explicitly in the target; there is no silent
+    /// fallback between forges.
     ///
     /// Instance matching (OBS vs IBS — the flow plusky was asked to
     /// define, #7): freshcrab files to OBS (`api.opensuse.org`)
-    /// only. The geectl client is pointed at one base URL, and the
-    /// maintenance flow is OBS-only in v1 — IBS (`build.suse.com`)
-    /// is a separate instance with separate credentials and is not
-    /// targeted here; an IBS maintenance flow is a separate decision,
-    /// not a silent fallback. Within OBS, the listing is matched by
-    /// release: the worker takes the first instance whose
-    /// `source_project` equals the entry target's update project
-    /// (`Target::update_project`, e.g. leap-15.6 maps to
-    /// `openSUSE:Leap:15.6:Update`); instances for other releases
+    /// only. The geectl client is pointed at one base URL, and IBS
+    /// (`build.suse.com`) is a separate instance with separate
+    /// credentials and is not targeted here; an IBS maintenance flow
+    /// is a separate decision, not a silent fallback. Within OBS,
+    /// the listing is matched by release: the worker takes the first
+    /// instance whose `source_project` equals the entry target's
+    /// update project (`Target::maintenance_route`, e.g. leap-15.6 maps
+    /// to `openSUSE:Leap:15.6:Update`); instances for other releases
     /// are ignored, and no match escalates as `NotMaintained`. The
     /// branch project is the matched instance's server-derived
     /// `target_project`, and the branch step targets exactly that
@@ -524,7 +628,7 @@ impl<'a> Worker<'a> {
     /// check of the Factory path do not apply: a Leap update has no
     /// devel project, and an open maintenance incident is refused by
     /// geectl's filing-time dedup (the gateway's
-    /// `file_maintenance_incident` in live mode), so there is no
+    /// `file_maintenance_update` in live mode), so there is no
     /// worker-side open-incident
     /// check — geectl exposes none. A duplicate found that way
     /// escalates with the blocking id for human triage, not
@@ -532,56 +636,81 @@ impl<'a> Worker<'a> {
     /// so the open incident may be another maintainer's or for a
     /// different CVE (see `is_open_maintenance_incident_duplicate`).
     /// The branch itself is an executor step, as on the Factory path:
-    /// the plan
-    /// names the branch project the listing reports, and the live
-    /// executor creates it with geectl's `ObsClient::maintenance_branch`
-    /// before executing the steps (see `UpdateExecutor`).
+    /// for the OBS arm the plan names the branch project the listing
+    /// reports, and the live executor creates it with geectl's
+    /// `ObsClient::maintenance_branch` before executing the steps
+    /// (see `UpdateExecutor`); for the Gitea arm the executor forks
+    /// the pool repo with the gateway's `maintenance_branch_gitea`
+    /// and the fix branch is created by the live executor's apply
+    /// step under the conventional name before filing.
     fn run_maintenance(&self, entry: &QueueEntry) -> WorkerOutcome {
-        // 1. The maintained project for this target — the update
-        // project (`openSUSE:Leap:15.6:Update`), not the release
-        // project (`openSUSE:Leap:15.6`): maintenance happens in the
-        // update project, the release project is frozen. Only
-        // releases with a known update project resolve (see
-        // `Target::update_project`): 16.0/16.1 have no `:Update`
-        // project (verified live), so they cannot resolve here.
-        // Checked before the listing call: a release with no known
-        // update project needs no network round-trip.
-        let Some(maintained_project) = entry.target.update_project() else {
-            return WorkerOutcome::NotMaintained {
-                reason: format!(
-                    "no maintained instance for {} on {}: {} has no known update project (only 15.6 is mapped; see docs/leap-and-cve.md)",
-                    entry.package, entry.target, entry.target
-                ),
-            };
-        };
-        // 2. Maintained instances: the read that proves the package
-        // is maintained on this target and names the branch project
-        // the incident files from. The listing's source project is
-        // the maintained project found above.
-        let instances = match self
-            .gateway
-            .maintained_instances(&entry.package, &MaintenanceBranchOptions::new())
-        {
-            Ok(instances) => instances,
-            Err(e) => {
-                return map_failure_to_outcome(
-                    &e,
-                    &format!("maintained-instances lookup failed for {}", entry.package),
-                );
+        // 1. Route the forge by release (`Target::maintenance_route`,
+        // one helper shared with the executor's branch step, so the
+        // two can never route the same release to different forges).
+        // A release with a known update project files an OBS
+        // incident; a git-maintained release (16.0/16.1, no
+        // `:Update` project — verified live) files a Gitea pull
+        // request; anything else is not maintained — refuse before
+        // any listing lookup, so a 15.5/15.4/unknown target can
+        // never fall through to the Gitea arm. The OBS arm needs
+        // the maintained-instances listing; the Gitea arm needs no
+        // OBS read at all. The OBS listing read runs before the plan
+        // is built, so a release that cannot be filed needs no
+        // further work; the Gitea pool/login reads run in step 4,
+        // after the plan is built, and a failure there escalates
+        // with the plan discarded.
+        let (maintained_project, instances) = match entry.target.maintenance_route() {
+            MaintenanceRoute::Obs { update_project } => {
+                let instances = match self
+                    .gateway
+                    .maintained_instances(&entry.package, &MaintenanceBranchOptions::new())
+                {
+                    Ok(instances) => instances,
+                    Err(e) => {
+                        return map_failure_to_outcome(
+                            &e,
+                            &format!("maintained-instances lookup failed for {}", entry.package),
+                            AuthForge::Obs,
+                        );
+                    }
+                };
+                (Some(update_project), instances)
+            }
+            // No known update project: the Gitea arm, which reads
+            // the pool, not the OBS listing — no network round-trip
+            // spent here.
+            MaintenanceRoute::Gitea => (None, Vec::new()),
+            MaintenanceRoute::NotMaintained => {
+                return WorkerOutcome::NotMaintained {
+                    reason: format!(
+                        "{} is not a maintained Leap release: no update project and not git-maintained, so no maintenance update can be filed for it",
+                        entry.target
+                    ),
+                };
             }
         };
-        let Some(instance) = instances
-            .iter()
-            .find(|i| i.source_project == maintained_project)
-        else {
-            return WorkerOutcome::NotMaintained {
-                reason: format!(
-                    "no maintained instance for {} on {}: the package is not maintained on this target",
-                    entry.package, entry.target
-                ),
-            };
+        // 2. Maintained instances (OBS arm only): the read that
+        // proves the package is maintained on this target and names
+        // the branch project the incident files from. The listing's
+        // source project is the maintained project found above.
+        let instance = match &maintained_project {
+            Some(maintained_project) => {
+                let Some(instance) = instances
+                    .iter()
+                    .find(|i| i.source_project == *maintained_project)
+                else {
+                    return WorkerOutcome::NotMaintained {
+                        reason: format!(
+                            "no maintained instance for {} on {}: the package is not maintained on this target",
+                            entry.package, entry.target
+                        ),
+                    };
+                };
+                Some(instance)
+            }
+            None => None,
         };
-        let branch_project = Some(instance.target_project.clone());
+        let branch_project = instance.map(|i| i.target_project.clone());
         // 3. Build the plan (validates the CVE changelog rule for
         // security entries). A Leap plan has no devel project.
         let plan = match self.build_plan(entry, None, branch_project) {
@@ -590,24 +719,44 @@ impl<'a> Worker<'a> {
                 return WorkerOutcome::Escalated { reason: e.0 };
             }
         };
-        // 4. Build the incident payload from the plan and the
-        // instance it was built from. Mirror the Factory path: in
-        // dry-run a payload that cannot be built is a planned
-        // outcome with a note, not an escalation; in live mode it
-        // escalates (nothing may be filed without a payload).
-        let payload = match maintenance_incident_payload_from_plan(&plan, instance) {
-            Ok(payload) => Some(payload),
+        // 4. Build the maintenance target from the plan. Only the
+        // deterministic missing-arm refusal takes the payload path:
+        // in dry-run it is a planned outcome with a note, in live
+        // mode it escalates (nothing may be filed without a
+        // target). Any other target-build failure is a failed read
+        // (the Gitea pool/login reads are network reads): it
+        // escalates like the OBS listing path does, even in
+        // dry-run — a failed read must not read as planned, and an
+        // auth failure must abort the batch instead of escalating
+        // one package.
+        let target = match self.maintenance_target(&plan, instance) {
+            Ok(target) => Some(target),
             Err(e) => {
-                if self.dry_run.live() {
-                    return WorkerOutcome::Escalated {
-                        reason: e.to_string(),
+                if is_missing_gitea_arm(&e) {
+                    if self.dry_run.live() {
+                        return WorkerOutcome::Escalated {
+                            reason: e.to_string(),
+                        };
+                    }
+                    self.dry_run.note(&format!(
+                        "maintenance target not built for {}: {e}",
+                        entry.package
+                    ));
+                    None
+                } else {
+                    // The forge follows the arm: the OBS arm ran
+                    // exactly when an instance matched (step 2
+                    // returns early when no instance matches), so
+                    // `instance.is_some()` means the failure came
+                    // from the OBS target build, and `None` means
+                    // it came from the Gitea pool/login reads.
+                    let forge = if instance.is_some() {
+                        AuthForge::Obs
+                    } else {
+                        AuthForge::Gitea
                     };
+                    return map_failure_to_outcome(&e, "maintenance target build failed", forge);
                 }
-                self.dry_run.note(&format!(
-                    "maintenance incident payload not built for {}: {e}",
-                    entry.package
-                ));
-                None
             }
         };
         // 5. Execute the update steps.
@@ -620,31 +769,39 @@ impl<'a> Worker<'a> {
         match execution {
             Execution::Planned => WorkerOutcome::Planned {
                 plan,
-                payload: payload.map(FilingPayload::Maintenance),
+                payload: target.map(FilingPayload::Maintenance),
             },
             Execution::Completed => {
-                // A payload failure escalates before execution in
+                // A target failure escalates before execution in
                 // live mode (see step 4), so this is unreachable
                 // there; fail closed rather than filing nothing.
-                let Some(payload) = payload else {
+                let Some(target) = target else {
                     return WorkerOutcome::Escalated {
-                        reason: format!(
-                            "maintenance incident payload not built for {}",
-                            entry.package
-                        ),
+                        reason: format!("maintenance target not built for {}", entry.package),
                     };
                 };
-                // Live: file the maintenance incident. The filing is
+                // Live: file the maintenance update. The filing is
                 // gated by the dry-run guard inside the gateway, so
                 // this path only files when the mode is really live.
-                let result = self
-                    .gateway
-                    .file_maintenance_incident(&payload, self.dry_run);
+                let result = self.gateway.file_maintenance_update(&target, self.dry_run);
                 match result {
-                    Ok(Some(sr_id)) => WorkerOutcome::Filed { sr_id, plan },
+                    Ok(Some(submitted)) => WorkerOutcome::Filed {
+                        // The stored id is the form the review
+                        // queue matches own filings against: a bare
+                        // OBS number (`1400002`, as the base stored
+                        // it — `own_filings` parses it), the full
+                        // backend-neutral handle for a Gitea pull
+                        // request (`gitea:owner/repo#number`, which
+                        // needs its own matching path there).
+                        sr_id: match &submitted.reference {
+                            PullRequestRef::Obs(id) => id.to_string(),
+                            PullRequestRef::Gitea { .. } => submitted.reference.to_string(),
+                        },
+                        plan,
+                    },
                     Ok(None) => WorkerOutcome::Planned {
                         plan,
-                        payload: Some(FilingPayload::Maintenance(payload)),
+                        payload: Some(FilingPayload::Maintenance(target)),
                     },
                     Err(e) => {
                         // An open incident already targets this
@@ -665,11 +822,74 @@ impl<'a> Worker<'a> {
                                     entry.package
                                 ),
                             }
+                        } else if is_open_gitea_pr_duplicate(&e) {
+                            // The open pull request may be for a
+                            // different CVE (same head/base, same
+                            // fix branch), and this is also the
+                            // crash-recovery case: the pull request
+                            // filed just before a crash is the open
+                            // one. Escalate with the blocking error
+                            // for human triage, as on the OBS arm,
+                            // instead of marking the entry done and
+                            // silently dropping the fix.
+                            WorkerOutcome::Escalated {
+                                reason: format!(
+                                    "maintenance pull request already open for {}: {e}",
+                                    entry.package
+                                ),
+                            }
                         } else {
-                            map_failure_to_outcome(&e, "maintenance incident filing failed")
+                            let forge = match &target {
+                                MaintenanceTarget::Obs(_) => AuthForge::Obs,
+                                MaintenanceTarget::Gitea { .. } => AuthForge::Gitea,
+                            };
+                            map_failure_to_outcome(&e, "maintenance update filing failed", forge)
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Build the maintenance target for a Leap plan: an OBS incident
+    /// payload for a 15.6 plan (from the matched maintained
+    /// instance), a Gitea pull request for a git-maintained plan
+    /// (pool repo + codestream branch from the gateway's pool
+    /// resolution, fork owner from the gateway's Gitea login, fix
+    /// branch under the conventional name). The title is the plan
+    /// description's first line; the body is the full description.
+    /// The Gitea reads run here, so a missing Gitea arm fails the
+    /// target build (planned with a note in dry-run, escalated in
+    /// live mode) instead of filing to the wrong forge. A failed
+    /// Gitea read (pool or login) escalates instead — see step 4 in
+    /// `run_maintenance`; only the missing arm takes the payload
+    /// path.
+    fn maintenance_target(
+        &self,
+        plan: &UpdatePlan,
+        instance: Option<&MaintainedInstance>,
+    ) -> Result<MaintenanceTarget, GeectlError> {
+        match instance {
+            Some(instance) => {
+                let payload = maintenance_incident_payload_from_plan(plan, instance)?;
+                Ok(MaintenanceTarget::Obs(payload))
+            }
+            None => {
+                let release = plan.target.to_string();
+                let pool = self.gateway.maintenance_pool(&plan.package, &release)?;
+                let login = self.gateway.gitea_login()?;
+                let head = format!(
+                    "{login}:{}",
+                    gitea_fix_branch_name(&plan.package, &plan.target)
+                );
+                let title = plan.description.lines().next().unwrap_or("");
+                let mut options = PrCreateOptions::new(&head, &pool.branch, title)?;
+                options.body = Some(plan.description.clone());
+                Ok(MaintenanceTarget::Gitea {
+                    owner: pool.owner,
+                    repo: pool.repo,
+                    options,
+                })
             }
         }
     }
@@ -824,6 +1044,15 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
 /// No cleanup opt-in: the
 /// incident source is the maintenance working area, which the
 /// maintainer may reuse for the next incident (geectl's default).
+/// The fix-branch name a git-maintained Leap update files from:
+/// `{package}-{release}` (e.g. `foo-leap-16.0`). A pure function
+/// of the package and target, so the filing step and the live
+/// executor's apply step agree on the branch name: the target
+/// names it, the executor creates it before filing.
+fn gitea_fix_branch_name(package: &str, target: &Target) -> String {
+    format!("{package}-{target}")
+}
+
 fn maintenance_incident_payload_from_plan(
     plan: &UpdatePlan,
     instance: &MaintainedInstance,
@@ -949,6 +1178,8 @@ mod tests {
     use super::*;
     use crate::obs_gateway::FakeObsGateway;
     use geectl::auth::Credentials;
+    use geectl::gitea::PoolResolution;
+    use geectl::pull_request::{PullRequestRef, Submitted};
 
     fn entry(package: &str) -> QueueEntry {
         QueueEntry::new(
@@ -1357,7 +1588,7 @@ mod tests {
             ErrorKind::ConfigError,
             "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
         );
-        match map_failure_to_outcome(&err, "open-SR check failed for foo") {
+        match map_failure_to_outcome(&err, "open-SR check failed for foo", AuthForge::Obs) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(reason.contains("open-SR check failed for foo"), "{reason}");
                 assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
@@ -1365,7 +1596,7 @@ mod tests {
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
-        match map_failure_to_outcome(&err, "SR filing failed") {
+        match map_failure_to_outcome(&err, "SR filing failed", AuthForge::Obs) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(reason.contains("SR filing failed"), "{reason}");
                 assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
@@ -1377,19 +1608,40 @@ mod tests {
             ErrorKind::AuthFailed,
             "set GEECTL_OBS_USERNAME and GEECTL_OBS_PASSWORD",
         );
-        match map_failure_to_outcome(&auth_err, "open-SR check failed for foo") {
-            WorkerOutcome::AuthRejected { reason } => {
+        match map_failure_to_outcome(&auth_err, "open-SR check failed for foo", AuthForge::Obs) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Obs);
                 assert!(reason.contains("OSC_USERNAME"), "{reason}");
                 assert!(reason.contains("OSC_PASSWORD"), "{reason}");
                 assert!(!reason.contains("GEECTL_OBS"), "{reason}");
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }
-        match map_failure_to_outcome(&auth_err, "SR filing failed") {
-            WorkerOutcome::AuthRejected { reason } => {
+        match map_failure_to_outcome(&auth_err, "SR filing failed", AuthForge::Obs) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Obs);
                 assert!(reason.contains("OSC_USERNAME"), "{reason}");
                 assert!(reason.contains("OSC_PASSWORD"), "{reason}");
                 assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
+        // A Gitea auth failure carries the Gitea forge: the
+        // dispatcher renders the Gitea token remediation from it,
+        // never the OBS one. The Gitea wording passes the OBS
+        // credential-name mapping through unchanged.
+        let gitea_auth_err = GeectlError::new(
+            ErrorKind::AuthFailed,
+            "Gitea authentication failed: check GEECTL_GITEA_TOKEN",
+        );
+        match map_failure_to_outcome(
+            &gitea_auth_err,
+            "maintenance target build failed",
+            AuthForge::Gitea,
+        ) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Gitea);
+                assert!(reason.contains("GEECTL_GITEA_TOKEN"), "{reason}");
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }
@@ -1454,6 +1706,39 @@ mod tests {
         }
     }
 
+    /// A Leap 16.0 security entry for `package`: the git-maintained
+    /// release, so `run_maintenance` routes it to the Gitea arm.
+    fn leap_16_entry(package: &str) -> QueueEntry {
+        let mut e = QueueEntry::new(
+            package,
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "16.0".to_string(),
+            },
+            UpdateKind::Security,
+        );
+        e.cves = vec!["CVE-2026-12345".to_string()];
+        e
+    }
+
+    /// A canned gateway for a Leap 16.0 `foo`: the pool resolution
+    /// and Gitea login the Gitea arm reads, and no OBS instances
+    /// (a git-maintained release has none).
+    fn gateway_for_leap_16_foo() -> FakeObsGateway {
+        let mut gateway = FakeObsGateway::new();
+        gateway.maintenance_pool = Ok(PoolResolution {
+            owner: "pool".to_string(),
+            repo: "foo".to_string(),
+            branch: "slfo-1.2".to_string(),
+            head: "abc123def456".to_string(),
+        });
+        gateway.gitea_login = Ok("scarabeus_iv".to_string());
+        gateway.maintenance_branch_gitea = Ok(None);
+        gateway
+    }
+
     /// A canned gateway for a Leap `foo`: the maintained-instances
     /// listing for 15.6 (plus the 15.5 instance the listing carries).
     fn gateway_for_leap_foo() -> FakeObsGateway {
@@ -1508,7 +1793,7 @@ mod tests {
                 assert_eq!(plan.devel_project, None);
                 let payload = payload.expect("payload built in dry-run");
                 match &payload {
-                    FilingPayload::Maintenance(payload) => {
+                    FilingPayload::Maintenance(MaintenanceTarget::Obs(payload)) => {
                         assert_eq!(
                             payload.source_project(),
                             "home:scarabeus_iv:branches:OBS_Maintained:foo"
@@ -1562,7 +1847,12 @@ mod tests {
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_foo();
-        gateway.file_maintenance_incident = Ok(Some("1400002".to_string()));
+        gateway.file_maintenance_update = Ok(Some(Submitted {
+            reference: PullRequestRef::Obs(1400002),
+            superseded: Vec::new(),
+            provenance: None,
+            freshness: None,
+        }));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo")) {
@@ -1572,6 +1862,131 @@ mod tests {
             }
             other => panic!("expected Filed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_maintenance_gitea_routes_16x_to_pool_pr() {
+        // A Leap 16.0 entry routes to the Gitea arm: the target
+        // names the pool repo, the codestream branch, and the fix
+        // branch in the token owner's fork — and the executor's
+        // branch step requests the Gitea branch, not the OBS one.
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_leap_16_foo();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo")) {
+            WorkerOutcome::Planned { plan, payload } => {
+                assert_eq!(plan.package, "foo");
+                let payload = payload.expect("target built in dry-run");
+                match &payload {
+                    FilingPayload::Maintenance(MaintenanceTarget::Gitea {
+                        owner,
+                        repo,
+                        options,
+                    }) => {
+                        assert_eq!(owner, "pool");
+                        assert_eq!(repo, "foo");
+                        assert_eq!(options.head, "scarabeus_iv:foo-leap-16.0");
+                        assert_eq!(options.base, "slfo-1.2");
+                        assert!(
+                            options
+                                .title
+                                .starts_with("Backport the fix for foo to Leap 16.0"),
+                            "{}",
+                            options.title
+                        );
+                        assert_eq!(options.body.as_deref(), Some(plan.description.as_str()));
+                    }
+                    other => panic!("expected Gitea target, got {other:?}"),
+                }
+            }
+            other => panic!("expected Planned, got {other:?}"),
+        }
+        assert_eq!(gateway.maintenance_branch_gitea_calls(), vec!["foo"]);
+        assert!(gateway.maintenance_branch_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_gitea_files_live_handle() {
+        // Live filing on the Gitea arm returns the backend-neutral
+        // handle (`gitea:owner/repo#number`), not a bare id.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed)
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.file_maintenance_update = Ok(Some(Submitted {
+            reference: PullRequestRef::Gitea {
+                owner: "scarabeus_iv".to_string(),
+                repo: "foo".to_string(),
+                number: 12,
+            },
+            superseded: Vec::new(),
+            provenance: None,
+            freshness: None,
+        }));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo")) {
+            WorkerOutcome::Filed { sr_id, plan } => {
+                assert_eq!(sr_id, "gitea:scarabeus_iv/foo#12");
+                assert_eq!(plan.package, "foo");
+            }
+            other => panic!("expected Filed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_maintenance_gitea_without_gitea_arm_plans_without_target() {
+        // No Gitea client wired: the target cannot be built, so in
+        // dry-run the outcome is Planned with no payload (and a
+        // note), not an escalation — mirroring the OBS arm's
+        // payload-not-built shape.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo")) {
+            WorkerOutcome::Planned { payload, .. } => {
+                assert!(payload.is_none(), "{payload:?}");
+            }
+            other => panic!("expected Planned, got {other:?}"),
+        }
+        // The executor attempted the Gitea branch step and noted
+        // the missing arm instead of escalating: the fake's
+        // defaults are the real no-arm combination (all three
+        // Gitea reads fail closed), so this pins the real path.
+        assert_eq!(gateway.maintenance_branch_gitea_calls(), vec!["foo"]);
+    }
+
+    #[test]
+    fn gitea_fix_branch_name_is_package_and_release() {
+        assert_eq!(
+            gitea_fix_branch_name(
+                "foo",
+                &Target::Leap {
+                    version: "16.0".to_string()
+                }
+            ),
+            "foo-leap-16.0"
+        );
+        assert_eq!(
+            gitea_fix_branch_name(
+                "vim",
+                &Target::Leap {
+                    version: "16.1".to_string()
+                }
+            ),
+            "vim-leap-16.1"
+        );
     }
 
     #[test]
@@ -1647,10 +2062,13 @@ mod tests {
     }
 
     #[test]
-    fn run_maintenance_16_0_has_no_known_update_project() {
-        // 16.0 has no `:Update` project, so the worker cannot match
-        // a maintained instance for it — even when the listing
-        // carries instances for other releases.
+    fn run_maintenance_16_0_routes_to_gitea_arm() {
+        // 16.0 has no `:Update` project, so there is no OBS instance
+        // to match — it routes to the Gitea arm instead of ending at
+        // NotMaintained, even when the listing carries instances for
+        // other releases. With no Gitea arm wired the target cannot
+        // be built, so the outcome is Planned with no payload (and a
+        // note), not an escalation.
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
         let executor = DryRunExecutor;
@@ -1660,13 +2078,213 @@ mod tests {
             version: "16.0".to_string(),
         };
         match worker.run(&e) {
+            WorkerOutcome::Planned { payload, .. } => {
+                assert!(payload.is_none(), "{payload:?}");
+            }
+            other => panic!("expected Planned, got {other:?}"),
+        }
+        // The Gitea arm reads the pool, not the OBS listing: no
+        // listing round-trip is spent on it.
+        assert!(gateway.maintained_instances_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_15_5_is_not_maintained_without_listing_lookup() {
+        // 15.5 has no update project and is not git-maintained, so
+        // it is refused before any listing lookup: no NotMaintained
+        // verdict is possible from the listing, and no Gitea filing
+        // may follow from the missing update project.
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut e = leap_entry("foo");
+        e.target = Target::Leap {
+            version: "15.5".to_string(),
+        };
+        match worker.run(&e) {
             WorkerOutcome::NotMaintained { reason } => {
-                assert!(reason.contains("has no known update project"), "{reason}");
+                assert!(reason.contains("leap-15.5"), "{reason}");
             }
             other => panic!("expected NotMaintained, got {other:?}"),
         }
-        // The unknown version is refused before the listing call (see
-        // `run_maintenance`): no listing round-trip is spent on it.
+        assert!(gateway.maintained_instances_calls().is_empty());
+    }
+
+    #[test]
+    fn dry_run_executor_refuses_not_maintained_leap_plan() {
+        // The executor routes by the same helper as the filing, so
+        // a NotMaintained plan fails closed instead of planning
+        // update steps for a target that can never be filed.
+        // `run_maintenance` refuses these before execution, so this
+        // pins the executor's own guard.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let worker = Worker::new(&gateway, &DryRunExecutor, None, "home:scarabeus_iv", &dry);
+        let mut e = leap_entry("foo");
+        e.target = Target::Leap {
+            version: "15.5".to_string(),
+        };
+        let plan = worker
+            .build_plan(
+                &e,
+                None,
+                Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string()),
+            )
+            .unwrap();
+        let err = DryRunExecutor.execute(&plan, &gateway, &dry).unwrap_err();
+        assert!(err.contains("not a maintained Leap release"), "{err}");
+    }
+
+    #[test]
+    fn run_maintenance_gitea_pool_read_failure_escalates() {
+        // A failed Gitea read is not a payload failure: the pool
+        // resolution is a network read, so it escalates like the
+        // OBS listing path does — even in dry-run, where a Planned
+        // outcome would read as green. Only the deterministic
+        // missing-arm refusal takes the payload path.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.maintenance_pool = Err(GeectlError::new(
+            ErrorKind::NetworkError,
+            "pool resolution failed: connection refused",
+        ));
+        gateway.gitea_login = Ok("scarabeus_iv".to_string());
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo")) {
+            WorkerOutcome::Escalated { reason } => {
+                assert!(
+                    reason.contains("maintenance target build failed"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_maintenance_gitea_login_auth_failure_rejects_with_gitea_forge() {
+        // A bad Gitea token aborts the batch (run-level auth
+        // rejection, Gitea forge) instead of escalating one package
+        // — and the remediation names the Gitea token, never OBS.
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.gitea_login = Err(GeectlError::new(
+            ErrorKind::AuthFailed,
+            "Gitea authentication failed: check GEECTL_GITEA_TOKEN",
+        ));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo")) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Gitea);
+                assert!(reason.contains("GEECTL_GITEA_TOKEN"), "{reason}");
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_maintenance_gitea_duplicate_pr_escalates() {
+        // A 409 from the Gitea create is the open-PR dedup refusal:
+        // escalate with the blocking error for human triage, as on
+        // the OBS arm, instead of marking the entry done and
+        // silently dropping the fix.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed)
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.file_maintenance_update = Err(GeectlError::new(
+            ErrorKind::AlreadyExists,
+            "https://src.opensuse.org/api/v1/repos/pool/foo/pulls returned 409: a pull request already exists for scarabeus_iv:foo-leap-16.0",
+        ));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo")) {
+            WorkerOutcome::Escalated { reason } => {
+                assert!(
+                    reason.contains("maintenance pull request already open for foo"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_maintenance_gitea_filing_auth_failure_rejects_with_gitea_forge() {
+        // A Gitea 401 at filing time aborts the batch with the
+        // Gitea forge, so the dispatcher names the Gitea token.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed)
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.file_maintenance_update = Err(GeectlError::new(
+            ErrorKind::AuthFailed,
+            "Gitea authentication failed: check GEECTL_GITEA_TOKEN",
+        ));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo")) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Gitea);
+                assert!(reason.contains("GEECTL_GITEA_TOKEN"), "{reason}");
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_maintenance_obs_filing_auth_failure_rejects_with_obs_forge() {
+        // An OBS 401 at filing time aborts the batch with the OBS
+        // forge, so the dispatcher names the OSC credentials.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed)
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_foo();
+        gateway.file_maintenance_update = Err(GeectlError::new(
+            ErrorKind::AuthFailed,
+            "set GEECTL_OBS_USERNAME and GEECTL_OBS_PASSWORD",
+        ));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_entry("foo")) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Obs);
+                assert!(reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
+                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1685,7 +2303,7 @@ mod tests {
             WorkerOutcome::Planned { payload, .. } => {
                 let payload = payload.expect("payload built in dry-run");
                 match &payload {
-                    FilingPayload::Maintenance(payload) => {
+                    FilingPayload::Maintenance(MaintenanceTarget::Obs(payload)) => {
                         assert_eq!(
                             payload.source_project(),
                             "home:alice:branches:OBS_Maintained:foo"
@@ -1727,7 +2345,7 @@ mod tests {
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_foo();
-        gateway.file_maintenance_incident = Err(GeectlError::new(
+        gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
         ));
@@ -1743,7 +2361,7 @@ mod tests {
     }
 
     #[test]
-    fn run_maintenance_live_nonduplicate_invalid_input_is_filing_failure() {
+    fn run_maintenance_live_nonduplicate_invalid_input_is_map_failure_to_outcome() {
         // An InvalidInput that is NOT the open-incident dedup refusal
         // (e.g. payload validation) must take the map_failure_to_outcome
         // branch, not the duplicate branch: the matcher keys on the
@@ -1761,7 +2379,7 @@ mod tests {
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_foo();
-        gateway.file_maintenance_incident = Err(GeectlError::new(
+        gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "maintenance incident payload rejected: no source packages",
         ));
@@ -1770,7 +2388,7 @@ mod tests {
         match worker.run(&leap_entry("foo")) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(
-                    reason.contains("maintenance incident filing failed"),
+                    reason.contains("maintenance update filing failed"),
                     "{reason}"
                 );
                 assert!(!reason.contains("already open"), "{reason}");
