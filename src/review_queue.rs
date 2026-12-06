@@ -1164,6 +1164,12 @@ pub(crate) fn compact_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRe
 /// it inferred from its reference prefix (`obs:` / `gitea:`);
 /// a record whose reference names neither backend is dropped
 /// with a warning, never carried as an orphan no arm can act on.
+/// A grace on a terminal record, or on a record whose action is
+/// not `accept-trivial`, is dropped: the follow-up stage only
+/// enforces graces on live `accept-trivial` records, and the
+/// write path drops the grace when the action leaves
+/// `accept-trivial` — a stale or hand-edited file must not
+/// carry one forward.
 /// A record whose instance or reference contains the baseline
 /// separator `::` is dropped the same way: it cannot key a
 /// baseline entry (see `baseline_key`), and carrying it would
@@ -1204,6 +1210,17 @@ pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRec
                     );
                     return None;
                 }
+            }
+            // A grace on a terminal record, or on a record whose
+            // action is not accept-trivial, is dead state:
+            // normalize on load so a stale or hand-edited file
+            // cannot carry one forward.
+            if record.status == "terminal"
+                || record.action.as_deref() != Some("accept-trivial")
+            {
+                record.grace_until = None;
+                record.grace_tier = None;
+                record.grace_fingerprint = None;
             }
             Some(record)
         })
@@ -1558,6 +1575,9 @@ impl<'a> ReviewQueue<'a> {
                 if record.status == "terminal" {
                     existing.status = "terminal".to_string();
                     existing.lock = None;
+                    existing.grace_until = None;
+                    existing.grace_tier = None;
+                    existing.grace_fingerprint = None;
                 } else if existing.status == "terminal" {
                     existing.status = "open".to_string();
                     existing.lock = None;
@@ -1603,7 +1623,9 @@ impl<'a> ReviewQueue<'a> {
     /// Mark the record for (`instance`, `reference`) terminal: the
     /// ref left the server. Only the status and the check
     /// timestamps change; the title, author, and binding are kept
-    /// (the server no longer serves them). Returns false when no
+    /// (the server no longer serves them). A running grace is
+    /// dropped with the record: a terminal record has no live
+    /// deadline for any stage to enforce. Returns false when no
     /// such record exists.
     pub fn mark_terminal(&mut self, instance: &str, reference: &str) -> bool {
         let now = now_iso();
@@ -1612,6 +1634,9 @@ impl<'a> ReviewQueue<'a> {
                 let existing = &mut self.records[i];
                 existing.status = "terminal".to_string();
                 existing.lock = None;
+                existing.grace_until = None;
+                existing.grace_tier = None;
+                existing.grace_fingerprint = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -1827,7 +1852,10 @@ impl<'a> ReviewQueue<'a> {
         };
         let record = &mut self.records[i];
         record.self_filed = true;
-        record.cooldown_until = Some((now + COOLDOWN_SECS).to_string());
+        // Saturating: `now` is clock-derived, so overflow needs a
+        // clock within a day of u64::MAX; saturating avoids an
+        // unchecked addition here.
+        record.cooldown_until = Some((now.saturating_add(COOLDOWN_SECS)).to_string());
         // A new cooldown period re-arms the expiry
         // notification: the marker only ever covers the period
         // it was set for.
@@ -2219,7 +2247,8 @@ impl<'a> ReviewQueue<'a> {
     /// `reference`) (step 4): `approved` | `declined` |
     /// `dismissed` (dismissed as not a queue item). A decision
     /// moves the record to `terminal`, so a re-run never
-    /// re-escalates the same submission. Returns Ok(false) when
+    /// re-escalates the same submission. A running grace is
+    /// dropped with the record. Returns Ok(false) when
     /// no such record exists, and an error for any other
     /// decision string.
     pub fn record_human_decision(
@@ -2242,6 +2271,9 @@ impl<'a> ReviewQueue<'a> {
                 existing.human_decision_at = Some(now.clone());
                 existing.status = "terminal".to_string();
                 existing.lock = None;
+                existing.grace_until = None;
+                existing.grace_tier = None;
+                existing.grace_fingerprint = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 Ok(true)
@@ -3937,7 +3969,10 @@ fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal
                 Err(e) => ("unknown".to_string(), Some(e.to_string())),
             }
         }
-        None => ("unknown".to_string(), None),
+        None => (
+            "unknown".to_string(),
+            Some("target names no project/package to build".to_string()),
+        ),
     };
     BuildSignal {
         status,
@@ -13304,6 +13339,107 @@ mod tests {
     }
 
     #[test]
+    fn mark_terminal_clears_grace() {
+        let path = tmp_path("terminal-clears-grace");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(queue.mark_terminal("default", "obs:123"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "terminal");
+        assert!(record.grace_until.is_none());
+        assert!(record.grace_tier.is_none());
+        assert!(record.grace_fingerprint.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_human_decision_clears_grace() {
+        let path = tmp_path("decision-clears-grace");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(queue
+            .record_human_decision("default", "obs:123", "dismissed")
+            .unwrap());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "terminal");
+        assert!(record.grace_until.is_none());
+        assert!(record.grace_tier.is_none());
+        assert!(record.grace_fingerprint.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn repair_review_records_normalizes_grace() {
+        // A grace on a terminal record, or on a record whose action
+        // is not accept-trivial, is dropped on load; a live
+        // accept-trivial grace survives — including on escalated
+        // and actioned records, which the follow-up stage
+        // already excludes or has already acted on.
+        let mut terminal =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        terminal.status = "terminal".to_string();
+        terminal.action = Some("accept-trivial".to_string());
+        terminal.grace_until = Some("606800".to_string());
+        terminal.grace_tier = Some("package".to_string());
+        terminal.grace_fingerprint = Some("fp1".to_string());
+        let mut no_action =
+            ReviewRecord::new("obs:124", "default", "obs", "bump foo", "someone", None);
+        no_action.grace_until = Some("606800".to_string());
+        no_action.grace_tier = Some("package".to_string());
+        no_action.grace_fingerprint = Some("fp1".to_string());
+        let mut live = ReviewRecord::new("obs:125", "default", "obs", "bump foo", "someone", None);
+        live.action = Some("accept-trivial".to_string());
+        live.grace_until = Some("606800".to_string());
+        live.grace_tier = Some("package".to_string());
+        live.grace_fingerprint = Some("fp1".to_string());
+        let mut escalated =
+            ReviewRecord::new("obs:126", "default", "obs", "bump foo", "someone", None);
+        escalated.status = "escalated".to_string();
+        escalated.action = Some("accept-trivial".to_string());
+        escalated.grace_until = Some("606800".to_string());
+        escalated.grace_tier = Some("package".to_string());
+        escalated.grace_fingerprint = Some("fp1".to_string());
+        let mut actioned =
+            ReviewRecord::new("obs:127", "default", "obs", "bump foo", "someone", None);
+        actioned.status = "actioned".to_string();
+        actioned.action = Some("accept-trivial".to_string());
+        actioned.grace_until = Some("606800".to_string());
+        actioned.grace_tier = Some("package".to_string());
+        actioned.grace_fingerprint = Some("fp1".to_string());
+        let repaired = repair_review_records(vec![terminal, no_action, live, escalated, actioned]);
+        assert_eq!(repaired.len(), 5);
+        assert!(repaired[0].grace_until.is_none());
+        assert!(repaired[0].grace_tier.is_none());
+        assert!(repaired[0].grace_fingerprint.is_none());
+        assert!(repaired[1].grace_until.is_none());
+        assert!(repaired[1].grace_tier.is_none());
+        assert!(repaired[1].grace_fingerprint.is_none());
+        assert_eq!(repaired[2].grace_until.as_deref(), Some("606800"));
+        assert_eq!(repaired[2].grace_tier.as_deref(), Some("package"));
+        assert_eq!(repaired[2].grace_fingerprint.as_deref(), Some("fp1"));
+        assert_eq!(repaired[3].grace_until.as_deref(), Some("606800"));
+        assert_eq!(repaired[3].grace_tier.as_deref(), Some("package"));
+        assert_eq!(repaired[3].grace_fingerprint.as_deref(), Some("fp1"));
+        assert_eq!(repaired[4].grace_until.as_deref(), Some("606800"));
+        assert_eq!(repaired[4].grace_tier.as_deref(), Some("package"));
+        assert_eq!(repaired[4].grace_fingerprint.as_deref(), Some("fp1"));
+    }
+
+    #[test]
     fn classification_fingerprint_ignores_read_time() {
         let mut first = base_snapshot();
         first.read_at = "111".to_string();
@@ -14817,6 +14953,44 @@ mod tests {
     }
 
     #[test]
+    fn read_signals_malformed_target_names_the_reason() {
+        // A target that names no project/package reads unknown with
+        // the reason carried, mirroring the source arm. The reason
+        // is observability, not a classification input: refresh
+        // drops a malformed-target snapshot as out of scope before
+        // classify ever sees it (watched_repository rejects the
+        // shape), so the failed-read rule cannot see this reason.
+        let pr = fake_pr(
+            PullRequestRef::Obs(123),
+            PullRequestStatus::Open,
+            "/foo",
+            None,
+        );
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(pr))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_build(
+                "home:alice",
+                "foo",
+                Ok(build_matrix(vec![
+                    ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+                ])),
+            );
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert_eq!(snapshot.build.target_status, "unknown");
+        assert_eq!(snapshot.build.status, "all_green");
+        assert_eq!(
+            snapshot.read_errors,
+            vec!["target_build: target names no project/package to build".to_string()]
+        );
+    }
+
+    #[test]
     fn upsert_binding_change_drops_grace() {
         let path = tmp_path("upsert-grace-drop");
         let live_run = live();
@@ -14918,12 +15092,24 @@ mod tests {
 
     #[test]
     fn accept_trivial_on_dry_run_grace_plan_spends_no_budget() {
+        // The check's power must not depend on processing order:
+        // with obs:123 first, a spending grace plan would starve
+        // the comment plan; with obs:124 first, a gating grace
+        // plan would skip the grace. Both orders assert the
+        // designed behaviour — the grace plan neither spends the
+        // shared budget nor gates on it (starting a grace is a
+        // local write; live spends nothing on it).
+        dry_run_grace_plan_budget(["obs:123", "obs:124"]);
+        dry_run_grace_plan_budget(["obs:124", "obs:123"]);
+    }
+
+    fn dry_run_grace_plan_budget(insertion: [&str; 2]) {
         let path = tmp_path("accept-dry-grace-budget");
         let live_run = live();
         {
             let mut store = Queue::open(&path).unwrap();
             let mut queue = ReviewQueue::new(&mut store);
-            for reference in ["obs:123", "obs:124"] {
+            for reference in insertion {
                 queue.upsert(ReviewRecord::new(
                     reference,
                     "default",
@@ -14965,7 +15151,8 @@ mod tests {
         // grace is planned, never posted; obs:124 still needs
         // its comment planned. A one-unit budget separates the
         // two: if the grace plan spent, the comment plan would
-        // not fit.
+        // not fit — and in the reverse order, if the grace plan
+        // gated on the budget, it would not be planned.
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_show("obs:124", Ok(obs_pr_with_reviews(vec![])))
@@ -14973,6 +15160,16 @@ mod tests {
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
+        // The scenarios pin their behaviour only if the arm
+        // processes the records in insertion order: assert
+        // the premise (the stable sorts preserve it for
+        // equal keys) instead of assuming it.
+        let order: Vec<&str> = queue
+            .actionable_prioritized(&test_config(), 1000)
+            .iter()
+            .map(|r| r.reference.as_str())
+            .collect();
+        assert_eq!(order, insertion);
         let report = accept_trivial_on(
             &source,
             PullRequestBackend::Obs,
@@ -17353,6 +17550,7 @@ mod tests {
         q.upsert(review_record("obs:123"));
         q.lock_record("default", "obs:123", "worker-1", 1000, &live())
             .unwrap();
+        assert!(q.set_grace("default", "obs:123", 606800, "package", "fp1"));
         // Discovery reports the ref gone: the record goes terminal
         // and the dead worker's lock goes with it.
         let mut gone = review_record("obs:123");
@@ -17361,6 +17559,9 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "terminal");
         assert!(record.lock.is_none());
+        assert!(record.grace_until.is_none());
+        assert!(record.grace_tier.is_none());
+        assert!(record.grace_fingerprint.is_none());
         // The ref is open again: it re-opens without the old lock.
         q.upsert(review_record("obs:123"));
         let record = q.find("default", "obs:123").unwrap();
