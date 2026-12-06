@@ -99,7 +99,7 @@ and the evidence (build log line, rpmcrab finding, or diff hunk).
 
 ## Leap (worker filing implemented; watcher still missing)
 
-The worker's maintenance-incident filing path is implemented
+The worker's maintenance filing path is implemented
 (`Worker::run_maintenance`); what is still missing is the Leap
 watcher that produces Leap entries, so `leap-*` targets remain
 refused at startup (see `docs/leap-and-cve.md`). The
@@ -108,13 +108,21 @@ change, not in the gates:
 
 - **Backport patch, not version bump.** Apply the upstream fix as a
   patch to the Leap version (bump only the release number). The SR
-  goes to the Leap maintenance process (maintenance incident /
-  update project for that release), not to the devel project.
-- **Branch via `maintenance_branch`.** The branch step for a Leap
+  goes to the Leap maintenance process — a maintenance incident for
+  a release with a known update project (15.6), a Gitea pull request
+  for git-maintained 16.x (16.0/16.1), and NotMaintained for anything
+  else, refused before any listing lookup
+  (`Target::maintenance_route`, shared by the filing and the branch
+  step) — not to the devel project.
+- **Branch via `maintenance_branch` (OBS arm) or
+  `maintenance_branch_gitea` (Gitea arm).** The branch step for a Leap
   plan must use `ObsClient::maintenance_branch` into the branch project
   the maintained-instances listing reports — never a plain branch,
   and never from a devel project, which a Leap plan does not have
-  (see `UpdateExecutor`).
+  (see `UpdateExecutor`). For a git-maintained release the executor
+  forks the pool repo through the gateway's `maintenance_branch_gitea`
+  and the fix branch is `{package}-leap-{version}` in the token
+  owner's fork.
 - **The `.changes` entry must name the CVE.** Every security-fix
   changelog entry carries the CVE reference it fixes. This is the
   checkable rule the CVE validator enforces: if the changelog for

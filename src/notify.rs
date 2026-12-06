@@ -134,8 +134,20 @@ impl NotifyItem {
         let url = entry
             .sr_id
             .as_deref()
-            .filter(|sr_id| !sr_id.is_empty() && sr_id.chars().all(|c| c.is_ascii_digit()))
-            .map(|sr_id| format!("{OBS_WEB_BASE}/request/show/{sr_id}"))
+            .and_then(|sr_id| {
+                // A filed handle is backend-neutral (`obs:<id>` /
+                // `gitea:<owner>/<repo>#<number>`); a legacy bare id
+                // is an OBS request. Route both through the shared
+                // link builder so a filed Leap update links its
+                // request instead of falling back to the package
+                // page; a Gitea handle has no derivable host here
+                // (the entry carries no instance URL), so it falls
+                // through to the package page below.
+                submission_url(sr_id, "").or_else(|| {
+                    (!sr_id.is_empty() && sr_id.chars().all(|c| c.is_ascii_digit()))
+                        .then(|| format!("{OBS_WEB_BASE}/request/show/{sr_id}"))
+                })
+            })
             .or_else(|| {
                 // The project and package are built straight into
                 // the link line: a space, `?`, `#`, or newline in
@@ -1789,6 +1801,22 @@ mod tests {
         );
         // A non-numeric id is not a request: same fallback.
         entry.sr_id = Some("abc".to_string());
+        let item = NotifyItem::for_package(&entry);
+        assert_eq!(
+            item.url.as_deref(),
+            Some("https://build.opensuse.org/package/show/openSUSE:Factory/foo")
+        );
+        // A backend-neutral OBS handle links its request too.
+        entry.sr_id = Some("obs:1401757".to_string());
+        let item = NotifyItem::for_package(&entry);
+        assert_eq!(
+            item.url.as_deref(),
+            Some("https://build.opensuse.org/request/show/1401757")
+        );
+        // A backend-neutral Gitea handle has no derivable host here
+        // (the entry carries no instance URL), so it falls through
+        // to the package page.
+        entry.sr_id = Some("gitea:scarabeus_iv/foo#12".to_string());
         let item = NotifyItem::for_package(&entry);
         assert_eq!(
             item.url.as_deref(),

@@ -2324,21 +2324,101 @@ impl<'a> ReviewQueue<'a> {
     }
 }
 
-/// The OBS submit-request ids freshcrab filed, from the update queue
-/// entries (their `sr_id`), keyed by the filing instance: the OBS
-/// URL the update pipeline files to. An SR id is never an identity
-/// on its own — the same number on another OBS instance is another
-/// request entirely, so discovery only treats a request as
-/// freshcrab's own when its id AND its instance match. `filing_url`
-/// is the effective OBS URL (the pipeline files to one OBS); an
-/// `sr_id` that does not parse as a request id is not an OBS id
-/// and is ignored.
-pub fn own_sr_ids(entries: &[QueueEntry], filing_url: &str) -> Vec<(String, u64)> {
+/// One of freshcrab's own filings, from a queue entry's `sr_id`,
+/// keyed by the instance it was filed to. An OBS id is never an
+/// identity on its own — the same number on another OBS instance
+/// is another request entirely — and a Gitea number is never an
+/// identity without its repo, so discovery only treats a request
+/// as freshcrab's own when its identity AND its instance match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnFiling {
+    /// An OBS submit request: the filing instance URL and the id.
+    Obs { filing_url: String, id: u64 },
+    /// A Gitea pull request: the instance URL and the repo/number.
+    Gitea {
+        instance_url: String,
+        owner: String,
+        repo: String,
+        number: u64,
+    },
+}
+
+impl OwnFiling {
+    /// Whether this own filing is `reference` on the instance at
+    /// `instance_url`: the OBS arm compares id and instance, the
+    /// Gitea arm compares owner/repo/number and instance.
+    pub fn matches(&self, reference: &PullRequestRef, instance_url: &str) -> bool {
+        match self {
+            OwnFiling::Obs { filing_url, id } => match reference {
+                PullRequestRef::Obs(ref_id) => {
+                    *id == *ref_id && same_api_url(filing_url, instance_url).unwrap_or(false)
+                }
+                PullRequestRef::Gitea { .. } => false,
+            },
+            OwnFiling::Gitea {
+                instance_url: filing_instance_url,
+                owner,
+                repo,
+                number,
+            } => match reference {
+                PullRequestRef::Gitea {
+                    owner: ref_owner,
+                    repo: ref_repo,
+                    number: ref_number,
+                } => {
+                    owner == ref_owner
+                        && repo == ref_repo
+                        && number == ref_number
+                        && same_api_url(filing_instance_url, instance_url).unwrap_or(false)
+                }
+                PullRequestRef::Obs(_) => false,
+            },
+        }
+    }
+}
+
+/// The filings freshcrab filed, from the update queue entries
+/// (their `sr_id`), each keyed by the instance it was filed to.
+/// `filing_url` is the effective OBS URL (the pipeline files to
+/// one OBS); `gitea_url` is the maintenance Gitea instance URL
+/// ("" when no Gitea client is configured — the Gitea arm then
+/// stays unavailable, and an own Gitea filing keyed to "" matches
+/// nothing, as an own OBS filing keyed to an unknown URL would).
+/// An `sr_id` is parsed as a bare OBS number (the form the worker
+/// stores, and the form the base stored), or as geectl's
+/// backend-neutral handle (`obs:<id>`, `gitea:<owner>/<repo>#<n>`,
+/// parsed by geectl's own `PullRequestRef` parser); anything else
+/// is ignored.
+pub fn own_filings(entries: &[QueueEntry], filing_url: &str, gitea_url: &str) -> Vec<OwnFiling> {
     entries
         .iter()
         .filter_map(|e| e.sr_id.as_deref())
-        .filter_map(|s| s.parse::<u64>().ok())
-        .map(|id| (filing_url.to_string(), id))
+        .filter_map(|s| {
+            if let Ok(id) = s.parse::<u64>() {
+                Some(OwnFiling::Obs {
+                    filing_url: filing_url.to_string(),
+                    id,
+                })
+            } else {
+                match s.parse::<PullRequestRef>() {
+                    Ok(PullRequestRef::Obs(id)) => Some(OwnFiling::Obs {
+                        filing_url: filing_url.to_string(),
+                        id,
+                    }),
+                    Ok(PullRequestRef::Gitea {
+                        owner,
+                        repo,
+                        number,
+                    }) => Some(OwnFiling::Gitea {
+                        instance_url: gitea_url.to_string(),
+                        owner,
+                        repo,
+                        number,
+                    }),
+                    Err(_) => None,
+                }
+            }
+        })
         .collect()
 }
 
@@ -2351,7 +2431,7 @@ pub fn own_sr_ids(entries: &[QueueEntry], filing_url: &str) -> Vec<(String, u64)
 /// URL points them at the wrong instance while the SRs land on
 /// production, and the gate then scopes to the wrong alias.
 /// Used to key freshcrab's own filings by filing instance (see
-/// `own_sr_ids`).
+/// `own_filings`).
 pub fn effective_obs_url() -> Result<String, GeectlError> {
     Ok(OBS_API_BASE.to_string())
 }
@@ -2783,17 +2863,16 @@ fn is_pool_target(branch: &Option<String>) -> bool {
 /// True when a submission is in the watch scope: its target
 /// repository is watched (qualified: the whole `project/package`
 /// or `owner/repo`, never a bare package name), or it is one of
-/// freshcrab's own filings (OBS, by filing instance and `sr_id`).
+/// freshcrab's own filings (by filing instance and filing id).
 /// The maintenance and pool exclusions always win.
 /// `instance_url` is the URL of the instance being scanned: an own
 /// filing matches only on the instance it was filed to.
 fn in_scope(
     target_repository: &str,
     target_branch: &Option<String>,
-    backend: PullRequestBackend,
     reference: &PullRequestRef,
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     instance_url: &str,
 ) -> bool {
     if is_pool_target(target_branch) {
@@ -2805,14 +2884,11 @@ fn in_scope(
     if config.watched_repository(target_repository) {
         return true;
     }
-    if backend == PullRequestBackend::Obs {
-        if let PullRequestRef::Obs(id) = reference {
-            if own_sr_ids.iter().any(|(filing_url, own_id)| {
-                *own_id == *id && same_api_url(filing_url, instance_url).unwrap_or(false)
-            }) {
-                return true;
-            }
-        }
+    if own_filings
+        .iter()
+        .any(|f| f.matches(reference, instance_url))
+    {
+        return true;
     }
     false
 }
@@ -2840,7 +2916,7 @@ pub fn discover_on(
     backend: PullRequestBackend,
     instance: &Instance,
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     queue: &mut ReviewQueue,
     _dry_run: &DryRun,
 ) -> InstanceReport {
@@ -2911,10 +2987,9 @@ pub fn discover_on(
         if !in_scope(
             &item.target_repository,
             &item.target_branch,
-            backend,
             &item.reference,
             config,
-            own_sr_ids,
+            own_filings,
             &instance.url,
         ) {
             out_of_scope_seen.insert(item.reference.to_string());
@@ -2981,10 +3056,9 @@ pub fn discover_on(
                     if !in_scope(
                         &pr.target.repository,
                         &pr.target.branch,
-                        backend,
                         &pr.reference,
                         config,
-                        own_sr_ids,
+                        own_filings,
                         &instance.url,
                     ) {
                         continue;
@@ -3045,7 +3119,7 @@ pub fn discover_on(
 /// sidecar state and must not break the update pipeline).
 pub fn discover(
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
     queue: &mut Queue,
     dry_run: &DryRun,
@@ -3064,7 +3138,7 @@ pub fn discover(
     let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    discover_with_scan(config, own_sr_ids, http, &mut queue, dry_run, scan)
+    discover_with_scan(config, own_filings, http, &mut queue, dry_run, scan)
 }
 
 /// Run discovery over an already-enumerated scan, so tests drive
@@ -3240,7 +3314,7 @@ fn run_arms<R, S>(
     http: &dyn geectl::http::HttpClient,
     scan: InstanceScan,
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
     work: impl Fn(
@@ -3248,7 +3322,7 @@ fn run_arms<R, S>(
         PullRequestBackend,
         &Instance,
         &Config,
-        &[(String, u64)],
+        &[OwnFiling],
         &mut ReviewQueue,
         &DryRun,
     ) -> R,
@@ -3297,7 +3371,13 @@ where
                         Ok(obs) => {
                             let client = PullRequestClient::new(Some(&obs), None);
                             work(
-                                &client, backend, instance, config, own_sr_ids, queue, dry_run,
+                                &client,
+                                backend,
+                                instance,
+                                config,
+                                own_filings,
+                                queue,
+                                dry_run,
                             )
                         }
                         Err(e) => R::failed(
@@ -3314,7 +3394,13 @@ where
                         Ok(gitea) => {
                             let client = PullRequestClient::new(None, Some(&gitea));
                             work(
-                                &client, backend, instance, config, own_sr_ids, queue, dry_run,
+                                &client,
+                                backend,
+                                instance,
+                                config,
+                                own_filings,
+                                queue,
+                                dry_run,
                             )
                         }
                         Err(e) => R::failed(
@@ -3350,13 +3436,13 @@ where
 
 fn discover_with_scan(
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
     scan: InstanceScan,
 ) -> Result<DiscoveryReport, ReviewQueueError> {
-    run_arms(http, scan, config, own_sr_ids, queue, dry_run, discover_on)
+    run_arms(http, scan, config, own_filings, queue, dry_run, discover_on)
 }
 
 /// The outcome of a signal-refresh run across all instances.
@@ -3406,7 +3492,7 @@ pub fn read_signals(
     source: &dyn PullRequestSource,
     record: &ReviewRecord,
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     freshness: &str,
 ) -> SignalSnapshot {
     let reference: PullRequestRef = match record.reference.parse() {
@@ -3513,14 +3599,13 @@ pub fn read_signals(
     }
 
     // An own filing is one freshcrab filed on this instance: the
-    // SR id AND the filing instance must match. The same number on
-    // another OBS instance is another request entirely.
-    let is_own = match &reference {
-        PullRequestRef::Obs(id) => own_sr_ids.iter().any(|(filing_url, own_id)| {
-            *own_id == *id && same_api_url(filing_url, &record.instance_url).unwrap_or(false)
-        }),
-        _ => false,
-    };
+    // filing identity AND the filing instance must match. The same
+    // number on another OBS instance is another request entirely,
+    // and a Gitea number without its repo and instance is not an
+    // identity at all.
+    let is_own = own_filings
+        .iter()
+        .any(|f| f.matches(&reference, &record.instance_url));
     // The author maintains the target package when their login is
     // among its maintainers (OBS arm, via geectl's
     // `ObsClient::maintainers`). Membership can only be proven,
@@ -4348,7 +4433,7 @@ pub fn freshness_token() -> String {
 
 pub fn refresh_signals(
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
     queue: &mut Queue,
     dry_run: &DryRun,
@@ -4359,7 +4444,14 @@ pub fn refresh_signals(
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     refresh_with_scan(
-        config, own_sr_ids, http, &mut queue, dry_run, scan, freshness, now,
+        config,
+        own_filings,
+        http,
+        &mut queue,
+        dry_run,
+        scan,
+        freshness,
+        now,
     )
 }
 
@@ -4372,7 +4464,7 @@ pub fn refresh_signals(
 #[allow(clippy::too_many_arguments)]
 fn refresh_with_scan(
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
@@ -4384,12 +4476,20 @@ fn refresh_with_scan(
         http,
         scan,
         config,
-        own_sr_ids,
+        own_filings,
         queue,
         dry_run,
-        |source, backend, instance, config, own_sr_ids, queue, dry_run| {
+        |source, backend, instance, config, own_filings, queue, dry_run| {
             refresh_on(
-                source, backend, instance, config, own_sr_ids, freshness, queue, dry_run, now,
+                source,
+                backend,
+                instance,
+                config,
+                own_filings,
+                freshness,
+                queue,
+                dry_run,
+                now,
             )
         },
     )
@@ -4419,7 +4519,7 @@ fn refresh_on(
     backend: PullRequestBackend,
     instance: &Instance,
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     freshness: &str,
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
@@ -4447,16 +4547,15 @@ fn refresh_on(
         if record.instance_url.is_empty() {
             record.instance_url = instance.url.clone();
         }
-        let snapshot = read_signals(source, &record, config, own_sr_ids, freshness);
+        let snapshot = read_signals(source, &record, config, own_filings, freshness);
         if !snapshot.target_repository.is_empty() {
             if let Ok(reference) = record.reference.parse::<PullRequestRef>() {
                 if !in_scope(
                     &snapshot.target_repository,
                     &snapshot.target_branch,
-                    backend,
                     &reference,
                     config,
-                    own_sr_ids,
+                    own_filings,
                     &instance.url,
                 ) {
                     report.skipped_out_of_scope += 1;
@@ -5827,7 +5926,7 @@ const REVIEWER_EXECUTOR: &str = "reviewer";
 #[allow(clippy::too_many_arguments)]
 pub fn post_comments(
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
     queue: &mut Queue,
     ruleset_path: &str,
@@ -5844,7 +5943,16 @@ pub fn post_comments(
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     post_comments_with_scan(
-        config, own_sr_ids, http, &mut queue, dry_run, scan, &ruleset, budget, freshness, now,
+        config,
+        own_filings,
+        http,
+        &mut queue,
+        dry_run,
+        scan,
+        &ruleset,
+        budget,
+        freshness,
+        now,
     )
 }
 
@@ -5857,7 +5965,7 @@ pub fn post_comments(
 #[allow(clippy::too_many_arguments)]
 fn post_comments_with_scan(
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
@@ -5871,10 +5979,10 @@ fn post_comments_with_scan(
         http,
         scan,
         config,
-        own_sr_ids,
+        own_filings,
         queue,
         dry_run,
-        |source, backend, instance, config, _own_sr_ids, queue, dry_run| {
+        |source, backend, instance, config, _own_filings, queue, dry_run| {
             comment_on(
                 source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
             )
@@ -6358,7 +6466,7 @@ impl ArmSummary<RequestChangesInstanceReport> for RequestChangesReport {
 #[allow(clippy::too_many_arguments)]
 pub fn request_changes(
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
     queue: &mut Queue,
     ruleset_path: &str,
@@ -6375,7 +6483,16 @@ pub fn request_changes(
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
     request_changes_with_scan(
-        config, own_sr_ids, http, &mut queue, dry_run, scan, &ruleset, budget, freshness, now,
+        config,
+        own_filings,
+        http,
+        &mut queue,
+        dry_run,
+        scan,
+        &ruleset,
+        budget,
+        freshness,
+        now,
     )
 }
 
@@ -6388,7 +6505,7 @@ pub fn request_changes(
 #[allow(clippy::too_many_arguments)]
 fn request_changes_with_scan(
     config: &Config,
-    own_sr_ids: &[(String, u64)],
+    own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
@@ -6402,10 +6519,10 @@ fn request_changes_with_scan(
         http,
         scan,
         config,
-        own_sr_ids,
+        own_filings,
         queue,
         dry_run,
-        |source, backend, instance, config, _own_sr_ids, queue, dry_run| {
+        |source, backend, instance, config, _own_filings, queue, dry_run| {
             request_changes_on(
                 source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
             )
@@ -9118,7 +9235,8 @@ mod tests {
     }
 
     #[test]
-    fn own_sr_ids_parse() {
+    fn own_filings_parse() {
+        const GITEA_URL: &str = "https://src.opensuse.org";
         let entries = vec![
             QueueEntry::new(
                 "foo",
@@ -9136,12 +9254,93 @@ mod tests {
                 "repology",
                 &Target::Factory,
                 UpdateKind::Routine,
+            )
+            .with_sr_id("obs:1400002"),
+            QueueEntry::new(
+                "baz",
+                "1.0",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+            .with_sr_id("gitea:scarabeus_iv/foo#12"),
+            QueueEntry::new(
+                "qux",
+                "1.0",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+            .with_sr_id("not-an-id"),
+            QueueEntry::new(
+                "quux",
+                "1.0",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
             ),
         ];
+        // A bare number, the `obs:` handle, and the `gitea:` handle
+        // all parse; anything else is ignored, as is an entry with
+        // no `sr_id` at all.
+        let filings = own_filings(&entries, OBS_FILING_URL, GITEA_URL);
         assert_eq!(
-            own_sr_ids(&entries, OBS_FILING_URL),
-            vec![(OBS_FILING_URL.to_string(), 123)]
+            filings,
+            vec![
+                OwnFiling::Obs {
+                    filing_url: OBS_FILING_URL.to_string(),
+                    id: 123
+                },
+                OwnFiling::Obs {
+                    filing_url: OBS_FILING_URL.to_string(),
+                    id: 1400002
+                },
+                OwnFiling::Gitea {
+                    instance_url: GITEA_URL.to_string(),
+                    owner: "scarabeus_iv".to_string(),
+                    repo: "foo".to_string(),
+                    number: 12,
+                },
+            ]
         );
+        // Matching is identity AND instance: the OBS filing matches
+        // its own instance and not another, the Gitea filing
+        // matches its repo/number/instance and not another repo,
+        // number, or instance.
+        let obs_ref = PullRequestRef::Obs(123);
+        assert!(filings[0].matches(&obs_ref, OBS_FILING_URL));
+        assert!(!filings[0].matches(&obs_ref, "https://build.suse.com"));
+        assert!(!filings[0].matches(&PullRequestRef::Obs(124), OBS_FILING_URL));
+        let gitea_ref = PullRequestRef::Gitea {
+            owner: "scarabeus_iv".to_string(),
+            repo: "foo".to_string(),
+            number: 12,
+        };
+        assert!(filings[2].matches(&gitea_ref, GITEA_URL));
+        assert!(!filings[2].matches(&gitea_ref, "https://gitea.example.com"));
+        assert!(!filings[2].matches(
+            &PullRequestRef::Gitea {
+                owner: "scarabeus_iv".to_string(),
+                repo: "foo".to_string(),
+                number: 13,
+            },
+            GITEA_URL
+        ));
+        assert!(!filings[2].matches(
+            &PullRequestRef::Gitea {
+                owner: "scarabeus_iv".to_string(),
+                repo: "bar".to_string(),
+                number: 12,
+            },
+            GITEA_URL
+        ));
+        // Cross-backend: an OBS filing never matches a Gitea
+        // reference, and vice versa.
+        assert!(!filings[0].matches(&gitea_ref, OBS_FILING_URL));
+        assert!(!filings[2].matches(&obs_ref, GITEA_URL));
     }
 
     // QueueEntry has no with_sr_id helper; set the field directly.
@@ -9531,7 +9730,10 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &config,
-            &[(OBS_FILING_URL.to_string(), 99)],
+            &[OwnFiling::Obs {
+                filing_url: OBS_FILING_URL.to_string(),
+                id: 99,
+            }],
             &mut queue,
             &dry(),
         );
@@ -9689,7 +9891,10 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &config,
-            &[(other.to_string(), 99)],
+            &[OwnFiling::Obs {
+                filing_url: other.to_string(),
+                id: 99,
+            }],
             &mut queue,
             &dry(),
         );
@@ -10878,7 +11083,10 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[(OBS_FILING_URL.to_string(), 123)],
+            &[OwnFiling::Obs {
+                filing_url: OBS_FILING_URL.to_string(),
+                id: 123,
+            }],
             "test-token",
         );
         assert!(snapshot.read_errors.is_empty());
@@ -11328,7 +11536,10 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &test_config(),
-            &[(OBS_FILING_URL.to_string(), 123)],
+            &[OwnFiling::Obs {
+                filing_url: OBS_FILING_URL.to_string(),
+                id: 123,
+            }],
             "test-token",
             &mut queue,
             &live_run,
@@ -11363,7 +11574,10 @@ mod tests {
             PullRequestBackend::Obs,
             &test_instance(),
             &test_config(),
-            &[(OBS_FILING_URL.to_string(), 123)],
+            &[OwnFiling::Obs {
+                filing_url: OBS_FILING_URL.to_string(),
+                id: 123,
+            }],
             "test-token",
             &mut queue,
             &live_run,

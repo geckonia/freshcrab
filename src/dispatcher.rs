@@ -80,7 +80,7 @@ use crate::notify::strip_newlines;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{now_iso, now_unix, DecisionRecord, Queue, QueueEntry, QueueError};
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
-use crate::worker::{Worker, WorkerOutcome};
+use crate::worker::{AuthForge, Worker, WorkerOutcome};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::BuildResults;
 use serde::Serialize;
@@ -832,13 +832,14 @@ impl<'a> Dispatcher<'a> {
                             report.outcomes.last().expect("outcome just pushed"),
                         )?;
                     }
-                    WorkerOutcome::AuthRejected { reason } => {
+                    WorkerOutcome::AuthRejected { reason, forge } => {
                         // Auth rejection is a run-level failure (bad or
-                        // rotated OBS credentials), not a per-package
-                        // problem: stop the batch and fail the run loudly
-                        // instead of escalating package by package. The
-                        // entry stays pending — the next run retries it
-                        // once the credentials are fixed. The queue saves
+                        // rotated credentials on the named forge), not
+                        // a per-package problem: stop the batch and
+                        // fail the run loudly instead of escalating
+                        // package by package. The entry stays pending
+                        // — the next run retries it once the
+                        // credentials are fixed. The queue saves
                         // first, like every other abort path: filings
                         // already made were saved immediately, and
                         // per-entry saves landed the earlier outcomes,
@@ -850,9 +851,14 @@ impl<'a> Dispatcher<'a> {
                         // reservation and the lock.
                         queue.set_scan_cursor(prev_cursor.clone());
                         self.flush_on_abort(queue);
-                        return Err(QueueError(format!(
-                        "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
-                    )));
+                        return Err(QueueError(match forge {
+                            AuthForge::Obs => format!(
+                                "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
+                            ),
+                            AuthForge::Gitea => format!(
+                                "Gitea authentication rejected ({reason}); stopping dispatch — check GEECTL_GITEA_TOKEN"
+                            ),
+                        }));
                     }
                     WorkerOutcome::Filed { sr_id, plan } => {
                         // Record the filed request on the entry (status
@@ -896,7 +902,7 @@ impl<'a> Dispatcher<'a> {
                         remaining_cap = remaining_cap.saturating_sub(1);
                         report.filed += 1;
                         let reason = if plan.target.is_leap() {
-                            format!("maintenance incident {sr_id} filed")
+                            format!("maintenance update {sr_id} filed")
                         } else {
                             format!("submit request {sr_id} filed")
                         };
@@ -1006,7 +1012,9 @@ mod tests {
     use crate::target::Target;
     use crate::worker::{DryRunExecutor, Execution, UpdateExecutor, UpdatePlan};
     use geectl::error::{ErrorKind, GeectlError};
+    use geectl::gitea::PoolResolution;
     use geectl::obs::MaintainedInstance;
+    use geectl::pull_request::{PullRequestRef, Submitted};
     use std::env;
     use std::fs;
     use std::sync::{Arc, Mutex};
@@ -2951,6 +2959,49 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_gitea_auth_rejection_names_the_gitea_token() {
+        // A Gitea 401 on the maintenance arm aborts the batch with
+        // the Gitea forge: the failure names the Gitea token, never
+        // the OBS credentials.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut e = leap_entry("foo");
+        e.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        queue.add(e, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.maintenance_pool = Ok(PoolResolution {
+            owner: "pool".to_string(),
+            repo: "foo".to_string(),
+            branch: "slfo-1.2".to_string(),
+            head: "abc123def456".to_string(),
+        });
+        gateway.gitea_login = Err(GeectlError::new(
+            ErrorKind::AuthFailed,
+            "Gitea authentication failed: check GEECTL_GITEA_TOKEN",
+        ));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
+        let err = format!("{err}");
+        assert!(err.contains("Gitea authentication rejected"), "{err}");
+        assert!(err.contains("GEECTL_GITEA_TOKEN"), "{err}");
+        assert!(!err.contains("OBS authentication rejected"), "{err}");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn dispatch_auth_rejection_flushes_landed_retries() {
         // The dispatcher is the last stage: an auth rejection
         // aborts the run, so a retry from an earlier transient
@@ -3666,7 +3717,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_live_maintenance_files_incident_and_names_it() {
+    fn dispatch_live_maintenance_files_update_and_names_it() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -3678,7 +3729,12 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for_leap_foo();
-        gateway.file_maintenance_incident = Ok(Some("1400002".to_string()));
+        gateway.file_maintenance_update = Ok(Some(Submitted {
+            reference: PullRequestRef::Obs(1400002),
+            superseded: Vec::new(),
+            provenance: None,
+            freshness: None,
+        }));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -3691,10 +3747,10 @@ mod tests {
         assert_eq!(report.outcomes[0].outcome, "filed");
         assert_eq!(
             report.outcomes[0].reason,
-            "maintenance incident 1400002 filed"
+            "maintenance update 1400002 filed"
         );
         assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1400002"));
-        // The filed entry is done with the incident id recorded.
+        // The filed entry is done with the filed handle recorded.
         assert_eq!(queue.find("foo").unwrap().status, "done");
         assert_eq!(queue.find("foo").unwrap().sr_id.as_deref(), Some("1400002"));
         let _ = fs::remove_file(&path);

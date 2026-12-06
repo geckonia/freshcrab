@@ -5,8 +5,8 @@ use freshcrab::config::Config;
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::{Queue, QueueEntry, UpdateKind};
 use freshcrab::review_queue::{
-    classify_records, comment_on, discover_on, own_sr_ids, request_changes_on, ActionBudget,
-    Instance, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
+    classify_records, comment_on, discover_on, own_filings, request_changes_on, ActionBudget,
+    Instance, OwnFiling, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
 };
 use freshcrab::target::Target;
 use geectl::auth::Credentials;
@@ -425,7 +425,7 @@ fn discovery_marks_merged_records_terminal_across_runs() {
 }
 
 #[test]
-fn own_sr_ids_from_update_queue_entries() {
+fn own_filings_from_update_queue_entries() {
     let mut foo = QueueEntry::new(
         "foo",
         "1.0",
@@ -444,8 +444,11 @@ fn own_sr_ids_from_update_queue_entries() {
         UpdateKind::Routine,
     );
     assert_eq!(
-        own_sr_ids(&[foo, bar], "https://api.opensuse.org"),
-        vec![("https://api.opensuse.org".to_string(), 123)]
+        own_filings(&[foo, bar], "https://api.opensuse.org", ""),
+        vec![OwnFiling::Obs {
+            filing_url: "https://api.opensuse.org".to_string(),
+            id: 123
+        }]
     );
 }
 

@@ -3,8 +3,15 @@
 This is the design for extending freshcrab beyond Factory: validate
 CVEs and submit updates to Leap. It is a **plan + scaffold**; the Leap
 watcher logic and the CVE data-source integration are the remaining
-work. Leap maintenance-incident filing is implemented in the worker
-(see "Worker brief changes for Leap" below); the watcher that
+work. Leap maintenance filing is implemented in the worker
+(see "Worker brief changes for Leap" below): the forge routes by
+release (`Target::maintenance_route`, one helper shared by the
+filing and the executor's branch step) — an OBS incident for a
+release with a known update project (15.6), a Gitea pull request
+for git-maintained 16.x (16.0/16.1), and NotMaintained for anything
+else (15.5/15.4 are end-of-life; an unknown version has no
+maintenance to file to), refused before any listing lookup —
+through geectl's unified maintenance submission; the watcher that
 produces Leap entries is the remaining step. The extension points are:
 `src/target.rs` (distribution targets + the per-target update-policy
 hook), `src/cve.rs` (the CVE validation rule + the validator
@@ -153,7 +160,7 @@ CVE validation needs two inputs per (Leap release, package):
   Leap project (public API, no credentials — same as the Factory
   spec reads). This is the text `changelog_names_cve` runs
   over.
-- **OBS maintenance data (corroboration).** Leap updates are
+- **OBS maintenance data (corroboration).** Leap 15.x updates are
   delivered through maintenance incidents (`openSUSE:Maintenance`):
   an incident references the CVEs it fixes, and the fixed packages
   land in the release's update project (e.g.
@@ -163,8 +170,9 @@ CVE validation needs two inputs per (Leap release, package):
 
 One caveat: `openSUSE:Leap:16.0:Update` is absent (404) — Leap 16.0's
 update delivery takes a different shape from 15.6's `:Update` project.
-The exact Leap SR target per release (maintenance incident vs update
-project) stays open here.
+The Leap SR target per release is routed by the worker: a maintenance
+incident for 15.6, a Gitea pull request for git-maintained 16.x (see
+"Different SR target" below).
 
 ## Planned components
 
@@ -219,22 +227,31 @@ change, not in the gates:
   upstream fix as a patch to the Leap version (or takes the patch
   from the upstream fix commit), bumps only the release number,
   and adds exactly one `.changes` entry **naming the CVE**.
-- **Different SR target.** The incident goes to the Leap maintenance
-  process (maintenance incident / update project for that release),
-  not to the devel project — implemented in the worker
-  (`Worker::run_maintenance`): the maintained instances are listed
-  and the instance whose source project is the target's update
-  project is selected (the listing's source project is the update
-  project, e.g. `openSUSE:Leap:15.6:Update` — maintenance happens
-  there, the release project is frozen), the incident files from
-  the branch project the listing names (source package is the branch
-  package name, e.g. `foo.openSUSE_Leap_15.6_Update`), the target is
+- **Different SR target.** The update goes to the Leap maintenance
+  process, not to the devel project — implemented in the worker
+  (`Worker::run_maintenance`), routed by release through geectl's
+  one maintenance operation. For 15.6 it files a maintenance
+  incident: the maintained instances are listed and the instance
+  whose source project is the target's update project is selected
+  (the listing's source project is the update project, e.g.
+  `openSUSE:Leap:15.6:Update` — maintenance happens there, the
+  release project is frozen), the incident files from the branch
+  project the listing names (source package is the branch package
+  name, e.g. `foo.openSUSE_Leap_15.6_Update`), the target is
   `openSUSE:Maintenance`, and the release project is the target's
   update project when known (`15.6` → `openSUSE:Leap:15.6:Update`)
   and otherwise omitted (geectl documents the server stores a
   filing-time-resolved value when none is filed; what it resolves
   from is unverified). No cleanup opt-in: the incident source is
-  the maintenance working area, which the maintainer may reuse. The
+  the maintenance working area, which the maintainer may reuse. For
+  a git-maintained release (16.0/16.1, no `:Update` project) it
+  files a Gitea pull request instead: the pool repo
+  (`pool/<package>`) and codestream branch (e.g. `slfo-1.2` for
+  leap-16.0) come from the gateway's pool resolution, the fork owner
+  from the Gitea login, and the fix branch is `{package}-leap-{version}`
+  in the token owner's fork (created by the live executor's apply
+  step before filing). The caller names the forge explicitly in the
+  maintenance target; there is no silent fallback. The
   open-incident dedup is geectl's filing-time check; a duplicate
   found there escalates with the blocking id for human triage (the
   dedup identity carries no fix/CVE identity, so the open incident
@@ -255,9 +272,10 @@ change, not in the gates:
   15.6 has a known update project; 16.0 and 16.1 have no `:Update`
   project at all (verified live), and Leap 16.x is Git-tracked
   (`scmsync`), so the OBS incident model here covers the 15.x
-  line. Whether discovery should stay on the listing, move to an
-  explicit `:Update` branch, or follow the Git-based maintenance
-  flow is an open follow-up, not assumed here.
+  line. The Git-based maintenance flow is implemented on the filing
+  side (the Gitea arm above); what stays open is discovery for the
+  OBS arm (listing vs explicit `:Update` branch) and live
+  verification of both arms end to end.
 - **Same gates.** spec-cleaner full mode, rpmcrab 0E/0W,
   pre-filing adversarial audit evaluated for every product the spec
   builds for, one `.changes` entry per SR, and the CVE changelog
@@ -300,10 +318,10 @@ change, not in the gates:
 - The dispatcher (not part of this scaffold for Factory either).
 - Live verification of the maintenance path end to end, and the
   maintenance-discovery question above (listing vs explicit
-  `:Update` branch vs Git-based flow).
+  `:Update` branch).
 
 Those are the remaining work. The scaffold provides the named,
-tested seams they plug into. Leap maintenance-incident filing itself
+tested seams they plug into. Leap maintenance filing itself
 is already implemented in the worker (see above) — what is still
 missing is the producer of Leap entries, the Leap watcher, so
 `leap-*` targets remain refused at startup.
