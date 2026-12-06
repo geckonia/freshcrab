@@ -273,14 +273,18 @@ pub struct SubmissionBaseline {
 }
 
 /// One pool-stamp record: the daemon core's proof that a pool tree
-/// is proven, keyed by `gates::pool_stamp_key(tree, base)`. The pool
-/// route trusts no stamp this store does not hold: `build_green`
-/// and `review_pass` are verdicts read from this record, and a
-/// `true` not read from it is caller misuse (see
+/// is proven for one base, keyed by `gates::pool_stamp_key(tree, base)`
+/// where `tree` is the gate stamp's tree key (the exact-tree identity
+/// the daemon holds — the gate.sh sha256-over-md5s key — not a git
+/// tree hash) and `base` is the filed PR base (the pool branch).
+/// The pool route trusts no stamp this store does not hold:
+/// `build_green` and `review_pass` are verdicts read from this
+/// record, and a `true` not read from it is caller misuse (see
 /// `crate::gates::PoolGateInput`). One record per key; recording
 /// again replaces the verdicts. `recorded_at` is audit-only: no gate
 /// or reclaim decision reads it — a stamp is trusted until replaced,
-/// however old.
+/// however old. A stale record for a dropped tree is inert: the
+/// route looks up the current tree's key, never an old one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoolStamp {
     pub key: String,
@@ -422,15 +426,32 @@ pub struct GateReview {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateBuild {
     /// `log` (a local build log) or `obs` (OBS's build of the
-    /// committed tree).
+    /// committed tree). Only those two kinds are valid: see
+    /// [`GateBuild::is_valid_kind`].
     pub kind: String,
     /// The tree the build was carried from, when a `.changes`-only
     /// diff carried it (first 12 hex chars of the old tree key).
     /// Empty when the build was recorded for this tree directly.
+    /// A carried build still proves the build half for the new
+    /// tree: the build was of the same tree except `.changes`,
+    /// which does not affect the build (the review, unlike the
+    /// build, is never carried).
     #[serde(default)]
     pub carried: String,
     /// When the build was recorded (epoch seconds, like `updated_at`).
     pub recorded_at: String,
+}
+
+impl GateBuild {
+    /// True only for the two kinds a build record may carry: `log`
+    /// (a local build log) or `obs` (OBS's build of the committed
+    /// tree). Any other kind — including one hand-edited into the
+    /// store — is not a build proof: the pool gate reads it as
+    /// not-green, and [`QueueEntry::record_gate_build`] refuses
+    /// to record it.
+    pub fn is_valid_kind(kind: &str) -> bool {
+        matches!(kind, "log" | "obs")
+    }
 }
 
 /// The shipped-binary (RPM) check recorded for a stamped tree
@@ -591,8 +612,15 @@ impl QueueEntry {
 
     /// Record a build for the stamped tree (a local build log, or
     /// OBS's build of the committed tree). Returns false when
-    /// there is no stamp.
+    /// there is no stamp, and when the kind is not `log` or `obs`:
+    /// an invalid kind is malformed input, not a build proof, so
+    /// it is refused and the stamp is left untouched (a hand-edited
+    /// store may still hold one — the pool gate reads that as
+    /// not-green; see `GateBuild::is_valid_kind`).
     pub fn record_gate_build(&mut self, kind: &str) -> bool {
+        if !GateBuild::is_valid_kind(kind) {
+            return false;
+        }
         let Some(stamp) = &mut self.gate_stamp else {
             return false;
         };
@@ -4025,6 +4053,62 @@ mod tests {
         assert!(entry.gate_stamp.as_ref().unwrap().review.is_none());
         // A short prefix never binds.
         assert!(!entry.record_gate_review(&tree[..11], &"e".repeat(64)));
+    }
+
+    #[test]
+    fn gate_build_refuses_an_invalid_kind() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        // No stamp: nothing to record a build on, whatever the kind.
+        assert!(!entry.record_gate_build("log"));
+        assert!(!entry.record_gate_build("bogus"));
+        assert!(entry.record_gate_green(gate_files()));
+        // Only `log` and `obs` record; anything else is refused
+        // and leaves the stamp untouched — the valid build recorded
+        // before it survives the refused attempt.
+        assert!(entry.record_gate_build("log"));
+        assert!(!entry.record_gate_build("bogus"));
+        assert_eq!(
+            entry
+                .gate_stamp
+                .as_ref()
+                .unwrap()
+                .build
+                .as_ref()
+                .unwrap()
+                .kind,
+            "log"
+        );
+        assert!(entry.record_gate_build("obs"));
+        assert_eq!(
+            entry
+                .gate_stamp
+                .as_ref()
+                .unwrap()
+                .build
+                .as_ref()
+                .unwrap()
+                .kind,
+            "obs"
+        );
+        assert!(!entry.record_gate_build(""));
+        assert_eq!(
+            entry
+                .gate_stamp
+                .as_ref()
+                .unwrap()
+                .build
+                .as_ref()
+                .unwrap()
+                .kind,
+            "obs"
+        );
     }
 
     #[test]
