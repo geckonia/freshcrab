@@ -898,6 +898,9 @@ pub struct ReviewEntry {
 /// the diff text (git-style or OBS plain text). `version_bump_only`
 /// is true only when the diff touches nothing but the spec
 /// (version/release lines) and the changelog (a new entry).
+/// `trivial_only` is true only when the diff touches nothing but
+/// the changelog (`.changes` files), names no CVE, changed no
+/// tarball contents, and hit no parse cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffSignal {
     /// The files the diff touches, in diff order.
@@ -933,6 +936,15 @@ pub struct DiffSignal {
     /// the flag existed.
     #[serde(default)]
     pub truncated: bool,
+    /// True when the diff is trivial-only: it touches nothing but
+    /// the changelog (`.changes` files), names no CVE, changed no
+    /// tarball contents, and hit no parse cap. Derived in
+    /// `parse_diff` from the same fields; a truncated diff is
+    /// never trivial-only, since the uninspected tail may hold
+    /// anything. False for snapshots written before the flag
+    /// existed.
+    #[serde(default)]
+    pub trivial_only: bool,
     /// Why the diff is empty, when it is (the diff could not be read).
     #[serde(default)]
     pub reason: Option<String>,
@@ -951,6 +963,7 @@ impl DiffSignal {
             cve_ids: Vec::new(),
             tarball_changed: false,
             truncated: false,
+            trivial_only: false,
             reason,
         }
     }
@@ -4241,6 +4254,21 @@ fn parse_diff(text: &str) -> DiffSignal {
             }
         });
 
+    // Trivial-only: the diff touches nothing but the changelog.
+    // A changelog-only diff changes wording and format only, by
+    // construction — but only when the whole diff was inspected
+    // (a truncated diff may hide anything in its tail) and no
+    // CVE is named (a changelog entry naming a CVE it does not
+    // fix is a content claim, not wording). The `files` check
+    // covers spec, patch, and new-file changes: a touched spec,
+    // patch, or new file never ends in `.changes`.
+    let trivial_only = changelog_changed
+        && !files.is_empty()
+        && files.iter().all(|f| f.ends_with(".changes"))
+        && cve_ids.is_empty()
+        && !tarball_changed
+        && !truncated;
+
     DiffSignal {
         files,
         spec_changed,
@@ -4252,6 +4280,7 @@ fn parse_diff(text: &str) -> DiffSignal {
         cve_ids,
         tarball_changed,
         truncated,
+        trivial_only,
         reason: truncated
             .then_some("diff truncated at the parse cap; uninspected tail".to_string()),
     }
@@ -10581,6 +10610,7 @@ mod tests {
                 version_bump_only: true,
                 tarball_changed: false,
                 truncated: false,
+                trivial_only: false,
                 patches_changed: false,
                 new_files: Vec::new(),
                 changelog_changed: true,
@@ -10683,6 +10713,44 @@ mod tests {
         assert!(diff.changelog_changed);
         assert_eq!(diff.new_version.as_deref(), Some("1.1"));
         assert!(diff.cve_ids.is_empty());
+    }
+
+    #[test]
+    fn parse_diff_trivial_only_changes_only() {
+        let diff = parse_diff(
+            "diff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Fix a typo in the description.\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n",
+        );
+        assert_eq!(diff.files, vec!["foo.changes"]);
+        assert!(diff.changelog_changed);
+        assert!(diff.trivial_only);
+        assert!(!diff.version_bump_only);
+    }
+
+    #[test]
+    fn parse_diff_trivial_only_needs_changes_only() {
+        // A spec touch, a named CVE, and a tarball change each
+        // defeat trivial-only, even when the changelog changed.
+        assert!(!parse_diff(PATCH_DIFF).trivial_only);
+        assert!(!parse_diff(CVE_DIFF).trivial_only);
+        assert!(!parse_diff(OBS_MODIFY_DIFF).trivial_only);
+        assert!(!parse_diff(BUMP_DIFF).trivial_only);
+        assert!(!parse_diff("").trivial_only);
+    }
+
+    #[test]
+    fn parse_diff_trivial_only_needs_full_inspection() {
+        // 10,001 changelog-only files hit the file cap: the diff
+        // is truncated, so the uninspected tail may hold anything
+        // and trivial-only must not fire.
+        let mut text = String::new();
+        for i in 0..MAX_DIFF_FILES + 1 {
+            text.push_str(&format!(
+                "diff --git a/f{i}.changes b/f{i}.changes\n--- a/f{i}.changes\n+++ b/f{i}.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Fix a typo.\n"
+            ));
+        }
+        let diff = parse_diff(&text);
+        assert!(diff.truncated);
+        assert!(!diff.trivial_only);
     }
 
     #[test]
@@ -11710,6 +11778,7 @@ mod tests {
                 version_bump_only: true,
                 tarball_changed: false,
                 truncated: false,
+                trivial_only: false,
                 patches_changed: false,
                 new_files: Vec::new(),
                 changelog_changed: true,
