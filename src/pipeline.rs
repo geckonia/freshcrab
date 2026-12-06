@@ -38,11 +38,11 @@ use crate::queue::{
     ReviewerDiscoveryInstance, ReviewerDiscoveryRecord, SubmissionBaseline,
 };
 use crate::review_queue::{
-    acting_login, classify_records, discover, effective_obs_url, enumerate_instances,
-    freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
-    notify_expired_cooldowns, notify_hotfix_arrivals, own_filings, post_comments, refresh_signals,
-    request_changes, review_stage_ready, ActionBudget, Instance, InstanceScan, PullRequestSource,
-    ReviewStage,
+    act_accept_trivial, acting_login, classify_records, discover, effective_obs_url,
+    enumerate_instances, freshness_token, human_handoff_report, instance_clients,
+    is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
+    post_comments, refresh_signals, request_changes, review_stage_ready, ActionBudget, Instance,
+    InstanceScan, PullRequestSource, ReviewStage,
 };
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
@@ -816,6 +816,73 @@ pub fn run_pipeline_once(
         }
         Err(e) => {
             eprintln!("review queue request-changes stage failed: {e}");
+        }
+    }
+
+    // The review queue starts trivial-fix grace periods (step 7,
+    // accept stage): records whose decided action is
+    // `accept-trivial`, through geectl's pull-request comment
+    // call. The stage is off by default and runs only on its
+    // explicit go-ahead (`review_accept_stage`, which needs the
+    // comment and request-changes stages on); the driver refuses
+    // a misordered stage. Like the comment stage, this runs
+    // before the `report_only` return below — but `report_only`
+    // suppresses it: the stage flags gate whether it acts,
+    // `dry_run` gates whether it writes, and `report_only` stops
+    // it from posting at all. A failure is logged loudly and the
+    // run continues. The skip log fires only when the stage is
+    // otherwise ready: the ordering check runs before the
+    // `report_only` check, so a misordered stage errors in
+    // `act_accept_trivial` below instead of logging a skip it
+    // never took.
+    if config.report_only
+        && config.review_accept_stage
+        && review_stage_ready(config, ReviewStage::Accept).is_ok()
+    {
+        eprintln!("review queue: accept stage skipped: report_only suppresses reviewer writes");
+    }
+    match act_accept_trivial(
+        config,
+        &own_filings,
+        geectl_http,
+        &mut *queue,
+        review_ruleset_path,
+        dry_run,
+        &action_budget,
+        Some(&freshness),
+        now,
+    ) {
+        Ok(report) => {
+            eprintln!(
+                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} failed",
+                report.graces_started,
+                report.posted,
+                report.skipped_unchanged,
+                report.skipped_adopted,
+                report.escalated,
+                report.planned,
+                report.skipped,
+                report.skipped_not_refreshed,
+                report.failed
+            );
+            for instance in &report.instances {
+                if let Some(error) = &instance.error {
+                    if instance.skipped {
+                        eprintln!(
+                            "review queue: {} {} skipped: {error}",
+                            instance.alias, instance.backend
+                        );
+                    } else {
+                        eprintln!(
+                            "review queue: {} {} accept failed: {error}",
+                            instance.alias, instance.backend
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("review queue accept stage failed: {e}");
         }
     }
 
