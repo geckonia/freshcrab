@@ -237,10 +237,12 @@ pub struct Config {
     pub review_comment_stage: bool,
     pub review_request_changes_stage: bool,
     pub review_accept_stage: bool,
-    /// The OBS projects the hygiene sweeps run over (issue #22):
-    /// own devel projects and home projects. Empty (the default)
-    /// means the sweeps run over the home project only; pass
-    /// `--project` to sweep a different project for one run.
+    /// The OBS projects the hygiene sweeps skip (issue #119): an
+    /// explicit exclusion list for exceptions. The swept projects
+    /// come from the authenticated user's project-level
+    /// maintainerships instead; empty (the default) excludes
+    /// nothing. Pass `--project` to sweep a different project for
+    /// one run.
     pub hygiene_projects: Vec<String>,
     /// The central observer's budget settings (the `observer:`
     /// section): the per-lab token and money caps and the per-model
@@ -1164,8 +1166,9 @@ fn valid_package_entry(entry: &str) -> bool {
 
 /// Validate the `hygiene_projects` value at config load: every
 /// entry must be a valid OBS project name (colons allowed:
-/// `devel:languages:python`). An empty list means "the home project
-/// only".
+/// `devel:languages:python`). The list is the exclusion list for
+/// the auto-populated sweep (issue #119); an empty list excludes
+/// nothing.
 fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
     for project in &projects {
         if !valid_obs_name(project) {

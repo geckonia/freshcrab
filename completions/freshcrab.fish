@@ -38,7 +38,7 @@ complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "daemon" -d 'run
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "status" -d 'print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l config -d 'path to config.yaml (default: config.yaml, or the top-level --config when given before hygiene)' -r
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l project -d 'sweep this OBS project (repeatable; overrides hygiene_projects in the config)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l project -d 'sweep this OBS project (repeatable; overrides the auto-populated project list)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -l enforce -d 'run the enforcement sweep instead of the report-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default; pass --live before hygiene for live enforcement (--live is a top-level flag, not a hygiene flag)'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -s h -l help -d 'Print help'

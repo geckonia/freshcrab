@@ -75,7 +75,7 @@ pub enum Commands {
         #[arg(long, value_name = "path")]
         config: Option<String>,
 
-        /// sweep this OBS project (repeatable; overrides hygiene_projects in the config)
+        /// sweep this OBS project (repeatable; overrides the auto-populated project list)
         #[arg(long, value_name = "project")]
         project: Vec<String>,
 

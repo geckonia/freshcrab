@@ -40,7 +40,7 @@ use crate::cleanup::{
 use crate::config::{load_config, Config};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
-use crate::hygiene::resolve_hygiene_projects_from_env;
+use crate::hygiene::resolve_hygiene_projects_for_obs;
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::run_pipeline_once;
@@ -1022,7 +1022,7 @@ pub fn run_cleanup_if_due(
     } else {
         CleanupTrigger::Threshold
     };
-    let projects = match resolve_hygiene_projects_from_env(config, &[]) {
+    let projects = match resolve_hygiene_projects_for_obs(config, &[], obs) {
         Ok(projects) => projects,
         Err(e) => {
             eprintln!("cleanup skipped: cannot resolve sweep projects: {e}");
@@ -1905,11 +1905,12 @@ mod tests {
     /// The `now` for the hygiene wiring tests.
     const HYGIENE_NOW: u64 = 1_700_000_000;
 
-    /// The config for the hygiene wiring tests: a weekly timer and
-    /// one swept project.
+    /// The config for the hygiene wiring tests: a weekly timer.
+    /// The swept project comes from the stubbed membership lookup
+    /// (bob maintains home:alice); `hygiene_projects` is the
+    /// exclusion list now, so it stays empty here.
     fn hygiene_config() -> Config {
-        load_config_text("cleanup_interval_hours: 168\nhygiene_projects:\n  - home:alice\n")
-            .unwrap()
+        load_config_text("cleanup_interval_hours: 168\n").unwrap()
     }
 
     /// An OBS client over a fake, with credentials (the sweeps fail
@@ -1929,7 +1930,11 @@ mod tests {
     /// (openSUSE_Leap_15.6, path target gone) and two live ones.
     fn alice_meta() -> String {
         concat!(
+            // bob maintains the project: the membership lookup
+            // reads the role from this meta, so the stub names him
+            // maintainer — the sweeps read repositories only.
             "<project name=\"home:alice\">",
+            "<person userid=\"bob\" role=\"maintainer\"/>",
             "<repository name=\"openSUSE_Leap_15.6\">",
             "<path project=\"openSUSE:Leap:15.6\" repository=\"standard\"/>",
             "<arch>x86_64</arch></repository>",
@@ -2015,6 +2020,17 @@ mod tests {
             .with(
                 "https://api.opensuse.org/public/source/openSUSE:Factory",
                 "<directory></directory>",
+            )
+            .with(
+                // The membership lookup for bob: no groups, one
+                // maintained project (home:alice). The search page
+                // is short, so the paged read stops after it.
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/project?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                "<collection matches=\"1\"><project name=\"home:alice\"><title>home:alice</title></project></collection>",
             )
             .with(
                 "https://api.opensuse.org/source/home:alice/_meta",
@@ -2326,16 +2342,12 @@ mod tests {
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
         queue.set_notifier(notifier);
-        let http = hygiene_http();
+        // No canned membership responses: the lookup fails at the
+        // group directory, so the resolution fails closed and
+        // nothing is swept.
+        let http = FakeHttpClient::new();
         let obs = obs_with_creds(&http);
         let config = load_config_text("cleanup_interval_hours: 168\n").unwrap();
-        // The daemon resolves projects from the environment: no
-        // config project, no home project, no OSC_USERNAME. No
-        // other test in this binary depends on OSC_USERNAME's
-        // value, so removing it here cannot change another test's
-        // outcome.
-        let saved_osc_username = std::env::var("OSC_USERNAME").ok();
-        std::env::remove_var("OSC_USERNAME");
         let run = run_cleanup_if_due(
             &obs,
             &config,
@@ -2345,9 +2357,6 @@ mod tests {
             &live(),
             false,
         );
-        if let Some(value) = saved_osc_username {
-            std::env::set_var("OSC_USERNAME", value);
-        }
         assert_eq!(run.trigger, Some(CleanupTrigger::Timer));
         assert!(!run.swept);
         assert_eq!(run.newly_qualified, 0);
@@ -2374,7 +2383,7 @@ mod tests {
         let http = hygiene_http();
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
-        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
         let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert_eq!(run.newly_qualified, 2);
@@ -2386,12 +2395,12 @@ mod tests {
 
     #[test]
     fn manual_enforces_the_cli_project_not_the_config_project() {
-        // The --project override selects the swept project: with
-        // the config naming home:bob and the CLI naming home:alice,
-        // the sweep runs in home:alice. If the body re-resolved
-        // with empty overrides it would sweep home:bob (no findings
-        // there) and report nothing qualified — a live run would
-        // then enforce in the wrong project.
+        // The --project override selects the swept project: the
+        // config excludes home:alice, but the CLI names it, so the
+        // sweep runs in home:alice. If the body re-resolved with
+        // empty overrides it would sweep nothing (the exclusion
+        // would empty the lookup result) and report nothing
+        // qualified — a live run would then enforce nowhere.
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -2400,10 +2409,10 @@ mod tests {
         let http = hygiene_http();
         let obs = obs_with_creds(&http);
         let config =
-            load_config_text("cleanup_interval_hours: 168\nhygiene_projects:\n  - home:bob\n")
+            load_config_text("cleanup_interval_hours: 168\nhygiene_projects:\n  - home:alice\n")
                 .unwrap();
         let projects =
-            resolve_hygiene_projects_from_env(&config, &["home:alice".to_string()]).unwrap();
+            resolve_hygiene_projects_for_obs(&config, &["home:alice".to_string()], &obs).unwrap();
         assert_eq!(projects, vec!["home:alice".to_string()]);
         let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
         assert!(run.swept);
@@ -2416,16 +2425,22 @@ mod tests {
         // A sweep that fails (OBS 500) is not a successful empty
         // run: swept is false, the report says ran false, and
         // nothing is recorded or timed — the next trigger retries.
+        // The failure is on the package listing, not the project
+        // meta: the lookup reads the meta too, so a 500 there
+        // would fail the resolution instead of the sweep.
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
         queue.set_notifier(notifier);
-        let http =
-            hygiene_http().with_status("https://api.opensuse.org/source/home:alice/_meta", 500, "");
+        let http = hygiene_http().with_status(
+            "https://api.opensuse.org/public/source/home:alice",
+            500,
+            "",
+        );
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
-        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
         let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert!(!run.swept);
@@ -2476,7 +2491,7 @@ mod tests {
             );
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
-        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
         let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), true, &projects);
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert_eq!(run.due, 2);
@@ -2528,7 +2543,7 @@ mod tests {
             );
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
-        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
         let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), true, &projects);
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert!(run.swept);
@@ -2571,7 +2586,7 @@ mod tests {
         let http = hygiene_http();
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
-        let projects = resolve_hygiene_projects_from_env(&config, &[]).unwrap();
+        let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
         let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert_eq!(run.due, 2);
