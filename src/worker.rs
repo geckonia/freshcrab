@@ -812,6 +812,15 @@ impl<'a> Worker<'a> {
                         };
                     };
                     match crate::gates::pool_route(&input) {
+                        // Update falls through to create: updating
+                        // the already-open own PR is unsupported
+                        // until the gateway exposes a pull-request
+                        // search/update API. Unreachable today —
+                        // the worker passes false for
+                        // own_open_pr_on_base — and a route that
+                        // opens when one is already open fails at
+                        // the create with AlreadyExists, escalated
+                        // as a duplicate for human triage.
                         crate::gates::PoolRoute::Open | crate::gates::PoolRoute::Update => {}
                         crate::gates::PoolRoute::NotReady {
                             build_green,
