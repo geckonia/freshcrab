@@ -323,24 +323,44 @@ pub fn reviewer_discovery_split(
         ..ReviewerDiscovery::default()
     };
     let mut lookups = 0usize;
-    discover_obs_leg(
+    discovery.obs_leg = discover_leg(
         obs_source,
-        meta,
+        PullRequestBackend::Obs,
         obs_user,
         row_limit,
-        &mut lookups,
-        max_detail_lookups,
         packages,
         &mut discovery,
+        &mut |user, summary, discovery| {
+            classify_obs(
+                obs_source,
+                meta,
+                user,
+                summary,
+                &mut lookups,
+                max_detail_lookups,
+                packages,
+                discovery,
+            );
+        },
     );
-    discover_gitea_leg(
+    discovery.gitea_leg = discover_leg(
         gitea_source,
+        PullRequestBackend::Gitea,
         gitea_user,
         row_limit,
-        &mut lookups,
-        max_detail_lookups,
         packages,
         &mut discovery,
+        &mut |user, summary, discovery| {
+            classify_gitea(
+                gitea_source,
+                user,
+                summary,
+                &mut lookups,
+                max_detail_lookups,
+                packages,
+                discovery,
+            );
+        },
     );
     discovery
 }
@@ -369,51 +389,63 @@ fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
     }
 }
 
-/// The OBS leg of reviewer discovery: one search for the open
-/// requests; a failure reads UNKNOWN, never "nothing pending".
-/// Own items are dropped before the row cap, so the cap covers
-/// foreign rows, not the author's own. Scoped (`packages` Some):
-/// the scope decision is made on the fetched detail target in
-/// `classify_obs`, not on the summary — the list entry may
-/// predate a retarget, so only fresh data can drop a row. Scope
-/// is still a pre-filter hint for the cap: rows whose summary
-/// target is in scope sort first, and the cap exempts them (see
-/// `cap_leg`) — only the out-of-scope tail counts against it —
-/// so a busy instance never drops a legitimately in-scope row
-/// before `classify_obs` sees its fresh detail target. A dropped
+/// One discovery-leg driver, parameterized by forge: the OBS and
+/// Gitea legs share this shape and differ only in the backend, the
+/// classifier, and the warning strings. A leg with no identity
+/// (`None`) reads UNKNOWN, never "nothing pending": without an
+/// identity its own items cannot be dropped, so its buckets cannot
+/// be trusted. (`LegOutcome` defaults to `Known`, so the outcome is
+/// returned and the caller assigns it to the leg's field.) A search
+/// failure reads UNKNOWN the same way. Own items are dropped before
+/// the row cap, so the cap covers foreign rows, not the author's
+/// own. Scoped (`packages` Some): the scope decision is made on
+/// the fetched detail target in the classifier, not on the summary
+/// — the list entry may predate a retarget, so only fresh data can
+/// drop a row. Scope is still a pre-filter hint for the cap: rows
+/// whose summary target is in scope sort first, and the cap exempts
+/// them (see `cap_leg`) — only the out-of-scope tail counts against
+/// it — so a busy instance never drops a legitimately in-scope row
+/// before the classifier sees its fresh detail target. A dropped
 /// tail row still truncates the leg: its summary may predate a
 /// retarget into scope, so dropping it unproven would read Known
 /// over a contributor row.
-#[allow(clippy::too_many_arguments)]
-fn discover_obs_leg(
+///
+/// The classifier takes the acting identity as its first argument:
+/// the driver unwraps it, so the closure is never called without
+/// one. `classify_obs` needs the project metadata, `classify_gitea`
+/// does not — that difference lives in the closure, not the driver.
+fn discover_leg(
     source: &dyn PullRequestSource,
-    meta: &dyn ProjectMetaRead,
+    backend: PullRequestBackend,
     user: Option<&str>,
     row_limit: usize,
-    lookups: &mut usize,
-    max_detail_lookups: usize,
     packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
-) {
+    classify: &mut dyn FnMut(&str, &PullRequestSummary, &mut ReviewerDiscovery),
+) -> LegOutcome {
+    let leg = backend.as_str();
+    let name = match backend {
+        PullRequestBackend::Obs => "OBS",
+        PullRequestBackend::Gitea => "Gitea",
+    };
     let Some(user) = user else {
-        let reason = "no acting identity on the OBS arm: own items cannot be dropped".to_string();
+        let reason = format!("no acting identity on the {name} arm: own items cannot be dropped");
         discovery.warnings.push(format!(
-            "WARNING: OBS reviewer-discovery leg UNKNOWN: {reason}"
+            "WARNING: {name} reviewer-discovery leg UNKNOWN: {reason}"
         ));
-        discovery.obs_leg = LegOutcome::Unknown(reason);
-        return;
+        return LegOutcome::Unknown(reason);
     };
     match source.search(&PullRequestSearch {
-        backend: Some(PullRequestBackend::Obs),
+        backend: Some(backend),
         states: vec![PullRequestStatus::Open],
         ..PullRequestSearch::default()
     }) {
         Err(error) => {
             let reason = error.to_string();
             discovery.warnings.push(format!(
-                "WARNING: OBS reviewer-discovery leg UNKNOWN: {reason}"
+                "WARNING: {name} reviewer-discovery leg UNKNOWN: {reason}"
             ));
-            discovery.obs_leg = LegOutcome::Unknown(reason);
+            LegOutcome::Unknown(reason)
         }
         Ok(summaries) => {
             let mut summaries: Vec<PullRequestSummary> = summaries
@@ -425,94 +457,19 @@ fn discover_obs_leg(
             // (stable, so list order is kept within each group),
             // and `cap_leg` exempts them from the cap — only the
             // out-of-scope tail counts against it. Retarget-safe
-            // confirmation stays in `classify_obs`: a row sorted
+            // confirmation stays in the classifier: a row sorted
             // last on a stale summary target still classifies on
             // its fresh detail target when the cap covers it.
             summaries.sort_by_key(|summary| !in_scope(&summary.target.repository, packages));
-            let (kept, truncated) = cap_leg(summaries, row_limit, "obs", packages, discovery);
+            let (kept, truncated) = cap_leg(summaries, row_limit, leg, packages, discovery);
             let shown = kept.len();
             for summary in kept {
-                classify_obs(
-                    source,
-                    meta,
-                    user,
-                    &summary,
-                    lookups,
-                    max_detail_lookups,
-                    packages,
-                    discovery,
-                );
+                classify(user, &summary, discovery);
             }
             if truncated {
-                discovery.obs_leg = LegOutcome::Truncated { shown };
-            }
-        }
-    }
-}
-
-/// The Gitea leg of reviewer discovery: the same shape as the OBS
-/// leg; a failure reads UNKNOWN. Own items are dropped before
-/// the row cap, and scope is decided on the fetched detail
-/// target in `classify_gitea`, like the OBS leg. Scope is a
-/// pre-filter hint for the cap there too: summary-in-scope rows
-/// sort first, and the cap exempts them like the OBS leg — only
-/// the out-of-scope tail counts against it. A dropped tail row
-/// truncates the leg there too: its summary may predate a
-/// retarget into scope.
-fn discover_gitea_leg(
-    source: &dyn PullRequestSource,
-    user: Option<&str>,
-    row_limit: usize,
-    lookups: &mut usize,
-    max_detail_lookups: usize,
-    packages: Option<&BTreeSet<String>>,
-    discovery: &mut ReviewerDiscovery,
-) {
-    let Some(user) = user else {
-        let reason = "no acting identity on the Gitea arm: own items cannot be dropped".to_string();
-        discovery.warnings.push(format!(
-            "WARNING: Gitea reviewer-discovery leg UNKNOWN: {reason}"
-        ));
-        discovery.gitea_leg = LegOutcome::Unknown(reason);
-        return;
-    };
-    match source.search(&PullRequestSearch {
-        backend: Some(PullRequestBackend::Gitea),
-        states: vec![PullRequestStatus::Open],
-        ..PullRequestSearch::default()
-    }) {
-        Err(error) => {
-            let reason = error.to_string();
-            discovery.warnings.push(format!(
-                "WARNING: Gitea reviewer-discovery leg UNKNOWN: {reason}"
-            ));
-            discovery.gitea_leg = LegOutcome::Unknown(reason);
-        }
-        Ok(summaries) => {
-            let mut summaries: Vec<PullRequestSummary> = summaries
-                .into_iter()
-                .filter(|summary| summary.author != user)
-                .collect();
-            // Scope is a pre-filter hint for the cap, not a drop —
-            // see the OBS leg: summary-in-scope rows sort first
-            // (stable), retarget-safe confirmation stays in
-            // `classify_gitea`.
-            summaries.sort_by_key(|summary| !in_scope(&summary.target.repository, packages));
-            let (kept, truncated) = cap_leg(summaries, row_limit, "gitea", packages, discovery);
-            let shown = kept.len();
-            for summary in kept {
-                classify_gitea(
-                    source,
-                    user,
-                    &summary,
-                    lookups,
-                    max_detail_lookups,
-                    packages,
-                    discovery,
-                );
-            }
-            if truncated {
-                discovery.gitea_leg = LegOutcome::Truncated { shown };
+                LegOutcome::Truncated { shown }
+            } else {
+                LegOutcome::Known
             }
         }
     }
