@@ -4655,6 +4655,7 @@ const RULESET_PATHS: &[&str] = &[
     "diff.cve_ids",
     "diff.tarball_changed",
     "diff.truncated",
+    "diff.trivial_only",
     "author.is_own_filing",
     "author.is_package_maintainer",
     "author.first_time_submitter",
@@ -11874,7 +11875,7 @@ mod tests {
     #[test]
     fn ruleset_shipped_file_loads() {
         let ruleset = shipped_ruleset();
-        assert_eq!(ruleset.version, "1");
+        assert_eq!(ruleset.version, "2");
         assert!(
             ruleset.rules.iter().any(|r| r.name == "clean-bump"),
             "shipped ruleset carries the clean-bump rule"
@@ -11882,6 +11883,10 @@ mod tests {
         assert!(
             ruleset.rules.iter().any(|r| r.name == "failed-read"),
             "shipped ruleset carries the failed-read rule"
+        );
+        assert!(
+            ruleset.rules.iter().any(|r| r.name == "trivial-changelog-only"),
+            "shipped ruleset carries the trivial-changelog-only rule"
         );
     }
 
@@ -11898,6 +11903,53 @@ mod tests {
         let verdict = classify(&ruleset, &approved);
         assert_eq!(verdict.tier, "auto");
         assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
+    }
+
+    #[test]
+    fn classify_trivial_changelog_only_is_auto_accept_trivial() {
+        let ruleset = shipped_ruleset();
+        // A changelog-only diff, everything else green: the
+        // trivial rule fires, last, with the accept-trivial
+        // action — the owner gets the grace period, not a merge.
+        let mut snapshot = base_snapshot();
+        snapshot.diff.files = vec!["foo.changes".to_string()];
+        snapshot.diff.spec_changed = false;
+        snapshot.diff.version_bump_only = false;
+        snapshot.diff.trivial_only = true;
+        snapshot.diff.new_version = None;
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "auto");
+        assert_eq!(verdict.action, "accept-trivial");
+        assert_eq!(verdict.rule.as_deref(), Some("trivial-changelog-only"));
+        assert!(verdict.question.is_some());
+    }
+
+    #[test]
+    fn classify_trivial_rule_needs_every_signal_green() {
+        let ruleset = shipped_ruleset();
+        // A trivial diff on a failed build: the failed-build
+        // rule fires first and the trivial rule never sees it.
+        let mut snapshot = base_snapshot();
+        snapshot.diff.files = vec!["foo.changes".to_string()];
+        snapshot.diff.spec_changed = false;
+        snapshot.diff.version_bump_only = false;
+        snapshot.diff.trivial_only = true;
+        snapshot.diff.new_version = None;
+        snapshot.build.status = "any_failed".to_string();
+        snapshot.build.target_status = "all_green".to_string();
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.rule.as_deref(), Some("failed-build-submit"));
+        // A trivial diff with a review outstanding: no rule
+        // covers it, so it escalates to a human.
+        let mut snapshot = base_snapshot();
+        snapshot.diff.files = vec!["foo.changes".to_string()];
+        snapshot.diff.spec_changed = false;
+        snapshot.diff.version_bump_only = false;
+        snapshot.diff.trivial_only = true;
+        snapshot.diff.new_version = None;
+        snapshot.review.state = "changes_requested".to_string();
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.rule.as_deref(), Some("changes-requested"));
     }
 
     #[test]
@@ -12091,7 +12143,7 @@ mod tests {
         assert_eq!(clean_record.tier, "auto");
         assert_eq!(clean_record.action.as_deref(), Some("comment"));
         assert_eq!(clean_record.matched_rule.as_deref(), Some("clean-bump"));
-        assert_eq!(clean_record.ruleset_version.as_deref(), Some("1"));
+        assert_eq!(clean_record.ruleset_version.as_deref(), Some("2"));
         assert_eq!(clean_record.status, "triaged");
         let failed_record = queue.find("default", "obs:124").unwrap();
         assert_eq!(failed_record.tier, "human");
@@ -12418,9 +12470,16 @@ mod tests {
         // instead of staying parked on the old version's say-so.
         let ruleset_v2_path = tmp_path("ruleset-v2");
         let ruleset_v1 = fs::read_to_string("review_ruleset.json").unwrap();
+        let shipped = Ruleset::load_text(&ruleset_v1).unwrap();
+        let next = shipped.version.parse::<u64>().unwrap() + 1;
+        let next_str = next.to_string();
         fs::write(
             &ruleset_v2_path,
-            ruleset_v1.replacen("\"version\": \"1\"", "\"version\": \"2\"", 1),
+            ruleset_v1.replacen(
+                &format!("\"version\": \"{}\"", shipped.version),
+                &format!("\"version\": \"{next}\""),
+                1,
+            ),
         )
         .unwrap();
         let report = {
@@ -12434,7 +12493,7 @@ mod tests {
         let queue = ReviewQueue::new(&mut store);
         let record = queue.find("default", "obs:124").unwrap();
         assert_eq!(record.status, "escalated");
-        assert_eq!(record.ruleset_version.as_deref(), Some("2"));
+        assert_eq!(record.ruleset_version.as_deref(), Some(next_str.as_str()));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(&ruleset_v2_path);
@@ -12514,7 +12573,7 @@ mod tests {
         assert_eq!(item.reference, "obs:124");
         assert_eq!(item.instance, "default");
         assert_eq!(item.tier, "human");
-        assert_eq!(item.ruleset_version.as_deref(), Some("1"));
+        assert_eq!(item.ruleset_version.as_deref(), Some("2"));
         assert!(item.signal_snapshot.is_some());
         assert!(item.question.contains("signal read failed"));
 
