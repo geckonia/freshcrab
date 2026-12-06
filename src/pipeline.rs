@@ -38,7 +38,7 @@ use crate::queue::{
     ReviewerDiscoveryInstance, ReviewerDiscoveryRecord, SubmissionBaseline,
 };
 use crate::review_queue::{
-    act_accept_trivial, acting_login, classify_records, discover, effective_obs_url,
+    act_accept_trivial, act_follow_up, acting_login, classify_records, discover, effective_obs_url,
     enumerate_instances, freshness_token, human_handoff_report, instance_clients,
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
     post_comments, refresh_signals, request_changes, review_stage_ready, ActionBudget, Instance,
@@ -883,6 +883,68 @@ pub fn run_pipeline_once(
         }
         Err(e) => {
             eprintln!("review queue accept stage failed: {e}");
+        }
+    }
+
+    // The follow-up stage (stage 7b): acts on records whose
+    // trivial-fix grace expired, after a human approved the exact
+    // reviewed revision — through geectl's working-copy `commit`.
+    // Like the accept stage, this runs before the `report_only`
+    // return below — but `report_only` suppresses it: the stage
+    // flags gate whether it acts, `dry_run` gates whether it
+    // writes, and `report_only` stops it from writing at all. A
+    // failure is logged loudly and the run continues. The skip
+    // log fires only when the stage is otherwise ready: the
+    // ordering check runs before the `report_only` check, so a
+    // misordered stage errors in `act_follow_up` below instead
+    // of logging a skip it never took.
+    if config.report_only
+        && config.review_follow_up_stage
+        && review_stage_ready(config, ReviewStage::FollowUp).is_ok()
+    {
+        eprintln!("review queue: follow-up stage skipped: report_only suppresses reviewer writes");
+    }
+    match act_follow_up(
+        config,
+        &own_filings,
+        geectl_http,
+        &mut *queue,
+        review_ruleset_path,
+        dry_run,
+        &action_budget,
+        Some(&freshness),
+        now,
+    ) {
+        Ok(report) => {
+            eprintln!(
+                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} skipped, {} not refreshed, {} escalated, {} failed",
+                report.followed_up,
+                report.skipped_unchanged,
+                report.awaiting_approval,
+                report.planned,
+                report.skipped,
+                report.skipped_not_refreshed,
+                report.escalated,
+                report.failed
+            );
+            for instance in &report.instances {
+                if let Some(error) = &instance.error {
+                    if instance.skipped {
+                        eprintln!(
+                            "review queue: {} {} skipped: {error}",
+                            instance.alias, instance.backend
+                        );
+                    } else {
+                        eprintln!(
+                            "review queue: {} {} follow-up failed: {error}",
+                            instance.alias, instance.backend
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("review queue follow-up stage failed: {e}");
         }
     }
 

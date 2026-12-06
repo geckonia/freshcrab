@@ -26,10 +26,11 @@ required-features = ["gen"]
 [features]
 gen = ["dep:clap_complete", "dep:clap_mangen"]
 
-[dev-dependencies]
-tempfile = "3"
-
 [dependencies]
+# Scratch checkout dirs for the stage-7b follow-up write
+# (src/review_queue.rs): a TempDir per write, removed when the
+# write returns, landed or not.
+tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # YAML config parsing (src/config.rs): the documented subset is

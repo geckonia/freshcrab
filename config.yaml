@@ -67,11 +67,13 @@ home_project: ""
 # The review-queue stages (steps 5-7 of issue #21). Each stage is
 # off by default and starts only on an explicit go-ahead, in order:
 # comment-only first, then request-changes, then trivial-fix
-# accept. A later stage refuses to run while an earlier one is
+# accept, then the grace-expiry follow-up (which needs the accept
+# stage on). A later stage refuses to run while an earlier one is
 # off. The kill switch pauses every stage.
 review_comment_stage: false
 review_request_changes_stage: false
 review_accept_stage: false
+review_follow_up_stage: false
 # Projects the hygiene sweeps (`freshcrab hygiene`) skip: an explicit
 # exclusion list for exceptions. The swept projects come from the
 # authenticated user's project-level maintainerships instead (minus

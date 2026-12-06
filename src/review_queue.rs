@@ -167,9 +167,39 @@
 //! `PullRequestClient::comment` library call plus a grace record
 //! on the queue record — a comment and a deadline, never a
 //! merge: the owner gets the grace period to fix the trivial
-//! finding. The follow-up after the grace is a later stage (7b),
-//! not built here: this stage comments and records the grace,
-//! and nothing consumes `grace_until` yet. The tier is a
+//! finding. Stage 7b (the follow-up stage, below) consumes
+//! `grace_until`: once the grace expires, and only after a human
+//! approved the exact reviewed revision, the follow-up writes
+//! the submission's trivial diff into the target package through
+//! geectl's working-copy `commit` — freshcrab builds no
+//! working-copy layer and no live executor of its own. The write
+//! applies the submission's own trivial diff (a changelog-only
+//! change, re-derived trivial-only from a fresh read): the
+//! changed files are read whole from the source package at the
+//! reviewed revision and written into a target checkout at the
+//! recorded target revision, then committed. No build-green gate:
+//! the pre-submit gate suite has no Rust runner yet (issue
+//! #42), so the verification is the rule's already-required
+//! green build plus `commit`'s own service and changelog
+//! gates. An approval authorizes only on the fresh snapshot:
+//! an Approved review by a reviewer other than the acting
+//! identity, on a request still Open with the exact recorded
+//! binding — the binding check is the exact-revision binding,
+//! since the head commit is the binding's source commit. The
+//! approval evidence is recorded on the record (approver,
+//! snapshot, head, review time); the server-side review-event
+//! id stays empty because geectl 0.3.3 exposes none, and is
+//! never invented. Without a verifiable approval the item
+//! waits — skipped, never written. A group or project approval
+//! names the addressee, not the person who accepted — geectl
+//! exposes no acceptor identity for those. The reviewer-role
+//! authority gate is not consulted here (nor in the accept
+//! stage): whether the acting account holds an explicit
+//! reviewer role on the package or project is not read — the
+//! discovery read exists, the stage never uses it. On Gitea
+//! the follow-up cannot run at all (the accept stage escalates
+//! every Gitea record), so a Gitea record that reaches the
+//! stage is escalated for a human. The tier is a
 //! read, not a guess: the maintainers of the target package
 //! (`maintainers(project, package)`, the union of the OBS
 //! `_meta` and git `_maintainership.json` indexes) — a
@@ -186,8 +216,8 @@
 //! binding, like the comment stage. Idempotency is the
 //! fingerprint plus the recorded action, like the comment
 //! stage — and the grace itself: a grace already running for
-//! the current fingerprint is never restarted, and a
-//! fingerprint move starts a fresh grace. The comment carries
+//! the current content fingerprint is never restarted, and a
+//! content move starts a fresh grace. The comment carries
 //! the grace (tier and days, never the absolute deadline, so
 //! the body stays deterministic across runs); the deadline
 //! lives on the record (`grace_until`, `grace_tier`,
@@ -232,15 +262,20 @@ use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaClient, GiteaUser};
-use geectl::obs::{BuildResults, CveId, NamedRole, ObsClient, Request, ResultsQuery, OBS_API_BASE};
+use geectl::obs::{
+    BuildResults, CveId, DevelGuardBypass, NamedRole, ObsClient, Request, ResultsQuery,
+    RevisionSpec, OBS_API_BASE,
+};
 use geectl::pull_request::{
     OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
     PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewComment, ReviewOpinion,
 };
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use tempfile::TempDir;
 
 /// Seconds since the epoch, as a plain string. The queue files are
 /// machine-read first, so an epoch timestamp is enough for ordering
@@ -513,6 +548,17 @@ pub struct ReviewRecord {
     /// Records without a `lock` field load with `None`.
     #[serde(default)]
     pub lock: Option<ItemLock>,
+    /// The mutating action the lock holder recorded before acting
+    /// (see `record_action_intent`): the durable record of a
+    /// possibly-landed write. It lives on the record, not on the
+    /// lock: unlocking (or a crash that leaves the lock behind)
+    /// must never lose the only guard against re-committing the
+    /// same follow-up. Only a reconciled action (`record_action`)
+    /// or a human handoff (`escalate`) clears it; a binding
+    /// change or a classification leaving `accept-trivial` drops
+    /// it with the grace it belonged to.
+    #[serde(default)]
+    pub pending_action_intent: Option<String>,
     /// How many times this record was assigned to a worker.
     /// Survives reclaim: an already-attempted record is
     /// prioritised in the processing schedule. Records without an
@@ -547,8 +593,9 @@ pub struct ReviewRecord {
     /// (the follow-up is stage 7b).
     /// None until the Accept stage starts a grace period for an
     /// `accept-trivial` classification. The grace restarts only
-    /// when the classification fingerprint moves (see
-    /// `grace_fingerprint`).
+    /// when the content fingerprint moves (see
+    /// `content_fingerprint`): a review-only change reposts the
+    /// comment but never re-seeds the grace.
     #[serde(default)]
     pub grace_until: Option<String>,
     /// Which tier the running grace period belongs to:
@@ -556,13 +603,21 @@ pub struct ReviewRecord {
     /// None until a grace period starts.
     #[serde(default)]
     pub grace_tier: Option<String>,
-    /// The classification fingerprint the running grace period
-    /// was started for. A fingerprint move re-opens the grace:
-    /// the record re-classifies and the stage starts a fresh
-    /// grace for the new classification instead of honouring
-    /// the old one.
+    /// The content fingerprint (see `content_fingerprint`) the
+    /// running grace period was started for. A fingerprint move
+    /// re-opens the grace: the record re-classifies and the stage
+    /// starts a fresh grace for the new classification instead of
+    /// honouring the old one.
     #[serde(default)]
     pub grace_fingerprint: Option<String>,
+    /// The time the running grace period started (epoch seconds,
+    /// like `grace_until`): the Accept run that seeded the grace.
+    /// Stored at `set_grace` time so the approval-freshness gate
+    /// reads the seed the grace was seeded with, never one
+    /// re-derived from the hand-editable grace periods (see
+    /// `grace_started_at`). None until a grace period starts.
+    #[serde(default)]
+    pub grace_started: Option<String>,
     /// True when this record is a hotfix (an agent-found small fix,
     /// quick commit and forward): it is processed first, ahead of
     /// the normal queue and behind security, and it bypasses the
@@ -650,6 +705,7 @@ impl ReviewRecord {
             grace_periods: GracePeriods::default(),
             last_checked: now.clone(),
             lock: None,
+            pending_action_intent: None,
             attempts: 0,
             self_filed: false,
             cooldown_until: None,
@@ -657,6 +713,7 @@ impl ReviewRecord {
             grace_until: None,
             grace_tier: None,
             grace_fingerprint: None,
+            grace_started: None,
             hotfix: false,
             hotfix_arrivals: 0,
             hotfix_arrival_notified: false,
@@ -1262,15 +1319,26 @@ pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRec
                 }
             }
             // A grace on a terminal record, or on a record whose
-            // action is not accept-trivial, is dead state:
+            // action is not accept-trivial, is dead state — and so
+            // are the intent and approval that belonged to it:
             // normalize on load so a stale or hand-edited file
-            // cannot carry one forward.
+            // cannot carry one forward. Inert as stored (the
+            // follow-up needs accept-trivial plus a live grace),
+            // but a dead record must not keep a live-looking
+            // intent or approval.
             if record.status == "terminal"
                 || record.action.as_deref() != Some("accept-trivial")
             {
                 record.grace_until = None;
                 record.grace_tier = None;
                 record.grace_fingerprint = None;
+                record.grace_started = None;
+                record.pending_action_intent = None;
+                record.approval_approver = None;
+                record.approval_review_id = None;
+                record.approval_snapshot = None;
+                record.approval_head = None;
+                record.approval_at = None;
             }
             Some(record)
         })
@@ -1305,7 +1373,7 @@ pub struct ApprovalEvidence<'a> {
     pub approver: &'a str,
     pub review_id: Option<&'a str>,
     pub snapshot: &'a str,
-    pub head: &'a str,
+    pub head: Option<&'a str>,
     pub at: Option<&'a str>,
 }
 
@@ -1444,6 +1512,18 @@ impl<'a> ReviewQueue<'a> {
             .and_then(|i| self.records.get(i))
     }
 
+    /// Mutable access to the stored record for (`instance`,
+    /// `reference`), for tests that need to construct states no
+    /// queue method can produce (an unparsable deadline, a grace
+    /// with no fingerprint). Upsert cannot build them: on an
+    /// unchanged binding it refreshes server-derived fields only
+    /// and never copies grace fields from the handed-in record.
+    #[cfg(test)]
+    fn record_mut(&mut self, instance: &str, reference: &str) -> Option<&mut ReviewRecord> {
+        let i = self.position(instance, reference)?;
+        Some(&mut self.records[i])
+    }
+
     /// Insert a record, or refresh the existing one in place.
     /// Returns true when the record is new.
     ///
@@ -1574,10 +1654,17 @@ impl<'a> ReviewQueue<'a> {
                     // stage-7b enforcer to read.
                     let had_grace = existing.grace_until.is_some()
                         || existing.grace_tier.is_some()
-                        || existing.grace_fingerprint.is_some();
+                        || existing.grace_fingerprint.is_some()
+                        || existing.grace_started.is_some();
                     existing.grace_until = None;
                     existing.grace_tier = None;
                     existing.grace_fingerprint = None;
+                    existing.grace_started = None;
+                    // The intent was recorded for the old
+                    // binding's write, so it goes with the grace:
+                    // it must never escalate a follow-up on the
+                    // new binding.
+                    existing.pending_action_intent = None;
                     // The approval was read for the old content's
                     // snapshot, so it goes with the grace: an
                     // approval for content nobody reviewed must
@@ -1667,6 +1754,7 @@ impl<'a> ReviewQueue<'a> {
                     existing.grace_until = None;
                     existing.grace_tier = None;
                     existing.grace_fingerprint = None;
+                    existing.grace_started = None;
                 } else if existing.status == "terminal" {
                     existing.status = "open".to_string();
                     existing.lock = None;
@@ -1726,6 +1814,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_until = None;
                 existing.grace_tier = None;
                 existing.grace_fingerprint = None;
+                existing.grace_started = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -1801,11 +1890,15 @@ impl<'a> ReviewQueue<'a> {
                         && (existing.grace_until.is_some()
                             || existing.grace_tier.is_some()
                             || existing.grace_fingerprint.is_some()
+                            || existing.grace_started.is_some()
+                            || existing.pending_action_intent.is_some()
                             || existing.approval_approver.is_some())
                     {
                         existing.grace_until = None;
                         existing.grace_tier = None;
                         existing.grace_fingerprint = None;
+                        existing.grace_started = None;
+                        existing.pending_action_intent = None;
                         existing.approval_approver = None;
                         existing.approval_review_id = None;
                         existing.approval_snapshot = None;
@@ -1839,10 +1932,14 @@ impl<'a> ReviewQueue<'a> {
     /// (`instance`, `reference`) (step 7): `grace_until` is the
     /// deadline (epoch seconds, as a string, like `updated_at`),
     /// `grace_tier` the tier the grace belongs to, and
-    /// `grace_fingerprint` the classification fingerprint the
+    /// `grace_fingerprint` the content fingerprint the
     /// grace was started for. A fingerprint move re-opens the
     /// grace: the Accept stage starts a fresh grace for the new
     /// classification instead of honouring the old one.
+    /// `started` is the seed time (epoch seconds, the Accept run
+    /// that seeded the grace), stored alongside the deadline so
+    /// the approval-freshness gate reads the seed the grace was
+    /// seeded with (see `grace_started_at`).
     /// Returns false when no such record exists.
     pub fn set_grace(
         &mut self,
@@ -1851,6 +1948,7 @@ impl<'a> ReviewQueue<'a> {
         grace_until: u64,
         tier: &str,
         fingerprint: &str,
+        started: u64,
     ) -> bool {
         let now = now_iso();
         match self.position(instance, reference) {
@@ -1859,6 +1957,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_until = Some(grace_until.to_string());
                 existing.grace_tier = Some(tier.to_string());
                 existing.grace_fingerprint = Some(fingerprint.to_string());
+                existing.grace_started = Some(started.to_string());
                 // A fresh grace starts a fresh cycle: an approval
                 // recorded for the old content must not survive
                 // onto the new grace for the follow-up stage to
@@ -1873,6 +1972,32 @@ impl<'a> ReviewQueue<'a> {
                 existing.approval_snapshot = None;
                 existing.approval_head = None;
                 existing.approval_at = None;
+                existing.last_checked = now.clone();
+                existing.updated_at = now;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Clear the grace on the record for (`instance`, `reference`):
+    /// the follow-up landed, so the deadline must not keep the
+    /// record a follow-up target. The audit line keeps the
+    /// record of when the grace was spent; the follow-up itself
+    /// is in the action history. Returns false when no such
+    /// record exists.
+    pub fn clear_grace(&mut self, instance: &str, reference: &str) -> bool {
+        let now = now_iso();
+        match self.position(instance, reference) {
+            Some(i) => {
+                let existing = &mut self.records[i];
+                existing.grace_until = None;
+                existing.grace_tier = None;
+                existing.grace_fingerprint = None;
+                existing.grace_started = None;
+                existing
+                    .audit_log
+                    .push(format!("{now}: grace cleared (follow-up landed)"));
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -1904,6 +2029,10 @@ impl<'a> ReviewQueue<'a> {
                 existing.escalation_question = question.map(str::to_string);
                 existing.escalation_fingerprint = Some(fingerprint.to_string());
                 existing.lock = None;
+                // The human owns the record now: the intent is
+                // consumed by this handoff, so a later run never
+                // re-escalates over it.
+                existing.pending_action_intent = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 let event = NotifyEvent::blocked_escalated(existing, reason, fingerprint);
@@ -2183,8 +2312,11 @@ impl<'a> ReviewQueue<'a> {
 
     /// Release the assignment lock on the record for (`instance`,
     /// `reference`). Idempotent: an unlocked record stays unlocked.
-    /// Returns false when no such record exists. In dry-run, logs
-    /// the would-do and changes nothing.
+    /// A pending action intent survives the unlock: it is the
+    /// durable guard against re-committing a possibly-landed
+    /// write, cleared only by a reconciled action or an
+    /// escalation. Returns false when no such record exists. In
+    /// dry-run, logs the would-do and changes nothing.
     pub fn unlock_record(&mut self, instance: &str, reference: &str, dry_run: &DryRun) -> bool {
         if !dry_run.allow(&format!("unlock {reference}")) {
             return false;
@@ -2199,8 +2331,15 @@ impl<'a> ReviewQueue<'a> {
 
     /// Record the mutating action the lock holder is about to take:
     /// the durable action intent reclaim checks before
-    /// auto-retrying. Returns false when no such record exists or
-    /// it holds no lock. In dry-run, logs the would-do and changes
+    /// auto-retrying. The intent lives on the record, not on the
+    /// lock: unlocking must never lose the only guard against
+    /// re-committing a possibly-landed write. Returns false when
+    /// no such record exists or it holds no lock. A record that
+    /// already carries an intent keeps it: an intent means a
+    /// previous run may already have acted, so overwriting it
+    /// would lose the only record of a possibly-landed write.
+    /// Callers check `action_intent` first and escalate instead
+    /// of re-acting. In dry-run, logs the would-do and changes
     /// nothing.
     pub fn record_action_intent(
         &mut self,
@@ -2215,22 +2354,32 @@ impl<'a> ReviewQueue<'a> {
         let Some(i) = self.position(instance, reference) else {
             return false;
         };
-        match &mut self.records[i].lock {
-            Some(lock) => {
-                lock.action_intent = Some(intent.to_string());
-                self.records[i].updated_at = now_iso();
-                true
-            }
-            None => false,
+        if self.records[i].lock.is_none() {
+            return false;
         }
+        if self.records[i].pending_action_intent.is_some() {
+            return false;
+        }
+        self.records[i].pending_action_intent = Some(intent.to_string());
+        self.records[i].updated_at = now_iso();
+        true
+    }
+
+    /// The pending action intent on the record, if one was
+    /// recorded: the durable record that a previous run may already
+    /// have acted (see `record_action_intent`). The follow-up arm
+    /// checks this before recording a fresh intent.
+    pub fn action_intent(&self, instance: &str, reference: &str) -> Option<String> {
+        self.find(instance, reference)
+            .and_then(|record| record.pending_action_intent.clone())
     }
 
     /// Reclaim locks that are old and stale (see
     /// `ItemLock::reclaimable`) on records, mirroring
     /// `Queue::reclaim_stale`: a record with no mutating intent
     /// has its lock cleared (its stage is kept — the next sweep
-    /// re-reads signals and re-classifies); a record whose lock
-    /// carries an action intent is escalated for manual handling
+    /// re-reads signals and re-classifies); a record carrying a
+    /// pending action intent is escalated for manual handling
     /// instead — never auto-retried. An intent-carrying record is
     /// parked under the fingerprint of its stored snapshot and
     /// stored ruleset version (see `reclaim_fingerprint`), so the
@@ -2248,11 +2397,11 @@ impl<'a> ReviewQueue<'a> {
                 r.lock
                     .as_ref()
                     .filter(|lock| lock.reclaimable(now))
-                    .map(|lock| {
+                    .map(|_| {
                         (
                             r.instance.clone(),
                             r.reference.clone(),
-                            lock.action_intent.clone(),
+                            r.pending_action_intent.clone(),
                             Self::reclaim_fingerprint(r),
                         )
                     })
@@ -2383,6 +2532,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_until = None;
                 existing.grace_tier = None;
                 existing.grace_fingerprint = None;
+                existing.grace_started = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 Ok(true)
@@ -2415,7 +2565,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.approval_approver = Some(evidence.approver.to_string());
                 existing.approval_review_id = evidence.review_id.map(str::to_string);
                 existing.approval_snapshot = Some(evidence.snapshot.to_string());
-                existing.approval_head = Some(evidence.head.to_string());
+                existing.approval_head = evidence.head.map(str::to_string);
                 existing.approval_at = evidence.at.map(str::to_string);
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
@@ -2655,6 +2805,10 @@ impl<'a> ReviewQueue<'a> {
                 });
                 existing.status = "actioned".to_string();
                 existing.lock = None;
+                // The action landed and is in the history: the
+                // intent it was recorded under is reconciled, so
+                // a later run never escalates over it.
+                existing.pending_action_intent = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -5751,15 +5905,69 @@ pub fn classification_fingerprint(
     snapshot: &SignalSnapshot,
     binding: &Option<ReviewBinding>,
 ) -> String {
+    let mut snapshot = scrubbed_snapshot(snapshot);
+    // `when` on each review is the same class: the server
+    // timestamp of a review event, not the content it classified.
+    // It must be blanked too, or the first serialization after
+    // the field was introduced flips every fingerprint at once
+    // (old files lack the key; new ones emit `"when":null`) and
+    // reposts every comment. This fingerprint is the comment and
+    // escalation identity, not the grace identity (see
+    // `content_fingerprint`), so the blanking never restarts a
+    // grace.
+    snapshot
+        .review
+        .reviews
+        .iter_mut()
+        .for_each(|review| review.when = None);
+    hash_fingerprint(ruleset_version, &snapshot, binding)
+}
+
+/// The content fingerprint: the classification fingerprint with
+/// the review signal blanked whole (reviewer, state, timestamps).
+/// This is the identity a grace period is seeded for: an approval
+/// arrival must not move it, or the Accept stage restarts the
+/// grace on every approval and the approval-freshness gate —
+/// which requires the approval to postdate the grace seed — can
+/// never pass, deadlocking the stage fail-closed. Approval
+/// presence is gated separately by the when-check in the
+/// follow-up arm, so excluding the signal here loses no binding:
+/// heads and content moves still restart the grace through the
+/// binding and the snapshot. The comment dedup and the escalation
+/// fingerprint keep the full classification fingerprint: the
+/// triage comment body names the review state, so a review change
+/// reposts it.
+pub fn content_fingerprint(
+    ruleset_version: &str,
+    snapshot: &SignalSnapshot,
+    binding: &Option<ReviewBinding>,
+) -> String {
+    let mut snapshot = scrubbed_snapshot(snapshot);
+    snapshot.review = ReviewSignal::default();
+    hash_fingerprint(ruleset_version, &snapshot, binding)
+}
+
+/// The snapshot with its per-run fields blanked: the read time
+/// changes on every run and is not server state, and the
+/// freshness token is per-run too — either would flip the
+/// fingerprint on every run and an escalated record would never
+/// stay parked.
+fn scrubbed_snapshot(snapshot: &SignalSnapshot) -> SignalSnapshot {
     let mut snapshot = snapshot.clone();
     snapshot.read_at = String::new();
-    // The freshness token is per-run, not server state: blank it
-    // too, or the fingerprint would change on every run and an
-    // escalated record would never stay parked.
     snapshot.freshness = String::new();
-    // The snapshot and binding are freshcrab's own serialization,
-    // so this cannot fail in practice; a failure hashes the empty
-    // string instead of refusing the run.
+    snapshot
+}
+
+/// Hash a prepared snapshot with the ruleset version and the
+/// binding. The snapshot and binding are freshcrab's own
+/// serialization, so this cannot fail in practice; a failure
+/// hashes the empty string instead of refusing the run.
+fn hash_fingerprint(
+    ruleset_version: &str,
+    snapshot: &SignalSnapshot,
+    binding: &Option<ReviewBinding>,
+) -> String {
     let text = serde_json::to_string(&(ruleset_version, snapshot, binding)).unwrap_or_default();
     // FNV-1a, not std's DefaultHasher: the fingerprint is
     // persisted, and std does not guarantee its hash algorithm
@@ -6424,6 +6632,105 @@ impl ArmSummary<AcceptInstanceReport> for AcceptReport {
         self.graces_started += report.graces_started;
         self.skipped_unchanged += report.skipped_unchanged;
         self.skipped_adopted += report.skipped_adopted;
+        self.skipped_not_refreshed += report.skipped_not_refreshed;
+        self.planned += report.planned;
+        self.skipped += report.skipped_other;
+        self.failed += report.failed;
+        self.escalated += report.escalated;
+    }
+}
+
+/// The outcome of a follow-up run across all instances.
+#[derive(Debug, Default)]
+pub struct FollowUpReport {
+    pub instances: Vec<FollowUpInstanceReport>,
+    pub unscannable: Vec<(String, String)>,
+    /// Follow-up writes landed.
+    pub followed_up: usize,
+    /// Items whose follow-up was already recorded for the current
+    /// fingerprint: skipped, never written twice.
+    pub skipped_unchanged: usize,
+    /// Items whose grace expired but no verifiable approval was
+    /// read on the fresh snapshot: skipped, never written without
+    /// an approval. The item waits for the next run, when a human
+    /// may have approved.
+    pub awaiting_approval: usize,
+    /// Items whose snapshot this run did not refresh: skipped,
+    /// never acted on a stale snapshot.
+    pub skipped_not_refreshed: usize,
+    /// Items whose write would land in dry-run: planned, nothing
+    /// written.
+    pub planned: usize,
+    /// Items skipped for another reason (not actionable, a stale
+    /// verdict, a fresh diff that is no longer trivial-only, a
+    /// failed server read): counted, never written.
+    pub skipped: usize,
+    /// Items whose write failed.
+    pub failed: usize,
+    /// Items escalated for a human: a Gitea record the follow-up
+    /// cannot run on (the accept stage escalates every Gitea
+    /// record, so a Gitea record with an expired grace needs a
+    /// human), an unreconciled action intent, or a failed write
+    /// (validation: deterministic, needs repair; commit: ambiguous,
+    /// may have landed). A failed commit counts in both `failed`
+    /// and `escalated`: it failed and a human owns it now.
+    pub escalated: usize,
+}
+
+/// The outcome of the follow-up stage on one instance on one backend.
+#[derive(Debug, Default)]
+pub struct FollowUpInstanceReport {
+    pub alias: String,
+    pub url: String,
+    pub backend: String,
+    pub followed_up: usize,
+    pub skipped_unchanged: usize,
+    pub awaiting_approval: usize,
+    pub skipped_not_refreshed: usize,
+    pub planned: usize,
+    /// Items skipped for another reason (not actionable, a stale
+    /// verdict, a fresh diff that is no longer trivial-only, a
+    /// failed server read): counted, never written.
+    pub skipped_other: usize,
+    pub failed: usize,
+    pub escalated: usize,
+    /// The follow-up run itself failed (no records acted on this arm).
+    pub error: Option<String>,
+    /// The arm was skipped before any follow-up ran (a misconfigured
+    /// credential set).
+    pub skipped: bool,
+}
+
+impl ArmReport for FollowUpInstanceReport {
+    fn failed(alias: String, url: String, backend: String, error: String, skipped: bool) -> Self {
+        FollowUpInstanceReport {
+            alias,
+            url,
+            backend,
+            error: Some(error),
+            skipped,
+            ..FollowUpInstanceReport::default()
+        }
+    }
+
+    fn set_url(&mut self, url: String) {
+        self.url = url;
+    }
+}
+
+impl ArmSummary<FollowUpInstanceReport> for FollowUpReport {
+    fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
+        self.unscannable = unscannable;
+    }
+
+    fn push_instance(&mut self, report: FollowUpInstanceReport) {
+        self.instances.push(report);
+    }
+
+    fn accumulate(&mut self, report: &FollowUpInstanceReport) {
+        self.followed_up += report.followed_up;
+        self.skipped_unchanged += report.skipped_unchanged;
+        self.awaiting_approval += report.awaiting_approval;
         self.skipped_not_refreshed += report.skipped_not_refreshed;
         self.planned += report.planned;
         self.skipped += report.skipped_other;
@@ -7557,7 +7864,7 @@ pub fn request_changes_on(
 /// re-run acts only on change: a comment already recorded for
 /// the current fingerprint skips, and a comment already on the
 /// server is adopted — but a grace already running for the same
-/// fingerprint is never restarted, and a fingerprint move
+/// content fingerprint is never restarted, and a content move
 /// starts a fresh grace. The stage takes the assignment lock on
 /// each record before the server act and releases it once the
 /// outcome is recorded. The shared action budget caps the run
@@ -7682,6 +7989,135 @@ fn grace_deadline(now: u64, days: u64) -> Option<u64> {
     days.checked_mul(86_400)?.checked_add(now)
 }
 
+/// The time the running grace period started: the seed stored at
+/// `set_grace` time. A stored seed is read, never re-derived from
+/// the hand-editable grace periods — a days edit after seeding
+/// must not shift or reactivate the deadline (fail-open
+/// direction). The stored seed counts only alongside a readable
+/// deadline it precedes; an incoherent pair fails closed. Only a
+/// grace seeded before the seed was recorded (old queue files,
+/// which carry no seed) falls back to the deadline minus the
+/// tier's days. None when neither yields a seed. An
+/// approval given before this time may have been given for an
+/// earlier head — the grace restarts on a fingerprint move, so
+/// the seed is when the current head was classified — but a fast
+/// approval of the current head can predate it too; either way it
+/// cannot be proven to target the current head. The caller fails
+/// closed on None.
+fn grace_started_at(record: &ReviewRecord) -> Option<u64> {
+    let until = record.grace_until.as_deref()?.parse::<u64>().ok()?;
+    if let Some(stored) = record
+        .grace_started
+        .as_deref()
+        .and_then(|seed| seed.parse::<u64>().ok())
+    {
+        if stored <= until {
+            return Some(stored);
+        }
+        return None;
+    }
+    let days = match record.grace_tier.as_deref() {
+        Some("package") => record.grace_periods.package_maintainer_days,
+        Some("project") => record.grace_periods.project_maintainer_days,
+        Some("factory") => record.grace_periods.factory_maintainer_days,
+        _ => return None,
+    };
+    until.checked_sub(days.checked_mul(86_400)?)
+}
+
+/// Parse an approval timestamp to epoch seconds: strict RFC 3339
+/// first, then OBS's naive UTC form (a missing offset means UTC).
+/// OBS review timestamps carry no offset (`2010-12-28T00:11:22`
+/// in geectl's fixtures), while the strict parser refuses them —
+/// every real OBS approval would take the no-timestamp arm and
+/// wait forever. Appending `Z` to a naive value is exact: only a
+/// value with no offset parses after the append, and a value
+/// malformed any other way still fails.
+fn parse_approval_timestamp(value: &str) -> Option<i64> {
+    crate::version::parse_rfc3339_to_epoch(value)
+        .or_else(|| crate::version::parse_rfc3339_to_epoch(&format!("{value}Z")))
+}
+
+/// The clock-skew margin between the forge clock (which stamps
+/// approval times) and the host clock (which stamps the grace
+/// seed and `now`): an approval timestamp within this margin of
+/// either bound is still the approval for the current head.
+const APPROVAL_CLOCK_SKEW_SECS: i64 = 300;
+
+/// The largest single file the follow-up write reads: a
+/// `.changes` file is small text, and an unbounded `cat_bytes`
+/// would let a hostile submission exhaust memory on the read.
+/// Enforced twice: the source listing at the resolved revision
+/// is checked before any byte is read
+/// (`check_follow_up_file_sizes`), and the read itself is
+/// bounded to this cap plus one byte (`read_follow_up_file`),
+/// so an unlisted or unsized file never materializes whole —
+/// the listing is a pre-check, the bounded read is the
+/// enforcement, and the post-read check
+/// (`check_follow_up_file_size`) stays as the authority for a
+/// server that ignores the range.
+const MAX_FOLLOW_UP_FILE_BYTES: usize = 1_048_576;
+
+/// Bytes percent-encoding encodes in an OBS path segment:
+/// everything non-alphanumeric except `-_.~:` — geectl's
+/// path-segment set, so the bounded read builds the same public
+/// source URL `cat_bytes` builds (`:` is the OBS project
+/// separator; `+` is encoded, unlike freshcrab's own
+/// `encode_path`, which passes it through).
+const OBS_PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b':');
+
+/// The non-self approvals in `review`: approved reviews whose
+/// reviewer is not the asked reviewer (the acting identity's own
+/// approval never authorizes its own write), in server order.
+fn non_self_approvals<'a>(review: &'a ReviewSignal, asked: &str) -> Vec<&'a ReviewEntry> {
+    review
+        .reviews
+        .iter()
+        .filter(|r| r.state == "approved" && !reviewer_names(&r.reviewer, asked))
+        .collect()
+}
+
+/// Whether an approval timestamp binds to the running grace: the
+/// approval must postdate the grace seed (an approval given for
+/// an earlier head cannot authorize this one) and must not lie in
+/// the future past the skew margin (the forge clock runs ahead of
+/// the host clock by at most the margin). A missing timestamp or
+/// a missing seed binds nothing.
+fn approval_fresh(at: Option<i64>, seed: Option<u64>, now: u64) -> bool {
+    match (at, seed) {
+        (Some(at), Some(seed)) => {
+            at >= seed as i64 - APPROVAL_CLOCK_SKEW_SECS
+                && at <= now as i64 + APPROVAL_CLOCK_SKEW_SECS
+        }
+        _ => false,
+    }
+}
+
+/// The freshest usable approval in `review`: the first non-self
+/// approval whose timestamp binds to the running grace. A stale
+/// first approval never shadows a fresh later one from another
+/// reviewer, or the record waits forever for a re-approval
+/// nothing prompts. `None` when no approval qualifies.
+fn select_fresh_approval<'a>(
+    review: &'a ReviewSignal,
+    asked: &str,
+    seed: Option<u64>,
+    now: u64,
+) -> Option<&'a ReviewEntry> {
+    non_self_approvals(review, asked).into_iter().find(|r| {
+        approval_fresh(
+            r.when.as_deref().and_then(parse_approval_timestamp),
+            seed,
+            now,
+        )
+    })
+}
+
 /// Start trivial-fix grace periods on the records on one
 /// instance arm whose decided action is `accept-trivial`. Each
 /// record's verdict is re-derived from its snapshot and the
@@ -7712,7 +8148,7 @@ fn grace_deadline(now: u64, days: u64) -> Option<u64> {
 /// is not adopted — a fresh comment posts with the current
 /// duration instead of seeding a grace the owner was never told.
 /// A grace already running for the
-/// current fingerprint is never restarted; a fingerprint move
+/// current content fingerprint is never restarted; a content move
 /// starts a fresh grace. The stage takes the assignment lock on
 /// each record before the server act (`lock_record`, executor
 /// `reviewer`) and releases it once the outcome is recorded,
@@ -7868,11 +8304,43 @@ pub fn accept_trivial_on(
             continue;
         }
         let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
+        // The grace is seeded for the content fingerprint, not
+        // the full one (see `content_fingerprint`): a review-only
+        // change moves the full fingerprint but never the grace.
+        let grace_fingerprint = content_fingerprint(&ruleset.version, &snapshot, &record.binding);
+        // A follow-up already recorded for this content is never
+        // seeded again: the write landed and the grace was spent,
+        // so a fresh grace here would only re-arm a record the
+        // follow-up stage has finished with.
+        if queue.action_recorded(
+            instance_alias,
+            &record.reference,
+            "follow-up",
+            &grace_fingerprint,
+        ) {
+            report.skipped_unchanged += 1;
+            continue;
+        }
+        // Whether a grace already runs for this content: the seed
+        // is only ever written when none runs (below). A
+        // review-only change reposts the comment but leaves the
+        // seed standing — re-seeding would move the seed past the
+        // approval that authorizes the follow-up and stall the
+        // record forever.
+        // A grace whose deadline does not parse is not running:
+        // only a corrupt record can carry one (`set_grace` always
+        // writes a parseable deadline), and treating it as running
+        // would warn forever instead of re-seeding a valid grace.
+        let grace_running = record.grace_fingerprint.as_deref() == Some(grace_fingerprint.as_str())
+            && record
+                .grace_until
+                .as_deref()
+                .is_some_and(|until| until.parse::<u64>().is_ok());
         let comment_done =
             queue.action_recorded(instance_alias, &record.reference, "comment", &fingerprint);
-        // A grace already running for this fingerprint needs
+        // A grace already running for this content needs
         // nothing: the comment is up and the deadline runs.
-        if comment_done && record.grace_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+        if comment_done && grace_running {
             report.skipped_unchanged += 1;
             continue;
         }
@@ -8110,10 +8578,19 @@ pub fn accept_trivial_on(
                 continue;
             }
         }
-        // Start the grace: the comment is up (posted this run,
-        // adopted from the server, or recorded earlier), so the
-        // deadline runs from now. In dry-run the grace is
-        // planned, never started.
+        // Start the grace — unless one already runs for this
+        // content (see `grace_running` above): the comment may
+        // have reposted on a review-only change, but the seed
+        // stands. In dry-run the grace is planned, never started.
+        if grace_running {
+            // The comment is up (posted this run, adopted from
+            // the server, or recorded earlier); the deadline
+            // keeps running from its original seed.
+            if locked {
+                queue.unlock_record(instance_alias, &record.reference, dry_run);
+            }
+            continue;
+        }
         if !dry_run.allow(&format!(
             "accept-trivial grace on {} on {instance_alias}",
             record.reference
@@ -8135,7 +8612,8 @@ pub fn accept_trivial_on(
             &record.reference,
             deadline,
             tier,
-            &fingerprint,
+            &grace_fingerprint,
+            now,
         );
         report.graces_started += 1;
         // Release the lock once the outcome is recorded: the lock
@@ -8146,6 +8624,1273 @@ pub fn accept_trivial_on(
         }
     }
     report
+}
+/// Apply the follow-up write (stage 7b, follow-up stage): records
+/// whose trivial-fix grace expired, on every scannable instance
+/// arm, through geectl's working-copy `commit`. The stage must be
+/// ready (`review_stage_ready`): off runs nothing, a misordered
+/// stage refuses the run. A ruleset that fails to load refuses the
+/// run. In dry-run the run prints what it would do and writes
+/// nothing (no commits, no state file). A failure on one arm is
+/// recorded on that arm and the run continues with the rest; a
+/// failure to enumerate instances or to open/save the queue is
+/// returned to the caller.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget and the freshness token push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+pub fn act_follow_up(
+    config: &Config,
+    own_filings: &[OwnFiling],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut Queue,
+    ruleset_path: &str,
+    dry_run: &DryRun,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+    now: u64,
+) -> Result<FollowUpReport, ReviewQueueError> {
+    if !review_stage_ready(config, ReviewStage::FollowUp)? {
+        return Ok(FollowUpReport::default());
+    }
+    let ruleset = Ruleset::load(ruleset_path)?;
+    let mut queue = ReviewQueue::new(queue);
+    let scan = enumerate_instances()
+        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    act_follow_up_with_scan(
+        config,
+        own_filings,
+        http,
+        &mut queue,
+        dry_run,
+        scan,
+        &ruleset,
+        budget,
+        freshness,
+        now,
+    )
+}
+
+/// Run the follow-up stage over an already-enumerated scan, so
+/// tests drive the per-arm report construction without touching
+/// the real geectl config or environment.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget and the freshness token push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+fn act_follow_up_with_scan(
+    config: &Config,
+    own_filings: &[OwnFiling],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    scan: InstanceScan,
+    ruleset: &Ruleset,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+    now: u64,
+) -> Result<FollowUpReport, ReviewQueueError> {
+    run_arms(
+        http,
+        scan,
+        config,
+        own_filings,
+        queue,
+        dry_run,
+        |source, backend, instance, config, _own_filings, queue, dry_run| {
+            follow_up_trivial_on(
+                source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
+                http,
+            )
+        },
+    )
+}
+
+/// Act on the records on one instance arm whose trivial-fix grace
+/// expired. Each record's verdict is re-derived from its snapshot
+/// and the ruleset: a record whose stored verdict no longer matches
+/// the re-derived one is stale (the ruleset changed since
+/// classification) and is skipped, never acted on. The pull request
+/// is re-read right before acting: only an Open request with the
+/// exact recorded binding gets a follow-up, so a head or base change
+/// or a close between classify and write produces a stale verdict,
+/// never a stale write. The approval is read from the same fresh
+/// snapshot: an Approved review by a reviewer other than the acting
+/// identity, with the review signal `approved` (no outstanding ask
+/// or changes-requested) — without it the item waits for the next
+/// run, never written. The fresh diff is re-derived trivial-only:
+/// a diff that is no longer a changelog-only change is skipped,
+/// never written. The write goes through geectl's working-copy
+/// `commit` (see `follow_up_write_obs`): the changed files are
+/// read whole from the source package at the reviewed revision and
+/// written into a target checkout at the recorded target revision.
+/// On Gitea the follow-up cannot run at all — the accept stage
+/// escalates every Gitea record, so a Gitea record that reaches
+/// the stage is escalated for a human instead of acted on. The
+/// stage takes the assignment lock on each record before the server
+/// act (`lock_record`, executor `reviewer`) and releases it once
+/// the outcome is recorded, mirroring the dispatcher's queue-item
+/// locking: a record locked by another executor is skipped, never
+/// stolen. Stale record locks are reclaimed at the start of the arm,
+/// like the dispatcher's per-run reclaim. A snapshot this run did
+/// not refresh is stale: the acting stage skips it, like
+/// classification does, so a refresh outage for an instance never
+/// leaves last run's signals driving an action. The stage dispatches
+/// from the actionable list (see `ReviewQueue::actionable_prioritized`):
+/// targets run in effective-priority order, and a record still in its
+/// self-filed cooldown is never acted on — the cooldown is a timer
+/// before the reviewer acts. Records already actioned still re-scan:
+/// their skip accounting is re-verification, not a new action. The
+/// shared action budget caps the run and paces the writes; repeated
+/// failures stop the arm. A follow-up already recorded for the
+/// current fingerprint is never written twice; the grace is cleared
+/// once the write lands, so the record stops being a target.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget and the freshness token push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+pub fn follow_up_trivial_on(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &Instance,
+    queue: &mut ReviewQueue,
+    config: &Config,
+    now: u64,
+    dry_run: &DryRun,
+    ruleset: &Ruleset,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+    http: &dyn geectl::http::HttpClient,
+) -> FollowUpInstanceReport {
+    let instance_alias = &instance.alias;
+    let mut report = FollowUpInstanceReport {
+        alias: instance_alias.to_string(),
+        backend: backend.as_str().to_string(),
+        ..FollowUpInstanceReport::default()
+    };
+    // Lock recovery, like the dispatcher's per-run reclaim: locks
+    // a crashed run left behind are reclaimed (requeued, or parked
+    // when they carry an unreconciled action intent) before the arm
+    // acts, so a stale lock never pins a record past a restart.
+    let reclaimed = queue.reclaim_stale_records(now, dry_run);
+    if dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
+        eprintln!(
+            "reclaimed {} stale record locks ({} requeued, {} parked with unreconciled intent)",
+            reclaimed.requeued + reclaimed.parked,
+            reclaimed.requeued,
+            reclaimed.parked
+        );
+    }
+    let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+    // The acting identity is resolved once per arm, not once per
+    // record, so a flaky `whoami` cannot change the approval
+    // decision mid-arm.
+    let acting = acting_login(source, backend, instance);
+    // The daemon core dispatches from `actionable_prioritized`
+    // (see `ReviewQueue::actionable_prioritized`): the stage
+    // takes its targets in that order — effective priority,
+    // already-attempted first, hotfix first behind security — so
+    // the shared action budget is spent on the highest-priority
+    // items first. Records already actioned still re-scan, in
+    // queue order after the actionable ones: their skip
+    // accounting is re-verification, not a new action.
+    let actionable: Vec<ReviewRecord> = queue
+        .actionable_prioritized(config, now)
+        .into_iter()
+        .cloned()
+        .collect();
+    let mut targets: Vec<ReviewRecord> = queue
+        .entries()
+        .iter()
+        .filter(|r| {
+            r.instance == *instance_alias
+                && r.backend == backend.as_str()
+                && r.status != "terminal"
+                && r.status != "escalated"
+                && r.action.as_deref() == Some("accept-trivial")
+                && r.grace_until
+                    .as_ref()
+                    .is_some_and(|until| match until.parse::<u64>() {
+                        // Expired: a target. Unparsable: also a target,
+                        // so the loop can warn and fail closed instead
+                        // of silently dropping the record with no
+                        // repair path.
+                        Ok(t) => now >= t,
+                        Err(_) => true,
+                    })
+        })
+        .cloned()
+        .collect();
+    targets.sort_by_key(|r| {
+        actionable
+            .iter()
+            .position(|a| a.instance == r.instance && a.reference == r.reference)
+            .unwrap_or(usize::MAX)
+    });
+    for (i, record) in targets.iter().enumerate() {
+        // A grace deadline that does not parse is a target (see
+        // the filter above), never silently dropped: warn and
+        // fail closed.
+        let grace_deadline = match record
+            .grace_until
+            .as_deref()
+            .and_then(|until| until.parse::<u64>().ok())
+        {
+            Some(t) => t,
+            None => {
+                eprintln!(
+                    "warning: unparsable grace_until {:?} for {} on {instance_alias}; skipping",
+                    record.grace_until, record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        if now < grace_deadline {
+            continue;
+        }
+        // A record still in its self-filed cooldown is never
+        // acted on: the cooldown is a timer before the reviewer
+        // acts, and the actionable list excludes it. Records
+        // already actioned re-scan regardless: the cooldown
+        // expired before they were acted on (or a hotfix
+        // bypassed it), and their skip accounting is
+        // re-verification, not a new action.
+        if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+            report.skipped_other += 1;
+            continue;
+        }
+        let Some(stored) = &record.signal_snapshot else {
+            report.skipped_other += 1;
+            continue;
+        };
+        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse stored signal snapshot for {} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        // A snapshot this run did not refresh is stale: skip it
+        // rather than acting on last run's signals after a
+        // failed refresh.
+        if let Some(token) = freshness {
+            if snapshot.freshness != token {
+                eprintln!(
+                    "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
+                    record.reference
+                );
+                report.skipped_not_refreshed += 1;
+                continue;
+            }
+        }
+        let reference: PullRequestRef = match record.reference.parse() {
+            Ok(reference) => reference,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse stored review ref {:?} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        // Re-derive the verdict: the stored one may be stale.
+        let verdict = classify(ruleset, &snapshot);
+        if verdict.action != "accept-trivial"
+            || verdict.tier != record.tier
+            || verdict.rule.as_deref() != record.matched_rule.as_deref()
+        {
+            eprintln!(
+                "warning: stored verdict for {} on {instance_alias} no longer matches the ruleset; skipping",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
+        // The grace comparison reads the content fingerprint, not
+        // the full one: an approval arrival must not move it (see
+        // `content_fingerprint`).
+        let grace_fingerprint = content_fingerprint(&ruleset.version, &snapshot, &record.binding);
+        // The content fingerprint must still match the one the grace was
+        // seeded with: a drift that preserves the binding and the
+        // verdict is still a content change, and the invariant is
+        // that a fingerprint move re-opens grace. Enforcing under
+        // the old deadline would write on content the approval
+        // never saw. A missing fingerprint is an incomplete grace:
+        // fail closed the same way.
+        if record.grace_fingerprint.as_deref() != Some(grace_fingerprint.as_str()) {
+            if record.grace_fingerprint.is_none() {
+                eprintln!(
+                    "warning: grace for {} on {instance_alias} has no fingerprint; skipping (incomplete grace)",
+                    record.reference
+                );
+            } else {
+                eprintln!(
+                    "warning: fingerprint for {} on {instance_alias} moved since grace was seeded; skipping",
+                    record.reference
+                );
+            }
+            report.skipped_other += 1;
+            continue;
+        }
+        // A follow-up already recorded for this content
+        // fingerprint is never written twice: the dedup key is
+        // the content fingerprint, like the grace — a review-only
+        // change after the write must not defeat exactly-once.
+        if queue.action_recorded(
+            instance_alias,
+            &record.reference,
+            "follow-up",
+            &grace_fingerprint,
+        ) {
+            report.skipped_unchanged += 1;
+            continue;
+        }
+        // Live binding and status re-check, right before acting:
+        // the pull request is re-read and its fresh binding
+        // compared with the recorded one — a head or base change
+        // or a close between classify and write produces a stale
+        // verdict, so anything but Open with the exact recorded
+        // binding fails closed and the item is skipped. The skip
+        // is the whole response: the next refresh re-classifies
+        // the new head (a binding move during the cycle is a
+        // cancellation, and the new head starts its own grace
+        // and approval cycle). The design's "re-classifies and
+        // escalates" escalation is not implemented: a
+        // post-approval move waits for a fresh approval instead
+        // (the approval timestamp gates it below), and escalating
+        // every during-grace move would contradict the
+        // cancellation rule.
+        let Some(stored_binding) = &record.binding else {
+            eprintln!(
+                "warning: no binding recorded for {} on {instance_alias}; skipping (cannot re-check before acting)",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        };
+        let fresh = match source.show(&reference) {
+            Ok(pr) => pr,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot re-read {} on {instance_alias}: {e}; skipping (never act unverified)",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        if fresh.status != PullRequestStatus::Open {
+            eprintln!(
+                "warning: {} on {instance_alias} is no longer open ({}); skipping",
+                record.reference,
+                fresh.status.as_str()
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        if binding_of(&fresh) != *stored_binding {
+            eprintln!(
+                "warning: binding for {} on {instance_alias} changed since classification; skipping",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        // On Gitea the follow-up cannot run: the accept stage
+        // escalates every Gitea record, so a Gitea record with
+        // an expired grace needs a human, never a write.
+        if !matches!(backend, PullRequestBackend::Obs) {
+            let reason =
+                "cannot apply the follow-up on Gitea: the accept stage escalates every Gitea record, so a Gitea record with an expired grace needs a human";
+            queue.escalate(
+                instance_alias,
+                &record.reference,
+                reason,
+                verdict.question.as_deref(),
+                &fingerprint,
+            );
+            report.escalated += 1;
+            continue;
+        }
+        // The approval, read from the same fresh snapshot: the
+        // review signal must be `approved` (an approval with no
+        // outstanding ask or changes-requested) and the approver
+        // a reviewer other than the acting identity. The reviewer
+        // string is the forge's review addressee (`user <login>`,
+        // `group <name>`, `project <p>` on OBS — never a bare
+        // login), so the exclusion compares against the asked
+        // form (`asked_reviewer_for` + `reviewer_names`), never
+        // against the bare login: a bare comparison would let
+        // the acting account's own approval authorize the write
+        // ("user freshcrab" != "freshcrab"). The acting identity
+        // must resolve, or the approval is unverifiable and the
+        // item waits. A group or project approval authorizes —
+        // the forge names no acceptor for one, so the recorded
+        // approver is the addressee, not a person — and the forge
+        // carries no bot flag on a review either, so a second
+        // automation approving would also authorize. The binding
+        // check above is the exact-revision binding — the head
+        // commit is the binding's source commit — so an approval
+        // on this snapshot approves this revision. OBS reviews
+        // carry no revision of their own, so a stale approval
+        // (given before the current head) is bound only through
+        // its timestamp: the gate below requires the approval to
+        // postdate the start of the running grace period, which
+        // restarts on a fingerprint move. Without a verifiable
+        // approval the item waits for the next run, never written.
+        let Some(acting_login) = acting.as_deref() else {
+            eprintln!(
+                "warning: cannot resolve the acting identity for {instance_alias}; skipping follow-up on {} (approval unverifiable)",
+                record.reference
+            );
+            report.awaiting_approval += 1;
+            continue;
+        };
+        let asked = asked_reviewer_for(backend, acting_login);
+        let fresh_review = review_state(&fresh);
+        // The gate binds on a timestamp, so several approvals need
+        // a fresh one to win: a stale first approval must not shadow
+        // a fresh later one from another reviewer, or the record
+        // waits forever for a re-approval nothing prompts. Fall back
+        // to the first approved review so the staleness warning
+        // below still names an approval.
+        let grace_seed = grace_started_at(record);
+        let approver = if fresh_review.state == "approved" {
+            // The gate binds on a timestamp, so several approvals need
+            // a fresh one to win: a stale first approval must not shadow
+            // a fresh later one from another reviewer, or the record
+            // waits forever for a re-approval nothing prompts. Fall back
+            // to the first approved review so the staleness warning
+            // below still names an approval.
+            let approved = non_self_approvals(&fresh_review, &asked);
+            select_fresh_approval(&fresh_review, &asked, grace_seed, now)
+                .or(approved.first().copied())
+        } else {
+            None
+        };
+        let Some(approver) = approver else {
+            eprintln!(
+                "warning: no verifiable human approval for {} on {instance_alias}; skipping (grace expired, approval pending)",
+                record.reference
+            );
+            report.awaiting_approval += 1;
+            continue;
+        };
+        // The approval must bind to the current head: OBS reviews
+        // carry no revision, so the reviewer's timestamp is the
+        // only binding. An approval given before the running grace
+        // started may have been given for an earlier head — the
+        // grace restarts on a fingerprint move, so the seed time
+        // is when the current head was classified — but a fast
+        // approval of the current head can predate it too; either
+        // way it cannot be proven to target the current head, so
+        // it cannot authorize this one. An approval with no
+        // server timestamp cannot be bound at all. Either way the
+        // item waits for a fresh approval, never written on a
+        // stale one.
+        let approval_at = approver.when.as_deref().and_then(parse_approval_timestamp);
+        let (approval_is_fresh, stale_reason) = match (approval_at, grace_seed) {
+            (Some(_), Some(_)) if approval_fresh(approval_at, grace_seed, now) => (true, ""),
+            (None, _) => (false, "has no usable timestamp"),
+            (Some(_), None) => (false, "grace start is underivable"),
+            (Some(_), Some(_)) => (
+                false,
+                "is outside the freshness window for the running grace",
+            ),
+        };
+        if !approval_is_fresh {
+            eprintln!(
+                "warning: approval for {} on {instance_alias} {stale_reason}; skipping (grace expired, approval pending)",
+                record.reference
+            );
+            report.awaiting_approval += 1;
+            continue;
+        }
+        // The fresh diff is re-derived trivial-only: a diff that
+        // is no longer a changelog-only change is skipped, never
+        // written — the submission moved past the trivial fix the
+        // grace was seeded for.
+        let fresh_diff = match source.diff(&reference) {
+            Ok(diff) => parse_diff(&diff),
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot re-read the diff for {} on {instance_alias}: {e}; skipping (never write unverified)",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        if !fresh_diff.trivial_only
+            || fresh_diff.files.is_empty()
+            || !fresh_diff.files.iter().all(|f| f.ends_with(".changes"))
+        {
+            eprintln!(
+                "warning: fresh diff for {} on {instance_alias} is no longer trivial-only; skipping",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
+        // Take the assignment lock before the server act: the
+        // reviewer owns the record while it writes, and a record
+        // locked by another executor is skipped, never stolen
+        // (mirroring the dispatcher's queue-item lock).
+        let mut locked = false;
+        let mut stop_arm = false;
+        match queue.lock_record(
+            instance_alias,
+            &record.reference,
+            REVIEWER_EXECUTOR,
+            now,
+            dry_run,
+        ) {
+            Ok(true) => {
+                locked = true;
+            }
+            Ok(false) => {
+                // No lock taken: in live mode the record is
+                // gone from the queue, so the write below must
+                // not run without it; in dry-run the planned
+                // path below records nothing either way.
+                if dry_run.live() {
+                    eprintln!(
+                        "warning: record {} on {instance_alias} is gone from the queue; skipping",
+                        record.reference
+                    );
+                    report.skipped_other += 1;
+                    continue;
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot lock {} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+        }
+        if !budget.can_spend(queue) {
+            eprintln!(
+                "warning: review action budget exhausted; skipping follow-up on {} on {instance_alias}",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.skipped_other += 1;
+            continue;
+        }
+        if !dry_run.allow(&format!(
+            "follow-up write on {} on {instance_alias}",
+            record.reference
+        )) {
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            budget.spend();
+            report.planned += 1;
+            continue;
+        }
+        budget.pace();
+        // A pending intent means a previous run recorded it and
+        // may already have committed: the crash window is between
+        // the commit and the save below, and the lock is
+        // re-heartbeated by the next run long before it is old
+        // enough to reclaim. Re-committing would duplicate the
+        // follow-up, so the record escalates for manual handling
+        // instead — the human checks whether the write landed.
+        // (Reclaim parks intent-carrying records the same way
+        // once they are old enough; this covers the window
+        // before that.)
+        if let Some(intent) = queue.action_intent(instance_alias, &record.reference) {
+            eprintln!(
+                "warning: follow-up on {} on {instance_alias} already has an unreconciled action intent ({intent}); escalating instead of re-committing",
+                record.reference
+            );
+            queue.escalate(
+                instance_alias,
+                &record.reference,
+                &format!("unreconciled action intent: {intent}"),
+                verdict.question.as_deref(),
+                &fingerprint,
+            );
+            report.escalated += 1;
+            continue;
+        }
+        // Re-read the request immediately before writing: the
+        // first read and the commit are separated by the diff
+        // re-read, the lock, the budget, and the intent save, and
+        // a close, a head move, or a withdrawn approval in that
+        // window would otherwise authorize a write on a request
+        // that no longer matches. The re-read must show the same
+        // Open request with the exact recorded binding and a fresh
+        // non-self approval, or the item waits — a mismatch skips
+        // without recording an intent, so the next run re-checks
+        // instead of escalating a record nothing wrote.
+        let fresh_again = match source.show(&reference) {
+            Ok(pr) => pr,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot re-read {} on {instance_alias} before the write: {e}; skipping (never act unverified)",
+                    record.reference
+                );
+                queue.unlock_record(instance_alias, &record.reference, dry_run);
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        if fresh_again.status != PullRequestStatus::Open {
+            eprintln!(
+                "warning: {} on {instance_alias} is no longer open ({}); skipping before the write",
+                record.reference,
+                fresh_again.status.as_str()
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.skipped_other += 1;
+            continue;
+        }
+        if binding_of(&fresh_again) != *stored_binding {
+            eprintln!(
+                "warning: binding for {} on {instance_alias} changed since the first read; skipping before the write",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.skipped_other += 1;
+            continue;
+        }
+        let fresh_review_again = review_state(&fresh_again);
+        let approver_again = if fresh_review_again.state == "approved" {
+            select_fresh_approval(&fresh_review_again, &asked, grace_seed, now)
+        } else {
+            None
+        };
+        let Some(approver_again) = approver_again else {
+            eprintln!(
+                "warning: no fresh non-self approval for {} on {instance_alias} on the re-read; skipping (grace expired, approval pending)",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.awaiting_approval += 1;
+            continue;
+        };
+        // The write is authorized by the re-read approval, not the
+        // first read's: the evidence records the head and approver
+        // the write actually relied on.
+        let approver = approver_again;
+        let fresh_review = review_state(&fresh_again);
+        // The deterministic checks run before the intent is
+        // persisted: a record that would fail them must escalate
+        // without leaving an intent for the next run to reconcile.
+        // The size cap is not among them — it needs the read, so
+        // it fires in the write, and the escalation there consumes
+        // the intent.
+        if let Err(FollowUpWriteError::Validation(reason)) =
+            validate_follow_up_inputs(stored_binding, &fresh_diff.files)
+        {
+            eprintln!(
+                "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            queue.escalate(
+                instance_alias,
+                &record.reference,
+                &format!("follow-up write invalid: {reason}"),
+                verdict.question.as_deref(),
+                &fingerprint,
+            );
+            report.escalated += 1;
+            continue;
+        }
+        // Record the intent before writing: a crash between
+        // the commit and the save below would otherwise lose the
+        // action record, and the next run would commit the same
+        // follow-up again. The intent is persisted now, so a crash
+        // leaves a parked record the next run escalates instead of
+        // re-writing. No write without a durable intent.
+        if !queue.record_action_intent(
+            instance_alias,
+            &record.reference,
+            &format!("follow-up write on {}", record.reference),
+            dry_run,
+        ) {
+            eprintln!(
+                "warning: cannot record the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.skipped_other += 1;
+            continue;
+        }
+        if queue.save(dry_run).is_err() {
+            eprintln!(
+                "warning: cannot persist the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.skipped_other += 1;
+            continue;
+        }
+        let message = format!(
+            "Apply the approved trivial fix for {} (approved by {})",
+            record.reference, approver.reviewer
+        );
+        match follow_up_write_obs(
+            http,
+            instance,
+            stored_binding,
+            &fresh_diff.files,
+            &message,
+            &geectl_dry,
+        ) {
+            Ok(landed) => {
+                // The dedup key is the content fingerprint (see
+                // the check above): the write is for this content,
+                // whatever the review signal says now.
+                if !queue.record_action(
+                    instance_alias,
+                    &record.reference,
+                    "follow-up",
+                    &landed,
+                    &grace_fingerprint,
+                ) {
+                    eprintln!(
+                        "warning: could not record the landed follow-up for {} on {instance_alias} (record gone)",
+                        record.reference
+                    );
+                }
+                queue.clear_grace(instance_alias, &record.reference);
+                // Record the approval evidence for the landed
+                // write only: the approval was read from the fresh
+                // snapshot at this fingerprint and head, and the
+                // write above is the act it authorizes. Recording
+                // it before the write would leave evidence for a
+                // write that never landed. The review-event id
+                // stays empty — geectl 0.3.3 exposes none.
+                match queue.record_approval(
+                    instance_alias,
+                    &record.reference,
+                    ApprovalEvidence {
+                        approver: &approver.reviewer,
+                        review_id: None,
+                        snapshot: &fingerprint,
+                        head: fresh_review.head_commit.as_deref(),
+                        at: approver.when.as_deref(),
+                    },
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => eprintln!(
+                        "warning: could not record the approval evidence for {} on {instance_alias} (record gone)",
+                        record.reference
+                    ),
+                    Err(e) => eprintln!(
+                        "warning: could not record the approval evidence for {} on {instance_alias}: {e}",
+                        record.reference
+                    ),
+                }
+                budget.spend();
+                report.followed_up += 1;
+            }
+            Err(FollowUpWriteError::Validation(reason)) => {
+                // Deterministic and pre-write: the record would
+                // fail identically on every retry, so it escalates
+                // for a human to repair instead of warning forever.
+                // The recorded intent is consumed by the escalation.
+                eprintln!(
+                    "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
+                    record.reference
+                );
+                queue.escalate(
+                    instance_alias,
+                    &record.reference,
+                    &format!("follow-up write invalid: {reason}"),
+                    verdict.question.as_deref(),
+                    &fingerprint,
+                );
+                report.escalated += 1;
+            }
+            Err(FollowUpWriteError::Commit(reason)) => {
+                // Ambiguous: the write may have landed despite the
+                // error, so the record must not auto-retry and
+                // re-commit. It escalates for a human to check
+                // whether the write landed; the recorded intent is
+                // consumed by the escalation.
+                eprintln!(
+                    "warning: cannot apply the follow-up on {} on {instance_alias}: {reason}; escalating",
+                    record.reference
+                );
+                queue.escalate(
+                    instance_alias,
+                    &record.reference,
+                    &format!(
+                        "follow-up write failed: {reason} (may have landed; check before retrying)"
+                    ),
+                    verdict.question.as_deref(),
+                    &fingerprint,
+                );
+                report.escalated += 1;
+                report.failed += 1;
+                if budget.note_failed() {
+                    report.skipped_other += targets.len() - i - 1;
+                    stop_arm = true;
+                }
+            }
+        }
+        // Release the lock once the outcome is recorded: the lock
+        // is the assignment marker while the reviewer acts, not a
+        // status — a recorded outcome needs no lock.
+        if locked {
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+        }
+        if stop_arm {
+            break;
+        }
+    }
+    report
+}
+
+/// The two ways the follow-up write can fail: `Validation` is a
+/// deterministic per-record input check (the binding, the
+/// revisions, or a file name that escapes the checkout) that will
+/// fail the same way on every retry, so the caller escalates it
+/// for a human to repair instead of warning forever, and never
+/// burns the action budget on it; `Commit` is everything else
+/// (credentials, the client, the checkout, the read, or the
+/// commit itself) and keeps the existing failed path, budget
+/// strike included.
+#[derive(Debug)]
+enum FollowUpWriteError {
+    Validation(String),
+    Commit(String),
+}
+
+/// The deterministic inputs a follow-up write needs, checked
+/// before anything is persisted or read from the server: the two
+/// repositories split into project/package, the recorded
+/// revisions parsed when the binding carries them, and every diff
+/// file name flat (a name with a separator or a leading dot would
+/// write outside the checkout). The caller runs this before
+/// recording the intent, so a record that fails it escalates
+/// without leaving an intent behind; the write runs it again, so
+/// it never acts on unvalidated inputs.
+#[derive(Debug)]
+struct ValidatedWriteInputs {
+    source: (String, String),
+    target: (String, String),
+    source_rev: Option<RevisionSpec>,
+    target_rev: Option<RevisionSpec>,
+}
+
+fn validate_follow_up_inputs(
+    binding: &ReviewBinding,
+    files: &[String],
+) -> Result<ValidatedWriteInputs, FollowUpWriteError> {
+    let Some((source_project, source_package)) = split_project_package(&binding.source_repository)
+    else {
+        return Err(FollowUpWriteError::Validation(format!(
+            "source repository {:?} does not split into project/package",
+            binding.source_repository
+        )));
+    };
+    let Some((target_project, target_package)) = split_project_package(&binding.target_repository)
+    else {
+        return Err(FollowUpWriteError::Validation(format!(
+            "target repository {:?} does not split into project/package",
+            binding.target_repository
+        )));
+    };
+    let source_rev = match &binding.source_commit {
+        Some(commit) => Some(RevisionSpec::parse(commit).map_err(|e| {
+            FollowUpWriteError::Validation(format!(
+                "cannot parse the source revision {commit:?}: {e}"
+            ))
+        })?),
+        None => None,
+    };
+    let target_rev = match &binding.target_commit {
+        Some(commit) => Some(RevisionSpec::parse(commit).map_err(|e| {
+            FollowUpWriteError::Validation(format!(
+                "cannot parse the target revision {commit:?}: {e}"
+            ))
+        })?),
+        None => None,
+    };
+    for file in files {
+        if file.contains('/') || file.contains('\\') || file.starts_with('.') || file == ".." {
+            return Err(FollowUpWriteError::Validation(format!(
+                "refusing a diff file name that escapes the checkout: {file:?}"
+            )));
+        }
+    }
+    Ok(ValidatedWriteInputs {
+        source: (source_project.to_string(), source_package.to_string()),
+        target: (target_project.to_string(), target_package.to_string()),
+        source_rev,
+        target_rev,
+    })
+}
+
+/// Resolve the revision a write reads or checks out at: the
+/// binding's recorded revision when geectl supplied one, else the
+/// package's current expanded revision read live (`list_files`
+/// carries the listing's `srcmd5`, the stable tree identity the
+/// entries belong to). Geectl never supplies a target revision
+/// for an OBS request — the target commit is always `None` — and
+/// an unpinned source carries none either, so a write that
+/// demanded a recorded revision could never land on a real
+/// request. A recorded revision that does not parse is a
+/// deterministic `Validation` (see `validate_follow_up_inputs`);
+/// a live read that fails or carries no srcmd5 is a `Commit` —
+/// the server, not the record, is at fault. The resolved revision
+/// pins the read: files read at it are exactly the files listed,
+/// never a newer revision that landed between the listing and
+/// the read.
+fn resolve_write_revision(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    recorded: Option<RevisionSpec>,
+    side: &str,
+) -> Result<RevisionSpec, FollowUpWriteError> {
+    if let Some(rev) = recorded {
+        return Ok(rev);
+    }
+    let listing = client
+        .list_files(project, package, None, false)
+        .map_err(|e| {
+            FollowUpWriteError::Commit(format!(
+                "cannot list {project}/{package} to resolve the {side} revision: {e}"
+            ))
+        })?;
+    let Some(srcmd5) = listing.srcmd5 else {
+        return Err(FollowUpWriteError::Commit(format!(
+            "the {project}/{package} listing carries no srcmd5 to resolve the {side} revision"
+        )));
+    };
+    RevisionSpec::parse(&srcmd5).map_err(|e| {
+        FollowUpWriteError::Commit(format!(
+            "cannot parse the live {side} revision {srcmd5:?}: {e}"
+        ))
+    })
+}
+
+/// Refuse a follow-up file the source listing already shows
+/// over the size cap, before any byte is read: the listing at
+/// the resolved revision carries each file's size, so an
+/// oversized file never reaches the read. A file the listing
+/// omits, or one whose size it does not carry, is left to the
+/// bounded read (`read_follow_up_file`), which caps the bytes
+/// the server sends — the listing is a pre-check, not the
+/// authority. A listing read that fails is a `Commit` (the
+/// server, not the record, is at fault).
+fn check_follow_up_file_sizes(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    rev: &RevisionSpec,
+    files: &[String],
+) -> Result<(), FollowUpWriteError> {
+    let listing = client
+        .list_files(project, package, Some(rev), false)
+        .map_err(|e| {
+            FollowUpWriteError::Commit(format!(
+                "cannot list {project}/{package} to check the follow-up sizes: {e}"
+            ))
+        })?;
+    for file in files {
+        if let Some(entry) = listing.entries.iter().find(|e| e.name == *file) {
+            if let Some(size) = entry.size {
+                if size > MAX_FOLLOW_UP_FILE_BYTES as u64 {
+                    return Err(FollowUpWriteError::Validation(format!(
+                        "refusing {file:?} over the 1 MiB follow-up cap ({size} bytes in the source listing)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a follow-up file over the size cap: the backstop for a
+/// server that ignores the range the bounded read sends — a
+/// `.changes` file is small text, and a body over the cap is
+/// refused before any byte is written. Deterministic for the
+/// record at this revision, so `Validation`.
+fn check_follow_up_file_size(file: &str, bytes: &[u8]) -> Result<(), FollowUpWriteError> {
+    if bytes.len() > MAX_FOLLOW_UP_FILE_BYTES {
+        return Err(FollowUpWriteError::Validation(format!(
+            "refusing {file:?} over the 1 MiB follow-up cap ({} bytes)",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Percent-encode a value interpolated into an OBS URL path
+/// segment, with geectl's path-segment set (see
+/// `OBS_PATH_SEGMENT_ENCODE_SET`): the bounded read builds the
+/// same public source URL `cat_bytes` builds, so the encoding
+/// must match — freshcrab's own `encode_path` passes `+`
+/// through, which would address the same resource under a
+/// different URL string.
+fn encode_obs_path_segment(value: &str) -> String {
+    utf8_percent_encode(value, OBS_PATH_SEGMENT_ENCODE_SET).to_string()
+}
+
+/// Read one follow-up file from the source package at `rev`,
+/// bounding the read to the size cap plus one byte: the request
+/// carries `Range: bytes=0-<cap>` (an inclusive end, so at most
+/// cap + 1 bytes cross the wire), and the caller still refuses a
+/// body over the cap (`check_follow_up_file_size`) before any
+/// byte is written. Geectl 0.3.3 has no bounded byte read —
+/// `cat_bytes` reads whole, capped only by the transport's
+/// 100 MiB — so the bound lives here, on the only read the
+/// follow-up makes. OBS honors Range on the public source route
+/// (a ranged read answers 206 with a content-range, verified
+/// live); a server that ignored Range would still get its
+/// oversized body refused before the write, only after
+/// materializing it — the listing pre-check already refuses
+/// every oversized file the listing sizes.
+///
+/// A body that is not valid UTF-8 takes the legacy fallback
+/// (`read_legacy_follow_up_file`): the header read is strict
+/// UTF-8, but a `.changes` file need not be — the commit
+/// normalizes legacy bytes downstream (a Latin-1 entry and its
+/// UTF-8 twin read as the same entry), so refusing one here
+/// would break a write the old unbounded read landed. Failures
+/// other than the UTF-8 refusal are `Commit` (the server, not
+/// the record, is at fault).
+fn read_follow_up_file(
+    http: &dyn geectl::http::HttpClient,
+    client: &ObsClient,
+    instance_url: &str,
+    project: &str,
+    package: &str,
+    file: &str,
+    rev: &RevisionSpec,
+) -> Result<Vec<u8>, FollowUpWriteError> {
+    let url = format!(
+        "{}/public/source/{}/{}/{}?rev={}",
+        instance_url.trim_end_matches('/'),
+        encode_obs_path_segment(project),
+        encode_obs_path_segment(package),
+        encode_obs_path_segment(file),
+        crate::collectors::encode_query(&rev.to_string()),
+    );
+    let range = format!("bytes=0-{MAX_FOLLOW_UP_FILE_BYTES}");
+    match http.get_with_headers(&url, &[("Range", range.as_str())]) {
+        Ok(text) => Ok(text.into_bytes()),
+        Err(e) if is_utf8_error(&e) => {
+            read_legacy_follow_up_file(client, project, package, file, rev)
+        }
+        Err(e) => Err(FollowUpWriteError::Commit(format!(
+            "cannot read {file} from {project}/{package}: {e}"
+        ))),
+    }
+}
+
+/// Whether `e` is the transport's strict-UTF-8 refusal: geectl's
+/// header read fails a body that is not valid UTF-8 with a
+/// `ServerError` carrying "not valid UTF-8". Matching on kind
+/// plus that text, so a transport failure (any other kind or
+/// message) never takes the legacy fallback.
+fn is_utf8_error(e: &GeectlError) -> bool {
+    e.kind() == ErrorKind::ServerError && e.to_string().contains("not valid UTF-8")
+}
+
+/// Read a non-UTF-8 follow-up file as bytes, gated by the
+/// listing: the listing at the pinned revision carries the
+/// file's size, so a legacy-encoded file that fits the cap reads
+/// whole through `cat_bytes` exactly as before (the commit
+/// normalizes legacy bytes downstream); a file the listing
+/// omits, or one whose size it does not carry, is refused —
+/// its size cannot be proven, so the bounded read cannot take
+/// it. The size is exact for the pinned revision, so there is no
+/// check-then-act window between the listing and the read.
+/// Deterministic for the record at this revision, so
+/// `Validation` for the refusals; a listing failure is `Commit`.
+fn read_legacy_follow_up_file(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    file: &str,
+    rev: &RevisionSpec,
+) -> Result<Vec<u8>, FollowUpWriteError> {
+    let listing = client
+        .list_files(project, package, Some(rev), false)
+        .map_err(|e| {
+            FollowUpWriteError::Commit(format!(
+                "cannot list {project}/{package} to size the non-UTF-8 follow-up file {file:?}: {e}"
+            ))
+        })?;
+    let sized = listing
+        .entries
+        .iter()
+        .find(|e| e.name == *file)
+        .and_then(|e| e.size);
+    match sized {
+        Some(size) if size <= MAX_FOLLOW_UP_FILE_BYTES as u64 => client
+            .cat_bytes(project, package, file, Some(rev.clone()))
+            .map_err(|e| {
+                FollowUpWriteError::Commit(format!(
+                    "cannot read {file} from {project}/{package}: {e}"
+                ))
+            }),
+        Some(size) => Err(FollowUpWriteError::Validation(format!(
+            "refusing {file:?} over the 1 MiB follow-up cap ({size} bytes in the source listing)"
+        ))),
+        None => Err(FollowUpWriteError::Validation(format!(
+            "refusing non-UTF-8 {file:?}: the source listing carries no size for it, so the bounded read cannot prove it fits the 1 MiB follow-up cap"
+        ))),
+    }
+}
+
+/// Write the submission's trivial diff into the target package
+/// through geectl's working-copy `commit`. The changed files are
+/// read bounded from the source package at the resolved source
+/// revision (`read_follow_up_file`) and written into a target
+/// checkout at the resolved target revision, then committed with
+/// the service and changelog gates running and the devel guard
+/// enforced. A
+/// revision is the binding's recorded one when geectl supplied
+/// it, else the package's current revision read live just before
+/// the checkout (see `resolve_write_revision`): geectl never
+/// supplies a target revision for an OBS request, so a write
+/// that demanded one could never land. The checkout lives in a
+/// scratch dir that is removed when the write returns, landed or
+/// not. Returns the landed revision (the new OBS revision, or
+/// the pushed head for a git-backed target) for the action
+/// history. Failures come in two channels: `Validation` is a
+/// deterministic per-record input check — the binding, the
+/// revisions, or a file name that escapes the checkout — and
+/// will fail the same way on every retry, so the caller
+/// escalates it for a human to repair and never burns the action
+/// budget on it. `Commit` is everything else — credentials, the
+/// client, the checkout, the read, or the commit itself — and
+/// keeps the existing failed path, budget strike included. The
+/// caller counts either channel, never writes past it.
+///
+/// A file name from the diff is attacker-controlled text: a name
+/// with a separator or a leading dot would write outside the
+/// checkout, so only flat OBS file names are accepted — the
+/// trivial diff touches `.changes` files only, and those are
+/// flat names by construction.
+fn follow_up_write_obs(
+    http: &dyn geectl::http::HttpClient,
+    instance: &Instance,
+    binding: &ReviewBinding,
+    files: &[String],
+    message: &str,
+    dry_run: &geectl::obs::DryRun,
+) -> Result<String, FollowUpWriteError> {
+    let Some(creds) = &instance.obs_credentials else {
+        return Err(FollowUpWriteError::Commit(
+            "no OBS credentials for the instance".to_string(),
+        ));
+    };
+    let inputs = validate_follow_up_inputs(binding, files)?;
+    let client = ObsClient::with_base_and_credentials(http, &instance.url, creds.clone())
+        .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the OBS client: {e}")))?;
+    // The revisions the write pins: the binding's recorded ones
+    // when geectl supplied them, else the packages' current
+    // revisions read live just before the checkout — a write that
+    // demanded recorded revisions could never land, because
+    // geectl never supplies a target revision. The source is
+    // resolved after the re-show, so a source move in between
+    // reads the newer revision's files; the files are still the
+    // request's own `.changes` files, and the target side is
+    // pinned by the commit's outdated-base guard.
+    let source_rev = resolve_write_revision(
+        &client,
+        &inputs.source.0,
+        &inputs.source.1,
+        inputs.source_rev,
+        "source",
+    )?;
+    let target_rev = resolve_write_revision(
+        &client,
+        &inputs.target.0,
+        &inputs.target.1,
+        inputs.target_rev,
+        "target",
+    )?;
+    check_follow_up_file_sizes(
+        &client,
+        &inputs.source.0,
+        &inputs.source.1,
+        &source_rev,
+        files,
+    )?;
+    let config = geectl_config::load_config()
+        .map_err(|e| FollowUpWriteError::Commit(format!("cannot load geectl config: {e}")))?;
+    let dir = TempDir::new().map_err(|e| {
+        FollowUpWriteError::Commit(format!("cannot create the checkout scratch dir: {e}"))
+    })?;
+    let mut wc = geectl::working_copy::checkout(
+        &client,
+        &inputs.target.0,
+        &inputs.target.1,
+        Some(&target_rev),
+        dir.path(),
+        None,
+        dry_run,
+    )
+    .map_err(|e| {
+        FollowUpWriteError::Commit(format!(
+            "cannot check out {}/{}: {e}",
+            inputs.target.0, inputs.target.1
+        ))
+    })?
+    .ok_or_else(|| {
+        FollowUpWriteError::Commit("checkout returned nothing in live mode".to_string())
+    })?;
+    for file in files {
+        let bytes = read_follow_up_file(
+            http,
+            &client,
+            &instance.url,
+            &inputs.source.0,
+            &inputs.source.1,
+            file,
+            &source_rev,
+        )?;
+        check_follow_up_file_size(file, &bytes)?;
+        fs::write(wc.root.join(file), bytes).map_err(|e| {
+            FollowUpWriteError::Commit(format!("cannot write {file} into the checkout: {e}"))
+        })?;
+    }
+    let report = geectl::working_copy::commit(
+        &mut wc,
+        &client,
+        &config,
+        message,
+        geectl::working_copy::ServiceSkips::none(),
+        true,
+        None,
+        dry_run,
+        DevelGuardBypass::Enforce,
+    )
+    .map_err(|e| FollowUpWriteError::Commit(format!("commit failed: {e}")))?
+    .ok_or_else(|| {
+        FollowUpWriteError::Commit("commit returned nothing in live mode".to_string())
+    })?;
+    if let Some((rev, _)) = report.landed.as_obs() {
+        Ok(rev.to_string())
+    } else if let Some(head) = report.landed.as_git() {
+        Ok(head.to_string())
+    } else {
+        Err(FollowUpWriteError::Commit(
+            "commit landed on an unknown base".to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -8350,6 +10095,7 @@ mod tests {
         /// `show` fails on (if any): the post-read error path is
         /// exercised by failing the second `show` only.
         show_calls: std::cell::Cell<usize>,
+        show_on_call_answers: Vec<(usize, String, Result<PullRequest, GeectlError>)>,
         fail_show_on_call: std::cell::Cell<Option<usize>>,
         /// Whether `comment` fails: the failed-post path is
         /// exercised by failing the post itself.
@@ -8376,6 +10122,7 @@ mod tests {
                 requested_changes: std::cell::RefCell::new(Vec::new()),
                 requested_reviews: std::cell::RefCell::new(Vec::new()),
                 show_calls: std::cell::Cell::new(0),
+                show_on_call_answers: Vec::new(),
                 fail_show_on_call: std::cell::Cell::new(None),
                 fail_comment: std::cell::Cell::new(false),
             }
@@ -8383,6 +10130,21 @@ mod tests {
 
         fn with_fail_show_on_call(self, call: usize) -> Self {
             self.fail_show_on_call.set(Some(call));
+            self
+        }
+
+        /// Answer `show` for one call number only (the generic
+        /// `with_show` answer serves every other call): the
+        /// follow-up re-show is the second `show` in the arm, so a
+        /// test drives it with `call` 2.
+        fn with_show_on_call(
+            mut self,
+            call: usize,
+            reference: &str,
+            answer: Result<PullRequest, GeectlError>,
+        ) -> Self {
+            self.show_on_call_answers
+                .push((call, reference.to_string(), answer));
             self
         }
 
@@ -8499,6 +10261,29 @@ mod tests {
                         self.show_calls.get()
                     ),
                 ));
+            }
+            // A per-call answer overrides the generic one for its
+            // call: the re-show reads the request a second time,
+            // and a test drives the second read with a moved head.
+            for (stored_call, stored, answer) in &self.show_on_call_answers {
+                if *stored_call == self.show_calls.get() && *stored == key {
+                    return match answer {
+                        Ok(pr) => {
+                            let mut pr = pr.clone();
+                            if !self.suppress_posted_reviews {
+                                pr.reviews.extend(
+                                    self.requested_reviews
+                                        .borrow()
+                                        .iter()
+                                        .filter(|(stored, _)| *stored == key)
+                                        .map(|(_, opinion)| opinion.clone()),
+                                );
+                            }
+                            Ok(pr)
+                        }
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
             }
             for (stored, answer) in &self.show_answers {
                 if *stored == key {
@@ -11705,6 +13490,14 @@ mod tests {
         }
     }
 
+    /// The same opinion with a server timestamp: the approval the
+    /// follow-up gate binds to the current head.
+    fn review_opinion_at(reviewer: &str, state: OpinionState, when: &str) -> ReviewOpinion {
+        let mut opinion = review_opinion(reviewer, state);
+        opinion.when = Some(when.to_string());
+        opinion
+    }
+
     const BUMP_DIFF: &str = "diff --git a/foo.spec b/foo.spec\nindex 111..222 100644\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n-Version:        1.0\n+Version:        1.1\n Release:        0\n %description\n Some text\ndiff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
 
     const PATCH_DIFF: &str = "diff --git a/foo.spec b/foo.spec\nindex 111..222 100644\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,5 +1,6 @@\n Name:           foo\n Version:        1.1\n Release:        0\n+Patch0:         fix-thing.patch\n %description\n Some text\ndiff --git a/fix-thing.patch b/fix-thing.patch\nnew file mode 100644\nindex 000..555\n--- /dev/null\n+++ b/fix-thing.patch\n@@ -0,0 +1,3 @@\n+--- a/foo.c\n++++ b/foo.c\n+@@ -1 +1 @@\n";
@@ -13545,13 +15338,14 @@ mod tests {
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
-        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1", 2000));
         assert!(queue.mark_terminal("default", "obs:123"));
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "terminal");
         assert!(record.grace_until.is_none());
         assert!(record.grace_tier.is_none());
         assert!(record.grace_fingerprint.is_none());
+        assert!(record.grace_started.is_none());
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -13566,7 +15360,7 @@ mod tests {
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
-        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1", 2000));
         assert!(queue
             .record_human_decision("default", "obs:123", "dismissed")
             .unwrap());
@@ -13575,6 +15369,7 @@ mod tests {
         assert!(record.grace_until.is_none());
         assert!(record.grace_tier.is_none());
         assert!(record.grace_fingerprint.is_none());
+        assert!(record.grace_started.is_none());
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -13600,7 +15395,7 @@ mod tests {
                     approver: "alice",
                     review_id: None,
                     snapshot: "fp-snapshot",
-                    head: "srcmd5",
+                    head: Some("srcmd5"),
                     at: Some("2026-12-06T10:00:00Z"),
                 },
             )
@@ -13616,12 +15411,28 @@ mod tests {
         assert_eq!(record.approval_at.as_deref(), Some("2026-12-06T10:00:00Z"));
         // A fresh grace starts a fresh cycle: the approval
         // recorded for the old content goes with the old grace.
-        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1", 2000));
         let record = queue.find("default", "obs:123").unwrap();
         assert!(record.approval_approver.is_none());
         assert!(record.approval_snapshot.is_none());
         assert!(record.approval_head.is_none());
         assert!(record.approval_at.is_none());
+        // A missing head is stored as None, never Some("").
+        assert!(queue
+            .record_approval(
+                "default",
+                "obs:123",
+                ApprovalEvidence {
+                    approver: "alice",
+                    review_id: None,
+                    snapshot: "fp-snapshot",
+                    head: None,
+                    at: None,
+                },
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.approval_head, None);
         assert!(!queue
             .record_approval(
                 "default",
@@ -13630,7 +15441,7 @@ mod tests {
                     approver: "alice",
                     review_id: None,
                     snapshot: "fp-snapshot",
-                    head: "srcmd5",
+                    head: Some("srcmd5"),
                     at: None,
                 },
             )
@@ -13643,7 +15454,8 @@ mod tests {
     #[test]
     fn repair_review_records_normalizes_grace() {
         // A grace on a terminal record, or on a record whose action
-        // is not accept-trivial, is dropped on load; a live
+        // is not accept-trivial, is dropped on load, with the
+        // intent and approval that belonged to it; a live
         // accept-trivial grace survives — including on escalated
         // and actioned records, which the follow-up stage
         // already excludes or has already acted on.
@@ -13654,16 +15466,37 @@ mod tests {
         terminal.grace_until = Some("606800".to_string());
         terminal.grace_tier = Some("package".to_string());
         terminal.grace_fingerprint = Some("fp1".to_string());
+        terminal.grace_started = Some("2000".to_string());
+        terminal.pending_action_intent = Some("follow-up".to_string());
+        terminal.approval_approver = Some("plusky".to_string());
+        terminal.approval_review_id = Some("123".to_string());
+        terminal.approval_snapshot = Some("snap".to_string());
+        terminal.approval_head = Some("abc".to_string());
+        terminal.approval_at = Some("2000".to_string());
         let mut no_action =
             ReviewRecord::new("obs:124", "default", "obs", "bump foo", "someone", None);
         no_action.grace_until = Some("606800".to_string());
         no_action.grace_tier = Some("package".to_string());
         no_action.grace_fingerprint = Some("fp1".to_string());
+        no_action.grace_started = Some("2000".to_string());
+        no_action.pending_action_intent = Some("follow-up".to_string());
+        no_action.approval_approver = Some("plusky".to_string());
+        no_action.approval_review_id = Some("123".to_string());
+        no_action.approval_snapshot = Some("snap".to_string());
+        no_action.approval_head = Some("abc".to_string());
+        no_action.approval_at = Some("2000".to_string());
         let mut live = ReviewRecord::new("obs:125", "default", "obs", "bump foo", "someone", None);
         live.action = Some("accept-trivial".to_string());
         live.grace_until = Some("606800".to_string());
         live.grace_tier = Some("package".to_string());
         live.grace_fingerprint = Some("fp1".to_string());
+        live.grace_started = Some("2000".to_string());
+        live.pending_action_intent = Some("follow-up".to_string());
+        live.approval_approver = Some("plusky".to_string());
+        live.approval_review_id = Some("123".to_string());
+        live.approval_snapshot = Some("snap".to_string());
+        live.approval_head = Some("abc".to_string());
+        live.approval_at = Some("2000".to_string());
         let mut escalated =
             ReviewRecord::new("obs:126", "default", "obs", "bump foo", "someone", None);
         escalated.status = "escalated".to_string();
@@ -13671,6 +15504,12 @@ mod tests {
         escalated.grace_until = Some("606800".to_string());
         escalated.grace_tier = Some("package".to_string());
         escalated.grace_fingerprint = Some("fp1".to_string());
+        escalated.pending_action_intent = Some("follow-up".to_string());
+        escalated.approval_approver = Some("plusky".to_string());
+        escalated.approval_review_id = Some("123".to_string());
+        escalated.approval_snapshot = Some("snap".to_string());
+        escalated.approval_head = Some("abc".to_string());
+        escalated.approval_at = Some("2000".to_string());
         let mut actioned =
             ReviewRecord::new("obs:127", "default", "obs", "bump foo", "someone", None);
         actioned.status = "actioned".to_string();
@@ -13678,23 +15517,71 @@ mod tests {
         actioned.grace_until = Some("606800".to_string());
         actioned.grace_tier = Some("package".to_string());
         actioned.grace_fingerprint = Some("fp1".to_string());
+        actioned.pending_action_intent = Some("follow-up".to_string());
+        actioned.approval_approver = Some("plusky".to_string());
+        actioned.approval_review_id = Some("123".to_string());
+        actioned.approval_snapshot = Some("snap".to_string());
+        actioned.approval_head = Some("abc".to_string());
+        actioned.approval_at = Some("2000".to_string());
         let repaired = repair_review_records(vec![terminal, no_action, live, escalated, actioned]);
         assert_eq!(repaired.len(), 5);
         assert!(repaired[0].grace_until.is_none());
         assert!(repaired[0].grace_tier.is_none());
         assert!(repaired[0].grace_fingerprint.is_none());
+        assert!(repaired[0].grace_started.is_none());
+        assert!(repaired[0].pending_action_intent.is_none());
+        assert!(repaired[0].approval_approver.is_none());
+        assert!(repaired[0].approval_review_id.is_none());
+        assert!(repaired[0].approval_snapshot.is_none());
+        assert!(repaired[0].approval_head.is_none());
+        assert!(repaired[0].approval_at.is_none());
         assert!(repaired[1].grace_until.is_none());
         assert!(repaired[1].grace_tier.is_none());
         assert!(repaired[1].grace_fingerprint.is_none());
+        assert!(repaired[1].grace_started.is_none());
+        assert!(repaired[1].pending_action_intent.is_none());
+        assert!(repaired[1].approval_approver.is_none());
+        assert!(repaired[1].approval_review_id.is_none());
+        assert!(repaired[1].approval_snapshot.is_none());
+        assert!(repaired[1].approval_head.is_none());
+        assert!(repaired[1].approval_at.is_none());
         assert_eq!(repaired[2].grace_until.as_deref(), Some("606800"));
         assert_eq!(repaired[2].grace_tier.as_deref(), Some("package"));
         assert_eq!(repaired[2].grace_fingerprint.as_deref(), Some("fp1"));
+        assert_eq!(repaired[2].grace_started.as_deref(), Some("2000"));
+        assert_eq!(
+            repaired[2].pending_action_intent.as_deref(),
+            Some("follow-up")
+        );
+        assert_eq!(repaired[2].approval_approver.as_deref(), Some("plusky"));
+        assert_eq!(repaired[2].approval_review_id.as_deref(), Some("123"));
+        assert_eq!(repaired[2].approval_snapshot.as_deref(), Some("snap"));
+        assert_eq!(repaired[2].approval_head.as_deref(), Some("abc"));
+        assert_eq!(repaired[2].approval_at.as_deref(), Some("2000"));
         assert_eq!(repaired[3].grace_until.as_deref(), Some("606800"));
         assert_eq!(repaired[3].grace_tier.as_deref(), Some("package"));
         assert_eq!(repaired[3].grace_fingerprint.as_deref(), Some("fp1"));
+        assert_eq!(
+            repaired[3].pending_action_intent.as_deref(),
+            Some("follow-up")
+        );
+        assert_eq!(repaired[3].approval_approver.as_deref(), Some("plusky"));
+        assert_eq!(repaired[3].approval_review_id.as_deref(), Some("123"));
+        assert_eq!(repaired[3].approval_snapshot.as_deref(), Some("snap"));
+        assert_eq!(repaired[3].approval_head.as_deref(), Some("abc"));
+        assert_eq!(repaired[3].approval_at.as_deref(), Some("2000"));
         assert_eq!(repaired[4].grace_until.as_deref(), Some("606800"));
         assert_eq!(repaired[4].grace_tier.as_deref(), Some("package"));
         assert_eq!(repaired[4].grace_fingerprint.as_deref(), Some("fp1"));
+        assert_eq!(
+            repaired[4].pending_action_intent.as_deref(),
+            Some("follow-up")
+        );
+        assert_eq!(repaired[4].approval_approver.as_deref(), Some("plusky"));
+        assert_eq!(repaired[4].approval_review_id.as_deref(), Some("123"));
+        assert_eq!(repaired[4].approval_snapshot.as_deref(), Some("snap"));
+        assert_eq!(repaired[4].approval_head.as_deref(), Some("abc"));
+        assert_eq!(repaired[4].approval_at.as_deref(), Some("2000"));
     }
 
     #[test]
@@ -13717,6 +15604,74 @@ mod tests {
         assert_ne!(
             classification_fingerprint("1", &first, &None),
             classification_fingerprint("2", &first, &None)
+        );
+    }
+
+    #[test]
+    fn classification_fingerprint_ignores_review_when() {
+        // `when` is a server timestamp, not classified content:
+        // a snapshot with a review timestamp, the same snapshot
+        // with the timestamp removed, and the two serializations
+        // an upgrade produces (the old file without the key, the
+        // new one with `"when":null`) all hash identically, or
+        // the upgrade restarts every grace period at once.
+        let mut with_when = trivial_snapshot();
+        with_when.review.reviews = vec![ReviewEntry {
+            reviewer: "alice".to_string(),
+            state: "approved".to_string(),
+            when: Some("2025-12-25T00:58:20Z".to_string()),
+        }];
+        let mut without_when = with_when.clone();
+        without_when.review.reviews[0].when = None;
+        let base = classification_fingerprint("1", &with_when, &None);
+        assert_eq!(base, classification_fingerprint("1", &without_when, &None));
+        // The old file has no `when` key at all; the new one
+        // emits `"when":null`. Both must hash like the snapshot
+        // above.
+        let serialized = serde_json::to_string(&with_when).unwrap();
+        let old_file = serialized.replace(",\"when\":\"2025-12-25T00:58:20Z\"", "");
+        assert_ne!(old_file, serialized);
+        let from_old: SignalSnapshot = serde_json::from_str(&old_file).unwrap();
+        assert_eq!(base, classification_fingerprint("1", &from_old, &None));
+        let new_file = serialized.replace("\"when\":\"2025-12-25T00:58:20Z\"", "\"when\":null");
+        let from_new: SignalSnapshot = serde_json::from_str(&new_file).unwrap();
+        assert_eq!(base, classification_fingerprint("1", &from_new, &None));
+    }
+
+    #[test]
+    fn content_fingerprint_ignores_review_signal() {
+        // The review signal is not grace content: an approval arrival
+        // (new reviewer, new state) must not move the content
+        // fingerprint, or the Accept stage restarts the grace on
+        // every approval and the follow-up can never fire. The
+        // full classification fingerprint still moves on it: the
+        // triage comment body names the review state, so a review
+        // change reposts it.
+        let before = trivial_snapshot();
+        let mut after = trivial_snapshot();
+        after.review.state = "approved".to_string();
+        after.review.reviews = vec![ReviewEntry {
+            reviewer: "alice".to_string(),
+            state: "approved".to_string(),
+            when: Some("2025-12-25T00:58:20Z".to_string()),
+        }];
+        assert_eq!(
+            content_fingerprint("1", &before, &None),
+            content_fingerprint("1", &after, &None)
+        );
+        assert_ne!(
+            classification_fingerprint("1", &before, &None),
+            classification_fingerprint("1", &after, &None)
+        );
+        // Content still moves both.
+        after.diff.files = vec!["other.changes".to_string()];
+        assert_ne!(
+            content_fingerprint("1", &before, &None),
+            content_fingerprint("1", &after, &None)
+        );
+        assert_ne!(
+            classification_fingerprint("1", &before, &None),
+            classification_fingerprint("1", &after, &None)
         );
     }
 
@@ -15086,6 +17041,68 @@ mod tests {
         }
     }
 
+    // The follow-up tests run at a realistic epoch so the
+    // approval timestamp gate can be exercised: the grace seeded
+    // at `FOLLOW_UP_GRACE_UNTIL` (package tier, 7 days) started
+    // at `FOLLOW_UP_GRACE_STARTED`, and an approval given an hour
+    // later (`FOLLOW_UP_APPROVED_AT`) binds to the current head.
+    const FOLLOW_UP_NOW: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+    const FOLLOW_UP_GRACE_UNTIL: u64 = 1_767_225_500; // expired at FOLLOW_UP_NOW
+    const FOLLOW_UP_GRACE_FUTURE: u64 = 1_767_225_700; // still running at FOLLOW_UP_NOW
+    const FOLLOW_UP_GRACE_STARTED: u64 = 1_766_620_700; // FOLLOW_UP_GRACE_UNTIL minus 7 package days
+    const FOLLOW_UP_APPROVED_AT: &str = "2025-12-25T00:58:20Z"; // grace start + 1h
+    const FOLLOW_UP_STALE_AT: &str = "2025-12-24T22:58:20Z"; // grace start - 1h
+
+    /// The fingerprint the follow-up grace was seeded with: the
+    /// classification of the trivial snapshot under the recorded
+    /// binding and the shipped ruleset. Seeding anything else
+    /// trips the enforce-path comparison.
+    fn follow_up_fingerprint() -> String {
+        content_fingerprint(
+            &shipped_ruleset().version,
+            &trivial_snapshot(),
+            &Some(fake_pr_binding()),
+        )
+    }
+
+    /// A queue file with one record (obs:123) carrying the binding
+    /// `fake_pr` serves, the trivial snapshot, its `accept-trivial`
+    /// verdict from the shipped ruleset, and a seeded grace
+    /// expiring at `grace_until` (epoch seconds).
+    fn follow_up_queue(path: &str, grace_until: u64) {
+        let live_run = live();
+        accept_queue(path);
+        let mut store = Queue::open(path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let fingerprint = follow_up_fingerprint();
+        assert!(queue.set_grace(
+            "default",
+            "obs:123",
+            grace_until,
+            "package",
+            &fingerprint,
+            FOLLOW_UP_GRACE_STARTED
+        ));
+        queue.save(&live_run).unwrap();
+    }
+
+    /// A changelog-only diff: the trivial fix the follow-up
+    /// applies (the changes section of BUMP_DIFF on its own).
+    const TRIVIAL_CHANGES_DIFF: &str = "diff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
+    /// The same changelog-only diff touching a file name that
+    /// escapes the checkout: the follow-up write must refuse it.
+    const EVIL_CHANGES_DIFF: &str = "diff --git a/../evil.changes b/../evil.changes\nindex 333..444 100644\n--- a/../evil.changes\n+++ b/../evil.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
+
+    #[test]
+    fn parse_diff_trivial_only_escaping_file_name() {
+        // The escaping name survives parsing as one file, and the
+        // diff is still trivial-only: the escape check lives in
+        // the write, not in the parser.
+        let diff = parse_diff(EVIL_CHANGES_DIFF);
+        assert_eq!(diff.files, vec!["../evil.changes"]);
+        assert!(diff.trivial_only);
+    }
+
     #[test]
     fn split_project_package_rejects_empty_halves() {
         assert_eq!(
@@ -15106,6 +17123,72 @@ mod tests {
         assert_eq!(grace_deadline(u64::MAX, 1), None);
         assert_eq!(grace_deadline(u64::MAX - 86_400 + 1, 1), None);
         assert_eq!(grace_deadline(u64::MAX - 86_400, 1), Some(u64::MAX));
+    }
+
+    #[test]
+    fn grace_started_at_prefers_the_stored_seed() {
+        // The seed stored at set_grace time is what the gate
+        // reads: the deadline minus 7 package days is when the
+        // running grace started, and a days edit after seeding
+        // must not move it — so the stored seed wins even when
+        // the tier no longer derives it.
+        let path = tmp_path("grace-started-at");
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(grace_started_at(record), Some(FOLLOW_UP_GRACE_STARTED));
+        let mut mystery_tier = record.clone();
+        mystery_tier.grace_tier = Some("mystery".to_string());
+        assert_eq!(
+            grace_started_at(&mystery_tier),
+            Some(FOLLOW_UP_GRACE_STARTED)
+        );
+        // A stored seed past its own deadline is incoherent
+        // (hand-edited): no seed, and the caller fails closed.
+        let mut incoherent = record.clone();
+        incoherent.grace_until = Some("100".to_string());
+        assert_eq!(grace_started_at(&incoherent), None);
+        // Without a stored seed (a grace seeded before the seed
+        // was recorded) the seed derives from the deadline minus
+        // the tier's days — and unreadable deadline, unknown
+        // tier, or a deadline shorter than the tier still yield
+        // no seed.
+        let mut seedless = record.clone();
+        seedless.grace_started = None;
+        assert_eq!(grace_started_at(&seedless), Some(FOLLOW_UP_GRACE_STARTED));
+        let mut bogus = seedless.clone();
+        bogus.grace_until = Some("not-a-number".to_string());
+        assert_eq!(grace_started_at(&bogus), None);
+        bogus.grace_until = Some("100".to_string());
+        assert_eq!(grace_started_at(&bogus), None);
+        bogus.grace_until = Some(FOLLOW_UP_GRACE_UNTIL.to_string());
+        bogus.grace_tier = Some("mystery".to_string());
+        assert_eq!(grace_started_at(&bogus), None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn parse_approval_timestamp_accepts_obs_naive_utc() {
+        // OBS review timestamps carry no offset; a missing offset
+        // means UTC, and the naive form must read exactly like
+        // the Z-suffixed one.
+        assert_eq!(
+            parse_approval_timestamp("2010-12-28T00:11:22"),
+            parse_approval_timestamp("2010-12-28T00:11:22Z")
+        );
+        assert_eq!(
+            parse_approval_timestamp("2025-12-25T00:58:20"),
+            parse_approval_timestamp("2025-12-25T00:58:20Z")
+        );
+        assert_eq!(
+            parse_approval_timestamp("2025-12-25T00:58:20.123"),
+            parse_approval_timestamp("2025-12-25T00:58:20.123Z")
+        );
+        assert_eq!(parse_approval_timestamp(""), None);
+        assert_eq!(parse_approval_timestamp("not-a-time"), None);
+        assert_eq!(parse_approval_timestamp("2025-12-25"), None);
     }
 
     #[test]
@@ -15290,7 +17373,7 @@ mod tests {
             Some(fake_pr_binding()),
         );
         queue.upsert(record.clone());
-        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1", 2000));
         let mut moved = fake_pr_binding();
         moved.source_commit = Some("other-rev".to_string());
         record.binding = Some(moved);
@@ -15322,7 +17405,7 @@ mod tests {
             "someone",
             Some(fake_pr_binding()),
         ));
-        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1", 2000));
         assert!(queue.set_classification(
             "default",
             "obs:123",
@@ -15358,7 +17441,7 @@ mod tests {
             "someone",
             Some(fake_pr_binding()),
         ));
-        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1", 2000));
         assert!(queue.set_classification(
             "default",
             "obs:123",
@@ -15633,6 +17716,1794 @@ mod tests {
     }
 
     #[test]
+    fn follow_up_trivial_on_plans_the_write_in_dry_run() {
+        // Expired grace + a human approval + a trivial fresh
+        // diff: the write is planned, nothing written, no
+        // approval evidence recorded — dry-run records nothing.
+        let path = tmp_path("follow-up-plan");
+        let dry_run = dry();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.followed_up, 0);
+        assert_eq!(report.awaiting_approval, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.approval_approver.is_none());
+        assert!(record.grace_until.is_some());
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_accepts_a_naive_obs_approval_timestamp() {
+        // OBS review timestamps carry no offset: the approval
+        // gate must read the naive form as UTC, or every real
+        // OBS approval waits forever.
+        let path = tmp_path("follow-up-naive-approval");
+        let dry_run = dry();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    "2025-12-25T00:58:20",
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.awaiting_approval, 0);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_escalates_an_unreconciled_intent() {
+        // A pending intent means a previous run recorded it and
+        // may already have committed: the arm escalates for
+        // manual handling instead of re-committing the follow-up.
+        let path = tmp_path("follow-up-unreconciled-intent");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue
+                .lock_record(
+                    "default",
+                    "obs:123",
+                    REVIEWER_EXECUTOR,
+                    FOLLOW_UP_NOW,
+                    &live_run
+                )
+                .unwrap());
+            assert!(queue.record_action_intent(
+                "default",
+                "obs:123",
+                "follow-up write on obs:123",
+                &live_run
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.followed_up, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record.lock.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_without_an_approval() {
+        // Expired grace, no approval on the fresh snapshot: the
+        // item waits for the next run, never written.
+        let path = tmp_path("follow-up-no-approval");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.awaiting_approval, 1);
+        assert_eq!(report.followed_up, 0);
+        assert_eq!(report.planned, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.approval_approver.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_when_the_grace_has_not_expired() {
+        // The grace still runs: the record is not a target at
+        // all, approval or not.
+        let path = tmp_path("follow-up-unexpired");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user alice",
+                    OpinionState::Approved,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.followed_up, 0);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.awaiting_approval, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_until.as_deref(), Some("1767225700"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_a_non_trivial_fresh_diff() {
+        // The fresh diff moved past the trivial fix (a version
+        // bump, not a changelog-only change): skipped, never
+        // written — the grace was seeded for the old content.
+        let path = tmp_path("follow-up-nontrivial");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_an_already_followed_up_record() {
+        // A follow-up already recorded for the current
+        // fingerprint is never written twice.
+        let path = tmp_path("follow-up-twice");
+        let dry_run = dry();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        // Recorded under the content fingerprint: the dedup key
+        // is the content fingerprint, like the grace.
+        let fingerprint = follow_up_fingerprint();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user alice",
+                    OpinionState::Approved,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "follow-up", "1", &fingerprint));
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_unchanged, 1);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_a_followed_up_record_after_a_review_change() {
+        // The dedup key is the content fingerprint: a review-only
+        // change after the write landed must not defeat exactly-once.
+        let path = tmp_path("follow-up-twice-review-change");
+        let dry_run = dry();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user alice",
+                    OpinionState::Approved,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "1",
+            &follow_up_fingerprint()
+        ));
+        // The review signal moves after the write: the stored
+        // snapshot now carries the approval, so the full
+        // fingerprint moved while the content fingerprint stands.
+        let mut approved = trivial_snapshot();
+        approved.review.state = "approved".to_string();
+        approved.review.reviews = vec![ReviewEntry {
+            reviewer: "alice".to_string(),
+            state: "approved".to_string(),
+            when: Some(FOLLOW_UP_APPROVED_AT.to_string()),
+        }];
+        queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(approved).unwrap(),
+        );
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_unchanged, 1);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_the_acting_accounts_own_approval() {
+        // The approval is addressed to the acting account itself
+        // ("user freshcrab", the OBS form of the acting login):
+        // the acting account never approves its own submissions,
+        // so the item waits.
+        let path = tmp_path("follow-up-self-approval");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user freshcrab",
+                    OpinionState::Approved,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.awaiting_approval, 1);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_when_the_acting_identity_is_unresolvable() {
+        // No OBS credentials, so the acting identity does not
+        // resolve: the stage cannot tell its own approval from a
+        // human's, so the item waits — never written on an
+        // unverifiable approval.
+        let path = tmp_path("follow-up-no-acting");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user alice",
+                    OpinionState::Approved,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut instance = test_instance();
+        instance.obs_credentials = None;
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &instance,
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.awaiting_approval, 1);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_accepts_a_group_approval() {
+        // A group approval authorizes: the forge names no
+        // acceptor for one, so the recorded approver is the
+        // addressee ("group reviewers"), not a person — the
+        // documented residual, not a refusal.
+        let path = tmp_path("follow-up-group-approval");
+        let dry_run = dry();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "group reviewers",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.awaiting_approval, 0);
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_escalates_gitea() {
+        // A Gitea record with an expired grace needs a human:
+        // the accept stage escalates every Gitea record, so the
+        // follow-up never writes on Gitea.
+        let path = tmp_path("follow-up-gitea");
+        let live_run = live();
+        let reference = PullRequestRef::Gitea {
+            owner: "someone".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        };
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                &reference.to_string(),
+                "default",
+                "gitea",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                &reference.to_string(),
+                serde_json::to_value(trivial_snapshot()).unwrap(),
+            );
+            assert!(queue.set_classification(
+                "default",
+                &reference.to_string(),
+                "auto",
+                "accept-trivial",
+                Some("trivial-changelog-only"),
+                "2"
+            ));
+            let fingerprint = follow_up_fingerprint();
+            assert!(queue.set_grace(
+                "default",
+                &reference.to_string(),
+                FOLLOW_UP_GRACE_UNTIL,
+                "package",
+                &fingerprint,
+                FOLLOW_UP_GRACE_STARTED
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let pr = fake_pr(
+            reference.clone(),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.followed_up, 0);
+        let record = queue.find("default", &reference.to_string()).unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record
+            .escalation_reason
+            .as_deref()
+            .unwrap()
+            .contains("Gitea"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_a_moved_fingerprint() {
+        // The content drifted since the grace was seeded (same
+        // binding, same verdict, different fingerprint): the old
+        // deadline does not authorize the new content.
+        let path = tmp_path("follow-up-moved-fingerprint");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue.set_grace(
+                "default",
+                "obs:123",
+                FOLLOW_UP_GRACE_UNTIL,
+                "package",
+                "fp1",
+                FOLLOW_UP_GRACE_STARTED
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_an_incomplete_grace() {
+        // A grace with a deadline but no fingerprint is
+        // incomplete: fail closed, never enforced under a
+        // deadline seeded for unknown content.
+        let path = tmp_path("follow-up-no-fingerprint");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            // Mutate the stored record in place (see the
+            // unparsable-deadline test): upsert on an unchanged
+            // binding never copies grace fields.
+            queue
+                .record_mut("default", "obs:123")
+                .unwrap()
+                .grace_fingerprint = None;
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_a_stale_approval() {
+        // The approval predates the running grace: it was given
+        // for an earlier head, so it cannot authorize this one.
+        let path = tmp_path("follow-up-stale-approval");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_STALE_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.awaiting_approval, 1);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_accepts_a_fresh_approval_after_a_stale_one() {
+        // Several reviewers approved: the first approval predates
+        // the running grace, but a later one from another reviewer
+        // is fresh — the gate binds on the fresh one, or the record
+        // waits forever for a re-approval nothing prompts.
+        let path = tmp_path("follow-up-fresh-after-stale");
+        let dry_run = dry();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![
+                    review_opinion_at("user alice", OpinionState::Approved, FOLLOW_UP_STALE_AT),
+                    review_opinion_at("user bob", OpinionState::Approved, FOLLOW_UP_APPROVED_AT),
+                ])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.awaiting_approval, 0);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_an_approval_without_a_timestamp() {
+        // An approval with no server timestamp cannot be bound
+        // to the current head at all: it waits for a fresh one.
+        let path = tmp_path("follow-up-no-when");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "user alice",
+                    OpinionState::Approved,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.awaiting_approval, 1);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_an_unparsable_grace_deadline() {
+        // A grace deadline that does not parse is a target, never
+        // silently dropped: warned and skipped, never starved.
+        let path = tmp_path("follow-up-bad-grace");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            // Mutate the stored record in place: upsert on an
+            // unchanged binding never copies grace fields, so a
+            // cloned-and-upserted record would silently keep the
+            // valid deadline and the test would pass without ever
+            // exercising the unparsable path.
+            queue.record_mut("default", "obs:123").unwrap().grace_until =
+                Some("not-a-number".to_string());
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_an_incoherent_grace_seed() {
+        // A stored seed past its own deadline is incoherent: the
+        // approval gate cannot derive when the grace started, so
+        // the record waits for a fresh approval instead of writing
+        // on an unbound one.
+        let path = tmp_path("follow-up-incoherent-seed");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // Re-seed with the seed past the deadline: incoherent.
+        assert!(queue.set_grace(
+            "default",
+            "obs:123",
+            FOLLOW_UP_GRACE_UNTIL,
+            "package",
+            &follow_up_fingerprint(),
+            FOLLOW_UP_GRACE_UNTIL + 100,
+        ));
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.awaiting_approval, 1);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_escalates_a_validation_failure_without_burning_the_budget() {
+        // The write fails validation: the fake binding's source
+        // revision is not a revision specifier, so the write is
+        // refused before any checkout. A validation failure is
+        // deterministic — it would fail identically on every
+        // retry — so the record escalates for a human to repair
+        // instead of warning forever. Never a failed action, so
+        // the 3-strike budget keeps serving the rest of the arm.
+        // (The escaping file name is pinned at unit level, in
+        // `follow_up_write_obs_refuses_an_escaping_file_name`:
+        // at arm level the revision check fires first.)
+        let path = tmp_path("follow-up-evil-file");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.skipped_other, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.followed_up, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record
+            .escalation_reason
+            .as_deref()
+            .unwrap()
+            .contains("cannot parse the source revision"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_escalates_a_record_with_a_persisted_follow_up_intent() {
+        // The previous run crashed between the commit and the
+        // save: the intent it recorded before writing is still
+        // on the record, so the next run parks the record instead
+        // of committing the same follow-up again.
+        let path = tmp_path("follow-up-crashed-intent");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue
+                .lock_record("default", "obs:123", REVIEWER_EXECUTOR, 1000, &live_run)
+                .unwrap());
+            assert!(queue.record_action_intent(
+                "default",
+                "obs:123",
+                "follow-up write on obs:123",
+                &live_run
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000 + 3600,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.followed_up, 0);
+        assert_eq!(report.planned, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record
+            .escalation_reason
+            .as_deref()
+            .unwrap()
+            .contains("follow-up write on obs:123"));
+        // The escalation consumed the intent: a later run never
+        // re-escalates over it.
+        assert_eq!(queue.action_intent("default", "obs:123"), None);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_re_show_binding_move_skips_without_intent() {
+        // The request's head moved between the first read and the
+        // write: the re-show catches it, and the item skips
+        // without recording an intent — the next run re-checks
+        // instead of escalating a record nothing wrote.
+        let path = tmp_path("follow-up-reshow-move");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut moved = obs_pr_with_reviews(vec![review_opinion_at(
+            "user alice",
+            OpinionState::Approved,
+            FOLLOW_UP_APPROVED_AT,
+        )]);
+        moved.source.commit = Some("movedmd5".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_show_on_call(2, "obs:123", Ok(moved))
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.followed_up, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "triaged");
+        assert!(record.lock.is_none());
+        assert_eq!(queue.action_intent("default", "obs:123"), None);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_re_show_failure_skips_without_intent() {
+        // The re-read itself fails: fail closed, no intent, no
+        // write — the next run re-checks.
+        let path = tmp_path("follow-up-reshow-fail");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_fail_show_on_call(2)
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.followed_up, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "triaged");
+        assert!(record.lock.is_none());
+        assert_eq!(queue.action_intent("default", "obs:123"), None);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_accepts_an_approval_within_the_skew_margin() {
+        // An approval 120 s before the grace seed is still the
+        // approval for the current head: the forge clock runs
+        // ahead of the host clock by less than the skew margin.
+        let path = tmp_path("follow-up-skew-within");
+        let dry_run = dry();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    "2025-12-24T23:56:20Z",
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.awaiting_approval, 0);
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_skips_an_approval_past_the_skew_margin() {
+        // An approval 600 s before the grace seed is outside the
+        // margin: it cannot be the approval for the current head.
+        let path = tmp_path("follow-up-skew-past");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    "2025-12-24T23:48:20Z",
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.awaiting_approval, 1);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.followed_up, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_write_obs_refuses_an_escaping_file_name() {
+        // A diff file name with a separator would write outside
+        // the checkout: refused before any client or config is
+        // touched.
+        let http = FakeHttpClient::new();
+        let binding = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+        };
+        let err = follow_up_write_obs(
+            &http,
+            &test_instance(),
+            &binding,
+            &["../evil.changes".to_string()],
+            "Apply the approved trivial fix",
+            &geectl::obs::DryRun::new(false),
+        )
+        .unwrap_err();
+        // A validation failure, not a commit failure: it must
+        // never burn the action budget.
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("escapes the checkout")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn follow_up_write_obs_refuses_an_unparsable_revision() {
+        // A binding revision that is no revision specifier
+        // (the test fixtures' short `srcmd5`) fails closed
+        // before any checkout is attempted.
+        let http = FakeHttpClient::new();
+        let binding = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: Some("targetmd5".to_string()),
+        };
+        let err = follow_up_write_obs(
+            &http,
+            &test_instance(),
+            &binding,
+            &["foo.changes".to_string()],
+            "Apply the approved trivial fix",
+            &geectl::obs::DryRun::new(false),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("cannot parse the source revision")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn approval_freshness_window_binds_the_approval_to_the_grace() {
+        // The approval must postdate the grace seed (minus the
+        // skew margin for a forge clock ahead of the host clock)
+        // and must not lie in the future past the margin (a forge
+        // clock behind the host clock). A missing timestamp or a
+        // missing seed binds nothing.
+        let seed = FOLLOW_UP_GRACE_STARTED;
+        let now = FOLLOW_UP_NOW;
+        assert!(approval_fresh(Some(seed as i64 - 120), Some(seed), now));
+        assert!(approval_fresh(Some(seed as i64), Some(seed), now));
+        assert!(approval_fresh(Some(now as i64 + 120), Some(seed), now));
+        assert!(!approval_fresh(Some(seed as i64 - 600), Some(seed), now));
+        assert!(!approval_fresh(Some(now as i64 + 600), Some(seed), now));
+        assert!(!approval_fresh(None, Some(seed), now));
+        assert!(!approval_fresh(Some(now as i64), None, now));
+    }
+
+    #[test]
+    fn select_fresh_approval_skips_a_stale_first_approval() {
+        // Several reviewers approved: the first predates the
+        // running grace, but a later one from another reviewer is
+        // fresh — the selection binds on the fresh one.
+        let pr = obs_pr_with_reviews(vec![
+            review_opinion_at("user alice", OpinionState::Approved, FOLLOW_UP_STALE_AT),
+            review_opinion_at("user bob", OpinionState::Approved, FOLLOW_UP_APPROVED_AT),
+        ]);
+        let review = review_state(&pr);
+        let fresh = select_fresh_approval(
+            &review,
+            "user freshcrab",
+            Some(FOLLOW_UP_GRACE_STARTED),
+            FOLLOW_UP_NOW,
+        );
+        assert_eq!(fresh.map(|r| r.reviewer.as_str()), Some("user bob"));
+        // No fresh approval at all: nothing qualifies, even
+        // though an approval exists.
+        let pr = obs_pr_with_reviews(vec![review_opinion_at(
+            "user alice",
+            OpinionState::Approved,
+            FOLLOW_UP_STALE_AT,
+        )]);
+        let review = review_state(&pr);
+        assert!(select_fresh_approval(
+            &review,
+            "user freshcrab",
+            Some(FOLLOW_UP_GRACE_STARTED),
+            FOLLOW_UP_NOW,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn resolve_write_revision_uses_the_recorded_revision() {
+        // A recorded revision is used as-is: no server read.
+        let http = FakeHttpClient::new();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = resolve_write_revision(
+            &client,
+            "devel:foo",
+            "foo",
+            Some(RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap()),
+            "target",
+        )
+        .unwrap();
+        assert_eq!(
+            rev,
+            RevisionSpec::Md5("0123456789abcdef0123456789abcdef".to_string())
+        );
+        assert!(http.gets().is_empty());
+    }
+
+    #[test]
+    fn resolve_write_revision_reads_the_live_srcmd5() {
+        // No recorded revision: the package's current listing
+        // carries the srcmd5 the write pins.
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/devel:foo/foo",
+            "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"/>",
+        );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = resolve_write_revision(&client, "devel:foo", "foo", None, "target").unwrap();
+        assert_eq!(
+            rev,
+            RevisionSpec::Md5("0123456789abcdef0123456789abcdef".to_string())
+        );
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.opensuse.org/public/source/devel:foo/foo".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolve_write_revision_fails_closed_without_a_srcmd5() {
+        // A listing that carries no srcmd5 cannot pin the write:
+        // a server-shape failure, never a validation failure.
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/devel:foo/foo",
+            "<directory/>",
+        );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let err = resolve_write_revision(&client, "devel:foo", "foo", None, "target").unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Commit(ref reason) if reason.contains("carries no srcmd5")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_write_revision_fails_closed_when_the_listing_read_fails() {
+        // A listing read that fails is a server failure: the
+        // write must not proceed unpinned.
+        let http = FakeHttpClient::new().with_status(
+            "https://api.opensuse.org/public/source/devel:foo/foo",
+            404,
+            "not found",
+        );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let err = resolve_write_revision(&client, "devel:foo", "foo", None, "target").unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Commit(ref reason) if reason.contains("cannot list")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn check_follow_up_file_sizes_refuses_an_oversized_listing_entry() {
+        // The listing at the resolved revision already shows the
+        // file over the cap: refused before any byte is read.
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+            "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"1048577\"/></directory>",
+        );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let err = check_follow_up_file_sizes(
+            &client,
+            "home:alice",
+            "foo",
+            &rev,
+            &["foo.changes".to_string()],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("over the 1 MiB follow-up cap")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn check_follow_up_file_sizes_passes_a_small_listing_entry() {
+        // A small file, a file the listing omits, and a file
+        // whose size the listing does not carry all pass: the
+        // bounded read stays the enforcement for those.
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+            "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"100\"/><entry name=\"bar.changes\"/></directory>",
+        );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
+        assert!(check_follow_up_file_sizes(
+            &client,
+            "home:alice",
+            "foo",
+            &rev,
+            &[
+                "foo.changes".to_string(),
+                "bar.changes".to_string(),
+                "missing.changes".to_string(),
+            ],
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn check_follow_up_file_size_refuses_over_the_cap() {
+        assert!(
+            check_follow_up_file_size("foo.changes", &vec![b'x'; MAX_FOLLOW_UP_FILE_BYTES]).is_ok()
+        );
+        let err =
+            check_follow_up_file_size("foo.changes", &vec![b'x'; MAX_FOLLOW_UP_FILE_BYTES + 1])
+                .unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("over the 1 MiB follow-up cap")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn read_follow_up_file_is_bounded_by_the_range() {
+        // The read carries `Range: bytes=0-<cap>`, so a hostile
+        // file of cap + 100 bytes comes back as cap + 1 — the
+        // fake truncates to the range, modelling the server's
+        // 206 — and a small file comes back whole. The URL the
+        // helper builds is the one the fake has canned: a wrong
+        // encoding fails the lookup, not the assertion.
+        let big = "x".repeat(MAX_FOLLOW_UP_FILE_BYTES + 100);
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+                &big,
+            )
+            .with(
+                "https://api.opensuse.org/public/source/home:alice/foo/small.changes?rev=0123456789abcdef0123456789abcdef",
+                "small",
+            );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let bytes = read_follow_up_file(
+            &http,
+            &client,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            "foo.changes",
+            &rev,
+        )
+        .unwrap();
+        assert_eq!(bytes.len(), MAX_FOLLOW_UP_FILE_BYTES + 1);
+        // The bound is the read; the post-read check is still the
+        // authority, so the capped body is refused before any write.
+        assert!(check_follow_up_file_size("foo.changes", &bytes).is_err());
+        let small = read_follow_up_file(
+            &http,
+            &client,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            "small.changes",
+            &rev,
+        )
+        .unwrap();
+        assert_eq!(small, b"small");
+    }
+
+    #[test]
+    fn read_follow_up_file_falls_back_to_bytes_for_legacy_encoding() {
+        // A non-UTF-8 body fails the header read, so the read
+        // falls back to the byte path — but only when the listing
+        // at the pinned revision proves the file fits the cap.
+        // The fake cannot hold non-UTF-8 bytes, so the file URL
+        // is marked invalid-UTF-8 (the header read fails) while
+        // the byte path still serves the canned body.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+                "legacy body",
+            )
+            .with_invalid_utf8(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+                "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"100\"/></directory>",
+            );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let bytes = read_follow_up_file(
+            &http,
+            &client,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            "foo.changes",
+            &rev,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"legacy body");
+    }
+
+    #[test]
+    fn read_follow_up_file_refuses_an_unlisted_legacy_file() {
+        // A non-UTF-8 file the listing omits cannot be proven to
+        // fit the cap, so the bounded read refuses it instead of
+        // reading it whole.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+                "legacy body",
+            )
+            .with_invalid_utf8(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+                "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"bar.changes\" size=\"100\"/></directory>",
+            );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let err = read_follow_up_file(
+            &http,
+            &client,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            "foo.changes",
+            &rev,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("carries no size")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn read_legacy_follow_up_file_refuses_an_oversized_listing_entry() {
+        // The listing already shows the file over the cap: the
+        // legacy fallback refuses without reading any byte.
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+            "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"1048577\"/></directory>",
+        );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let err = read_legacy_follow_up_file(&client, "home:alice", "foo", "foo.changes", &rev)
+            .unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("over the 1 MiB follow-up cap")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn is_utf8_error_pins_the_transports_refusal() {
+        // The detection matches geectl's strict-UTF-8 refusal
+        // (ServerError carrying "not valid UTF-8") and nothing
+        // else: another kind, or a ServerError with another
+        // message, never takes the legacy fallback.
+        assert!(is_utf8_error(&GeectlError::new(
+            ErrorKind::ServerError,
+            "response body is not valid UTF-8: invalid utf-8 sequence of 1 bytes from index 0"
+        )));
+        assert!(!is_utf8_error(&GeectlError::new(
+            ErrorKind::NetworkError,
+            "response body is not valid UTF-8: invalid utf-8 sequence of 1 bytes from index 0"
+        )));
+        assert!(!is_utf8_error(&GeectlError::new(
+            ErrorKind::ServerError,
+            "response status: 500"
+        )));
+    }
+
+    #[test]
+    fn encode_obs_path_segment_matches_geectl() {
+        // The bounded read builds the same public source URL
+        // `cat_bytes` builds: `:` passes through, `+` is
+        // encoded, `~` passes through, `/` is encoded.
+        assert_eq!(encode_obs_path_segment("home:alice"), "home:alice");
+        assert_eq!(encode_obs_path_segment("foo.changes"), "foo.changes");
+        assert_eq!(encode_obs_path_segment("a+b"), "a%2Bb");
+        assert_eq!(encode_obs_path_segment("a~b"), "a~b");
+        assert_eq!(encode_obs_path_segment("a/b"), "a%2Fb");
+        assert_eq!(encode_obs_path_segment("é.changes"), "%C3%A9.changes");
+    }
+
+    #[test]
+    fn validate_follow_up_inputs_pins_the_deterministic_checks() {
+        // A bad repository split, an unparsable recorded
+        // revision, and an escaping file name are all Validation;
+        // a clean binding parses through.
+        let bad_repo = ReviewBinding {
+            source_repository: "nocolon".to_string(),
+            source_commit: None,
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        };
+        let err = validate_follow_up_inputs(&bad_repo, &["foo.changes".to_string()]).unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("does not split into project/package")),
+            "{err:?}"
+        );
+        let bad_rev = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        };
+        let err = validate_follow_up_inputs(&bad_rev, &["foo.changes".to_string()]).unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("cannot parse the source revision")),
+            "{err:?}"
+        );
+        let good = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+        };
+        let err = validate_follow_up_inputs(&good, &["../evil.changes".to_string()]).unwrap_err();
+        assert!(
+            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("escapes the checkout")),
+            "{err:?}"
+        );
+        let inputs = validate_follow_up_inputs(&good, &["foo.changes".to_string()]).unwrap();
+        assert_eq!(inputs.source, ("home:alice".to_string(), "foo".to_string()));
+        assert_eq!(inputs.target, ("devel:foo".to_string(), "foo".to_string()));
+        assert_eq!(
+            inputs.source_rev,
+            Some(RevisionSpec::Md5(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()
+            ))
+        );
+        assert_eq!(
+            inputs.target_rev,
+            Some(RevisionSpec::Md5(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn accept_trivial_on_escalates_gitea() {
         let path = tmp_path("accept-gitea");
         let live_run = live();
@@ -15889,6 +19760,193 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_until.as_deref(), Some("606800"));
         assert_ne!(record.grace_fingerprint, first_fingerprint);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_keeps_grace_seed_when_approval_arrives() {
+        // An approval arrival moves the full fingerprint (the
+        // comment body names the review state), so the comment
+        // reposts — but the grace must keep its seed. Re-seeding
+        // would move the seed past the approval, and the
+        // follow-up gate (approval must postdate the seed) would
+        // fail forever: the record would wait for a fresh approval
+        // nothing prompts.
+        let path = tmp_path("accept-approval-keeps-seed");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let first = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(first.graces_started, 1);
+        assert_eq!(first.posted, 1);
+        assert_eq!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .grace_started
+                .as_deref(),
+            Some("1000")
+        );
+        let mut approved = trivial_snapshot();
+        approved.review.state = "approved".to_string();
+        approved.review.reviews = vec![ReviewEntry {
+            reviewer: "alice".to_string(),
+            state: "approved".to_string(),
+            when: Some("2025-12-25T00:58:20Z".to_string()),
+        }];
+        queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(approved).unwrap(),
+        );
+        let second = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            2000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(second.posted, 1);
+        assert_eq!(second.skipped_unchanged, 0);
+        assert_eq!(second.graces_started, 0);
+        assert_eq!(source.posted().len(), 2);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_started.as_deref(), Some("1000"));
+        assert_eq!(record.grace_until.as_deref(), Some("605800"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_skips_an_already_followed_up_record() {
+        // The follow-up landed: the write is in the history and
+        // the grace is cleared. A later Accept run must not seed
+        // a fresh grace for the same content — that would re-arm
+        // a record the follow-up stage has finished with.
+        let path = tmp_path("accept-already-followed-up");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let first = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(first.graces_started, 1);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "1",
+            &follow_up_fingerprint()
+        ));
+        queue.clear_grace("default", "obs:123");
+        let second = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            2000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(second.skipped_unchanged, 1);
+        assert_eq!(second.graces_started, 0);
+        assert_eq!(second.posted, 0);
+        assert_eq!(source.posted().len(), 1);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_reseeds_a_grace_with_an_unparsable_deadline() {
+        // The stored deadline is corrupt (hand-edited): the grace
+        // fingerprint still matches, but a deadline that does not
+        // parse is not a running grace — the Accept stage re-seeds
+        // a valid one instead of warning forever.
+        let path = tmp_path("accept-corrupt-deadline");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let first = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(first.graces_started, 1);
+        queue.record_mut("default", "obs:123").unwrap().grace_until =
+            Some("not-a-number".to_string());
+        let second = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            2000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(second.posted, 0);
+        assert_eq!(second.skipped_unchanged, 0);
+        assert_eq!(second.graces_started, 1);
+        assert_eq!(source.posted().len(), 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_started.as_deref(), Some("2000"));
+        assert_eq!(record.grace_until.as_deref(), Some("606800"));
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -17835,7 +21893,7 @@ mod tests {
         q.upsert(review_record("obs:123"));
         q.lock_record("default", "obs:123", "worker-1", 1000, &live())
             .unwrap();
-        assert!(q.set_grace("default", "obs:123", 606800, "package", "fp1"));
+        assert!(q.set_grace("default", "obs:123", 606800, "package", "fp1", 2000));
         // Discovery reports the ref gone: the record goes terminal
         // and the dead worker's lock goes with it.
         let mut gone = review_record("obs:123");
@@ -17847,6 +21905,7 @@ mod tests {
         assert!(record.grace_until.is_none());
         assert!(record.grace_tier.is_none());
         assert!(record.grace_fingerprint.is_none());
+        assert!(record.grace_started.is_none());
         // The ref is open again: it re-opens without the old lock.
         q.upsert(review_record("obs:123"));
         let record = q.find("default", "obs:123").unwrap();
@@ -17886,6 +21945,10 @@ mod tests {
             .audit_log
             .iter()
             .any(|l| l.contains("binding changed; lock dropped")));
+        // The intent belonged to the old binding's write: it goes
+        // with the lock, so it never escalates a follow-up on the
+        // new binding.
+        assert!(record.pending_action_intent.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -17907,6 +21970,36 @@ mod tests {
         let report = q.reclaim_stale_records(1000 + 3600, &live());
         assert_eq!(report.parked, 0);
         assert_eq!(q.find("default", "obs:123").unwrap().status, "actioned");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_intent_survives_unlock() {
+        // The intent is the durable guard against re-committing a
+        // possibly-landed write: unlocking (or a crash that leaves
+        // the lock behind) must never lose it. Only a reconciled
+        // action or an escalation clears it.
+        let path = tmp_path("intent-survives-unlock");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        assert!(q.record_action_intent(
+            "default",
+            "obs:123",
+            "follow-up write on obs:123",
+            &live()
+        ));
+        assert!(q.unlock_record("default", "obs:123", &live()));
+        assert_eq!(
+            q.action_intent("default", "obs:123").as_deref(),
+            Some("follow-up write on obs:123")
+        );
+        // A reconciled action clears it.
+        assert!(q.record_action("default", "obs:123", "follow-up", "1", "fp"));
+        assert_eq!(q.action_intent("default", "obs:123"), None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -18370,7 +22463,7 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert!(record.lock.is_some());
         assert_eq!(
-            record.lock.as_ref().unwrap().action_intent.as_deref(),
+            record.pending_action_intent.as_deref(),
             Some("file SR 1 for obs:123")
         );
         assert!(q.find("default", "obs:124").unwrap().lock.is_none());
