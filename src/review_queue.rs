@@ -4236,45 +4236,28 @@ fn section_header(content: &str) -> Option<bool> {
 }
 
 /// The `Version:` of an added spec line, when the line sets it.
-/// A trailing comment is not part of the version.
+/// A trailing comment is not part of the version. A value that
+/// names the `version` macro (`%{version}`) is not a version on
+/// its own — the macro definition carries it — so it yields None
+/// here; the bump classifier still sees the line as setting the
+/// version through `is_version_definition`.
 fn version_line(content: &str) -> Option<String> {
-    let trimmed = content.trim_start();
-    let rest = trimmed.strip_prefix("Version:")?;
-    let version = rest.split('#').next().unwrap_or(rest).trim();
-    let version = version.split_whitespace().next().unwrap_or("");
-    if version.is_empty() {
+    let version = crate::version::spec_version_line(content)?;
+    if crate::version::is_version_macro_reference(&version) {
         return None;
     }
-    Some(version.to_string())
-}
-
-/// True for a `%define` / `%global` whose macro name is exactly
-/// `version` (ASCII-casefolded on the keyword and the name — spec
-/// macros are ASCII). A define that merely mentions "version" in
-/// its value (`%define foo_version 1`) or in another macro's name
-/// does not define the version.
-fn is_version_macro_definition(content: &str) -> bool {
-    let lower = content.trim_start().to_ascii_lowercase();
-    let rest = if let Some(rest) = lower.strip_prefix("%define") {
-        rest
-    } else if let Some(rest) = lower.strip_prefix("%global") {
-        rest
-    } else {
-        return false;
-    };
-    // The keyword needs a following space: `%defineversion` is a
-    // macro invocation, not a definition.
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return false;
-    }
-    rest.split_whitespace().next() == Some("version")
+    Some(version)
 }
 
 /// True for an added spec line that sets the version: a `Version:`
 /// tag, or a `%define` / `%global` whose macro name is exactly
-/// `version`.
+/// `version`. The `Version:` side reads through the shared
+/// extractor (a macro reference still counts as setting the
+/// version — the tag changed, even if the value lives in the
+/// macro); the macro side reads through the shared matcher.
 fn is_version_definition(content: &str) -> bool {
-    version_line(content).is_some() || is_version_macro_definition(content)
+    crate::version::spec_version_line(content).is_some()
+        || crate::version::is_spec_version_macro(content)
 }
 
 /// True for a changed spec line a version bump may touch: a
@@ -4295,7 +4278,7 @@ fn is_version_line(content: &str, is_changelog: bool) -> bool {
     if trimmed.starts_with("Version:") || trimmed.starts_with("Release:") {
         return true;
     }
-    if is_version_macro_definition(content) {
+    if crate::version::is_spec_version_macro(content) {
         return true;
     }
     if is_changelog_header(trimmed) {
@@ -10314,6 +10297,12 @@ mod tests {
     // version definition.
     const FOO_VERSION_MACRO_DIFF: &str = "diff --git a/foo.spec b/foo.spec\nindex 111..222 100644\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n-%define foo_version 1.0\n+%define foo_version 1.1\n Release:        0\n %description\n Some text\ndiff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
 
+    // A version bump that moves the version into a macro: the
+    // `Version:` tag becomes a reference and the define carries
+    // the value. Still a bump; the new version is not the
+    // literal reference.
+    const MACRO_VERSION_TAG_DIFF: &str = "diff --git a/foo.spec b/foo.spec\nindex 111..222 100644\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n-Version:        1.0\n+Version:        %{version}\n+%define version 1.1\n Release:        0\n %description\n Some text\ndiff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
+
     // A Release-only change: not a version bump.
     const RELEASE_ONLY_DIFF: &str = "diff --git a/foo.spec b/foo.spec\nindex 111..222 100644\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,4 +1,4 @@\n Name:           foo\n Version:        1.1\n-Release:        0\n+Release:        1\n %description\n Some text\ndiff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
 
@@ -10622,6 +10611,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_diff_macro_version_tag_has_no_literal_new_version() {
+        // The `Version:` tag moved into a macro: still a bump, but
+        // the new version is not the literal reference.
+        let diff = parse_diff(MACRO_VERSION_TAG_DIFF);
+        assert!(diff.version_bump_only);
+        assert_eq!(diff.new_version, None);
+    }
+
+    #[test]
     fn parse_diff_scale_caps() {
         // A diff past the line cap stops, says so, and is never
         // called a bump.
@@ -10658,6 +10656,8 @@ mod tests {
         );
         assert_eq!(version_line("Version:        1.1").as_deref(), Some("1.1"));
         assert_eq!(version_line("Version:").as_deref(), None);
+        // A macro reference is not a version on its own.
+        assert_eq!(version_line("Version:        %{version}").as_deref(), None);
     }
 
     #[test]
