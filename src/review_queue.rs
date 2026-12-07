@@ -14986,10 +14986,14 @@ mod tests {
     fn read_signals_malformed_target_names_the_reason() {
         // A target that names no project/package reads unknown with
         // the reason carried, mirroring the source arm. The reason
-        // is observability, not a classification input: refresh
-        // drops a malformed-target snapshot as out of scope before
-        // classify ever sees it (watched_repository rejects the
-        // shape), so the failed-read rule cannot see this reason.
+        // is observability, not a classification input for a
+        // third-party submission: refresh drops a malformed-target
+        // snapshot as out of scope before classify ever sees it
+        // (watched_repository rejects the shape), so the failed-read
+        // rule cannot see this reason. An own filing stays in scope
+        // on its filing identity — the pool and maintenance
+        // exclusions aside, which always win — so the same reason
+        // reaches classify there and the failed-read rule escalates it.
         let pr = fake_pr(
             PullRequestRef::Obs(123),
             PullRequestStatus::Open,
