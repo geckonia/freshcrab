@@ -2,9 +2,10 @@
 #
 # `cargo update` picks up the latest compatible versions, including
 # transitive-only updates Dependabot never proposes (it only bumps
-# direct Cargo.toml dependencies). Runs weekly, Mondays 05:00 UTC —
-# one hour before freshness.yml (06:00) validates the lockfile, so the
-# freshness run checks the fresh lockfile.
+# direct Cargo.toml dependencies). Runs weekly, Mondays 05:00 UTC.
+# freshness.yml validates the lockfile on its own schedule against
+# the default branch; it does not check the refresh PR's branch, and
+# a manual dispatch runs outside any freshness timing.
 #
 # The branch is pushed and the PR opened with secrets.SKILL_TAG_BUMP_PAT
 # (the same fine-grained PAT as skill-tag-bump: contents:write and
@@ -21,13 +22,14 @@ name: Refresh Cargo.lock
 
 on:
   schedule:
-    # Weekly, Mondays 05:00 UTC — one hour before freshness.yml.
+    # Weekly, Mondays 05:00 UTC.
     - cron: "0 5 * * 1"
   workflow_dispatch:
 
+# GITHUB_TOKEN is read-only here: every write (push, PR open/edit)
+# authenticates with the PAT.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 # One refresh at a time; a superseded run is cancelled.
 concurrency:
@@ -38,35 +40,49 @@ jobs:
   refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # The default branch, for the reuse guard, the push and the PR
+      # base. Never hardcode `main`.
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
-      # Pinned to the v4 tag commit so the action stays fixed;
-      # Dependabot tracks SHA pins and proposes updates.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Push the refresh branch with the PAT, not GITHUB_TOKEN:
-          # a push the PAT creates triggers workflows.
-          token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
-          # Full history: the reuse guard below diffs the branch against
-          # origin/main, and a shallow clone makes that merge-base wrong.
-          fetch-depth: 0
+      # Check first: a missing PAT fails fast instead of after a
+      # full-history checkout.
       - name: Check refresh token is configured
         env:
           REFRESH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+          GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
         run: |
           if [ -z "${REFRESH_TOKEN}" ]; then
-            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on geckonia/freshcrab and store it as SKILL_TAG_BUMP_PAT."
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on ${{ github.repository }} and store it as SKILL_TAG_BUMP_PAT."
             exit 1
           fi
+          # Liveness, without printing anything secret: the token must
+          # authenticate and carry push permission on this repo. A
+          # non-empty but expired or mis-scoped PAT passes the
+          # emptiness check above and fails the unattended run instead.
+          if [ "$(gh api "repos/${{ github.repository }}" --jq '.permissions.push')" != "true" ]; then
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate with push permission on ${{ github.repository }}. Check the PAT is alive, scoped to this repo, and carries contents:write."
+            exit 1
+          fi
+      # Pinned to the v7 tag commit so the action stays fixed;
+      # Dependabot tracks SHA pins and proposes updates.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No persisted credential: the PAT must not sit in
+          # .git/config where a third-party action (rust-toolchain)
+          # could read it. The refresh step authenticates git with
+          # the PAT itself, only for the push.
+          persist-credentials: false
+          # Full history: the reuse guard below diffs the branch against
+          # the default branch, and a shallow clone makes that merge-base
+          # wrong.
+          fetch-depth: 0
       # Pinned to the stable-branch HEAD so the toolchain action is
       # reproducible; update the SHA to move it. The toolchain itself
       # comes from rust-toolchain.toml (stable + rustfmt/clippy).
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: stable
-      # Cache the cargo registry so repeat runs do not re-download the
-      # index. Pinned to the v2 tag commit; Dependabot tracks SHA pins
-      # and proposes updates.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Refresh Cargo.lock and open PR if changed
         env:
           # gh authenticates with the PAT in this step, so the PR it
@@ -74,52 +90,96 @@ jobs:
           GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
         run: |
           set -euo pipefail
+          # Authenticate git with the PAT for this step only (release.yml
+          # precedent): the checkout persisted no credential, so the push
+          # below — and the branch delete on the no-op path — need it.
+          gh auth setup-git --hostname github.com
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           branch="lockfile-refresh"
           # Idempotency: a previous run may have pushed this branch and
           # opened the PR. Re-running must reuse that branch and PR, not
           # die on checkout -b / push / pr create. The branch is
-          # automation-owned: its diff vs main must be Cargo.lock only.
-          # Anything else is a maintainer commit; refuse rather than
-          # overwrite or carry it. Reset to current main first so the
-          # refresh is always computed from the live lockfile, never
-          # from a stale branch that predates a merged Dependabot bump.
+          # automation-owned: its diff vs the default branch must be
+          # Cargo.lock only. Anything else is a maintainer commit;
+          # refuse rather than overwrite or carry it. Reset to the
+          # current default branch first so the refresh is always
+          # computed from the live lockfile, never from a stale branch
+          # that predates a merged Dependabot bump.
           # ls-remote --exit-code: 0 = exists, 2 = absent, anything else
           # is a real failure that must not read as "absent".
           rc=0
+          reused=0
           git ls-remote --exit-code --heads origin "${branch}" >/dev/null || rc=$?
           case "${rc}" in
             0)
               echo "branch ${branch} already exists; reusing it"
-              git fetch origin "${branch}" main
+              reused=1
+              git fetch origin "${branch}" "${DEFAULT_BRANCH}"
               git checkout "${branch}"
-              others=$(git diff --name-only origin/main...HEAD -- . | grep -v '^Cargo.lock$' || true)
+              # The diff and the grep are separate steps: a diff failure
+              # must fail the run, not read as an empty diff (the `|| true`
+              # below masks only grep's no-match exit).
+              if ! git diff --name-only "origin/${DEFAULT_BRANCH}...HEAD" -- . > /tmp/others.txt; then
+                echo "::error::git diff against origin/${DEFAULT_BRANCH} failed" >&2; exit 1
+              fi
+              others=$(grep -v '^Cargo.lock$' /tmp/others.txt || true)
               if [ -n "${others}" ]; then echo "branch ${branch} carries non-lockfile changes; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; fi
-              git reset --hard origin/main
+              git reset --hard "origin/${DEFAULT_BRANCH}"
               ;;
             2)
-              git checkout -b "${branch}" origin/main
+              git checkout -b "${branch}" "origin/${DEFAULT_BRANCH}"
               ;;
             *) echo "::error::git ls-remote failed (${rc})" >&2; exit 1 ;;
           esac
           cargo update 2>&1 | tee /tmp/cargo-update.log
           if git diff --quiet -- Cargo.lock; then
             echo "Cargo.lock already fresh; no PR."
+            if [ "${reused}" = "1" ]; then
+              # The reused branch holds a stale refresh and its PR is
+              # moot now: deleting the branch closes the PR with it.
+              git push origin --delete "${branch}"
+              echo "deleted stale branch ${branch} (its PR closes with it)"
+            fi
             exit 0
           fi
           git add Cargo.lock
           git commit -m "chore(deps): refresh Cargo.lock"
-          git push --force-with-lease origin "${branch}"
-          # Updated crates for the PR body, from cargo update output.
-          grep '^    Updating ' /tmp/cargo-update.log | sed 's/^    Updating /- /' > /tmp/updated.txt || true
+          if [ "${reused}" = "1" ]; then
+            git push --force-with-lease origin "${branch}"
+          else
+            # No lease ref exists for a branch created in this run: a
+            # plain push fails closed if the branch appeared remotely
+            # meanwhile, where --force-with-lease without a local ref
+            # would overwrite it.
+            git push origin "${branch}"
+          fi
+          # Updated crates for the PR body, parsed from the lockfile
+          # diff — not from `cargo update` human output, whose format
+          # is unstable.
+          git diff "origin/${DEFAULT_BRANCH}...HEAD" -- Cargo.lock | awk '
+            function flush() {
+              if (name == "") return;
+              if (new != "" && old != "") printf "- %s %s -> %s\n", name, old, new;
+              else if (new != "") printf "- %s %s (new)\n", name, new;
+              else if (old != "") printf "- %s %s (removed)\n", name, old;
+              name=""; old=""; new="";
+            }
+            /^[ +-]\[\[package\]\]/ { flush(); next }
+            /^\+name = / { name=$0; sub(/^\+name = "/, "", name); sub(/"$/, "", name); next }
+            /^ name = / { name=$0; sub(/^ name = "/, "", name); sub(/"$/, "", name); next }
+            /^-name = / { name=$0; sub(/^-name = "/, "", name); sub(/"$/, "", name); next }
+            /^-version = / { old=$0; sub(/^-version = "/, "", old); sub(/"$/, "", old); next }
+            /^\+version = / { new=$0; sub(/^\+version = "/, "", new); sub(/"$/, "", new); next }
+            END { flush() }
+          ' > /tmp/updated.txt
           {
             echo "Refresh Cargo.lock to the latest compatible versions, including transitive-only updates Dependabot never proposes (it only bumps direct Cargo.toml dependencies)."
             echo ""
             echo "Updated crates:"
             if [ -s /tmp/updated.txt ]; then cat /tmp/updated.txt; else echo "- (lockfile entries changed; see the diff)"; fi
             echo ""
-            echo "freshness.yml validates the lockfile an hour later (Mondays 06:00 UTC)."
+            echo "freshness.yml validates the lockfile against the default branch on its own schedule."
             echo ""
             echo "If a Dependabot PR covers the same entries, close whichever goes stale first."
           } > /tmp/pr-body.md
@@ -135,10 +195,16 @@ jobs:
           done
           if [ -z "${pr_list_ok}" ]; then echo "failed to list PRs for ${branch} after 3 attempts" >&2; exit 1; fi
           if [ -z "${pr}" ]; then
-            pr_url=$(gh pr create --base main --title "chore(deps): refresh Cargo.lock" --body-file /tmp/pr-body.md)
+            pr_url=$(gh pr create --base "${DEFAULT_BRANCH}" --title "chore(deps): refresh Cargo.lock" --body-file /tmp/pr-body.md)
             echo "opened PR: ${pr_url}"
           else
             echo "reusing PR #${pr}"
+            # The body goes stale on reuse: refresh it, with the same
+            # retry shape as the pr list above.
+            for attempt in 1 2 3; do
+              if gh pr edit "${pr}" --body-file /tmp/pr-body.md; then break; fi
+              if [ "${attempt}" -lt 3 ]; then echo "pr-edit attempt ${attempt} failed; retrying..." >&2; sleep 10; else echo "failed to update PR #${pr} body after 3 attempts" >&2; exit 1; fi
+            done
           fi
           # The branch was pushed and the PR opened with the PAT, so
           # the PR triggers the suite like any other change.
