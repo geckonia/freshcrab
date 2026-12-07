@@ -39,4 +39,4 @@ jobs:
       - name: actionlint
         run: /tmp/actionlint -color
       - name: shellcheck scripts
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh .github/workflows/*.sh

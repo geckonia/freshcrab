@@ -57,11 +57,91 @@ jobs:
             exit 1
           fi
           # Liveness, without printing anything secret: the token must
-          # authenticate and carry push permission on this repo. A
-          # non-empty but expired or mis-scoped PAT passes the
-          # emptiness check above and fails the unattended run instead.
-          if [ "$(gh api "repos/${{ github.repository }}" --jq '.permissions.push')" != "true" ]; then
-            echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate with push permission on ${{ github.repository }}. Check the PAT is alive, scoped to this repo, and carries contents:write."
+          # authenticate and carry push permission on this repo, and
+          # the pull-requests:write permission the refresh needs to
+          # open its PR. A non-empty but expired or wrongly scoped PAT
+          # passes the emptiness check above and fails the unattended
+          # run instead.
+          #
+          # The repos API reports .permissions.push but has no
+          # PR-scope field, and fine-grained PATs send no
+          # X-OAuth-Scopes header, so the PR scope is probed, not
+          # read: POST /pulls with a head that cannot be a branch.
+          # The `~` makes it an invalid ref name (git check-ref-format
+          # rejects it), so validation can never pass and the probe
+          # can never create a PR, even if a branch of that name
+          # existed. A token with pull-requests:write passes
+          # authorization and fails validation (422); a token without
+          # it is refused (403). Nothing is created either way.
+          #
+          # Both calls are retried 3x with backoff, like the pr-list
+          # below: a transient API failure must not read as a dead
+          # token. A definitive answer (push true/false, 403, 401)
+          # fails fast instead of retrying.
+          if [ -z "${DEFAULT_BRANCH}" ]; then
+            echo "::error::DEFAULT_BRANCH is empty; cannot verify the refresh token." >&2
+            exit 1
+          fi
+          push_ok=""
+          resp_file="$(mktemp)"
+          trap 'rm -f "${resp_file}"' EXIT
+          for attempt in 1 2 3; do
+            # curl, not gh api: the call must tell an auth failure
+            # (401/403, fail fast) from a transient API failure
+            # (retry). gh api exits non-zero on any HTTP error
+            # without surfacing the status, so an expired PAT read
+            # as "API unreachable" after 3 tries.
+            code="$(curl -s -o "${resp_file}" -w '%{http_code}' "https://api.github.com/repos/${{ github.repository }}" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" 2>/dev/null || true)"
+            case "${code}" in
+              200)
+                if [ "$(jq -r '.permissions.push' "${resp_file}" 2>/dev/null)" = "true" ]; then push_ok=1; break; fi
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate with push permission on ${{ github.repository }}. Check the PAT is alive, scoped to this repo, and carries contents:write." >&2
+                exit 1 ;;
+              401)
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate on ${{ github.repository }}. Check the PAT is alive." >&2
+                exit 1 ;;
+              403)
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT is refused on ${{ github.repository }} (403). Check the PAT is alive and scoped to this repo." >&2
+                exit 1 ;;
+              000|429|500|502|503|504)
+                if [ "${attempt}" -lt 3 ]; then echo "token liveness attempt ${attempt} got HTTP ${code}; retrying..." >&2; sleep 10; fi ;;
+              *)
+                echo "::error::token liveness probe got unexpected HTTP ${code} from the API." >&2
+                exit 1 ;;
+            esac
+          done
+          if [ -z "${push_ok}" ]; then
+            echo "::error::could not verify secrets.SKILL_TAG_BUMP_PAT after 3 attempts; the API may be unreachable." >&2
+            exit 1
+          fi
+          pr_write_ok=""
+          for attempt in 1 2 3; do
+            # curl, not gh api: the probe needs the HTTP status code
+            # (403 vs 422) and gh api does not surface it.
+            code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://api.github.com/repos/${{ github.repository }}/pulls" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -d "{\"head\":\"__lockfile-refresh-scope-probe~__\",\"base\":\"${DEFAULT_BRANCH}\",\"title\":\"scope probe\"}" 2>/dev/null || true)"
+            case "${code}" in
+              422|404)
+                # Authorized: validation failed on the nonexistent
+                # head (422), or the head was not found (404) after
+                # the repos call above already proved the repo is
+                # reachable. Either way the token passed the
+                # pull-requests:write check.
+                pr_write_ok=1; break ;;
+              403)
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT lacks pull-requests:write on ${{ github.repository }}. PR creation was refused (403). Add pull-requests:write to the PAT." >&2
+                exit 1 ;;
+              401)
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate on ${{ github.repository }}. Check the PAT is alive." >&2
+                exit 1 ;;
+              000|429|500|502|503|504)
+                if [ "${attempt}" -lt 3 ]; then echo "PR-scope probe attempt ${attempt} got HTTP ${code}; retrying..." >&2; sleep 10; fi ;;
+              *)
+                echo "::error::PR-scope probe got unexpected HTTP ${code} from the API." >&2
+                exit 1 ;;
+            esac
+          done
+          if [ -z "${pr_write_ok}" ]; then
+            echo "::error::could not verify pull-requests:write for secrets.SKILL_TAG_BUMP_PAT after 3 attempts; the API may be unreachable." >&2
             exit 1
           fi
       # Pinned to the v7 tag commit so the action stays fixed;
@@ -133,6 +213,15 @@ jobs:
             *) echo "::error::git ls-remote failed (${rc})" >&2; exit 1 ;;
           esac
           cargo update 2>&1 | tee /tmp/cargo-update.log
+          # Scope: the refresh touches Cargo.lock only. cargo update
+          # must not modify anything else; refuse rather than commit
+          # a stray change.
+          changed="$(git status --porcelain | awk '{print $2}' | sort)"
+          if [ -n "${changed}" ] && [ "${changed}" != "Cargo.lock" ]; then
+            echo "::error::unexpected changed files after cargo update:" >&2
+            printf '%s\n' "${changed}" >&2
+            exit 1
+          fi
           if git diff --quiet -- Cargo.lock; then
             echo "Cargo.lock already fresh; no PR."
             if [ "${reused}" = "1" ]; then
@@ -155,24 +244,9 @@ jobs:
             git push origin "${branch}"
           fi
           # Updated crates for the PR body, parsed from the lockfile
-          # diff — not from `cargo update` human output, whose format
-          # is unstable.
-          git diff "origin/${DEFAULT_BRANCH}...HEAD" -- Cargo.lock | awk '
-            function flush() {
-              if (name == "") return;
-              if (new != "" && old != "") printf "- %s %s -> %s\n", name, old, new;
-              else if (new != "") printf "- %s %s (new)\n", name, new;
-              else if (old != "") printf "- %s %s (removed)\n", name, old;
-              name=""; old=""; new="";
-            }
-            /^[ +-]\[\[package\]\]/ { flush(); next }
-            /^\+name = / { name=$0; sub(/^\+name = "/, "", name); sub(/"$/, "", name); next }
-            /^ name = / { name=$0; sub(/^ name = "/, "", name); sub(/"$/, "", name); next }
-            /^-name = / { name=$0; sub(/^-name = "/, "", name); sub(/"$/, "", name); next }
-            /^-version = / { old=$0; sub(/^-version = "/, "", old); sub(/"$/, "", old); next }
-            /^\+version = / { new=$0; sub(/^\+version = "/, "", new); sub(/"$/, "", new); next }
-            END { flush() }
-          ' > /tmp/updated.txt
+          # diff by .github/workflows/lockfile-crates.awk — not from
+          # `cargo update` human output, whose format is unstable.
+          git diff "origin/${DEFAULT_BRANCH}...HEAD" -- Cargo.lock | awk -f .github/workflows/lockfile-crates.awk > /tmp/updated.txt
           {
             echo "Refresh Cargo.lock to the latest compatible versions, including transitive-only updates Dependabot never proposes (it only bumps direct Cargo.toml dependencies)."
             echo ""
@@ -195,16 +269,36 @@ jobs:
           done
           if [ -z "${pr_list_ok}" ]; then echo "failed to list PRs for ${branch} after 3 attempts" >&2; exit 1; fi
           if [ -z "${pr}" ]; then
-            pr_url=$(gh pr create --base "${DEFAULT_BRANCH}" --title "chore(deps): refresh Cargo.lock" --body-file /tmp/pr-body.md)
-            echo "opened PR: ${pr_url}"
-          else
-            echo "reusing PR #${pr}"
-            # The body goes stale on reuse: refresh it, with the same
-            # retry shape as the pr list above.
+            # Create is a mutation too: retry it like the list — but
+            # re-list between attempts. A create that landed
+            # server-side and then timed out leaves a real PR behind,
+            # and a blind retry fails on "already exists" even though
+            # the PR exists.
+            pr_create_ok=""
             for attempt in 1 2 3; do
-              if gh pr edit "${pr}" --body-file /tmp/pr-body.md; then break; fi
-              if [ "${attempt}" -lt 3 ]; then echo "pr-edit attempt ${attempt} failed; retrying..." >&2; sleep 10; else echo "failed to update PR #${pr} body after 3 attempts" >&2; exit 1; fi
+              if pr_url=$(gh pr create --base "${DEFAULT_BRANCH}" --title "chore(deps): refresh Cargo.lock" --body-file /tmp/pr-body.md); then pr_create_ok=1; break; fi
+              # The create may have landed and then timed out: check
+              # whether the PR exists before retrying.
+              if pr=$(gh pr list --head "${branch}" --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty' 2>/dev/null) && [ -n "${pr}" ]; then
+                echo "pr-create attempt ${attempt} failed but the PR exists; reusing PR #${pr}" >&2
+                break
+              fi
+              if [ "${attempt}" -lt 3 ]; then echo "pr-create attempt ${attempt} failed; retrying..." >&2; sleep 10; fi
             done
+            if [ -z "${pr_create_ok}" ] && [ -z "${pr}" ]; then echo "failed to create PR for ${branch} after 3 attempts" >&2; exit 1; fi
+          fi
+          if [ -n "${pr}" ]; then
+            echo "reusing PR #${pr}"
+            # Refresh the body so it lists this run's updates, not
+            # the first run's.
+            pr_edit_ok=""
+            for attempt in 1 2 3; do
+              if gh pr edit "${pr}" --body-file /tmp/pr-body.md; then pr_edit_ok=1; break; fi
+              if [ "${attempt}" -lt 3 ]; then echo "pr-edit attempt ${attempt} failed; retrying..." >&2; sleep 10; fi
+            done
+            if [ -z "${pr_edit_ok}" ]; then echo "failed to update PR #${pr} body after 3 attempts" >&2; exit 1; fi
+          else
+            echo "opened PR: ${pr_url}"
           fi
           # The branch was pushed and the PR opened with the PAT, so
           # the PR triggers the suite like any other change.
