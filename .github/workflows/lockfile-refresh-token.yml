@@ -4,13 +4,20 @@
 # the secret is missing and passes once it exists. It never runs the
 # refresh logic and never touches the scheduled run.
 #
-# Advisory-only: it runs only when the workflow files change (paths
-# filter below), so it must never be a required check — a required
-# check that does not run on every PR blocks merges.
+# Runs on pull_request_target, not pull_request: the step carries the
+# PAT, and pull_request would execute the PR-head version of this file
+# with the secret — a malicious same-repo branch editing this file
+# could exfiltrate it. pull_request_target executes the base-branch
+# version instead, so an edited file in the PR never runs with the
+# secret. The paths filter still gates the trigger.
+#
+# Advisory only, never a required check: this workflow runs solely on
+# pull_request_target events whose paths touch the two workflow files,
+# so on any other PR it never reports at all.
 name: Check lockfile-refresh token configured
 
 on:
-  pull_request:
+  pull_request_target:
     paths:
       - .github/workflows/lockfile-refresh.yml
       - .github/workflows/lockfile-refresh-token.yml
@@ -22,24 +29,105 @@ jobs:
   check-refresh-token:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Secrets are not passed to fork PRs, so an empty secret there says
-    # nothing about the repo: skip instead of failing.
+    # Same-repo PRs only: this step carries the PAT, and a fork PR
+    # has no business spending a secret-bearing run.
     if: github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
     steps:
       - name: Check SKILL_TAG_BUMP_PAT exists
         env:
           REFRESH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if [ -z "${REFRESH_TOKEN}" ]; then
             echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on ${{ github.repository }} and store it as SKILL_TAG_BUMP_PAT."
             exit 1
           fi
           # Liveness, without printing anything secret: the token must
-          # authenticate and carry push permission on this repo. A
-          # non-empty but expired or mis-scoped PAT passes the
-          # emptiness check above and fails the unattended run instead.
-          if [ "$(gh api "repos/${{ github.repository }}" --jq '.permissions.push')" != "true" ]; then
-            echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate with push permission on ${{ github.repository }}. Check the PAT is alive, scoped to this repo, and carries contents:write."
+          # authenticate and carry push permission on this repo, and
+          # the pull-requests:write permission the refresh needs to
+          # open its PR. A non-empty but expired or wrongly scoped PAT
+          # passes the emptiness check above and fails the unattended
+          # run instead.
+          #
+          # The repos API reports .permissions.push but has no
+          # PR-scope field, and fine-grained PATs send no
+          # X-OAuth-Scopes header, so the PR scope is probed, not
+          # read: POST /pulls with a head that cannot be a branch.
+          # The `~` makes it an invalid ref name (git check-ref-format
+          # rejects it), so validation can never pass and the probe
+          # can never create a PR, even if a branch of that name
+          # existed. A token with pull-requests:write passes
+          # authorization and fails validation (422); a token without
+          # it is refused (403). Nothing is created either way.
+          #
+          # Both calls are retried 3x with backoff, like the pr-list
+          # in lockfile-refresh.yml: a transient API failure must
+          # not read as a dead token. A definitive answer (push
+          # true/false, 403, 401) fails fast instead of retrying.
+          if [ -z "${DEFAULT_BRANCH}" ]; then
+            echo "::error::DEFAULT_BRANCH is empty; cannot verify the refresh token." >&2
+            exit 1
+          fi
+          push_ok=""
+          resp_file="$(mktemp)"
+          trap 'rm -f "${resp_file}"' EXIT
+          for attempt in 1 2 3; do
+            # curl, not gh api: the call must tell an auth failure
+            # (401/403, fail fast) from a transient API failure
+            # (retry). gh api exits non-zero on any HTTP error
+            # without surfacing the status, so an expired PAT read
+            # as "API unreachable" after 3 tries.
+            code="$(curl -s -o "${resp_file}" -w '%{http_code}' "https://api.github.com/repos/${{ github.repository }}" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" 2>/dev/null || true)"
+            case "${code}" in
+              200)
+                if [ "$(jq -r '.permissions.push' "${resp_file}" 2>/dev/null)" = "true" ]; then push_ok=1; break; fi
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate with push permission on ${{ github.repository }}. Check the PAT is alive, scoped to this repo, and carries contents:write." >&2
+                exit 1 ;;
+              401)
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate on ${{ github.repository }}. Check the PAT is alive." >&2
+                exit 1 ;;
+              403)
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT is refused on ${{ github.repository }} (403). Check the PAT is alive and scoped to this repo." >&2
+                exit 1 ;;
+              000|429|500|502|503|504)
+                if [ "${attempt}" -lt 3 ]; then echo "token liveness attempt ${attempt} got HTTP ${code}; retrying..." >&2; sleep 10; fi ;;
+              *)
+                echo "::error::token liveness probe got unexpected HTTP ${code} from the API." >&2
+                exit 1 ;;
+            esac
+          done
+          if [ -z "${push_ok}" ]; then
+            echo "::error::could not verify secrets.SKILL_TAG_BUMP_PAT after 3 attempts; the API may be unreachable." >&2
+            exit 1
+          fi
+          pr_write_ok=""
+          for attempt in 1 2 3; do
+            # curl, not gh api: the probe needs the HTTP status code
+            # (403 vs 422) and gh api does not surface it.
+            code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://api.github.com/repos/${{ github.repository }}/pulls" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -d "{\"head\":\"__lockfile-refresh-scope-probe~__\",\"base\":\"${DEFAULT_BRANCH}\",\"title\":\"scope probe\"}" 2>/dev/null || true)"
+            case "${code}" in
+              422|404)
+                # Authorized: validation failed on the nonexistent
+                # head (422), or the head was not found (404) after
+                # the repos call above already proved the repo is
+                # reachable. Either way the token passed the
+                # pull-requests:write check.
+                pr_write_ok=1; break ;;
+              403)
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT lacks pull-requests:write on ${{ github.repository }}. PR creation was refused (403). Add pull-requests:write to the PAT." >&2
+                exit 1 ;;
+              401)
+                echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate on ${{ github.repository }}. Check the PAT is alive." >&2
+                exit 1 ;;
+              000|429|500|502|503|504)
+                if [ "${attempt}" -lt 3 ]; then echo "PR-scope probe attempt ${attempt} got HTTP ${code}; retrying..." >&2; sleep 10; fi ;;
+              *)
+                echo "::error::PR-scope probe got unexpected HTTP ${code} from the API." >&2
+                exit 1 ;;
+            esac
+          done
+          if [ -z "${pr_write_ok}" ]; then
+            echo "::error::could not verify pull-requests:write for secrets.SKILL_TAG_BUMP_PAT after 3 attempts; the API may be unreachable." >&2
             exit 1
           fi

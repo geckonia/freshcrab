@@ -35,6 +35,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The lockfile crate-list parser is an awk program, not Rust:
+      # its tests run first in this job — before the toolchain
+      # install — so a parser regression fails fast instead of after
+      # the Rust suite.
+      - name: Run the lockfile crate-list parser tests
+        run: bash .github/workflows/lockfile-crates-test.sh
       # Pinned to the stable-branch HEAD so the toolchain
       # action is reproducible; update the SHA to move it. The toolchain
       # itself comes from rust-toolchain.toml (stable + rustfmt/clippy),
