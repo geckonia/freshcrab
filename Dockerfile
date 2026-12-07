@@ -25,7 +25,7 @@
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS builder
 
 RUN zypper --non-interactive refresh && \
-    zypper --non-interactive install --no-recommends cargo rust \
+    zypper --non-interactive install --no-recommends cargo cmake rust \
     && zypper clean --all
 
 WORKDIR /src
