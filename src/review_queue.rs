@@ -7100,10 +7100,20 @@ pub fn comment_on(
         ) {
             Ok(true) => {}
             Ok(false) => {
-                // No such record (unreachable: the target came
-                // from the queue) or dry-run (no lock taken):
-                // the planned path below records nothing either
-                // way.
+                // No such record or dry-run (no lock taken). In
+                // live mode the record is gone from the queue —
+                // the target came from it, so this is unreachable
+                // in practice — and the write below must not run
+                // without the lock: skip it. In dry-run the
+                // planned path below records nothing either way.
+                if dry_run.live() {
+                    eprintln!(
+                        "warning: record {} on {instance_alias} is gone from the queue; skipping",
+                        record.reference
+                    );
+                    report.skipped_other += 1;
+                    continue;
+                }
             }
             Err(e) => {
                 eprintln!(
@@ -7706,10 +7716,20 @@ pub fn request_changes_on(
         ) {
             Ok(true) => {}
             Ok(false) => {
-                // No such record (unreachable: the target came
-                // from the queue) or dry-run (no lock taken):
-                // the planned path below records nothing either
-                // way.
+                // No such record or dry-run (no lock taken). In
+                // live mode the record is gone from the queue —
+                // the target came from it, so this is unreachable
+                // in practice — and the write below must not run
+                // without the lock: skip it. In dry-run the
+                // planned path below records nothing either way.
+                if dry_run.live() {
+                    eprintln!(
+                        "warning: record {} on {instance_alias} is gone from the queue; skipping",
+                        record.reference
+                    );
+                    report.skipped_other += 1;
+                    continue;
+                }
             }
             Err(e) => {
                 eprintln!(
@@ -8502,7 +8522,20 @@ pub fn accept_trivial_on(
                 Ok(true) => {
                     locked = true;
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    // No lock taken: in live mode the record is
+                    // gone from the queue, so the write below must
+                    // not run without it; in dry-run the planned
+                    // path below records nothing either way.
+                    if dry_run.live() {
+                        eprintln!(
+                            "warning: record {} on {instance_alias} is gone from the queue; skipping",
+                            record.reference
+                        );
+                        report.skipped_other += 1;
+                        continue;
+                    }
+                }
                 Err(e) => {
                     eprintln!(
                         "warning: cannot lock {} on {instance_alias}: {e}; skipping",
