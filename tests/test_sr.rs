@@ -6,6 +6,9 @@
 //! pin freshcrab's side of the seam — the fake HTTP client behind
 //! geectl's client, and the payload shape freshcrab files — not
 //! geectl's parsers or XML rendering, which geectl tests itself.
+//! The create URL carries the submit pin (`addrevision=1`): the
+//! canned POST must match the URL geectl posts to, or the fake
+//! answers nothing and the live tests fail on a missing response.
 
 use freshcrab::http::FakeHttpClient;
 use geectl::auth::Credentials;
@@ -33,6 +36,16 @@ fn hop_search_url() -> String {
     let obs = ObsClient::new(&probe);
     obs.search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
         .unwrap()
+}
+
+/// The post-create sweep URL for this hop: the search for the hop's
+/// open submits after filing, encoded with geectl's query encoder.
+fn sweep_url() -> String {
+    let sweep_match = "(state/@name='new' or state/@name='review') and action/@type='submit' and action[source/@project='home:scarabeus_iv' and source/@package='foo' and target/@project='devel:languages:python' and target/@package='foo']";
+    format!(
+        "https://api.opensuse.org/search/request?match={}",
+        geectl::url::encode_query_value(sweep_match)
+    )
 }
 
 /// Geectl 0.3.2 verifies the filing target against the Factory
@@ -74,7 +87,7 @@ fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
 fn dry_run_logs_payload_and_posts_nothing() {
     let dry = DryRun::new(true);
     let http = with_factory_meta(FakeHttpClient::new()).with_post(
-        "https://api.opensuse.org/request?cmd=create",
+        "https://api.opensuse.org/request?cmd=create&addrevision=1",
         "<request id=\"1400001\"></request>",
     );
     let obs = obs_with_creds(&http);
@@ -102,8 +115,9 @@ fn live_posts_xml_and_returns_request_id() {
     let live = DryRun::new(false);
     let http = with_spec_versions(with_factory_meta(FakeHttpClient::new()))
         .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
+        .with(&sweep_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
     let obs = obs_with_creds(&http);
@@ -113,7 +127,10 @@ fn live_posts_xml_and_returns_request_id() {
     let posted = http.posted();
     assert_eq!(http.posted_auth(), vec![true]);
     assert_eq!(posted.len(), 1);
-    assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+    assert_eq!(
+        posted[0].0,
+        "https://api.opensuse.org/request?cmd=create&addrevision=1"
+    );
     assert!(posted[0].1.contains("<action type=\"submit\">"));
     assert!(posted[0]
         .1
@@ -127,13 +144,16 @@ fn live_posts_xml_and_returns_request_id() {
     assert!(posted[0]
         .1
         .contains("<options><sourceupdate>cleanup</sourceupdate></options>"));
+    // The post-create sweep is a credentialed search: it lands in
+    // the authed GETs, not the plain ones.
+    assert!(http.authed_gets().contains(&sweep_url()));
 }
 
 #[test]
 fn live_without_credentials_fails_closed() {
     let live = DryRun::new(false);
     let http = FakeHttpClient::new().with_post(
-        "https://api.opensuse.org/request?cmd=create",
+        "https://api.opensuse.org/request?cmd=create&addrevision=1",
         "<request id=\"1400001\"></request>",
     );
     // No credentials on the OBS client.
@@ -150,7 +170,7 @@ fn create_request_rejects_unexpected_response() {
     let http = with_spec_versions(with_factory_meta(FakeHttpClient::new()))
         .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<not-a-request></not-a-request>",
         );
     let obs = obs_with_creds(&http);

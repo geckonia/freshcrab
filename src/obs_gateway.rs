@@ -1289,6 +1289,135 @@ mod tests {
             .expect_err("a missing repo must fail, never read empty");
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
+
+    /// The colon-path scmsync leg, end to end through the real
+    /// gateway: a colon project name (`devel:foo`) is the Gitea
+    /// owner, and the `maintainership` read issues the HTTP call
+    /// with the colon verbatim in the URL. The fake answers only
+    /// the exact literal-colon URL, so a mangled owner fails here.
+    #[test]
+    fn scmsync_colon_owner_maintainership_issues_literal_colon_url() {
+        let http = FakeHttpClient::new().with(
+            "https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/_maintainership.json",
+            r#"{
+                "header": {"document": "obs-maintainers", "version": "1.0"},
+                "project": {"users": ["project_owner1", "project_owner2"], "groups": ["project-maintainer-group"]},
+                "packages": {
+                    "package1": {"users": ["alice", "bob"], "groups": ["pkg1-maintainers"]},
+                    "package2": {"users": ["charlie"], "groups": ["pkg2-maintainers"]}
+                }
+            }"#,
+        );
+        let obs = ObsClient::new(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        let maintainership = gateway
+            .maintainership("devel:foo", "foo")
+            .expect("colon owner must reach the server, not fail validation");
+        assert_eq!(
+            maintainership.project_maintainers(),
+            vec![
+                "project_owner1",
+                "project_owner2",
+                "@project-maintainer-group"
+            ]
+        );
+        assert_eq!(
+            maintainership.package_maintainers("package1").unwrap(),
+            vec!["alice", "bob", "@pkg1-maintainers"]
+        );
+        assert!(
+            http.gets().contains(
+                &"https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/_maintainership.json"
+                    .to_string()
+            ),
+            "expected a GET to the literal-colon URL, got {:?}",
+            http.gets()
+        );
+    }
+
+    /// Same leg, second call: the workflow reviewers read goes
+    /// out with the colon owner verbatim and the reviewers come back.
+    #[test]
+    fn scmsync_colon_owner_workflow_reviewers_issues_literal_colon_url() {
+        let http = FakeHttpClient::new().with(
+            "https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/workflow.config",
+            r#"{
+                // the reviewers for this repo
+                "Reviewers": ["alice", "bob"],
+            }"#,
+        );
+        let obs = ObsClient::new(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        assert_eq!(
+            gateway
+                .workflow_reviewers("devel:foo", "foo")
+                .expect("colon owner must reach the server, not fail validation"),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+        assert!(
+            http.gets().contains(
+                &"https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/workflow.config"
+                    .to_string()
+            ),
+            "expected a GET to the literal-colon URL, got {:?}",
+            http.gets()
+        );
+    }
+
+    /// Same leg, fallback arm: a 404 on the colon owner's
+    /// workflow file falls back to the repo read, and the
+    /// reviewers read empty.
+    #[test]
+    fn scmsync_colon_owner_workflow_reviewers_404_falls_back_to_repo_get() {
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/workflow.config",
+                404,
+                "404 page not found",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/devel:foo/foo",
+                r#"{"owner": {"login": "devel:foo"}, "name": "foo", "full_name": "devel:foo/foo", "default_branch": "factory", "private": false, "clone_url": "https://src.opensuse.org/devel:foo/foo.git", "ssh_url": "gitea@src.opensuse.org:devel:foo/foo.git"}"#,
+            );
+        let obs = ObsClient::new(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        assert_eq!(
+            gateway
+                .workflow_reviewers("devel:foo", "foo")
+                .expect("colon owner must reach the server, not fail validation"),
+            Vec::<String>::new()
+        );
+        assert!(
+            http.gets()
+                .contains(&"https://src.opensuse.org/api/v1/repos/devel:foo/foo".to_string()),
+            "expected the fallback repo GET, got {:?}",
+            http.gets()
+        );
+    }
 }
 
 /// Parse the `Reviewers` list from a `workflow.config` body
