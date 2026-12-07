@@ -3,6 +3,10 @@
 # before the workflow that relies on it lands. This check fails while
 # the secret is missing and passes once it exists. It never runs the
 # refresh logic and never touches the scheduled run.
+#
+# Advisory-only: it runs only when the workflow files change (paths
+# filter below), so it must never be a required check — a required
+# check that does not run on every PR blocks merges.
 name: Check lockfile-refresh token configured
 
 on:
@@ -25,8 +29,17 @@ jobs:
       - name: Check SKILL_TAG_BUMP_PAT exists
         env:
           REFRESH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+          GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
         run: |
           if [ -z "${REFRESH_TOKEN}" ]; then
-            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on geckonia/freshcrab and store it as SKILL_TAG_BUMP_PAT."
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on ${{ github.repository }} and store it as SKILL_TAG_BUMP_PAT."
+            exit 1
+          fi
+          # Liveness, without printing anything secret: the token must
+          # authenticate and carry push permission on this repo. A
+          # non-empty but expired or mis-scoped PAT passes the
+          # emptiness check above and fails the unattended run instead.
+          if [ "$(gh api "repos/${{ github.repository }}" --jq '.permissions.push')" != "true" ]; then
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT does not authenticate with push permission on ${{ github.repository }}. Check the PAT is alive, scoped to this repo, and carries contents:write."
             exit 1
           fi
