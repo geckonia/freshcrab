@@ -73,6 +73,7 @@
 use crate::dry_run::DryRun;
 use crate::notify::strip_newlines;
 use crate::queue::{GateBuild, Queue, QueueEntry};
+use geectl::changelog::validate::ValidationReport;
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -490,6 +491,14 @@ pub fn validate_changelog(
             detail: format!("skipped {}", skipped_notes.join("; ")),
         };
     }
+    fail_outcome(&report, &skipped)
+}
+
+/// The Fail outcome for a validation report with findings: the
+/// rules that failed, the finding count, and the first rule's
+/// first message (sampled under its own rule name), plus the
+/// skipped rules.
+fn fail_outcome(report: &ValidationReport, skipped: &[&str]) -> CheckOutcome {
     let mut rules: Vec<&str> = report
         .findings
         .iter()
@@ -517,6 +526,69 @@ pub fn validate_changelog(
         reason.push_str(&format!("; skipped {}", skipped.join(", ")));
     }
     CheckOutcome::Fail { reason }
+}
+
+/// Validate a `.changes` entry from snapshots the caller read
+/// through the gateway (no worktree): the branch snapshot against
+/// the filing target's snapshot, or no target when the target
+/// carries no package yet (a Gitea pool filing has no OBS target
+/// snapshot). The mapping differs from [`validate_changelog`] on
+/// skipped rules only in the whitelist: a report with no findings
+/// passes when the only skipped rule is UpstreamReleases — the
+/// daemon cannot fetch the upstream release list (the plan
+/// carries the confirmed upstream version, not the list), so that
+/// rule always skips here, and the release-list comparison is the
+/// collector's already-done job (the version was confirmed against
+/// it before the plan was built). Any other skipped rule reads
+/// Note, never Pass: an unjudged rule is not a proven one. The
+/// skipped rules are named in the run log, never silently passed:
+/// a Pass here means no rule failed and nothing but the
+/// whitelisted rule skipped. An unreadable snapshot is the
+/// caller's Unknown, never a Pass.
+pub fn validate_changelog_snapshots(
+    local: &PackageSnapshot,
+    target: Option<&PackageSnapshot>,
+    options: &ValidateOptions<'_>,
+) -> CheckOutcome {
+    let report = geectl::changelog::validate::validate(local, target, options);
+    if !report.findings.is_empty() {
+        // Sorted and deduped like `validate_changelog`, so the
+        // Fail reason names the skipped rules in the same order
+        // from either outcome.
+        let mut skipped: Vec<&str> = report.skipped.iter().map(|skip| skip.rule.id()).collect();
+        skipped.sort_unstable();
+        skipped.dedup();
+        return fail_outcome(&report, &skipped);
+    }
+    if !report.skipped.is_empty() {
+        let mut skipped_notes: Vec<String> = report
+            .skipped
+            .iter()
+            .map(|skip| format!("{}: {}", skip.rule.id(), strip_newlines(&skip.reason)))
+            .collect();
+        skipped_notes.sort_unstable();
+        // Only the documented UpstreamReleases skip reads Pass:
+        // the daemon cannot fetch the upstream release list — the
+        // plan carries the confirmed upstream version, not the
+        // list — so that rule always skips here. Any other skipped
+        // rule is unjudged, so the check is not proven — Note,
+        // never Pass.
+        let only_upstream_releases = report
+            .skipped
+            .iter()
+            .all(|skip| skip.rule.id() == "UpstreamReleases");
+        if only_upstream_releases {
+            eprintln!(
+                "changelog validate: no findings; skipped {}",
+                skipped_notes.join("; ")
+            );
+            return CheckOutcome::Pass;
+        }
+        return CheckOutcome::Note {
+            detail: format!("skipped {}", skipped_notes.join("; ")),
+        };
+    }
+    CheckOutcome::Pass
 }
 
 /// Why a pool PR may not open: the skill's refusal set, plus the
@@ -729,10 +801,10 @@ pub fn record_pool_stamp_from_gate(
 /// the worker passes false — no own PR known open — because the
 /// gateway exposes no pull-request search to ask. A route that
 /// opens when one is already open fails at the create: geectl
-/// maps the create's 409 to `AlreadyExists`, and the worker
+/// maps the create's 409 to `AlreadyExists`, and the submitter
 /// escalates it as a duplicate for human triage instead of
 /// filing twice (see `is_open_gitea_pr_duplicate` in
-/// `crate::worker`). The Update arm — updating the already-open
+/// `crate::submitter`). The Update arm — updating the already-open
 /// own PR instead of opening a new one — needs that search read;
 /// until the gateway exposes it, the route only ever opens.
 /// The input carries no refusals: the daemon evaluates none of
@@ -1258,6 +1330,61 @@ mod tests {
             }
             other => panic!("expected Note on the skipped rules, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_passes_when_only_upstream_releases_skips() {
+        // The one documented skip: the daemon cannot fetch the
+        // upstream release list, so UpstreamReleases alone reads
+        // Pass — the plan carries the confirmed version, not the
+        // list.
+        let (local_dir, target_dir) = changelog_pair(true);
+        let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
+        let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_changelog_snapshots(&local, Some(&target), &options),
+            CheckOutcome::Pass
+        );
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_notes_other_skipped_rules() {
+        // Default options skip EntryAuthorMatchesSubmitter too:
+        // unjudged, so the check reads Note naming it, never Pass.
+        let (local_dir, target_dir) = changelog_pair(true);
+        let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
+        let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
+        match validate_changelog_snapshots(&local, Some(&target), &validate_options()) {
+            CheckOutcome::Note { detail } => {
+                assert!(
+                    detail.contains("EntryAuthorMatchesSubmitter"),
+                    "note names the skipped identity rule: {detail}"
+                );
+            }
+            other => panic!("expected Note on the skipped rules, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_passes_a_fully_judged_tree() {
+        let (local_dir, target_dir) = changelog_pair(true);
+        let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
+        let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
+        assert_eq!(
+            validate_changelog_snapshots(&local, Some(&target), &validate_options_full()),
+            CheckOutcome::Pass
+        );
         let _ = std::fs::remove_dir_all(&local_dir);
         let _ = std::fs::remove_dir_all(&target_dir);
     }

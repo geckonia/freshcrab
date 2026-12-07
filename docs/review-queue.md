@@ -118,7 +118,10 @@ is known; until geectl exposes it, every OBS request escalates whole
   base, base_ref, merge_base, files and base_files — `files` is the
   head tree, `base_files` the merge-base tree, never the base branch.
   A record whose key moved on re-check is refused, never updated in
-  place.
+  place. A binding change clears the recorded forward verdict
+  alongside the classification reset: a DUE decided for the old
+  content never survives onto the new binding for the submitter to
+  read.
 
 ## Discovery
 

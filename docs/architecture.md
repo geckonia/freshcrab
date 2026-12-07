@@ -161,20 +161,53 @@ flowchart TD
   and maintenance-request filing for Leap
   ([#15](https://github.com/geckonia/freshcrab/pull/15),
   [#7](https://github.com/geckonia/freshcrab/issues/7)).
-- Filing is the submitter queue's job: the worker builds the SR
-  payload and hands filing to the submitter queue, which works in
-  the one queue. Filing items are inserted at the head of the
-  queue, not appended at the tail: the work (branch, bump, build,
-  validate) is already done when filing is queued, so a
-  tail-appended filing would sit while the completed work waits.
+- The worker never files: on a completed executor it records the
+  gate run — the exact-tree gate (a GREEN build and a PASS review
+  for HEAD's exact tree, with the real geectl changelog validation
+  over the branch snapshot against the filing target) — and returns
+  the filing; the dispatcher records it as the entry's pending
+  filing. The submitter files a pending filing only while the
+  entry's gate stamp still proves the filing's tree: the stamp
+  names the tree, carries a GREEN build and a PASS review, and a
+  fresh branch listing re-hashes to the same tree. A moved tree
+  drops the filing; the worker rebuilds it next cycle. For the OBS
+  maintenance arm the tree listing and the changelog snapshot both
+  address the branch package by its dotted name
+  (`foo.openSUSE_Leap_15.6_Update`); the files inside keep the base
+  package's names (`foo.spec`, `foo.changes`).
+- The daily SR cap bounds the submitter run; Gitea pull requests
+  are not SRs and do not count against it. A filed forward counts
+  toward the cap like a direct filing (it is recorded as a `filed`
+  decision, since a forward has no queue entry to mark). An
+  authentication failure stops the run; a duplicate drops the
+  filing and escalates (the open request may be another
+  maintainer's); a transient failure keeps the filing and retries
+  after an hour. A filed SR is marked and saved immediately, so a
+  crash after filing cannot file the same change twice; the other
+  direct outcomes (a dropped filing, an escalation, a retry
+  backoff) are saved at the end of the phase.
+- The Gitea arm reads the fork's fix branch through the gateway:
+  the branch tree is the recursive tree listing (blob SHAs as the
+  content identity — the tree key hashes them like the OBS md5s,
+  and the two never mix), the changelog snapshot is the branch's
+  spec + changes read per file. A truncated tree listing fails: a
+  cut listing would stamp a tree that omits files.
 - Forwarding follows the forward taxonomy: a forward files only on
   DUE (no blocking forward state, gate ELIGIBLE, no older
-  foreign-declined forward), or on MINE-DECLINED once the decline is
-  fixed — and only on proof of an accepted own request bound to the
-  exact reviewed revision, except when Factory already holds the
-  package, where DUE rests on gate ELIGIBLE alone. WRONG-DEVEL (the
-  project is not Factory's devel project for the package) files
-  nothing. FOREIGN-DECLINED means ask, never supersede.
+  foreign-declined forward), and only on proof of an accepted own
+  request bound to the exact reviewed revision (approver, snapshot
+  fingerprint, head) — except when Factory already holds the
+  package with older files, where DUE files on gate ELIGIBLE
+  alone. WRONG-DEVEL (the project is not Factory's devel project
+  for the package) files nothing. FOREIGN-DECLINED means ask, never
+  supersede. The MINE-DECLINED second case stays human-triggered:
+  the decision folds a fixed decline into DUE only when the package
+  is otherwise DUE, and what proves the decline is fixed needs the
+  declined source_rev against the current rev, which no geectl leaf
+  exposes — so the submitter never detects a fixed decline on its
+  own. New-to-Factory reads UNKNOWN: no geectl leaf exposes the
+  first revision's source history, so the first-revision check is
+  always absent and the decision fails closed.
 - The forward verdict is evaluated by `forward::evaluate_forward`
   (verdict + filing disposition, with the DUE proof rule) and
   recorded on the review record (`ReviewRecord::forward_verdict`);
@@ -182,10 +215,28 @@ flowchart TD
   (except the Factory-older case, which files on gate ELIGIBLE
   alone). A
   FIXABLE verdict holds the forward (HOLD, fed from the record's
-  `hold`). The MINE-DECLINED second case stays unimplemented: what
-  proves the decline is fixed is undefined by design, so the
-  decision files a fixed decline only when the package is otherwise
-  DUE — and the proof of the fix itself is not decided here.
+  `hold`). A binding change clears the recorded forward verdict
+  alongside the classification reset: a DUE decided for content
+  nobody reviewed never survives onto the new binding for the
+  submitter to read. Filing a forward clears it too: the verdict
+  is spent, and a DUE left standing would keep the pipeline gate's
+  stranded-forward signal set for the 24h self-filed cooldown. A
+  failed forward read defers the candidate
+  for an hour and leaves the recorded verdict untouched — a
+  transient failure never stamps UNKNOWN over a decided verdict;
+  an authentication failure stops the whole run. A forward payload
+  that cannot be built from its binding (no revision, a git SHA, an
+  unparsable revision, no changes entry) escalates: the binding
+  revision is immutable, so retrying fails the same way.
+- The autoforward gate's first leg reads maintainership from both
+  sides: the OBS package-scoped owners and the git
+  `_maintainership.json` package entry for the package — a package
+  entry in that file is package maintainership of this package; a
+  package with no entry contributes nothing, and OBS decides alone.
+  OBS groups and git `@`-groups expand to persons before any
+  identity match; a group id itself never grants. Empty means
+  proven-absent: a failed read fails the gate, never substitutes
+  empty.
 - [#15](https://github.com/geckonia/freshcrab/pull/15) reworks Leap
   maintenance-request filing to go through geectl only.
 

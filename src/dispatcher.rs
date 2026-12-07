@@ -15,17 +15,19 @@
 //!    when a reviewer stage is enabled in the config, else 1
 //!    (issue #40, component 7),
 //! 3. stops when the daily SR cap is reached (SRs filed today, counted
-//!    from queue entries carrying a filed `sr_id` with today's
-//!    `updated_at`; dry-run filings do not exist, so dry-run never
-//!    consumes the cap),
+//!    from filed queue entries and `filed` decisions; dry-run filings
+//!    do not exist, so dry-run never consumes the cap),
 //! 4. locks each entry for the run, hands it to the
 //!    [`Worker`](crate::worker::Worker), which re-checks the
 //!    deduplication rules and drives the update, and releases the lock
 //!    once the outcome is recorded, and
-//! 5. applies the outcome to the queue status (`done` when the SR was
-//!    filed or the update was already handled, `escalated` when a human
-//!    must look, unchanged when the run was a dry-run plan) and saves
-//!    the queue.
+//! 5. applies the outcome to the queue status: `done` when the update
+//!    was already handled, `escalated` when a human must look, unchanged
+//!    when the run was a dry-run plan — and records the pending filing
+//!    (`pending-filing`) when the worker hands one over. The worker
+//!    never files: the submitter files the pending filing after
+//!    re-checking the exact-tree stamp, and marks it `done` then.
+//!    The outcome is saved to the queue with the status.
 //!
 //! With an observer (`dispatch`'s `observer`, `Some` on the daemon
 //! path, `None` on the one-shot path), each dispatched entry also
@@ -36,9 +38,10 @@
 //! exhausted budget stops the batch; a failed check fails the run
 //! loudly, like an auth rejection.
 //!
-//! The dispatcher itself files nothing: the SR filing happens inside
-//! the worker, gated by the dry-run guard. In dry-run the dispatcher
-//! logs the would-do plan for each entry and changes no queue state.
+//! The dispatcher itself files nothing: the worker records the gate
+//! run and hands the filing over, and the submitter files it after
+//! re-checking the exact-tree stamp. In dry-run the dispatcher logs
+//! the would-do plan for each entry and changes no queue state.
 //!
 //! Crash recovery: locks a crashed run left behind are reclaimed
 //! first (`Queue::reclaim_stale`: no intent requeues, an unreconciled action
@@ -56,9 +59,9 @@
 //! is the backstop against filing twice. For maintenance entries there is
 //! no worker-side re-check: a duplicate is found at filing time and
 //! escalates with the blocking id for human triage (the dedup identity
-//! carries no fix/CVE identity). A filed SR
-//! is saved to the queue file immediately after `mark_filed`, not only
-//! at the end of the batch, so a crash cannot lose the filed id.
+//! carries no fix/CVE identity). A filed SR is saved to the queue file
+//! immediately after `mark_filed` by the submitter, not only at the end
+//! of the batch, so a crash cannot lose the filed id.
 //!
 //! TOCTOU: the dedup re-check and the filing POST are two separate OBS
 //! calls — OBS has no conditional create — so a submit request filed by
@@ -113,7 +116,8 @@ pub trait GateSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DispatchEntryOutcome {
     pub package: String,
-    /// `filed`, `planned`, `skipped`, `escalated`, `gated`, or `waiting`.
+    /// `filed`, `planned`, `skipped`, `escalated`, `gated`, `waiting`,
+    /// or `pending-filing` (handed to the submitter, not yet filed).
     pub outcome: String,
     /// Why (for skipped/escalated), or the SR id (for filed).
     pub reason: String,
@@ -221,8 +225,7 @@ impl<'a> Dispatcher<'a> {
     /// that never landed. A successful save flushes them: pending
     /// never holds landed work when the next entry is processed,
     /// so a later per-entry save failure discards only the current
-    /// entry's unlanded event, never a landed escalation (the Filed
-    /// arm already flushed this way; every arm now does).
+    /// entry's unlanded event, never a landed escalation (every arm flushes this way).
     fn record_outcome(
         &self,
         queue: &mut Queue,
@@ -254,15 +257,18 @@ impl<'a> Dispatcher<'a> {
     /// crashed earlier run (crash recovery), and every status change is
     /// propagated as an error — a failed `set_status`, `mark_filed`, or
     /// `escalate` fails the run loudly instead of recording a false
-    /// success. A filed SR is saved to the queue file immediately
-    /// (`mark_filed` + `save` per filing), and the queue is saved again
+    /// success. Dispatch files nothing: a completed worker hands its
+    /// filing to the submitter queue (`pending-filing`, saved to the
+    /// queue file immediately with the outcome), and the submitter
+    /// files it in the same pipeline run — the queue is saved again
     /// at the end (through the dry-run guard, so a dry-run changes
-    /// nothing on disk). A failed save is an error: after a live filing
-    /// the filed SR id lives only in the queue file, so losing it would
-    /// leave the entry pending — the next run would file again (the
-    /// Factory open-SR dedup re-check is the backstop, and a
-    /// maintenance duplicate escalates with the blocking id at filing
-    /// time, but a silent success here would hide the loss). An OBS
+    /// nothing on disk). A failed save is an error: after a live
+    /// handoff the pending filing lives only in the queue file, so
+    /// losing it would leave the entry pending with no filing to
+    /// file — the next run would rebuild it (the Factory open-SR
+    /// dedup re-check is the backstop, and a maintenance duplicate
+    /// escalates with the blocking id at filing time, but a silent
+    /// success here would hide the loss). An OBS
     /// auth rejection
     /// (401/403) also fails
     /// the run loudly: the batch stops at once and the error propagates
@@ -370,6 +376,11 @@ impl<'a> Dispatcher<'a> {
         // end-of-run save persists it finally. In dry-run the
         // save is a no-op, so the cursor never moves.
         let filed_today = queue.srs_filed_today() as u32;
+        // The cap counts the filings this run will hand over: each
+        // ReadyToFile handoff below spends one (the submitter files
+        // it in the same pipeline run), so the mid-batch stop fires
+        // once the handed-off count reaches the remaining cap. A
+        // Gitea pull request spends nothing — it is not an SR.
         let mut remaining_cap = self.config.daily_sr_cap.saturating_sub(filed_today);
         let mut report = DispatchReport {
             dispatched: 0,
@@ -463,6 +474,17 @@ impl<'a> Dispatcher<'a> {
                         entry.package,
                         strip_newlines(&e.to_string())
                     );
+                    // A gate-read error skips the entry without
+                    // running the worker, like the gated arm: the
+                    // pending filing was recorded under a leg that
+                    // just failed to read, and the submitter
+                    // re-checks only tree/open-SR/cap/backoff, never
+                    // the gate leg — so the filing must not reach
+                    // it. The worker rebuilds it next cycle if the
+                    // gate reads then. The clear lands before the
+                    // outcome save below, so it persists with the
+                    // skipped outcome.
+                    queue.clear_pending_filing(&entry.package);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -504,6 +526,15 @@ impl<'a> Dispatcher<'a> {
                         strip_newlines(&entry.package),
                         gate_kind_name(kind),
                     );
+                    // A gated entry's pending filing was recorded
+                    // under legs that just failed: the submitter
+                    // re-checks only tree/open-SR/cap/backoff, never
+                    // the stranded/landed/build legs, so the filing
+                    // must not reach it — the worker rebuilds it
+                    // next cycle if the gate passes then. The clear
+                    // lands before the outcome save below, so it
+                    // persists with the gated outcome.
+                    queue.clear_pending_filing(&entry.package);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -587,6 +618,15 @@ impl<'a> Dispatcher<'a> {
                         strip_newlines(&entry.package),
                         strip_newlines(&e.to_string())
                     );
+                    // A build-read error skips the entry without
+                    // running the worker, like the waiting arm: the
+                    // pending filing was recorded before a leg the
+                    // submitter never re-checks, so the filing must
+                    // not reach it. The worker rebuilds it next
+                    // cycle if the build reads then. The clear lands
+                    // before the outcome save below, so it persists
+                    // with the skipped outcome.
+                    queue.clear_pending_filing(&entry.package);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -660,6 +700,15 @@ impl<'a> Dispatcher<'a> {
                         entry.package,
                         verdict.as_str()
                     );
+                    // A waiting entry's pending filing was recorded
+                    // before the build judge stopped it: the
+                    // submitter re-checks only tree/open-SR/cap/
+                    // backoff, never the build leg, so the filing
+                    // must not reach it — the worker rebuilds it
+                    // next cycle if the build goes green then. The
+                    // clear lands before the outcome save below, so
+                    // it persists with the waiting outcome.
+                    queue.clear_pending_filing(&entry.package);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -728,6 +777,16 @@ impl<'a> Dispatcher<'a> {
                 // The unit never started: release the reservation
                 // without recording spend.
                 release_reservation(&mut observer, reservation);
+                // A lock-held entry carries only a stale filing:
+                // the owner records its filing when its worker
+                // finishes, and recording clears the lock — so a
+                // filing on a locked entry predates the owner run
+                // and must not reach the submitter while the owner
+                // may file it too. The owner rebuilds the filing
+                // when its worker hands one over. The clear lands
+                // before the outcome save below, so it persists
+                // with the skipped outcome.
+                queue.clear_pending_filing(&entry.package);
                 report.skipped += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -860,58 +919,36 @@ impl<'a> Dispatcher<'a> {
                             ),
                         }));
                     }
-                    WorkerOutcome::Filed { sr_id, plan } => {
-                        // Record the filed request on the entry (status
-                        // done) and consume one cap. The save is
-                        // immediate, not only at the end of the batch: a
-                        // crash after the POST must not lose the filed id.
-                        queue.mark_filed(&entry.package, &sr_id, self.dry_run)?;
-                        // Record the ledger entry now, so the
-                        // immediate save below persists it with the
-                        // filed id (see record_outcome).
-                        queue.record_decision(
-                            DecisionRecord {
-                                package: entry.package.clone(),
-                                decision: "filed".to_string(),
-                                landed_id: Some(sr_id.clone()),
-                                at: now_iso(),
-                            },
-                            self.dry_run,
-                        );
-                        if let Err(e) = queue.save(self.dry_run) {
-                            // The save failed: drop the notifications
-                            // recorded so far, so the next stage's
-                            // flush cannot send them for state that
-                            // never landed (the pending set is shared
-                            // across views of the store) — then flush
-                            // the retries: they report state that
-                            // already landed, and the dispatcher is
-                            // the last stage, so no later flush exists
-                            // to send them. The flush sends
-                            // retries-only: the recorded events were
-                            // just discarded.
-                            queue.notifier().discard_pending();
-                            queue.notifier().flush(self.dry_run);
-                            return Err(e);
+                    WorkerOutcome::ReadyToFile { plan, filing } => {
+                        // The worker planned and gated the filing; the
+                        // submitter queue files it (issues #42/#43).
+                        // Record the pending filing now, so a crash
+                        // after the worker returns cannot lose it.
+                        // The handoff spends one of the remaining cap:
+                        // the submitter files it in the same pipeline
+                        // run, so the mid-batch stop above fires once
+                        // the handed-off count reaches the cap. A
+                        // Gitea pull request is not an SR and spends
+                        // nothing.
+                        if filing.kind != "maintenance-gitea" {
+                            remaining_cap = remaining_cap.saturating_sub(1);
                         }
-                        // The save succeeded: send the notifications
-                        // recorded so far (a failed save means nothing
-                        // was sent, so no notification goes out for
-                        // state that did not land).
-                        queue.notifier().flush(self.dry_run);
-                        remaining_cap = remaining_cap.saturating_sub(1);
-                        report.filed += 1;
+                        queue.record_pending_filing(&entry.package, filing, self.dry_run)?;
                         let reason = if plan.target.is_leap() {
-                            format!("maintenance update {sr_id} filed")
+                            "maintenance update ready to file".to_string()
                         } else {
-                            format!("submit request {sr_id} filed")
+                            "submit request ready to file".to_string()
                         };
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
-                            outcome: "filed".to_string(),
+                            outcome: "pending-filing".to_string(),
                             reason,
-                            sr_id: Some(sr_id),
+                            sr_id: None,
                         });
+                        self.record_outcome(
+                            queue,
+                            report.outcomes.last().expect("outcome just pushed"),
+                        )?;
                     }
                 }
                 Ok(())
@@ -1008,9 +1045,9 @@ mod tests {
     use crate::http::{FakeHttpClient, HttpClient, HttpError};
     use crate::notify::{Notifier, NotifyEvent};
     use crate::obs_gateway::{FakeObsGateway, ObsGateway};
-    use crate::queue::{DedupChecks, QueueEntry, UpdateKind};
+    use crate::queue::{DedupChecks, PendingFiling, QueueEntry, UpdateKind};
     use crate::target::Target;
-    use crate::worker::{DryRunExecutor, Execution, UpdateExecutor, UpdatePlan};
+    use crate::worker::{CompletedSteps, DryRunExecutor, Execution, UpdateExecutor, UpdatePlan};
     use geectl::error::{ErrorKind, GeectlError};
     use geectl::gitea::PoolResolution;
     use geectl::obs::MaintainedInstance;
@@ -1232,6 +1269,127 @@ mod tests {
         gateway
     }
 
+    /// A spec that passes geectl's changelog validation, at the
+    /// given version: the shape the `gates` fixtures use.
+    fn changelog_spec(package: &str, version: &str) -> String {
+        format!(
+            "Name:           {package}\nVersion:        {version}\nRelease:        0\nSummary:        {package} test package\nLicense:        MIT\nSource0:        {package}-{version}.tar.gz\n\n%description\n{package} test package.\n\n%changelog\n"
+        )
+    }
+
+    /// A `.changes` file with one entry for the target version.
+    fn changelog_target_changes() -> String {
+        "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n".to_string()
+    }
+
+    /// A `.changes` file with one new entry for 2.0 on top of the
+    /// target's entry. The new entry carries a detail line:
+    /// geectl's `EntryNeedsDetail` fails a bare `Update to
+    /// <version>` line, so a plain bump states the nested `* No
+    /// user-visible changes` marker and a security bump names the
+    /// fix.
+    fn changelog_branch_changes(cve: Option<&str>) -> String {
+        let (detail, cve_suffix) = match cve {
+            Some(cve) => (format!("- Fix {cve}."), format!(" ({cve})")),
+            None => ("  * No user-visible changes.".to_string(), String::new()),
+        };
+        format!(
+            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 2.0{cve_suffix}.\n{detail}\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
+        )
+    }
+
+    /// The two-file tree the gate stamps read.
+    fn gate_tree_files(package: &str) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([
+            (
+                format!("{package}.spec"),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+            (
+                format!("{package}.changes"),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+        ])
+    }
+
+    /// Pin the changelog content the worker's gate recording reads
+    /// for a live dispatch of `package`: the branch snapshot (2.0)
+    /// and the devel snapshot (1.9), plus the branch tree.
+    fn pin_changelog(gateway: &mut FakeObsGateway, package: &str) {
+        gateway.source_files = Ok(gate_tree_files(package));
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                package.to_string(),
+                format!("{package}.spec"),
+            ),
+            changelog_spec(package, "2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                package.to_string(),
+                format!("{package}.changes"),
+            ),
+            changelog_branch_changes(None),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                package.to_string(),
+                format!("{package}.spec"),
+            ),
+            changelog_spec(package, "1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                package.to_string(),
+                format!("{package}.changes"),
+            ),
+            changelog_target_changes(),
+        );
+    }
+
+    /// Pin the changelog content the worker's gate recording reads
+    /// for a live Leap 15.6 dispatch: the maintenance branch
+    /// snapshot (2.0, security) and the Update project's snapshot.
+    fn pin_leap_changelog(gateway: &mut FakeObsGateway) {
+        gateway.source_files = Ok(gate_tree_files("foo"));
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("foo", "2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(Some("CVE-2026-12345")),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("foo", "1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+    }
+
     /// A canned gateway for a Leap `foo`: the maintained-instances
     /// listing for 15.6 (plus the 15.5 instance the listing carries).
     fn gateway_for_leap_foo() -> FakeObsGateway {
@@ -1267,7 +1425,7 @@ mod tests {
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
         ) -> Result<Execution, String> {
-            Ok(Execution::Completed)
+            Ok(Execution::Completed(CompletedSteps::all()))
         }
     }
 
@@ -1597,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_records_decisions_with_landed_ids() {
+    fn dispatch_records_decisions_for_escalated_entries() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -1620,6 +1778,8 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
+        pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -1627,21 +1787,26 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
-        // The filed entry carries its landed SR id; the
-        // cap-exhausted entry was never attempted and has no
-        // decision.
+        // The dispatcher files nothing: both entries escalate
+        // on the unproven gate, and the cap is not consumed here —
+        // nothing files. Each escalation records an escalated
+        // decision with no landed id yet.
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.dispatched, 2);
         let decisions = queue.decisions();
-        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions.len(), 2);
         assert_eq!(decisions[0].package, "foo");
-        assert_eq!(decisions[0].decision, "filed");
-        assert_eq!(decisions[0].landed_id.as_deref(), Some("1400001"));
+        assert_eq!(decisions[0].decision, "escalated");
+        assert_eq!(decisions[0].landed_id, None);
         assert!(!decisions[0].at.is_empty());
+        assert_eq!(decisions[1].package, "bar");
+        assert_eq!(decisions[1].decision, "escalated");
+        assert_eq!(decisions[1].landed_id, None);
         // The ledger survives a save/load roundtrip.
         queue.save(&live).unwrap();
         drop(queue);
         let queue = Queue::open(&path).unwrap();
-        assert_eq!(queue.decisions().len(), 1);
+        assert_eq!(queue.decisions().len(), 2);
         assert_eq!(queue.decisions()[0].package, "foo");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -1688,6 +1853,269 @@ mod tests {
         assert!(report.outcomes[0].reason.contains("obs:1"));
         // A gated entry takes no lock and changes no queue state.
         assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A pending filing for `package`: a submit filing recorded by
+    /// the worker in an earlier cycle, with a dummy tree.
+    fn pending_filing(package: &str) -> PendingFiling {
+        PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:scarabeus_iv:branches:devel:languages:python".to_string(),
+            source_packages: vec![package.to_string()],
+            target_project: "devel:languages:python".to_string(),
+            target_releaseproject: None,
+            description: format!("Update {package} to 2.0"),
+            changes_entry: "- Update to 2.0".to_string(),
+            cves: Vec::new(),
+            tree: "0".repeat(64),
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+        }
+    }
+
+    #[test]
+    fn gated_entry_drops_its_pending_filing() {
+        // A gated entry's pending filing was recorded under legs
+        // that just failed: the submitter re-checks only
+        // tree/open-SR/cap/backoff, never the stranded/landed/
+        // build legs, so the filing must not reach it — the worker
+        // rebuilds it next cycle if the gate passes then.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: GateInput {
+                outgoing: vec!["obs:1".to_string()],
+                ..proceed_input("foo")
+            },
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "gated");
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "a gated entry keeps no pending filing for the submitter"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn waiting_entry_drops_its_pending_filing() {
+        // A waiting entry's pending filing was recorded before the
+        // build judge stopped it: the submitter never re-checks the
+        // build leg, so the filing must not reach it — the worker
+        // rebuilds it next cycle if the build goes green then.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo", "scheduled"),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "a waiting entry keeps no pending filing for the submitter"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn gate_read_error_entry_drops_its_pending_filing() {
+        // A gate-read error skips the entry without running the
+        // worker: the pending filing was recorded under a leg that
+        // just failed to read, and the submitter never re-checks
+        // the gate leg — so the filing must not reach it.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: Some("foo".to_string()),
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "a gate-read-error entry keeps no pending filing for the submitter"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn build_read_error_entry_drops_its_pending_filing() {
+        // A build-read error skips the entry without running the
+        // worker: the pending filing was recorded before a leg the
+        // submitter never re-checks, so the filing must not reach
+        // it.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate = FailingBuildResultsGateSource {
+            inner: allow_gate(),
+            kind: ErrorKind::NetworkError,
+            error: "transport error".to_string(),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "a build-read-error entry keeps no pending filing for the submitter"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn lock_held_entry_drops_its_pending_filing() {
+        // A concurrent run owns the entry: the dispatcher skips it
+        // without running the worker, and the pending filing it
+        // carries predates the owner run — the owner records its
+        // own filing when its worker finishes, and recording
+        // clears the lock, so a filing on a locked entry is stale
+        // and must not reach the submitter while the owner may
+        // file it too.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        // A concurrent run owns foo: its lock is fresh, so the
+        // reclaim at dispatch start leaves it alone.
+        queue
+            .lock_entry("foo", "other-daemon", now_unix(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        // Live, not dry-run: lock_entry in dry-run returns Ok
+        // without checking contention, so the lock arm never fires
+        // under DryRun::new(true) — the entry would dispatch.
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "a lock-held entry keeps no pending filing for the submitter"
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -1779,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_error_skips_the_package_and_later_packages_file() {
+    fn gate_error_skips_the_package_and_later_packages_still_run() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -1802,6 +2230,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -1815,17 +2244,18 @@ mod tests {
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         // A gate that errors skips this package, never the batch:
-        // foo's unreadable input records "skipped" and bar files.
+        // foo's unreadable input records "skipped" and bar still
+        // runs — and escalates on its own unproven gate.
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
         assert_eq!(report.skipped, 1);
         assert_eq!(report.outcomes.len(), 2);
         assert_eq!(report.outcomes[0].package, "foo");
         assert_eq!(report.outcomes[0].outcome, "skipped");
         assert_eq!(report.outcomes[1].package, "bar");
-        assert_eq!(report.outcomes[1].outcome, "filed");
+        assert_eq!(report.outcomes[1].outcome, "escalated");
         assert_eq!(queue.find("foo").unwrap().status, "pending");
-        assert_eq!(queue.find("bar").unwrap().status, "done");
+        assert_eq!(queue.find("bar").unwrap().status, "escalated");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -1940,14 +2370,15 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         // One slot, three entries, the first gated: a batch that
         // took its size upfront would dispatch nothing at all —
         // the refill lets the gated entry spend no slot, so bar
-        // still files in the same run. Baz waits for the next run:
-        // bar spent the one slot.
+        // is still processed in the same run. Baz waits for the
+        // next run: bar spent the one slot.
         let cfg = config(1, 20);
         let gate = FakeGateSource {
             input: proceed_input("foo"),
@@ -1961,20 +2392,20 @@ mod tests {
         assert_eq!(report.outcomes.len(), 2);
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.skipped, 1);
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].package, "foo");
         assert_eq!(report.outcomes[0].outcome, "gated");
         assert_eq!(report.outcomes[1].package, "bar");
-        assert_eq!(report.outcomes[1].outcome, "filed");
+        assert_eq!(report.outcomes[1].outcome, "escalated");
         assert_eq!(queue.find("foo").unwrap().status, "pending");
-        assert_eq!(queue.find("bar").unwrap().status, "done");
+        assert_eq!(queue.find("bar").unwrap().status, "escalated");
         assert_eq!(queue.find("baz").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
-    fn auth_rejected_flushes_landed_state_and_saves_the_filing() {
+    fn auth_rejected_flushes_landed_state_and_saves_the_escalation() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -1997,6 +2428,7 @@ mod tests {
         // report state that landed.
         let client = seed_retry(&mut queue);
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway.auth_reject_for = Some("bar".to_string());
         let executor = CompletedExecutor;
@@ -2009,9 +2441,10 @@ mod tests {
             err.to_string().contains("authentication rejected"),
             "error was: {err}"
         );
-        // foo filed before bar hit the bad credentials, and the
-        // filing is saved — in memory and on disk.
-        assert_eq!(queue.find("foo").unwrap().status, "done");
+        // foo escalated before bar hit the bad credentials, and the
+        // escalation is saved — in memory and on disk.
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
         assert_eq!(queue.find("bar").unwrap().status, "pending");
         // The batch stops at the first auth rejection: baz is never
         // checked, let alone dispatched.
@@ -2030,12 +2463,13 @@ mod tests {
         );
         drop(queue);
         let queue = Queue::open(&path).unwrap();
-        assert_eq!(queue.find("foo").unwrap().status, "done");
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
         let decisions = queue.decisions();
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].package, "foo");
-        assert_eq!(decisions[0].decision, "filed");
-        assert_eq!(decisions[0].landed_id.as_deref(), Some("1400001"));
+        assert_eq!(decisions[0].decision, "escalated");
+        assert_eq!(decisions[0].landed_id, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -2695,6 +3129,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -2708,10 +3143,11 @@ mod tests {
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
         let entry = queue.find("foo").unwrap();
-        assert_eq!(entry.status, "done");
+        assert_eq!(entry.status, "escalated");
         assert!(entry.wait.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -2753,6 +3189,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -2767,10 +3204,11 @@ mod tests {
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
         let entry = queue.find("foo").unwrap();
-        assert_eq!(entry.status, "done");
+        assert_eq!(entry.status, "escalated");
         assert!(entry.wait.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -2828,7 +3266,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_live_files_and_consumes_cap() {
+    fn dispatch_live_escalates_without_consuming_cap() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -2851,30 +3289,34 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
+        pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        // Daily cap 1: only the first entry files; the second is skipped
-        // with the cap reason.
+        // Daily cap 1: the dispatcher files nothing, so the cap is
+        // not consumed here — both entries escalate on their
+        // unproven gates, and nothing files.
         let cfg = config(4, 1);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
-        // The cap-exhausted entry was never attempted, so it has no
-        // outcome and is not counted as skipped.
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.dispatched, 2);
         assert_eq!(report.skipped, 0);
-        assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.cap_remaining, 0);
-        assert_eq!(report.outcomes[0].outcome, "filed");
-        assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1400001"));
-        // The filed entry is done with the SR id recorded; the capped
-        // one is still pending.
-        assert_eq!(queue.find("foo").unwrap().status, "done");
-        assert_eq!(queue.find("foo").unwrap().sr_id.as_deref(), Some("1400001"));
-        assert_eq!(queue.find("bar").unwrap().status, "pending");
-        // The cap counts the SR filed today.
-        assert_eq!(queue.srs_filed_today(), 1);
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.cap_remaining, 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert_eq!(report.outcomes[0].sr_id, None);
+        assert_eq!(report.outcomes[1].outcome, "escalated");
+        assert_eq!(report.outcomes[1].sr_id, None);
+        // Both entries escalated with no filing recorded; no
+        // SR was filed today.
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
+        assert_eq!(queue.find("bar").unwrap().status, "escalated");
+        assert!(queue.find("bar").unwrap().pending_filing.is_none());
+        assert_eq!(queue.srs_filed_today(), 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -3143,6 +3585,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -3150,12 +3593,13 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        // The stranded entry was reset to pending, dispatched, and
-        // filed — not lost.
+        // The stranded entry was reset to pending, dispatched,
+        // and escalated — not lost.
         assert_eq!(report.dispatched, 1);
-        assert_eq!(report.filed, 1);
-        assert_eq!(queue.find("foo").unwrap().status, "done");
-        assert_eq!(queue.find("foo").unwrap().sr_id.as_deref(), Some("1400001"));
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -3177,6 +3621,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -3184,12 +3629,13 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
         // The assignment lock is released once the outcome is
-        // recorded: the filed entry carries no lock, and the
+        // recorded: the escalated entry carries no lock, and the
         // assignment bumped the attempt count once.
         let found = queue.find("foo").unwrap();
-        assert_eq!(found.status, "done");
+        assert_eq!(found.status, "escalated");
+        assert!(found.pending_filing.is_none());
         assert!(found.lock.is_none());
         assert_eq!(found.attempts, 1);
         let _ = fs::remove_file(&path);
@@ -3263,6 +3709,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("bar", "1.9", false);
+        pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -3270,17 +3717,21 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        // foo is skipped, not stolen; bar files.
+        // foo is skipped, not stolen; bar escalates.
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.skipped, 1);
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].package, "foo");
         assert_eq!(report.outcomes[0].outcome, "skipped");
         assert!(report.outcomes[0]
             .reason
             .contains("already locked by other-daemon"));
+        assert_eq!(report.outcomes[1].package, "bar");
+        assert_eq!(report.outcomes[1].outcome, "escalated");
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         assert!(queue.find("foo").unwrap().lock.is_some());
+        assert_eq!(queue.find("bar").unwrap().status, "escalated");
+        assert!(queue.find("bar").unwrap().pending_filing.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -3299,8 +3750,8 @@ mod tests {
             .unwrap();
         // A crashed run left foo locked two hours ago with no
         // progress: the dispatch reclaims the lock, requeues the
-        // entry, and files it — the crashed attempt stays counted,
-        // so the re-dispatch bumps attempts to 2.
+        // entry, and escalates it — the crashed attempt stays
+        // counted, so the re-dispatch bumps attempts to 2.
         let crashed_at = now_unix().saturating_sub(7200);
         queue
             .lock_entry("foo", "crashed-daemon", crashed_at, &live)
@@ -3310,6 +3761,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -3317,9 +3769,10 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
         let found = queue.find("foo").unwrap();
-        assert_eq!(found.status, "done");
+        assert_eq!(found.status, "escalated");
         assert!(found.lock.is_none());
         assert_eq!(found.attempts, 2);
         let _ = fs::remove_file(&path);
@@ -3581,7 +4034,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_live_filing_failure_escalates() {
+    fn dispatch_live_escalates_despite_filing_failure() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -3595,12 +4048,13 @@ mod tests {
         queue.save(&live).unwrap();
         drop(queue);
 
-        // Live mode, executor completes, but the filing fails: the
-        // worker escalates, and the dispatcher persists the reason —
-        // the entry is not marked done and carries no SR id.
+        // Live mode, executor completes, but the filing would fail:
+        // the worker escalates on the unproven gate before any
+        // filing is attempted, so the gateway failure is never
+        // reached — the entry escalates and carries no SR id.
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
-        gateway.file_submit = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+        pin_changelog(&mut gateway, "foo");
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -3610,14 +4064,11 @@ mod tests {
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "escalated");
+        assert!(found.pending_filing.is_none());
         assert_eq!(found.sr_id, None);
-        assert!(found
-            .escalation_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("SR filing failed"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -3717,7 +4168,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_live_maintenance_files_update_and_names_it() {
+    fn dispatch_live_maintenance_escalates_on_unproven_gate() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -3729,6 +4180,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for_leap_foo();
+        pin_leap_changelog(&mut gateway);
         gateway.file_maintenance_update = Ok(Some(Submitted {
             reference: PullRequestRef::Obs(1400002),
             superseded: Vec::new(),
@@ -3742,17 +4194,24 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "filed");
-        assert_eq!(
-            report.outcomes[0].reason,
-            "maintenance update 1400002 filed"
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(
+            report.outcomes[0].reason.contains("not proven"),
+            "escalation names the unproven gate: {}",
+            report.outcomes[0].reason
         );
-        assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1400002"));
-        // The filed entry is done with the filed handle recorded.
-        assert_eq!(queue.find("foo").unwrap().status, "done");
-        assert_eq!(queue.find("foo").unwrap().sr_id.as_deref(), Some("1400002"));
+        assert!(
+            report.outcomes[0].reason.contains("changelog-validate"),
+            "escalation names the unproven changelog check: {}",
+            report.outcomes[0].reason
+        );
+        assert_eq!(report.outcomes[0].sr_id, None);
+        // The entry escalates on the unproven gate: no
+        // maintenance filing is recorded for the submitter.
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -4003,9 +4462,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_failed_filed_save_releases_reservation_and_lock() {
-        use std::os::unix::fs::PermissionsExt;
-        // The queue lives in its own read-only-able subdir; the
+    fn dispatch_failed_escalation_save_releases_reservation_and_lock() {
+        // The queue lives in its own removable subdir; the
         // observer ledger stays in the writable temp dir, so only
         // the queue save can fail.
         let dir = observer_dir();
@@ -4028,19 +4486,21 @@ mod tests {
         let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
         let mut queue = Queue::open(&qpath_str).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
-        // Disk-full: the queue dir is read-only, so the immediate
-        // save after mark_filed fails.
-        fs::set_permissions(&qdir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Disk-full: the queue dir is removed after open, so the
+        // immediate save after the escalation recording fails. A
+        // read-only dir does not fail the save for a root runner,
+        // so the dir goes away instead.
+        fs::remove_dir_all(&qdir).unwrap();
         let err = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap_err();
-        fs::set_permissions(&qdir, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(
             format!("{err}").contains("cannot write queue file"),
             "unexpected error: {err}"
@@ -4048,13 +4508,15 @@ mod tests {
         // The failed save funnels through the shared cleanup, so the
         // reservation and the lock are released, not leaked: without
         // the fix the reservation stays held at (30, 40) — the 20/10
-        // token estimate. The entry stays done with its SR id
-        // (mark_filed succeeded in memory before the save failed).
+        // token estimate. The entry stays escalated in memory (the
+        // escalation succeeded in memory before the save failed)
+        // with no filing recorded.
         assert_eq!(observer.reserved(), (0, 0));
         let found = queue.find("foo").unwrap();
         assert!(found.lock.is_none());
-        assert_eq!(found.status, "done");
-        assert_eq!(found.sr_id.as_deref(), Some("1400001"));
+        assert_eq!(found.status, "escalated");
+        assert!(found.pending_filing.is_none());
+        assert_eq!(found.sr_id, None);
     }
 
     /// An executor that takes one second for `slow-a` and panics for
@@ -4070,7 +4532,7 @@ mod tests {
         ) -> Result<Execution, String> {
             if plan.package == "slow-a" {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
             } else {
                 panic!("simulated crash mid-batch for {}", plan.package);
             }
@@ -4101,6 +4563,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("slow-a", "1.9", false);
+        pin_changelog(&mut gateway, "slow-a");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = SlowThenCrashExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -4128,16 +4591,17 @@ mod tests {
             locked_at > start,
             "late lock carries batch-start timestamp: locked_at={locked_at} start={start}"
         );
-        // slow-a filed before the crash; slow-b is still pending with
-        // its stranded lock for the next run's reclaim.
-        assert_eq!(queue.find("slow-a").unwrap().status, "done");
+        // slow-a escalated before the crash; slow-b is still
+        // pending with its stranded lock for the next run's reclaim.
+        assert_eq!(queue.find("slow-a").unwrap().status, "escalated");
+        assert!(queue.find("slow-a").unwrap().pending_filing.is_none());
         assert_eq!(queue.find("slow-b").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
-    fn skipped_package_keeps_ledger_records_for_filed_entries() {
+    fn skipped_package_keeps_ledger_records_for_escalated_entries() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -4160,10 +4624,11 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
-        // Two slots: foo files, then bar's gate fails and skips
+        // Two slots: foo escalates, then bar's gate fails and skips
         // bar — the run completes.
         let cfg = config(2, 20);
         let gate = FakeGateSource {
@@ -4175,15 +4640,15 @@ mod tests {
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 1);
+        assert_eq!(report.filed, 0);
         assert_eq!(report.skipped, 1);
-        // Foo's filed decision and bar's skipped decision are both
-        // in the ledger — in memory and on disk.
+        // Foo's escalated decision and bar's skipped decision
+        // are both in the ledger — in memory and on disk.
         let decisions = queue.decisions();
         assert_eq!(decisions.len(), 2);
         assert_eq!(decisions[0].package, "foo");
-        assert_eq!(decisions[0].decision, "filed");
-        assert_eq!(decisions[0].landed_id.as_deref(), Some("1400001"));
+        assert_eq!(decisions[0].decision, "escalated");
+        assert_eq!(decisions[0].landed_id, None);
         assert_eq!(decisions[1].package, "bar");
         assert_eq!(decisions[1].decision, "skipped");
         drop(queue);
@@ -4191,7 +4656,7 @@ mod tests {
         let decisions = queue.decisions();
         assert_eq!(decisions.len(), 2);
         assert_eq!(decisions[0].package, "foo");
-        assert_eq!(decisions[0].decision, "filed");
+        assert_eq!(decisions[0].decision, "escalated");
         assert_eq!(decisions[1].package, "bar");
         assert_eq!(decisions[1].decision, "skipped");
         let _ = fs::remove_file(&path);

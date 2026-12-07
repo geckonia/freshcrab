@@ -1785,6 +1785,7 @@ mod tests {
             escalation_reason: Some("no devel project".to_string()),
             escalated_at: None,
             gate_stamp: None,
+            pending_filing: None,
             created_at: "0".to_string(),
             updated_at: "0".to_string(),
         };

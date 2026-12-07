@@ -27,6 +27,7 @@
 
 use crate::config::Priority;
 use crate::dry_run::DryRun;
+use crate::gates::{record_gate_run, GateRecord, GateRun};
 use crate::notify::{Notifier, NotifyEvent};
 use crate::review_queue::{
     compact_review_records, repair_review_records, ReviewRecord, TERMINAL_RETENTION_DAYS,
@@ -373,8 +374,74 @@ pub struct QueueEntry {
     /// separate record the daemon core owns (see `src/gates.rs`).
     #[serde(default)]
     pub gate_stamp: Option<GateStamp>,
+    /// The filing the worker built and handed to the submitter queue
+    /// (issue #43): the SR payload (or maintenance target) the
+    /// submitter files, as plain data — geectl's payload types
+    /// carry no serde shape, so the parts are stored, never the
+    /// payload. None until the worker hands a filing over; the
+    /// submitter clears it when the filing lands (see
+    /// `Queue::mark_filed`, which also clears it) or when the entry
+    /// is refreshed. Queue files without a `pending_filing` field
+    /// load with `None`.
+    #[serde(default)]
+    pub pending_filing: Option<PendingFiling>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// A filing the worker built and handed to the submitter queue: the
+/// payload parts, as plain data, for the submitter to rebuild the
+/// geectl payload at filing time and file through the gateway. The
+/// `tree` is the gate-stamp tree key the filing was built from: the
+/// submitter files only when the entry's stamp is still GREEN for
+/// that exact tree (the submitter's `stamp_proves_tree` check).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFiling {
+    /// `submit` (an SR to the devel project), `maintenance-obs` (an
+    /// OBS maintenance incident), or `maintenance-gitea` (a Gitea
+    /// pull request to a pool repo).
+    pub kind: String,
+    /// The project the filing comes from (the branch project for a
+    /// submit, the maintenance branch for an incident).
+    pub source_project: String,
+    /// The packages in the source project, one action each.
+    pub source_packages: Vec<String>,
+    /// The project the filing targets (the devel project, the
+    /// maintenance project, or the pool repo's project for Gitea —
+    /// see the `gitea_*` fields for the Gitea target).
+    pub target_project: String,
+    /// The maintained product the incident releases into, if any
+    /// (`maintenance-obs` only).
+    #[serde(default)]
+    pub target_releaseproject: Option<String>,
+    /// The filing description text (the SR description, the incident
+    /// description, or the pull-request body for Gitea).
+    pub description: String,
+    /// The one `.changes` entry for this submission (`submit` only).
+    #[serde(default)]
+    pub changes_entry: String,
+    /// The CVEs this submission claims to fix (`submit` only).
+    #[serde(default)]
+    pub cves: Vec<String>,
+    /// The gate-stamp tree key the filing was built from.
+    pub tree: String,
+    /// The Gitea target (`maintenance-gitea` only): the repo owner
+    /// and name, and the pull-request head, base, and title.
+    #[serde(default)]
+    pub gitea_owner: Option<String>,
+    #[serde(default)]
+    pub gitea_repo: Option<String>,
+    #[serde(default)]
+    pub gitea_head: Option<String>,
+    #[serde(default)]
+    pub gitea_base: Option<String>,
+    #[serde(default)]
+    pub gitea_title: Option<String>,
+    /// Epoch seconds before which the submitter must not retry this
+    /// filing (a failed filing attempt backs off an hour). None
+    /// means no backoff: the submitter tries it every cycle.
+    #[serde(default)]
+    pub retry_after: Option<String>,
 }
 
 /// The pre-submit stamp (gate.sh) for one queued update: the exact
@@ -496,6 +563,7 @@ impl QueueEntry {
             escalation_reason: None,
             escalated_at: None,
             gate_stamp: None,
+            pending_filing: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -1225,6 +1293,15 @@ impl Queue {
             .find(|e| e.package == package)
             .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
         entry.status = status.to_string();
+        // A terminal transition drops the pending filing: an
+        // escalated, done, or blocked entry must never file past
+        // human triage (or past its own completion) on a filing
+        // recorded before the transition. The submitter's
+        // collection filters to pending entries too — this is the
+        // first half.
+        if matches!(status, "done" | "blocked" | "escalated") {
+            entry.pending_filing = None;
+        }
         // Leaving `in_progress` releases the assignment: a done,
         // blocked, escalated, or re-pending entry holds no lock, so a
         // stale lock can never pin an entry that is not running.
@@ -1376,6 +1453,7 @@ impl Queue {
             // cap and feed a stale changelog), and the CVEs are the new
             // entry's. The old escalation was for the old version too.
             existing.sr_id = None;
+            existing.pending_filing = None;
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
             existing.escalated_at = None;
@@ -1521,8 +1599,52 @@ impl Queue {
         entry.sr_id = Some(sr_id.to_string());
         entry.status = "done".to_string();
         entry.lock = None;
+        entry.pending_filing = None;
         entry.updated_at = now_iso();
         Ok(())
+    }
+
+    /// Record the filing the worker handed to the submitter queue
+    /// for `package` (issue #43): the payload parts the submitter
+    /// files, with the gate-stamp tree they were built from. The
+    /// entry stays pending — the submitter files it, and only the
+    /// submitter files it. The lock is cleared on success, like
+    /// `mark_filed`: the worker's unit is done, and the submitter
+    /// takes the entry from the queue, never from a lock. In
+    /// dry-run, logs the would-do and changes nothing.
+    pub fn record_pending_filing(
+        &mut self,
+        package: &str,
+        filing: PendingFiling,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record pending filing for {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        entry.pending_filing = Some(filing);
+        entry.lock = None;
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Drop the pending filing for `package` without filing it (the
+    /// submitter refuses a filing whose gate stamp moved, or the
+    /// worker hands a fresh one over). The entry stays pending.
+    pub fn clear_pending_filing(&mut self, package: &str) -> bool {
+        match self.entries.iter_mut().find(|e| e.package == package) {
+            Some(entry) => {
+                let had = entry.pending_filing.is_some();
+                entry.pending_filing = None;
+                entry.updated_at = now_iso();
+                had
+            }
+            None => false,
+        }
     }
 
     /// Escalate the entry for `package` to a human, persisting the
@@ -1558,6 +1680,10 @@ impl Queue {
         let at = at.ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
         let entry = &mut self.entries[at];
         entry.status = "escalated".to_string();
+        // An escalated entry keeps no pending filing: the human
+        // owns the triage now, and the submitter must not file it
+        // after the backoff clears (see `set_status`).
+        entry.pending_filing = None;
         entry.escalation_reason = Some(reason.to_string());
         entry.escalated_at = Some(now_iso());
         entry.lock = None;
@@ -1952,6 +2078,47 @@ impl Queue {
         self.pool_stamps.iter().find(|s| s.key == key)
     }
 
+    /// Record a gate run on the entry for `package` and, when the
+    /// run is GREEN, bind the build and review sub-records for the
+    /// stamped tree: the build kind is `obs` (the executor's OBS
+    /// build of the branch tree was green) and the review is the
+    /// executor's adversarial audit, bound by `review_sha256` (the
+    /// sha of the audited plan) to the tree's 12-hex prefix. The
+    /// RPM sub-record is not set here: the daemon records no local
+    /// RPM directory, and the shipped-binary check is the
+    /// executor's rpmcrab step, recorded as the run's SpecNotices
+    /// outcome, not as a stamp sub-record. In dry-run logs the
+    /// would-do and changes nothing. Returns the record: Stamped
+    /// when the tree is stamped (the caller reads the tree back
+    /// from the entry), Dropped when the run was RED,
+    /// LeftUntouched otherwise (not proven, or no entry for the
+    /// package).
+    pub fn stamp_gate_run(
+        &mut self,
+        package: &str,
+        files: std::collections::BTreeMap<String, String>,
+        run: &GateRun,
+        review_sha256: &str,
+        dry_run: &DryRun,
+    ) -> GateRecord {
+        if !dry_run.allow(&format!("record gate run for {package}")) {
+            return GateRecord::LeftUntouched;
+        }
+        let Some(entry) = self.entries.iter_mut().find(|e| e.package == package) else {
+            return GateRecord::LeftUntouched;
+        };
+        let record = record_gate_run(entry, files, run);
+        if record == GateRecord::Stamped {
+            let Some(stamp) = entry.gate_stamp.as_ref() else {
+                return GateRecord::LeftUntouched;
+            };
+            let tree = stamp.tree.clone();
+            entry.record_gate_build("obs");
+            entry.record_gate_review(&tree[..12], review_sha256);
+        }
+        record
+    }
+
     /// The last cleanup run time (unix seconds), or None when no
     /// sweep has run since the store was created. The timer trigger
     /// reads it; a restart reads it back instead of re-running a
@@ -2005,28 +2172,32 @@ impl Queue {
         self.cleanup_hygiene_first_seen.remove(key);
     }
 
-    /// Count entries whose SR was filed on the given UTC day (the day
-    /// number from [`day_of_epoch`]).
+    /// Count distinct OBS submit requests filed on the given UTC day
+    /// (the day number from [`day_of_epoch`]). Direct filings count
+    /// through the entry's `sr_id`; forward filings count through
+    /// the `filed` decision the submitter records for them (a
+    /// forward has no queue entry to mark). A direct filing leaves
+    /// both, so the ids are deduplicated. A `gitea:` pull-request
+    /// handle is not an SR and never counts.
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| {
-                e.sr_id.is_some()
-                    && e.updated_at
-                        .parse::<u64>()
-                        // An unparsable updated_at counts toward the cap
-                        // (fail-closed for a rate limit). Only
-                        // program-written epoch seconds ever occur here,
-                        // so an unparsable value means a hand-edited or
-                        // corrupt row — and a row carrying an sr_id most
-                        // plausibly is a filing, so assuming it was filed
-                        // on the queried day is the safe direction for a
-                        // limit. A refreshed entry has its sr_id cleared,
-                        // so a stale id cannot be miscounted.
-                        .map(|t| day_of_epoch(t) == day)
-                        .unwrap_or(true)
-            })
-            .count()
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in &self.entries {
+            if let Some(id) = &entry.sr_id {
+                if is_obs_sr_id(id) && filed_on_day(&entry.updated_at, day) {
+                    ids.insert(id.clone());
+                }
+            }
+        }
+        for decision in &self.decisions {
+            if decision.decision == "filed" {
+                if let Some(id) = &decision.landed_id {
+                    if is_obs_sr_id(id) && filed_on_day(&decision.at, day) {
+                        ids.insert(id.clone());
+                    }
+                }
+            }
+        }
+        ids.len()
     }
 
     /// Count SRs filed today (current UTC day). The dispatcher uses this
@@ -2034,6 +2205,26 @@ impl Queue {
     pub fn srs_filed_today(&self) -> usize {
         self.srs_filed_on_day(today_day())
     }
+}
+
+/// Whether a filed id counts against the daily SR cap: an OBS
+/// submit request id. A `gitea:` pull-request handle is not an SR.
+fn is_obs_sr_id(id: &str) -> bool {
+    !id.starts_with("gitea:")
+}
+
+/// Whether an epoch-seconds timestamp falls on the given UTC day.
+/// An unparsable timestamp counts toward the cap (fail-closed for
+/// a rate limit). Only program-written epoch seconds ever occur
+/// here, so an unparsable value means a hand-edited or corrupt row
+/// — and a row carrying a filed id most plausibly is a filing, so
+/// assuming it was filed on the queried day is the safe direction
+/// for a limit. A refreshed entry has its sr_id cleared, so a stale
+/// id cannot be miscounted.
+fn filed_on_day(ts: &str, day: u64) -> bool {
+    ts.parse::<u64>()
+        .map(|t| day_of_epoch(t) == day)
+        .unwrap_or(true)
 }
 
 /// The UTC day number for an epoch-seconds timestamp (seconds / 86400).
@@ -2622,6 +2813,85 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert!(q.set_status("nope", "done", &live()).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    fn pending_filing() -> PendingFiling {
+        PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:alice:branches:devel:languages:python".to_string(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "devel:languages:python".to_string(),
+            target_releaseproject: None,
+            description: "Update foo to 2.0".to_string(),
+            changes_entry: String::new(),
+            cves: Vec::new(),
+            tree: "a".repeat(64),
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+        }
+    }
+
+    fn add_pending_entry(q: &mut Queue, package: &str) {
+        q.add(
+            QueueEntry::new(
+                package,
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.record_pending_filing(package, pending_filing(), &live())
+            .unwrap();
+    }
+
+    #[test]
+    fn terminal_transition_drops_the_pending_filing() {
+        // A terminal transition drops the pending filing: an
+        // escalated, done, or blocked entry must never file past
+        // human triage (or past its own completion) on a filing
+        // recorded before the transition. A non-terminal
+        // transition keeps it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for (package, status) in [("foo", "escalated"), ("bar", "done"), ("baz", "blocked")] {
+            add_pending_entry(&mut q, package);
+            q.set_status(package, status, &live()).unwrap();
+            let entry = q.find(package).unwrap();
+            assert_eq!(entry.status, status);
+            assert!(
+                entry.pending_filing.is_none(),
+                "{package} filing dropped on {status}"
+            );
+        }
+        add_pending_entry(&mut q, "qux");
+        q.set_status("qux", "in_progress", &live()).unwrap();
+        let entry = q.find("qux").unwrap();
+        assert!(entry.pending_filing.is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalate_drops_the_pending_filing() {
+        // Escalating an entry drops its pending filing with it:
+        // the human owns the triage now, and the submitter must
+        // not file it after the backoff clears.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        q.escalate("foo", "needs a human", &live()).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.pending_filing.is_none());
         let _ = fs::remove_file(&path);
     }
 
@@ -3230,6 +3500,74 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert_eq!(q.srs_filed_today(), 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn srs_filed_today_counts_forward_decisions_once_and_ignores_gitea() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.srs_filed_today(), 0);
+        // A direct filing leaves both an entry sr_id and a `filed`
+        // decision for the same id: it counts once.
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        q.record_decision(
+            DecisionRecord {
+                package: "foo".to_string(),
+                decision: "filed".to_string(),
+                landed_id: Some("1400001".to_string()),
+                at: now_iso(),
+            },
+            &live(),
+        );
+        assert_eq!(q.srs_filed_today(), 1);
+        // A forward filing leaves only the decision: it counts too.
+        q.record_decision(
+            DecisionRecord {
+                package: "bar".to_string(),
+                decision: "filed".to_string(),
+                landed_id: Some("1400002".to_string()),
+                at: now_iso(),
+            },
+            &live(),
+        );
+        assert_eq!(q.srs_filed_today(), 2);
+        // A Gitea pull request is not an SR: it never counts.
+        q.record_decision(
+            DecisionRecord {
+                package: "baz".to_string(),
+                decision: "filed".to_string(),
+                landed_id: Some("gitea:pool/baz#3".to_string()),
+                at: now_iso(),
+            },
+            &live(),
+        );
+        assert_eq!(q.srs_filed_today(), 2);
+        // A non-filed decision never counts.
+        q.record_decision(
+            DecisionRecord {
+                package: "qux".to_string(),
+                decision: "pending-filing".to_string(),
+                landed_id: None,
+                at: now_iso(),
+            },
+            &live(),
+        );
+        assert_eq!(q.srs_filed_today(), 2);
         drop(q);
         let _ = fs::remove_file(&path);
     }

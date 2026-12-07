@@ -260,11 +260,13 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// (`GET /search/owner`, one entry per level, each carrying the
 /// project and — when the ownership is package-scoped — the
 /// package), the project's maintainer logins (via geectl's
-/// `project_maintainers` on the git `_maintainership.json`), and
-/// the reviewer role the caller read. Only package-scoped entries
-/// feed the package legs: the caller holds maintainer on the
-/// package only when a package-scoped entry names them as a person
-/// with role `maintainer`; a bugowner or reviewer login is not a
+/// `project_maintainers` on the git `_maintainership.json`), the
+/// package's maintainer logins from the same file (via
+/// `Maintainership::package_maintainers`), and the reviewer role
+/// the caller read. Only package-scoped entries feed the package
+/// legs: the caller holds maintainer on the package only when a
+/// package-scoped entry names them as a person with role
+/// `maintainer`; a bugowner or reviewer login is not a
 /// maintainer,
 /// and a project-level entry never feeds this leg — the flattened
 /// `maintainers` union cannot tell the two apart, so a
@@ -281,6 +283,19 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// signal in the review queue flattens them and carries that as
 /// a documented limitation. This gate simply never matches
 /// identity against the group half.)
+///
+/// The git `_maintainership.json` package entry feeds leg 1
+/// alongside the OBS package-scoped owners (issue #43, the #140
+/// wiring question): a package entry in that file is package
+/// maintainership of this package, the same as an OBS
+/// package-scoped owner entry, so a caller the file names for
+/// this package holds the first leg, and a package the file
+/// names anyone for has a maintainer. A package with no entry in
+/// the file contributes nothing — the OBS side decides alone;
+/// only a failed read of the file fails the gate (see the
+/// must-fail-closed contract below). Both git lists arrive
+/// group-expanded by the wiring (see below): a `@`-group in the
+/// file contributes its members, never the group id.
 /// This function takes pre-read data and cannot resolve
 /// memberships itself. The surface to expand through is
 /// geectl's `ObsClient::group_members` (geectl 0.3.3): the
@@ -314,6 +329,7 @@ pub fn gate_input_from_authority(
     caller: &str,
     owners: &[Owner],
     project_maintainers: &[String],
+    git_package_maintainers: &[String],
     reviewer_role: ReviewerRole,
 ) -> AutoforwardInput {
     // Only package-scoped owner entries feed the package legs: an
@@ -333,13 +349,18 @@ pub fn gate_input_from_authority(
     let caller_package_maintainer = package_entries
         .iter()
         .flat_map(|owner| owner.persons.iter())
-        .any(|role| role.role == "maintainer" && role.name == caller);
+        .any(|role| role.role == "maintainer" && role.name == caller)
+        // The git file's package entry is package maintainership
+        // of this package too: a caller it names holds the first
+        // leg alongside the OBS package-scoped owners.
+        || git_package_maintainers.iter().any(|name| name == caller);
     // Existence needs no identity: a group maintainer still
     // means the package has a maintainer.
     let package_has_any_maintainer = package_entries
         .iter()
         .flat_map(|owner| owner.persons.iter().chain(owner.groups.iter()))
-        .any(|role| role.role == "maintainer");
+        .any(|role| role.role == "maintainer")
+        || !git_package_maintainers.is_empty();
     AutoforwardInput {
         project: project.to_string(),
         package: package.to_string(),
@@ -1257,6 +1278,15 @@ mod tests {
         project_maintainers: &[String],
         reviewer_role: ReviewerRole,
     ) -> AutoforwardInput {
+        authority_input_with_git(owners, project_maintainers, &[], reviewer_role)
+    }
+
+    fn authority_input_with_git(
+        owners: &[Owner],
+        project_maintainers: &[String],
+        git_package_maintainers: &[String],
+        reviewer_role: ReviewerRole,
+    ) -> AutoforwardInput {
         gate_input_from_authority(
             "devel:languages:python",
             "foo",
@@ -1266,6 +1296,7 @@ mod tests {
             "alice",
             owners,
             project_maintainers,
+            git_package_maintainers,
             reviewer_role,
         )
     }
@@ -1397,6 +1428,37 @@ mod tests {
             &[],
             ReviewerRole::None,
         );
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
+    }
+
+    #[test]
+    fn gate_input_git_package_maintainers_feed_leg_one() {
+        // The git file names the caller for this package and the
+        // OBS side names nobody: the first leg still holds — the
+        // git entry is package maintainership of this package.
+        let input = authority_input_with_git(&[], &[], &["alice".to_string()], ReviewerRole::None);
+        assert!(input.caller_package_maintainer);
+        assert!(input.package_has_any_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+        // The git entry names someone else: the caller holds
+        // neither leg, and the package has a maintainer, so the
+        // second leg stays shut.
+        let input = authority_input_with_git(
+            &[],
+            &["alice".to_string()],
+            &["bob".to_string()],
+            ReviewerRole::None,
+        );
+        assert!(!input.caller_package_maintainer);
+        assert!(input.package_has_any_maintainer);
+        assert!(input.caller_project_maintainer);
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
+        // No entry in the file contributes nothing: the OBS side
+        // decides alone, and an empty git list never opens a leg
+        // by itself.
+        let input = authority_input_with_git(&[], &[], &[], ReviewerRole::None);
+        assert!(!input.caller_package_maintainer);
+        assert!(!input.package_has_any_maintainer);
         assert_eq!(autoforward_gate(&input), AutoforwardVerdict::NotYours);
     }
 

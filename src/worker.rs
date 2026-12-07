@@ -45,22 +45,31 @@
 //! dry-run guard (`DryRun::allow`). In dry-run the worker logs the full
 //! plan and the exact SR payload and files nothing; the queue entry
 //! stays `pending`. In live mode (only reachable with a live executor)
-//! the SR is filed and the entry is marked done with the request id.
+//! the worker records the gate run for the completed plan and hands
+//! the filing to the submitter queue (`ReadyToFile`): the worker
+//! never files inline. The submitter files it, after re-checking
+//! the gate stamp for the filing's exact tree.
 
 use crate::cve::{changelog_names_cve, CveId};
 use crate::dry_run::DryRun;
+use crate::gates::{
+    evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
+};
 use crate::http::map_obs_credentials_error;
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
-use crate::queue::{now_unix, Queue, QueueEntry, UpdateKind};
+use crate::queue::{now_unix, PendingFiling, Queue, QueueEntry, UpdateKind};
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
 use geectl::auth::Credentials;
+use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
 use geectl::obs::{
     MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, SrPayload,
 };
-use geectl::pull_request::{MaintenanceTarget, PullRequestRef};
+use geectl::pull_request::MaintenanceTarget;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// The packager identity used for `.changes` entries (see
@@ -113,7 +122,7 @@ pub struct UpdatePlan {
 /// a maintenance target for Leap (OBS incident or Gitea pull
 /// request, routed by release). The dispatcher treats both the
 /// same (a filed id marks the entry done); only the worker builds
-/// and files them.
+/// them — the submitter files them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilingPayload {
     Submit(SrPayload),
@@ -126,18 +135,61 @@ pub enum Execution {
     /// Dry-run: the steps were logged as would-do; nothing was executed.
     Planned,
     /// Live: the update steps were performed and the SR may be filed.
-    Completed,
+    /// The steps the executor attests it performed: the gate stamps
+    /// a check Pass only for an attested step, and reads every other
+    /// executor-bound check Unknown — a bare Completed with no
+    /// attested steps proves nothing, so the run stays NOT-PROVEN.
+    Completed(CompletedSteps),
+}
+
+/// The update steps an executor attests it performed, for the gate
+/// (see [`Execution::Completed`]): branch, bump, spec-cleaner, OBS
+/// build, rpmcrab, and the adversarial audit — the step list the
+/// [`UpdateExecutor`] trait promises. A step the executor does not
+/// attest leaves its checks Unknown, never Pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompletedSteps {
+    /// The branch step ran (branched the package).
+    pub branch: bool,
+    /// The bump step ran (version bump + sources + services).
+    pub bump: bool,
+    /// The spec-cleaner step ran (full-mode clean + header,
+    /// comments, patch tags).
+    pub spec_cleaner: bool,
+    /// The OBS build ran (`%prep` + the build itself).
+    pub obs_build: bool,
+    /// The rpmcrab step ran (spec notices).
+    pub rpmcrab: bool,
+    /// The adversarial-audit step ran.
+    pub adversarial_audit: bool,
+}
+
+impl CompletedSteps {
+    /// Every step attested: the claim a live executor reports only
+    /// when it ran each step, and the test executors' premise.
+    pub fn all() -> Self {
+        Self {
+            branch: true,
+            bump: true,
+            spec_cleaner: true,
+            obs_build: true,
+            rpmcrab: true,
+            adversarial_audit: true,
+        }
+    }
 }
 
 /// Executes the update steps for a plan (branch, bump, spec-cleaner,
 /// OBS build, rpmcrab, adversarial audit). The SR is filed only after
-/// the executor reports [`Execution::Completed`]; a plan alone
-/// files nothing.
+/// the executor reports [`Execution::Completed`], with the steps it
+/// performed (see [`CompletedSteps`]): the gate stamps a check Pass
+/// only for an attested step. A plan alone files nothing.
 pub trait UpdateExecutor {
     /// Execute the update steps for `plan`. Returns [`Execution::Planned`]
     /// in dry-run (steps logged, nothing executed) or
-    /// [`Execution::Completed`] in live mode when the update is really
-    /// done. Err when the update cannot be performed (with the reason).
+    /// [`Execution::Completed`] with the steps it performed in live mode
+    /// when the update is really done. Err when the update cannot be
+    /// performed (with the reason).
     ///
     /// Branching is the first step, and it differs by target: a
     /// Factory plan branches from its devel project; a Leap plan
@@ -336,31 +388,6 @@ fn map_failure_to_outcome(e: &GeectlError, what: &str, forge: AuthForge) -> Work
     }
 }
 
-/// Whether `e` is geectl's open-maintenance-incident dedup refusal
-/// (live filing only): an open incident already targets the same
-/// source package and release project. The kind alone does not
-/// identify it (`InvalidInput` also covers payload validation), so
-/// the message is matched — geectl's wording for this refusal, pinned
-/// by the duplicate test below.
-fn is_open_maintenance_incident_duplicate(e: &GeectlError) -> bool {
-    e.kind() == ErrorKind::InvalidInput
-        && e.to_string()
-            .contains("an open maintenance_incident request already targets")
-}
-
-/// Whether `e` is geectl's open-Gitea-PR dedup refusal (live filing
-/// only): a pull request already exists for the same head/base.
-/// Geectl's HTTP layer maps the create's 409 to `AlreadyExists`, and
-/// the message carries the create URL
-/// (`.../repos/{owner}/{repo}/pulls`), which is the only `/pulls`
-/// call in the Gitea filing path — so the kind plus the URL
-/// identifies the duplicate without depending on Gitea's own wording
-/// for it (unverifiable from here). Pinned by the duplicate test
-/// below.
-fn is_open_gitea_pr_duplicate(e: &GeectlError) -> bool {
-    e.kind() == ErrorKind::AlreadyExists && e.to_string().contains("/pulls")
-}
-
 /// The outcome of driving one queue entry through the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerOutcome {
@@ -397,8 +424,16 @@ pub enum WorkerOutcome {
     /// renders that forge's remediation (OBS: `OSC_*`; Gitea: the
     /// Gitea token) instead of always naming OBS.
     AuthRejected { reason: String, forge: AuthForge },
-    /// Live: the SR was filed. Carries the OBS request id.
-    Filed { sr_id: String, plan: UpdatePlan },
+    /// Live: the update is done and the gate run is recorded, so
+    /// the filing is ready for the submitter queue: the plain
+    /// parts the submitter rebuilds the payload from, bound to the
+    /// gate stamp's tree. The worker never files inline; the
+    /// dispatcher records the filing as pending and the submitter
+    /// files it after re-checking the stamp for the exact tree.
+    ReadyToFile {
+        plan: UpdatePlan,
+        filing: PendingFiling,
+    },
 }
 
 /// Error from worker operations (kept as a plain String in
@@ -546,45 +581,60 @@ impl<'a> Worker<'a> {
                 plan,
                 payload: payload.map(FilingPayload::Submit),
             },
-            Execution::Completed => {
-                // Live: file the SR. The filing is gated by the dry-run
-                // guard inside the gateway, so this path only files
-                // when the mode is really live.
-                let Some(payload) = payload else {
-                    // Completed implies live, and live requires a
-                    // resolved branch project (step 6 escalates
-                    // otherwise), so this is unreachable — and filing
-                    // needs a payload.
+            Execution::Completed(steps) => {
+                // Dry-run never records a gate run or hands a filing
+                // to the submitter: a completed executor in dry-run
+                // stays Planned, like the executor's own Planned.
+                if !self.dry_run.live() {
+                    return WorkerOutcome::Planned {
+                        plan,
+                        payload: payload.map(FilingPayload::Submit),
+                    };
+                }
+                // Live: record the gate run for the completed plan,
+                // then hand the filing to the submitter queue. The
+                // payload build above validated the SR (step 6
+                // escalates in live mode when the branch project is
+                // unresolved, so a missing payload here is
+                // unreachable); the filing carries the same parts
+                // and the submitter rebuilds the payload from them.
+                let Some(_payload) = payload else {
                     return WorkerOutcome::Escalated {
                         reason: "cannot file: no SR payload was built".to_string(),
                     };
                 };
-                // The filing runs through the gateway (geectl's
-                // `SrFiling` behind it); its dry-run lines are merged
-                // back into freshcrab's plan by the gateway, so
-                // `DryRun::plan()` consumers see the filing detail
-                // alongside the executor/queue notes (in live mode
-                // the geectl plan is empty: the merge is a no-op).
-                let result = self.gateway.file_submit(&payload, self.dry_run);
-                match result {
-                    Ok(Some(filed)) => WorkerOutcome::Filed {
-                        sr_id: filed.id,
-                        plan,
-                    },
-                    Ok(None) => WorkerOutcome::Planned {
-                        plan,
-                        payload: Some(FilingPayload::Submit(payload)),
-                    },
-                    Err(e) => map_failure_to_outcome(&e, "SR filing failed", AuthForge::Obs),
-                }
+                let Some(branch_project) = plan.branch_project.clone() else {
+                    return WorkerOutcome::Escalated {
+                        reason: "cannot file: no branch project resolved".to_string(),
+                    };
+                };
+                let tree = match self.record_gate_for_completed(
+                    queue,
+                    &plan,
+                    &steps,
+                    Some((&devel_project, plan.package.as_str())),
+                    None,
+                ) {
+                    Ok(tree) => tree,
+                    Err(e) => {
+                        return map_failure_to_outcome(
+                            &e,
+                            &format!("gate run failed for {}", plan.package),
+                            AuthForge::Obs,
+                        );
+                    }
+                };
+                let filing = filing_for_submit(&plan, &branch_project, &devel_project, tree);
+                WorkerOutcome::ReadyToFile { plan, filing }
             }
         }
     }
 
     /// Drive one Leap queue entry through the maintenance pipeline:
     /// route the forge by release, build the plan and the maintenance
-    /// target, execute the update steps, and file the maintenance
-    /// update through the gateway's one filing operation.
+    /// target, execute the update steps, record the gate run, and
+    /// hand the filing to the submitter queue. The worker never
+    /// files inline.
     ///
     /// Routing: a release with a known update project (15.6) files
     /// an OBS incident — the maintained instances are listed (the
@@ -625,7 +675,7 @@ impl<'a> Worker<'a> {
     /// escalates with the blocking id for human triage, not
     /// `Skipped`: the dedup identity carries no fix/CVE identity,
     /// so the open incident may be another maintainer's or for a
-    /// different CVE (see `is_open_maintenance_incident_duplicate`).
+    /// different CVE (see the submitter's duplicate handling).
     /// The branch itself is an executor step, as on the Factory path:
     /// for the OBS arm the plan names the branch project the listing
     /// reports, and the live executor creates it with geectl's
@@ -762,7 +812,16 @@ impl<'a> Worker<'a> {
                 plan,
                 payload: target.map(FilingPayload::Maintenance),
             },
-            Execution::Completed => {
+            Execution::Completed(steps) => {
+                // Dry-run never records a gate run or hands a filing
+                // to the submitter: a completed executor in dry-run
+                // stays Planned, like the executor's own Planned.
+                if !self.dry_run.live() {
+                    return WorkerOutcome::Planned {
+                        plan,
+                        payload: target.map(FilingPayload::Maintenance),
+                    };
+                }
                 // A target failure escalates before execution in
                 // live mode (see step 4), so this is unreachable
                 // there; fail closed rather than filing nothing.
@@ -770,6 +829,41 @@ impl<'a> Worker<'a> {
                     return WorkerOutcome::Escalated {
                         reason: format!("maintenance target not built for {}", entry.package),
                     };
+                };
+                // Record the gate run for the completed plan first:
+                // the pool gate below reads the stamp, and the
+                // filing carries its tree. The changelog target is
+                // the maintained package for the OBS arm; the Gitea
+                // arm has no OBS target snapshot.
+                let changelog_target = match &target {
+                    MaintenanceTarget::Obs(_) => {
+                        instance.map(|i| (i.source_project.as_str(), i.source_package.as_str()))
+                    }
+                    MaintenanceTarget::Gitea { .. } => None,
+                };
+                let tree = match self.record_gate_for_completed(
+                    queue,
+                    &plan,
+                    &steps,
+                    changelog_target,
+                    Some(&target),
+                ) {
+                    Ok(tree) => tree,
+                    Err(e) => {
+                        // The forge follows the arm: the Gitea
+                        // arm reads ran against Gitea, the OBS
+                        // arm reads against OBS, so the auth outcome
+                        // names the right token to refresh.
+                        let forge = match &target {
+                            MaintenanceTarget::Gitea { .. } => AuthForge::Gitea,
+                            _ => AuthForge::Obs,
+                        };
+                        return map_failure_to_outcome(
+                            &e,
+                            &format!("gate run failed for {}", plan.package),
+                            forge,
+                        );
+                    }
                 };
                 // Exact-tree pool gate (#42): a Leap pool PR opens
                 // only with a GREEN build + PASS review for HEAD's
@@ -788,13 +882,33 @@ impl<'a> Worker<'a> {
                 // flag is false — no own PR known open — because
                 // the gateway exposes no pull-request search to
                 // ask; a route that opens when one is already open
-                // fails at the create, and the duplicate refusal
-                // escalates for human triage instead of filing
-                // twice (see `is_open_gitea_pr_duplicate` below).
+                // fails at the create, and the submitter backs off
+                // on the duplicate refusal instead of filing twice
+                // (see `crate::submitter`).
                 if let MaintenanceTarget::Gitea { options, .. } = &target {
                     let base = options.base.clone();
-                    if !crate::gates::record_pool_stamp_from_gate(queue, entry, &base, self.dry_run)
-                    {
+                    // The stamp was just recorded on the queue's
+                    // entry, not on the passed batch clone: read it
+                    // fresh, or the bind below reads no stamp.
+                    let Some(fresh) = queue
+                        .entries()
+                        .iter()
+                        .find(|e| e.package == entry.package)
+                        .cloned()
+                    else {
+                        return WorkerOutcome::Escalated {
+                            reason: format!(
+                                "no queue entry for {}: cannot bind the pool stamp",
+                                entry.package
+                            ),
+                        };
+                    };
+                    if !crate::gates::record_pool_stamp_from_gate(
+                        queue,
+                        &fresh,
+                        &base,
+                        self.dry_run,
+                    ) {
                         return WorkerOutcome::Escalated {
                             reason: format!(
                                 "no gate stamp for {}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
@@ -802,7 +916,7 @@ impl<'a> Worker<'a> {
                             ),
                         };
                     }
-                    let Some(input) = crate::gates::pool_gate_input(queue, entry, &base, false)
+                    let Some(input) = crate::gates::pool_gate_input(queue, &fresh, &base, false)
                     else {
                         return WorkerOutcome::Escalated {
                             reason: format!(
@@ -848,75 +962,388 @@ impl<'a> Worker<'a> {
                         }
                     }
                 }
-                // Live: file the maintenance update. The filing is
-                // gated by the dry-run guard inside the gateway, so
-                // this path only files when the mode is really live.
-                let result = self.gateway.file_maintenance_update(&target, self.dry_run);
-                match result {
-                    Ok(Some(submitted)) => WorkerOutcome::Filed {
-                        // The stored id is the form the review
-                        // queue matches own filings against: a bare
-                        // OBS number (`1400002`, as the base stored
-                        // it — `own_filings` parses it), the full
-                        // backend-neutral handle for a Gitea pull
-                        // request (`gitea:owner/repo#number`, which
-                        // needs its own matching path there).
-                        sr_id: match &submitted.reference {
-                            PullRequestRef::Obs(id) => id.to_string(),
-                            PullRequestRef::Gitea { .. } => submitted.reference.to_string(),
-                        },
-                        plan,
-                    },
-                    Ok(None) => WorkerOutcome::Planned {
-                        plan,
-                        payload: Some(FilingPayload::Maintenance(target)),
-                    },
-                    Err(e) => {
-                        // An open incident already targets this
-                        // package — but the dedup identity carries
-                        // no fix/CVE identity, so the open incident
-                        // may be another maintainer's or for a
-                        // different CVE. Escalate with the blocking
-                        // id (it is in the error) for human triage
-                        // instead of marking the entry done and
-                        // silently dropping the fix. This is also
-                        // the crash-recovery case: the incident we
-                        // filed just before a crash is the open one,
-                        // and the human verifies that from the id.
-                        if is_open_maintenance_incident_duplicate(&e) {
-                            WorkerOutcome::Escalated {
-                                reason: format!(
-                                    "maintenance incident already open for {}: {e}",
-                                    entry.package
-                                ),
-                            }
-                        } else if is_open_gitea_pr_duplicate(&e) {
-                            // The open pull request may be for a
-                            // different CVE (same head/base, same
-                            // fix branch), and this is also the
-                            // crash-recovery case: the pull request
-                            // filed just before a crash is the open
-                            // one. Escalate with the blocking error
-                            // for human triage, as on the OBS arm,
-                            // instead of marking the entry done and
-                            // silently dropping the fix.
-                            WorkerOutcome::Escalated {
-                                reason: format!(
-                                    "maintenance pull request already open for {}: {e}",
-                                    entry.package
-                                ),
-                            }
-                        } else {
-                            let forge = match &target {
-                                MaintenanceTarget::Obs(_) => AuthForge::Obs,
-                                MaintenanceTarget::Gitea { .. } => AuthForge::Gitea,
-                            };
-                            map_failure_to_outcome(&e, "maintenance update filing failed", forge)
-                        }
+                // Hand the filing to the submitter queue: the
+                // submitter rebuilds the target from the filing's
+                // plain parts and files it after re-checking the
+                // gate stamp for the exact tree. The duplicate
+                // handling that lived here (an open incident or PR
+                // may be another maintainer's, or the crash-recovery
+                // case) moves to the submitter: it checks for an
+                // open submission before filing and backs off on a
+                // failed filing instead of filing twice.
+                let filing = match (&target, instance) {
+                    (MaintenanceTarget::Obs(_), Some(instance)) => {
+                        filing_for_maintenance_obs(&plan, instance, tree)
                     }
+                    (
+                        MaintenanceTarget::Gitea {
+                            owner,
+                            repo,
+                            options,
+                        },
+                        _,
+                    ) => filing_for_maintenance_gitea(&plan, owner, repo, options, tree),
+                    _ => {
+                        return WorkerOutcome::Escalated {
+                            reason: format!(
+                                "maintenance target without its instance for {}",
+                                entry.package
+                            ),
+                        };
+                    }
+                };
+                WorkerOutcome::ReadyToFile { plan, filing }
+            }
+        }
+    }
+
+    /// The gate outcomes for a completed plan: one outcome per
+    /// check, Pass only on evidence the worker holds.
+    ///
+    /// Proven by the plan the worker built: Target/Tracked (the
+    /// plan resolved the target for a tracked entry) and
+    /// ChangesGuard/ChangesEntry (the worker built the one
+    /// `.changes` entry the plan carries). Proven by construction,
+    /// not by the executor: SkillScripts (the daemon's checks are
+    /// compiled in, so no separate script tree can drift) and
+    /// ParseSurface (never red). Proven by the executor's attested
+    /// steps: SourceValidator and DownloadFiles need the bump step;
+    /// Rpmspec needs the spec-cleaner parse plus the OBS build (no
+    /// local rpmspec run on this host: its package-code execution
+    /// is the OBS build's job); Prep needs the OBS build, which
+    /// ran `%prep` on the server; SpecCleaner, SpecHeader,
+    /// SpecComments, and PatchTags need the spec-cleaner step;
+    /// BuildSummary needs the OBS build; SpecNotices needs the
+    /// rpmcrab step. A step the executor did not attest leaves its
+    /// checks Unknown, so the run stays NOT-PROVEN. ChangelogValidate
+    /// carries the real geectl validation outcome (see
+    /// `changelog_outcome`); ChangesRange is a note only.
+    fn completed_gate_outcomes(
+        steps: &CompletedSteps,
+        changelog: CheckOutcome,
+    ) -> Vec<(GateCheck, CheckOutcome)> {
+        let pass_or_unknown = |attested: bool, steps_named: &str| {
+            if attested {
+                CheckOutcome::Pass
+            } else {
+                CheckOutcome::Unknown {
+                    reason: format!("no {steps_named} attested by the executor"),
+                }
+            }
+        };
+        vec![
+            (GateCheck::Target, CheckOutcome::Pass),
+            (GateCheck::Tracked, CheckOutcome::Pass),
+            (GateCheck::SkillScripts, CheckOutcome::Pass),
+            (GateCheck::ParseSurface, CheckOutcome::Pass),
+            (
+                GateCheck::SourceValidator,
+                pass_or_unknown(steps.bump, "bump step"),
+            ),
+            (
+                GateCheck::DownloadFiles,
+                pass_or_unknown(steps.bump, "bump step"),
+            ),
+            (
+                GateCheck::Rpmspec,
+                pass_or_unknown(
+                    steps.spec_cleaner && steps.obs_build,
+                    "spec-cleaner parse and OBS build",
+                ),
+            ),
+            (
+                GateCheck::Prep,
+                pass_or_unknown(steps.obs_build, "OBS build step"),
+            ),
+            (
+                GateCheck::SpecCleaner,
+                pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
+            ),
+            (GateCheck::ChangelogValidate, changelog),
+            (GateCheck::ChangesGuard, CheckOutcome::Pass),
+            (
+                GateCheck::ChangesRange,
+                CheckOutcome::Note {
+                    detail: "one entry".to_string(),
+                },
+            ),
+            (
+                GateCheck::BuildSummary,
+                pass_or_unknown(steps.obs_build, "OBS build step"),
+            ),
+            (
+                GateCheck::SpecNotices,
+                pass_or_unknown(steps.rpmcrab, "rpmcrab step"),
+            ),
+            (
+                GateCheck::SpecHeader,
+                pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
+            ),
+            (
+                GateCheck::SpecComments,
+                pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
+            ),
+            (
+                GateCheck::PatchTags,
+                pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
+            ),
+            (GateCheck::ChangesEntry, CheckOutcome::Pass),
+        ]
+    }
+
+    /// Record the gate run for a completed plan and return the
+    /// stamped tree: the pre-submit gates (#42) as a verdict over
+    /// the evidence the worker has, bound to the branch tree the
+    /// executor committed. The tree comes from the branch listing
+    /// on OBS — the tree the filing files and the OBS build built.
+    /// The run is GREEN only when every red-able check passed; a
+    /// RED or not-proven run stamps nothing and the caller
+    /// escalates instead of handing over a filing with no proof.
+    /// The error keeps the failure kind: a failed read (a 401 on
+    /// the changelog snapshots, a failed tree listing) reaches the
+    /// caller as the same error, so the caller can tell an auth
+    /// failure — a run-level abort — from a failure that
+    /// escalates the package.
+    ///
+    /// The outcomes and their provenance are
+    /// [`completed_gate_outcomes`]: a check reads Pass only on
+    /// evidence the worker holds — the plan it built, the
+    /// executor's attested steps, or the real changelog validation
+    /// over the OBS snapshots. A check with no evidence reads
+    /// Unknown, never Pass: the run stays NOT-PROVEN until the
+    /// executor reports what it did.
+    fn record_gate_for_completed(
+        &self,
+        queue: &mut Queue,
+        plan: &UpdatePlan,
+        steps: &CompletedSteps,
+        changelog_target: Option<(&str, &str)>,
+        maintenance_target: Option<&MaintenanceTarget>,
+    ) -> Result<String, GeectlError> {
+        // The branch source: an OBS branch project for the Factory
+        // and OBS-maintenance arms; the fork's fix branch for the
+        // Gitea arm, which has no OBS branch to read. The tree and
+        // the changelog snapshot both come from that source. The
+        // tree listing and the changelog snapshot both address the
+        // branch package: for the OBS maintenance arm that is the
+        // payload's dotted source package
+        // (`foo.openSUSE_Leap_15.6_Update`), not the entry package.
+        // The files inside keep the base package's names after
+        // branching, so the changelog read uses the entry package
+        // as the file stem.
+        let (files, changelog) = match maintenance_target {
+            Some(MaintenanceTarget::Gitea { repo, options, .. }) => {
+                let Some((login, branch)) = options.head.split_once(':') else {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot record the gate run for {}: malformed Gitea head {:?}",
+                            plan.package, options.head
+                        ),
+                    ));
+                };
+                let files = self
+                    .gateway
+                    .gitea_branch_files(login, repo, branch)
+                    .map_err(|e| {
+                        GeectlError::new(
+                            e.kind(),
+                            format!("gate tree read failed for {}: {e}", plan.package),
+                        )
+                    })?;
+                let changelog = self.gitea_changelog_outcome(plan, login, repo, branch)?;
+                (files, changelog)
+            }
+            _ => {
+                let branch_project = plan.branch_project.as_deref().ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot record the gate run for {}: no branch project resolved",
+                            plan.package
+                        ),
+                    )
+                })?;
+                let branch_package = match maintenance_target {
+                    Some(MaintenanceTarget::Obs(payload)) => payload
+                        .source_packages()
+                        .first()
+                        .ok_or_else(|| {
+                            GeectlError::new(
+                                ErrorKind::InternalError,
+                                format!(
+                                    "cannot record the gate run for {}: maintenance payload names no source package",
+                                    plan.package
+                                ),
+                            )
+                        })?,
+                    _ => plan.package.as_str(),
+                };
+                let files = self
+                    .gateway
+                    .source_files(branch_project, branch_package)
+                    .map_err(|e| {
+                        GeectlError::new(
+                            e.kind(),
+                            format!("gate tree read failed for {}: {e}", plan.package),
+                        )
+                    })?;
+                let changelog =
+                    self.changelog_outcome(plan, branch_project, branch_package, changelog_target)?;
+                (files, changelog)
+            }
+        };
+        let outcomes = Self::completed_gate_outcomes(steps, changelog);
+        let run = evaluate_gate(outcomes);
+        let record = queue.stamp_gate_run(
+            &plan.package,
+            files,
+            &run,
+            &audit_sha_for_plan(plan),
+            self.dry_run,
+        );
+        match record {
+            GateRecord::Stamped => {
+                let tree = queue
+                    .entries()
+                    .iter()
+                    .find(|e| e.package == plan.package)
+                    .and_then(|e| e.gate_stamp.as_ref())
+                    .map(|stamp| stamp.tree.clone());
+                tree.ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("gate stamped for {} but no stamp reads back", plan.package),
+                    )
+                })
+            }
+            _ => Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "gate {} for {}",
+                    gate_verdict_reason(&run.verdict),
+                    plan.package
+                ),
+            )),
+        }
+    }
+
+    /// The changelog check for a completed plan: the real geectl
+    /// validation over the branch snapshot against the filing
+    /// target's snapshot, both read through the gateway (no
+    /// worktree). A missing target package (a new package) reads
+    /// as no target; any other failed read is an error, never
+    /// Unknown — the caller maps an auth failure to AuthRejected,
+    /// so a 401 aborts the run instead of escalating the package.
+    /// The changelog check for a Gitea-arm plan: the real geectl
+    /// validation over the fix branch's spec + changes against no
+    /// target snapshot (the Gitea arm has no OBS target). A file
+    /// the branch has no copy of (404) is skipped; any other failed
+    /// read is an error, like the OBS arm.
+    fn gitea_changelog_outcome(
+        &self,
+        plan: &UpdatePlan,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<CheckOutcome, GeectlError> {
+        let local = match self.read_gitea_changelog_snapshot(owner, repo, branch, &plan.package)? {
+            Some(snapshot) => snapshot,
+            None => {
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!("no .changes file on the fix branch for {}", plan.package),
+                });
+            }
+        };
+        Ok(validate_changelog_snapshots(
+            &local,
+            None,
+            &ValidateOptions::default(),
+        ))
+    }
+
+    fn read_gitea_changelog_snapshot(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        package: &str,
+    ) -> Result<Option<PackageSnapshot>, GeectlError> {
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
+        for name in [format!("{package}.spec"), format!("{package}.changes")] {
+            match self.gateway.gitea_file(owner, repo, branch, &name) {
+                Ok(text) => {
+                    files.insert(name, text);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e);
                 }
             }
         }
+        if !files.contains_key(&format!("{package}.changes")) {
+            return Ok(None);
+        }
+        Ok(Some(PackageSnapshot { files }))
+    }
+
+    fn changelog_outcome(
+        &self,
+        plan: &UpdatePlan,
+        branch_project: &str,
+        branch_package: &str,
+        target: Option<(&str, &str)>,
+    ) -> Result<CheckOutcome, GeectlError> {
+        let local =
+            match self.read_changelog_snapshot(branch_project, branch_package, &plan.package)? {
+                Some(snapshot) => snapshot,
+                None => {
+                    return Ok(CheckOutcome::Unknown {
+                        reason: format!("no .changes file on the branch for {}", plan.package),
+                    });
+                }
+            };
+        let target_snapshot = match target {
+            None => None,
+            Some((project, package)) => self.read_changelog_snapshot(project, package, package)?,
+        };
+        Ok(validate_changelog_snapshots(
+            &local,
+            target_snapshot.as_ref(),
+            &ValidateOptions::default(),
+        ))
+    }
+
+    /// Read a package's spec + changes files into a snapshot for
+    /// changelog validation. A file the server has no copy of
+    /// (404) is skipped; any other failed read is an error. None
+    /// when the package carries no `.changes` file at all (a new
+    /// package, or a target with nothing to compare against). The
+    /// files are named after `file_stem`, not `package`: after
+    /// branching the package is renamed (the maintenance arm's
+    /// dotted name) but the files keep the source package's names.
+    fn read_changelog_snapshot(
+        &self,
+        project: &str,
+        package: &str,
+        file_stem: &str,
+    ) -> Result<Option<PackageSnapshot>, GeectlError> {
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
+        for name in [format!("{file_stem}.spec"), format!("{file_stem}.changes")] {
+            match self.gateway.source_file(project, package, &name, None) {
+                Ok(text) => {
+                    files.insert(name, text);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e);
+                }
+            }
+        }
+        if !files.contains_key(&format!("{file_stem}.changes")) {
+            return Ok(None);
+        }
+        Ok(Some(PackageSnapshot { files }))
     }
 
     /// Build the maintenance target for a Leap plan: an OBS incident
@@ -1143,6 +1570,139 @@ fn maintenance_incident_payload_from_plan(
     Ok(payload)
 }
 
+/// Build the pending submit filing for a completed Factory plan:
+/// the plain parts the submitter rebuilds the SR payload from,
+/// bound to the gate stamp's tree.
+fn filing_for_submit(
+    plan: &UpdatePlan,
+    branch_project: &str,
+    devel_project: &str,
+    tree: String,
+) -> PendingFiling {
+    PendingFiling {
+        kind: "submit".to_string(),
+        source_project: branch_project.to_string(),
+        source_packages: vec![plan.package.clone()],
+        target_project: devel_project.to_string(),
+        target_releaseproject: None,
+        description: plan.description.clone(),
+        changes_entry: plan.changes_entry.clone(),
+        cves: plan.cves.iter().map(|c| c.as_str().to_string()).collect(),
+        tree,
+        gitea_owner: None,
+        gitea_repo: None,
+        gitea_head: None,
+        gitea_base: None,
+        gitea_title: None,
+        retry_after: None,
+    }
+}
+
+/// Build the pending OBS maintenance filing for a completed Leap
+/// plan: the plain parts the submitter rebuilds the incident
+/// payload from, bound to the gate stamp's tree.
+fn filing_for_maintenance_obs(
+    plan: &UpdatePlan,
+    instance: &MaintainedInstance,
+    tree: String,
+) -> PendingFiling {
+    PendingFiling {
+        kind: "maintenance-obs".to_string(),
+        source_project: plan
+            .branch_project
+            .clone()
+            .unwrap_or_else(|| instance.target_project.clone()),
+        source_packages: vec![instance.target_package.clone()],
+        target_project: MAINTENANCE_PROJECT.to_string(),
+        target_releaseproject: plan.target.update_project(),
+        description: plan.description.clone(),
+        changes_entry: String::new(),
+        cves: Vec::new(),
+        tree,
+        gitea_owner: None,
+        gitea_repo: None,
+        gitea_head: None,
+        gitea_base: None,
+        gitea_title: None,
+        retry_after: None,
+    }
+}
+
+/// Build the pending Gitea maintenance filing for a completed Leap
+/// plan: the pool target the submitter recreates the pull request
+/// in, bound to the gate stamp's tree.
+fn filing_for_maintenance_gitea(
+    plan: &UpdatePlan,
+    owner: &str,
+    repo: &str,
+    options: &PrCreateOptions,
+    tree: String,
+) -> PendingFiling {
+    PendingFiling {
+        kind: "maintenance-gitea".to_string(),
+        source_project: plan.branch_project.clone().unwrap_or_default(),
+        source_packages: vec![plan.package.clone()],
+        target_project: owner.to_string(),
+        target_releaseproject: None,
+        description: plan.description.clone(),
+        changes_entry: String::new(),
+        cves: Vec::new(),
+        tree,
+        gitea_owner: Some(owner.to_string()),
+        gitea_repo: Some(repo.to_string()),
+        gitea_head: Some(options.head.clone()),
+        gitea_base: Some(options.base.clone()),
+        gitea_title: Some(options.title.clone()),
+        retry_after: None,
+    }
+}
+
+/// The sha of the audited plan: the executor's adversarial audit
+/// is the daemon's change review, and the review sub-record binds
+/// it by this sha (the plan it reviewed) to the tree's prefix.
+fn audit_sha_for_plan(plan: &UpdatePlan) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        plan.package.as_str(),
+        plan.upstream_version.as_str(),
+        plan.factory_version.as_str(),
+        plan.description.as_str(),
+        plan.changes_entry.as_str(),
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The gate verdict as a reason line: GREEN, or the failed /
+/// unproven check names for a RED / not-proven run.
+fn gate_verdict_reason(verdict: &GateVerdict) -> String {
+    match verdict {
+        GateVerdict::Green => "GREEN".to_string(),
+        GateVerdict::Red { failed } => format!(
+            "RED: {}",
+            failed
+                .iter()
+                .map(|check| check.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        GateVerdict::NotProven { unproven } => format!(
+            "not proven: {}",
+            unproven
+                .iter()
+                .map(|check| check.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// Build the one `.changes` entry for a submission. The entry is dated
 /// now (UTC) and authored with the packager identity. A security entry
 /// names each CVE it fixes; a routine entry is a plain version bump.
@@ -1245,9 +1805,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use crate::obs_gateway::FakeObsGateway;
+    use crate::queue::DedupChecks;
     use geectl::auth::Credentials;
     use geectl::gitea::PoolResolution;
-    use geectl::pull_request::{PullRequestRef, Submitted};
 
     fn entry(package: &str) -> QueueEntry {
         QueueEntry::new(
@@ -1435,9 +1995,11 @@ mod tests {
     }
 
     #[test]
-    fn run_auth_rejected_on_filing() {
-        // Filing rejects the credentials (rotated credentials): the
-        // worker reports AuthRejected, not an escalation of the package.
+    fn run_auth_rejected_on_changelog_read() {
+        // A 401 on the gate changelog reads aborts the run: the
+        // reads keep the failure kind instead of stringifying it
+        // into an Unknown outcome, so the run reports AuthRejected
+        // instead of escalating the package and exiting 0.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -1446,18 +2008,163 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
             }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
-        gateway.file_submit = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        gateway.source_file = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&entry("foo"), &mut test_queue()) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Obs);
+                assert!(reason.contains("gate run failed"), "{reason}");
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_transport_error_on_changelog_read_escalates() {
+        // A non-auth failure of the changelog reads still
+        // escalates the package; only auth rejection is run-level.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.source_file = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Escalated { reason } => {
+                assert!(reason.contains("gate run failed"), "{reason}");
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    fn outcome_for(outcomes: &[(GateCheck, CheckOutcome)], check: GateCheck) -> &CheckOutcome {
+        outcomes
+            .iter()
+            .find(|(c, _)| *c == check)
+            .map(|(_, outcome)| outcome)
+            .expect("check present")
+    }
+
+    #[test]
+    fn completed_gate_outcomes_all_steps_pass_except_changes_range() {
+        // Every step attested and a real changelog Pass: every
+        // check passes except ChangesRange, which is a note only.
+        let outcomes = Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass);
+        assert_eq!(outcomes.len(), 18);
+        for (check, outcome) in &outcomes {
+            match check {
+                GateCheck::ChangesRange => assert!(
+                    matches!(outcome, CheckOutcome::Note { .. }),
+                    "changes-range is a note: {outcome:?}"
+                ),
+                _ => assert_eq!(*outcome, CheckOutcome::Pass, "{check:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn completed_gate_outcomes_no_steps_leave_executor_checks_unknown() {
+        // No step attested: every executor-bound check reads
+        // Unknown naming the missing step, while the
+        // plan/construction checks still pass and the changelog
+        // outcome carries through.
+        let outcomes = Worker::completed_gate_outcomes(
+            &CompletedSteps::default(),
+            CheckOutcome::Note {
+                detail: "skipped EntryAuthorMatchesSubmitter".to_string(),
+            },
+        );
+        for check in [
+            GateCheck::SourceValidator,
+            GateCheck::DownloadFiles,
+            GateCheck::Rpmspec,
+            GateCheck::Prep,
+            GateCheck::SpecCleaner,
+            GateCheck::BuildSummary,
+            GateCheck::SpecNotices,
+            GateCheck::SpecHeader,
+            GateCheck::SpecComments,
+            GateCheck::PatchTags,
+        ] {
+            match outcome_for(&outcomes, check) {
+                CheckOutcome::Unknown { reason } => {
+                    assert!(
+                        reason.contains("attested by the executor"),
+                        "{check:?} names the missing attestation: {reason}"
+                    );
+                }
+                other => panic!("{check:?} expected Unknown, got {other:?}"),
+            }
+        }
+        for check in [
+            GateCheck::Target,
+            GateCheck::Tracked,
+            GateCheck::SkillScripts,
+            GateCheck::ParseSurface,
+            GateCheck::ChangesGuard,
+            GateCheck::ChangesEntry,
+        ] {
+            assert_eq!(
+                *outcome_for(&outcomes, check),
+                CheckOutcome::Pass,
+                "{check:?}"
+            );
+        }
         assert!(matches!(
-            worker.run(&entry("foo"), &mut test_queue()),
-            WorkerOutcome::AuthRejected { .. }
+            outcome_for(&outcomes, GateCheck::ChangelogValidate),
+            CheckOutcome::Note { .. }
         ));
+    }
+
+    #[test]
+    fn completed_gate_outcomes_partial_steps_pass_only_attested() {
+        // Only the bump step attested: SourceValidator and
+        // DownloadFiles pass; the spec-cleaner / OBS-build /
+        // rpmcrab checks stay Unknown.
+        let steps = CompletedSteps {
+            bump: true,
+            ..Default::default()
+        };
+        let outcomes = Worker::completed_gate_outcomes(&steps, CheckOutcome::Pass);
+        assert_eq!(
+            *outcome_for(&outcomes, GateCheck::SourceValidator),
+            CheckOutcome::Pass
+        );
+        assert_eq!(
+            *outcome_for(&outcomes, GateCheck::DownloadFiles),
+            CheckOutcome::Pass
+        );
+        for check in [
+            GateCheck::Rpmspec,
+            GateCheck::Prep,
+            GateCheck::SpecCleaner,
+            GateCheck::BuildSummary,
+            GateCheck::SpecNotices,
+            GateCheck::SpecHeader,
+            GateCheck::SpecComments,
+            GateCheck::PatchTags,
+        ] {
+            assert!(
+                matches!(outcome_for(&outcomes, check), CheckOutcome::Unknown { .. }),
+                "{check:?} stays Unknown without its step"
+            );
+        }
     }
 
     #[test]
@@ -1510,7 +2217,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
             }
         }
         // A completed executor in dry-run mode: the worker takes the
@@ -1544,8 +2251,63 @@ mod tests {
         ));
     }
 
+    /// A spec that passes geectl's changelog validation, at the
+    /// given version: the shape the `gates` fixtures use.
+    fn changelog_spec(version: &str) -> String {
+        format!(
+            "Name:           foo\nVersion:        {version}\nRelease:        0\nSummary:        Foo test package\nLicense:        MIT\nSource0:        foo-{version}.tar.gz\n\n%description\nFoo test package.\n\n%changelog\n"
+        )
+    }
+
+    /// A `.changes` file with one entry for the target version: the
+    /// target snapshot a changelog check reads.
+    fn changelog_target_changes() -> String {
+        "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n".to_string()
+    }
+
+    /// A `.changes` file with one new entry for 2.0 on top of the
+    /// target's entry: the branch snapshot a changelog check reads.
+    /// A security entry names its CVE, like the plan's generated
+    /// entry does. The new entry carries a detail line: geectl's
+    /// `EntryNeedsDetail` fails a bare `Update to <version>` line,
+    /// so a plain bump states `* No user-visible changes` and a
+    /// security bump names the fix.
+    fn changelog_branch_changes(cve: Option<&str>) -> String {
+        let (detail, cve_suffix) = match cve {
+            Some(cve) => (format!("- Fix {cve}."), format!(" ({cve})")),
+            // The marker is a nested bullet: a top-level `*` fails
+            // `ChangesFileFormat` — use `-` at the first level and
+            // `*` only nested under it.
+            None => ("  * No user-visible changes.".to_string(), String::new()),
+        };
+        format!(
+            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 2.0{cve_suffix}.\n{detail}\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
+        )
+    }
+
+    /// The two-file tree the gate stamps read: both files present
+    /// with real hashes.
+    fn gate_tree_files() -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([
+            (
+                "foo.spec".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+            (
+                "foo.changes".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+        ])
+    }
+
     #[test]
-    fn run_live_with_completed_executor_files() {
+    fn run_live_with_completed_executor_escalates_on_unproven_gate() {
+        // A completed executor in live mode escalates: the
+        // changelog check reads Note (the worker calls with
+        // default options, so the identity rule always skips),
+        // so the gate run stays NOT-PROVEN and no filing is
+        // handed to the submitter — until the changelog identity
+        // and releases are threaded through the worker.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -1554,20 +2316,65 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
             }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
-        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(None),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Filed { sr_id, plan } => {
-                assert_eq!(sr_id, "1400001");
-                assert_eq!(plan.package, "foo");
+        // The gate run stamps the queue entry, like the dispatcher
+        // dispatches entries that are in the queue: seat it first.
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason } => {
+                assert!(
+                    reason.contains("not proven"),
+                    "escalation names the unproven gate: {reason}"
+                );
+                assert!(
+                    reason.contains("changelog-validate"),
+                    "escalation names the unproven changelog check: {reason}"
+                );
             }
-            other => panic!("expected Filed, got {other:?}"),
+            other => panic!("expected Escalated, got {other:?}"),
         }
     }
 
@@ -1620,7 +2427,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
             }
         }
         let dry = DryRun::new(false);
@@ -1946,7 +2753,11 @@ mod tests {
     }
 
     #[test]
-    fn run_maintenance_live_with_completed_executor_files() {
+    fn run_maintenance_live_with_completed_executor_escalates_on_unproven_gate() {
+        // A completed Leap executor in live mode escalates: the
+        // changelog check reads Note (default options, so the
+        // identity rule always skips), so the gate run stays
+        // NOT-PROVEN and no incident filing is handed over.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -1955,25 +2766,75 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
             }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_foo();
-        gateway.file_maintenance_update = Ok(Some(Submitted {
-            reference: PullRequestRef::Obs(1400002),
-            superseded: Vec::new(),
-            provenance: None,
-            freshness: None,
-        }));
+        // The tree listing is pinned to the branched package name
+        // only: the package in the branch project is the dotted
+        // `foo.openSUSE_Leap_15.6_Update`, not `foo`, so a gate
+        // read for `foo` must fail here instead of passing on a
+        // canned listing.
+        gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no listing canned"));
+        gateway.source_files_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            gate_tree_files(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(Some("CVE-2026-12345")),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Filed { sr_id, plan } => {
-                assert_eq!(sr_id, "1400002");
-                assert_eq!(plan.package, "foo");
+        let entry = leap_entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason } => {
+                assert!(
+                    reason.contains("not proven"),
+                    "escalation names the unproven gate: {reason}"
+                );
+                assert!(
+                    reason.contains("changelog-validate"),
+                    "escalation names the unproven changelog check: {reason}"
+                );
             }
-            other => panic!("expected Filed, got {other:?}"),
+            other => panic!("expected Escalated, got {other:?}"),
         }
     }
 
@@ -2027,12 +2888,13 @@ mod tests {
     }
 
     #[test]
-    fn run_maintenance_gitea_files_live_handle() {
-        // Live filing on the Gitea arm returns the backend-neutral
-        // handle (`gitea:owner/repo#number`), not a bare id. The
-        // entry carries a GREEN gate stamp with the build and the
-        // review recorded, so the exact-tree pool gate lets the
-        // filing through.
+    fn run_maintenance_gitea_escalates_on_unproven_gate() {
+        // A completed Leap 16.0 executor in live mode escalates:
+        // the changelog check reads Note (the Gitea arm validates
+        // with default options, so the identity rule always
+        // skips), so the gate run stays NOT-PROVEN — even with a
+        // GREEN gate stamp on the entry — and no pool stamp is
+        // bound, no filing handed over.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -2041,21 +2903,30 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
             }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
-        gateway.file_maintenance_update = Ok(Some(Submitted {
-            reference: PullRequestRef::Gitea {
-                owner: "scarabeus_iv".to_string(),
-                repo: "foo".to_string(),
-                number: 12,
-            },
-            superseded: Vec::new(),
-            provenance: None,
-            freshness: None,
-        }));
+        gateway.gitea_branch_files = Ok(gate_tree_files());
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(Some("CVE-2026-12345")),
+        );
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let entry = stamped_leap_16_entry("foo");
@@ -2066,44 +2937,38 @@ mod tests {
             .tree
             .clone();
         let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
         match worker.run(&entry, &mut queue) {
-            WorkerOutcome::Filed { sr_id, plan } => {
-                assert_eq!(sr_id, "gitea:scarabeus_iv/foo#12");
-                assert_eq!(plan.package, "foo");
+            WorkerOutcome::Escalated { reason } => {
+                assert!(
+                    reason.contains("not proven"),
+                    "escalation names the unproven gate: {reason}"
+                );
+                assert!(
+                    reason.contains("changelog-validate"),
+                    "escalation names the unproven changelog check: {reason}"
+                );
             }
-            other => panic!("expected Filed, got {other:?}"),
+            other => panic!("expected Escalated, got {other:?}"),
         }
-        // The filed forge is pinnable: the fake recorded the Gitea
-        // target the worker filed, not just the returned handle.
-        let filed = gateway.file_maintenance_update_calls();
-        assert_eq!(filed.len(), 1);
-        assert!(
-            matches!(&filed[0], MaintenanceTarget::Gitea { owner, repo, .. } if owner == "pool" && repo == "foo"),
-            "expected a Gitea target for pool/foo, got {filed:?}"
-        );
-        // The pool stamp binds the gate stamp's verdicts to the
-        // FILED base (the pool branch slfo-1.2), not the entry's
-        // target (leap-16.0): the route read the store record for
-        // (tree, slfo-1.2), and no record exists for leap-16.0.
-        let key = crate::gates::pool_stamp_key(&tree, "slfo-1.2");
-        let stamp = queue
-            .pool_stamp(&key)
-            .expect("pool stamp bound to the filed base");
-        assert!(stamp.build_green);
-        assert!(stamp.review_pass);
+        // No pool stamp is bound: the gate run stayed NOT-PROVEN,
+        // so the worker escalated before the pool-gate bind.
         assert!(
             queue
-                .pool_stamp(&crate::gates::pool_stamp_key(&tree, "leap-16.0"))
+                .pool_stamp(&crate::gates::pool_stamp_key(&tree, "slfo-1.2"))
                 .is_none(),
-            "no pool stamp for the entry target"
+            "no pool stamp without a proven gate"
         );
     }
 
     #[test]
-    fn run_maintenance_gitea_without_gate_stamp_escalates_without_filing() {
-        // No gate stamp means no proof for the tree: the pool gate
-        // escalates instead of filing, and the gateway is never
-        // called.
+    fn run_maintenance_gitea_auth_rejected_on_changelog_read() {
+        // A 401 on the Gitea-arm changelog reads aborts the run
+        // with the Gitea forge: the reads keep the failure kind
+        // instead of stringifying it into an Unknown outcome, and
+        // the remediation names the Gitea token, never OBS.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -2112,7 +2977,38 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.gitea_file = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Gitea);
+                assert!(reason.contains("gate run failed"), "{reason}");
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_maintenance_gitea_without_gate_stamp_escalates_without_filing() {
+        // No gate stamp and no readable changelog on the branch: the
+        // worker records the gate run itself, the run is not proven,
+        // and the worker escalates instead of handing a filing to
+        // the submitter — the gateway is never called.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all()))
             }
         }
         let dry = DryRun::new(false);
@@ -2122,64 +3018,8 @@ mod tests {
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason } => {
                 assert!(
-                    reason.contains("no gate stamp"),
-                    "escalation names the missing stamp: {reason}"
-                );
-            }
-            other => panic!("expected Escalated, got {other:?}"),
-        }
-        assert!(gateway.file_maintenance_update_calls().is_empty());
-    }
-
-    #[test]
-    fn run_maintenance_gitea_without_proven_build_escalates_without_filing() {
-        // A stamp without the build sub-record proves nothing
-        // about the build: the pool gate reads NotReady and the
-        // worker escalates instead of filing.
-        struct CompletedExecutor;
-        impl UpdateExecutor for CompletedExecutor {
-            fn execute(
-                &self,
-                _plan: &UpdatePlan,
-                _gateway: &dyn ObsGateway,
-                _dry_run: &DryRun,
-            ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
-            }
-        }
-        let dry = DryRun::new(false);
-        let gateway = gateway_for_leap_16_foo();
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        let mut entry = leap_16_entry("foo");
-        let files = std::collections::BTreeMap::from([
-            (
-                "foo.spec".to_string(),
-                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
-            ),
-            (
-                "foo.changes".to_string(),
-                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
-            ),
-        ]);
-        assert!(entry.record_gate_green(files));
-        let tree = entry
-            .gate_stamp
-            .as_ref()
-            .expect("stamped entry")
-            .tree
-            .clone();
-        // The review is recorded but the build is not.
-        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
-        match worker.run(&entry, &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
-                assert!(
-                    reason.contains("pool gate not met"),
-                    "escalation names the unmet gate: {reason}"
-                );
-                assert!(
-                    reason.contains("build_green=false"),
-                    "escalation names the missing build: {reason}"
+                    reason.contains("not proven"),
+                    "escalation names the unproven gate: {reason}"
                 );
             }
             other => panic!("expected Escalated, got {other:?}"),
@@ -2432,113 +3272,6 @@ mod tests {
     }
 
     #[test]
-    fn run_maintenance_gitea_duplicate_pr_escalates() {
-        // A 409 from the Gitea create is the open-PR dedup refusal:
-        // escalate with the blocking error for human triage, as on
-        // the OBS arm, instead of marking the entry done and
-        // silently dropping the fix.
-        struct CompletedExecutor;
-        impl UpdateExecutor for CompletedExecutor {
-            fn execute(
-                &self,
-                _plan: &UpdatePlan,
-                _gateway: &dyn ObsGateway,
-                _dry_run: &DryRun,
-            ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
-            }
-        }
-        let dry = DryRun::new(false);
-        let mut gateway = gateway_for_leap_16_foo();
-        gateway.file_maintenance_update = Err(GeectlError::new(
-            ErrorKind::AlreadyExists,
-            "https://src.opensuse.org/api/v1/repos/pool/foo/pulls returned 409: a pull request already exists for scarabeus_iv:foo-leap-16.0",
-        ));
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        // The entry carries a proven tree, so the pool gate lets
-        // the filing call run and the create's 409 is what
-        // escalates.
-        match worker.run(&stamped_leap_16_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
-                assert!(
-                    reason.contains("maintenance pull request already open for foo"),
-                    "{reason}"
-                );
-            }
-            other => panic!("expected Escalated, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn run_maintenance_gitea_filing_auth_failure_rejects_with_gitea_forge() {
-        // A Gitea 401 at filing time aborts the batch with the
-        // Gitea forge, so the dispatcher names the Gitea token.
-        struct CompletedExecutor;
-        impl UpdateExecutor for CompletedExecutor {
-            fn execute(
-                &self,
-                _plan: &UpdatePlan,
-                _gateway: &dyn ObsGateway,
-                _dry_run: &DryRun,
-            ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
-            }
-        }
-        let dry = DryRun::new(false);
-        let mut gateway = gateway_for_leap_16_foo();
-        gateway.file_maintenance_update = Err(GeectlError::new(
-            ErrorKind::AuthFailed,
-            "Gitea authentication failed: check GEECTL_GITEA_TOKEN",
-        ));
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        // The entry carries a proven tree, so the pool gate lets
-        // the filing call run and the 401 is what rejects.
-        match worker.run(&stamped_leap_16_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::AuthRejected { reason, forge } => {
-                assert_eq!(forge, AuthForge::Gitea);
-                assert!(reason.contains("GEECTL_GITEA_TOKEN"), "{reason}");
-            }
-            other => panic!("expected AuthRejected, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn run_maintenance_obs_filing_auth_failure_rejects_with_obs_forge() {
-        // An OBS 401 at filing time aborts the batch with the OBS
-        // forge, so the dispatcher names the OSC credentials.
-        struct CompletedExecutor;
-        impl UpdateExecutor for CompletedExecutor {
-            fn execute(
-                &self,
-                _plan: &UpdatePlan,
-                _gateway: &dyn ObsGateway,
-                _dry_run: &DryRun,
-            ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
-            }
-        }
-        let dry = DryRun::new(false);
-        let mut gateway = gateway_for_leap_foo();
-        gateway.file_maintenance_update = Err(GeectlError::new(
-            ErrorKind::AuthFailed,
-            "set GEECTL_OBS_USERNAME and GEECTL_OBS_PASSWORD",
-        ));
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::AuthRejected { reason, forge } => {
-                assert_eq!(forge, AuthForge::Obs);
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
-            }
-            other => panic!("expected AuthRejected, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn run_maintenance_selects_update_project_instance() {
         // The worker selects the instance whose source project is
         // the update project, not the release project — even when
@@ -2576,79 +3309,6 @@ mod tests {
     }
 
     #[test]
-    fn run_maintenance_live_duplicate_incident_escalates() {
-        // An open incident already targets this package: the filing
-        // refuses at dedup time, and the worker escalates with the
-        // blocking id for human triage — the dedup identity carries
-        // no fix/CVE identity, so the open incident may be another
-        // maintainer's or for a different CVE, and marking the entry
-        // done would silently drop this fix.
-        struct CompletedExecutor;
-        impl UpdateExecutor for CompletedExecutor {
-            fn execute(
-                &self,
-                _plan: &UpdatePlan,
-                _gateway: &dyn ObsGateway,
-                _dry_run: &DryRun,
-            ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
-            }
-        }
-        let dry = DryRun::new(false);
-        let mut gateway = gateway_for_leap_foo();
-        gateway.file_maintenance_update = Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
-        ));
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
-                assert!(reason.contains("already open"), "{reason}");
-                assert!(reason.contains("1399001"), "{reason}");
-            }
-            other => panic!("expected Escalated, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn run_maintenance_live_nonduplicate_invalid_input_is_map_failure_to_outcome() {
-        // An InvalidInput that is NOT the open-incident dedup refusal
-        // (e.g. payload validation) must take the map_failure_to_outcome
-        // branch, not the duplicate branch: the matcher keys on the
-        // dedup wording, not on the kind alone.
-        struct CompletedExecutor;
-        impl UpdateExecutor for CompletedExecutor {
-            fn execute(
-                &self,
-                _plan: &UpdatePlan,
-                _gateway: &dyn ObsGateway,
-                _dry_run: &DryRun,
-            ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
-            }
-        }
-        let dry = DryRun::new(false);
-        let mut gateway = gateway_for_leap_foo();
-        gateway.file_maintenance_update = Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "maintenance incident payload rejected: no source packages",
-        ));
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
-                assert!(
-                    reason.contains("maintenance update filing failed"),
-                    "{reason}"
-                );
-                assert!(!reason.contains("already open"), "{reason}");
-            }
-            other => panic!("expected Escalated, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn run_maintenance_dry_run_completed_executor_stays_planned() {
         // CompletedExecutor in dry-run mode (mirrors the Factory
         // test).
@@ -2660,7 +3320,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed)
+                Ok(Execution::Completed(CompletedSteps::all()))
             }
         }
         // A completed executor in dry-run mode: the worker takes the
