@@ -1,0 +1,29 @@
+# Build the container image.
+#
+# The Dockerfile is the only place the lockfile is compiled, so a
+# lockfile change that breaks the build (e.g. a new vendored-C
+# dependency needing a tool the builder stage lacks) is invisible to
+# the test suite. Build-only, no push — pushing the image stays a
+# release step.
+name: Build container image
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - Dockerfile
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build image
+        run: docker build --tag freshcrab:ci .
