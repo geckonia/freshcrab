@@ -70,6 +70,48 @@ pub struct PipelineReport {
     pub stdout_json: String,
 }
 
+/// Fold the submitter's counts and per-entry outcomes into the
+/// dispatch report before anything prints it: the dispatcher files
+/// nothing anymore, so the pre-fold report would print filed: 0 with
+/// the start-of-run cap remaining — and every handed-off entry as
+/// `pending-filing` with no SR id. The cap is recomputed from the
+/// filed-today count the caller passes in (after the submitter's
+/// filings landed). A direct filing replaces the dispatcher's
+/// `pending-filing` outcome for the same package; a forward filing
+/// is appended (a forward is a review record, not a queue entry).
+/// A filing the submitter never touched (retry backoff, cap stop)
+/// keeps its `pending-filing` outcome: it is still pending.
+fn fold_submitter_report(
+    report: &mut crate::dispatcher::DispatchReport,
+    submitter: &crate::submitter::SubmitterReport,
+    cap_remaining: u32,
+) {
+    report.filed += submitter.direct_filed + submitter.forwards_filed;
+    report.planned += submitter.direct_planned + submitter.forwards_planned;
+    report.skipped += submitter.direct_skipped + submitter.forwards_skipped;
+    report.escalated += submitter.escalated;
+    for outcome in &submitter.outcomes {
+        let mapped = crate::dispatcher::DispatchEntryOutcome {
+            package: outcome.package.clone(),
+            outcome: outcome.outcome.clone(),
+            reason: outcome.reason.clone(),
+            sr_id: outcome.sr_id.clone(),
+        };
+        if outcome.forward {
+            report.outcomes.push(mapped);
+        } else if let Some(existing) = report
+            .outcomes
+            .iter_mut()
+            .find(|existing| existing.package == outcome.package)
+        {
+            *existing = mapped;
+        } else {
+            report.outcomes.push(mapped);
+        }
+    }
+    report.cap_remaining = cap_remaining;
+}
+
 /// Apply a sweep's per-source states to the store, for entries the
 /// sweep is still working on only. `Queue::add` above refreshes
 /// entries in place and resets their states, so the states land
@@ -1012,6 +1054,11 @@ pub fn run_pipeline_once(
             .iter()
             .map(|(alias, obs)| (alias.clone(), obs))
             .collect();
+    // The submitter runs after dispatch, on the same run: it files
+    // on the filing instance as the OBS user, so both are cloned
+    // here before the gate source takes them.
+    let submitter_acting_login = obs_user_fallback.clone();
+    let submitter_filing_instance = filing_alias.clone();
     let gate_source = PipelineGateSource::new(
         obs,
         identities,
@@ -1021,12 +1068,42 @@ pub fn run_pipeline_once(
         filing_alias,
     );
     let dispatcher = Dispatcher::new(&worker, config, dry_run, &gate_source);
-    let report = dispatcher
+    let mut report = dispatcher
         .dispatch(&mut *queue, observer)
         .map_err(|e| format!("error: dispatch failed: {e}"))?;
+    // The submitter queue (issues #42/#43): file the pending direct
+    // filings the worker recorded, and evaluate the forward rules on
+    // the review records. It runs after dispatch, and its counts fold
+    // into the dispatch report before anything prints it.
+    // The submitter fails the run loudly on an auth failure or
+    // a failed queue save: a partial report must not fold into an
+    // Ok pipeline report with a green exit.
+    let submitter_report = crate::submitter::run_submitter(
+        &mut *queue,
+        &gateway,
+        config,
+        submitter_acting_login.as_deref(),
+        submitter_filing_instance.as_deref(),
+        dry_run,
+    )
+    .map_err(|e| format!("error: submitter failed: {e}"))?;
+    fold_submitter_report(
+        &mut report,
+        &submitter_report,
+        config
+            .daily_sr_cap
+            .saturating_sub(queue.srs_filed_today() as u32),
+    );
     eprintln!(
         "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} escalated",
         report.dispatched, report.filed, report.planned, report.skipped, report.escalated
+    );
+    eprintln!(
+        "submitter: filed {} direct + {} forward(s), {} planned, {} skipped",
+        submitter_report.direct_filed,
+        submitter_report.forwards_filed,
+        submitter_report.direct_planned + submitter_report.forwards_planned,
+        submitter_report.direct_skipped + submitter_report.forwards_skipped
     );
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("cannot serialize dispatch report: {e}"))?;
@@ -2584,6 +2661,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
         let mut own_prs = Vec::new();
         let mut sweep_blocking = Vec::new();
         let mut foreign_in_flight = Vec::new();
+        let mut stranded_forward = false;
         // Instances whose Gitea identity could not be proven, so
         // the unresolvable-identity error is reported once each.
         let mut gitea_identity_unproven: std::collections::HashSet<String> =
@@ -2615,6 +2693,13 @@ impl GateSource for PipelineGateSource<'_, '_> {
             };
             if target != package && target != devel_package.as_str() {
                 continue;
+            }
+            // A DUE forward verdict on a matching record means the
+            // devel update is stranded: the submitter evaluated it
+            // as due to forward, so the gate reports it instead of
+            // letting the dispatcher file over it.
+            if record.forward_verdict.as_deref() == Some("DUE") {
+                stranded_forward = true;
             }
             match record.backend.as_str() {
                 "obs" => {
@@ -2736,14 +2821,12 @@ impl GateSource for PipelineGateSource<'_, '_> {
             contributor_incoming: contributor,
             foreign_in_flight,
             landed,
-            // Forward-state evaluation lands with #43 (submitter
-            // forward rules): the verdict is recorded on the
-            // review record (`ReviewRecord::forward_verdict`),
-            // and the gate reads it once the submitter queue
-            // evaluates per run. Until then the gate never returns
-            // FORWARD, and a stranded devel update is not detected
-            // here.
-            stranded_forward: false,
+            // The submitter queue evaluates the forward verdict
+            // per run and records it on the review record
+            // (`ReviewRecord::forward_verdict`); a DUE verdict on
+            // a matching record means the devel update is stranded
+            // for forwarding.
+            stranded_forward,
             devel_scmsync,
             reviewer_role,
             input_errors,
@@ -4284,6 +4367,102 @@ mod gate_tests {
             std::env::temp_dir().display(),
             std::process::id()
         )
+    }
+
+    #[test]
+    fn fold_submitter_report_counts_filings_in_the_stdout_json() {
+        // The dispatcher files nothing anymore: the stdout JSON
+        // must carry the submitter's filings, not filed: 0 with
+        // the start-of-run cap remaining.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 2,
+            filed: 0,
+            planned: 1,
+            skipped: 1,
+            escalated: 0,
+            cap_remaining: 10,
+            outcomes: vec![
+                crate::dispatcher::DispatchEntryOutcome {
+                    package: "foo".to_string(),
+                    outcome: "pending-filing".to_string(),
+                    reason: "submit request ready to file".to_string(),
+                    sr_id: None,
+                },
+                crate::dispatcher::DispatchEntryOutcome {
+                    package: "bar".to_string(),
+                    outcome: "pending-filing".to_string(),
+                    reason: "submit request ready to file".to_string(),
+                    sr_id: None,
+                },
+            ],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 1,
+            direct_planned: 0,
+            direct_skipped: 1,
+            forwards_evaluated: 1,
+            forwards_filed: 1,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            outcomes: vec![
+                crate::submitter::SubmitterEntryOutcome {
+                    package: "foo".to_string(),
+                    outcome: "filed".to_string(),
+                    reason: "1400001".to_string(),
+                    sr_id: Some("1400001".to_string()),
+                    forward: false,
+                },
+                crate::submitter::SubmitterEntryOutcome {
+                    package: "bar".to_string(),
+                    outcome: "escalated".to_string(),
+                    reason: "submit request already open for bar".to_string(),
+                    sr_id: None,
+                    forward: false,
+                },
+                crate::submitter::SubmitterEntryOutcome {
+                    package: "baz".to_string(),
+                    outcome: "filed".to_string(),
+                    reason: "1400002".to_string(),
+                    sr_id: Some("1400002".to_string()),
+                    forward: true,
+                },
+            ],
+            escalated: 1,
+        };
+        fold_submitter_report(&mut report, &submitter, 7);
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(report.filed, 2);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.cap_remaining, 7);
+        // A direct filing replaces the dispatcher's pending-filing
+        // outcome for the same package; a forward filing appends.
+        assert_eq!(report.outcomes.len(), 3);
+        let foo = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "foo")
+            .expect("foo outcome");
+        assert_eq!(foo.outcome, "filed");
+        assert_eq!(foo.sr_id.as_deref(), Some("1400001"));
+        let bar = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "bar")
+            .expect("bar outcome");
+        assert_eq!(bar.outcome, "escalated");
+        let baz = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "baz")
+            .expect("baz outcome");
+        assert_eq!(baz.outcome, "filed");
+        assert_eq!(baz.sr_id.as_deref(), Some("1400002"));
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert!(json.contains("\"filed\":2"), "{json}");
+        assert!(json.contains("\"cap_remaining\":7"), "{json}");
+        assert!(json.contains("\"sr_id\":\"1400001\""), "{json}");
     }
 
     /// An OBS client over canned reads for package `foo`: devel

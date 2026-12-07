@@ -10,15 +10,19 @@
 //! freshcrab tests only its own logic.
 
 use crate::dry_run::DryRun;
+use crate::forward::ReviewerRole;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{
-    GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution,
+    GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, Maintainership,
+    PoolResolution,
 };
 use geectl::obs::{
     ChangeDevelPayload, DeletePayload, FiledRequest, MaintainedInstance, MaintenanceBranchOptions,
-    MaintenanceBranchResult, ObsClient, SrFiling, SrPayload,
+    MaintenanceBranchResult, NamedRole, ObsClient, Owner, Request, RequestSearch, RevisionSpec,
+    SrFiling, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, PullRequestClient, Submitted};
+use std::collections::BTreeMap;
 
 /// The forge operations the worker needs, as typed methods. The filing
 /// methods take freshcrab's [`DryRun`]: in dry-run they record the
@@ -36,12 +40,103 @@ pub trait ObsGateway {
     ) -> Result<Option<(String, String)>, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
+    /// The owner entries geectl's `owners` reads for a package
+    /// (`GET /search/owner`, one entry per level). The submitter
+    /// feeds them to the autoforward gate's first leg.
+    fn owners(&self, project: &str, package: &str) -> Result<Vec<Owner>, GeectlError>;
+    /// The members of an OBS group, by group id. The submitter
+    /// expands `@`-groups from the git maintainership file and
+    /// OBS group owners through this before any identity match:
+    /// a group id itself never grants.
+    fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError>;
+    /// The reviewer role on a package, at its finest level: a
+    /// reviewer person on the package meta is `Package`, a reviewer
+    /// group at either level is `Group`, a reviewer person on the
+    /// project meta is `Project`, anything else is `None`. Every
+    /// non-`None` role blocks the autoforward gate; the level is
+    /// diagnostic only. A missing package meta (404) reads as no
+    /// package-level reviewers — a package that does not exist yet
+    /// has none of its own — while the project reviewers still
+    /// count; any other failed read is an error.
+    fn reviewer_role(&self, project: &str, package: &str) -> Result<ReviewerRole, GeectlError>;
+    /// The scmsync URL a package syncs from, when it is git-backed
+    /// (`package_scmsync`, meta-or-obsinfo route). `None` means
+    /// the package is not git-backed and the git leg abstains.
+    fn package_scmsync(&self, project: &str, package: &str) -> Result<Option<String>, GeectlError>;
+    /// The git `_maintainership.json` for a maintainership repo.
+    fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError>;
+    /// The `Reviewers` list from a maintainership repo's
+    /// `workflow.config` (JSON with comments): the scmsync-workflow
+    /// reviewer leg. A missing file reads as no workflow reviewers
+    /// only when the repo itself exists (verified with a repo read);
+    /// a file that does not parse is an error — the gate fails
+    /// closed, never "no reviewers". A missing or private repo is
+    /// an error too: Gitea answers 404 for a repo the token cannot
+    /// see, so an empty set on an unverified 404 would fall back
+    /// to the OBS role and bypass ScmsyncWorkflow blocking.
+    fn workflow_reviewers(&self, owner: &str, repo: &str) -> Result<Vec<String>, GeectlError>;
+    /// One request's full document, with history (`withhistory=1`).
+    /// The submitter reads it to rebuild a forward's state and
+    /// description from the request itself.
+    fn show_request(&self, id: &str) -> Result<Request, GeectlError>;
+    /// The open request ids for a package.
+    fn open_requests_for_package(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<String>, GeectlError>;
+    /// Requests matching a search (declined/accepted history for
+    /// the forward evaluation).
+    fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError>;
+    /// One source file's content, at a revision when given
+    /// (`None` reads the current files). The submitter reads the
+    /// latest `.changes` entry from the reviewed revision.
+    fn source_file(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<RevisionSpec>,
+    ) -> Result<String, GeectlError>;
+    /// The files of a package, by name, with their source md5s
+    /// (a file the listing carries no md5 for reads `"-"`, like
+    /// the gate stamp's missing-file mark). The worker reads the
+    /// branch tree through this to bind the gate stamp to the exact
+    /// tree the filing files.
+    fn source_files(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<BTreeMap<String, String>, GeectlError>;
+    /// The files of a package at a revision, by name, with their
+    /// source md5s — the rev-aware form of [`source_files`]. The
+    /// submitter re-lists the devel tree at the reviewed revision
+    /// and refuses a forward whose current tree moved since the
+    /// review.
+    fn source_files_at_rev(
+        &self,
+        project: &str,
+        package: &str,
+        rev: &RevisionSpec,
+    ) -> Result<BTreeMap<String, String>, GeectlError>;
     fn maintained_instances(
         &self,
         package: &str,
         options: &MaintenanceBranchOptions,
     ) -> Result<Vec<MaintainedInstance>, GeectlError>;
     fn file_submit(
+        &self,
+        payload: &SrPayload,
+        dry_run: &DryRun,
+    ) -> Result<Option<FiledRequest>, GeectlError>;
+    /// File one forward through geectl's forward entry point
+    /// (`SrFiling::file_forward`): like `file_submit`, but the
+    /// supersede is scoped to the payload's hop, and a foreign
+    /// open forward for the same hop is refused live (naming the
+    /// open request) instead of being refused by the server with
+    /// a 403. The plain submit entry point runs neither guard,
+    /// so forwards never file through it.
+    fn file_forward(
         &self,
         payload: &SrPayload,
         dry_run: &DryRun,
@@ -69,6 +164,30 @@ pub trait ObsGateway {
     /// maintenance pull request is filed from. A read: it runs in
     /// dry-run too. Needs the Gitea arm; without one it fails closed.
     fn gitea_login(&self) -> Result<String, GeectlError>;
+    /// The files of a Gitea branch, by path, with their content
+    /// hashes (the git blob SHAs): the exact-tree read for a pool
+    /// pull request, the Gitea arm's equivalent of `source_files`.
+    /// The tree key hashes them like the OBS md5s — the two never
+    /// mix (one arm, one branch), and the blob SHA is the content
+    /// identity either way. A truncated tree listing fails: a cut
+    /// listing would stamp a tree that omits files. Needs the Gitea
+    /// arm; without one it fails closed.
+    fn gitea_branch_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<BTreeMap<String, String>, GeectlError>;
+    /// One file's content from a Gitea branch, for the changelog
+    /// snapshot of a pool pull request. Needs the Gitea arm; without
+    /// one it fails closed.
+    fn gitea_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        path: &str,
+    ) -> Result<String, GeectlError>;
     /// Branch `package` into its maintenance branch project and
     /// return where it landed (None in dry-run: nothing branched).
     /// The branch project defaults to the server-derived
@@ -144,6 +263,24 @@ impl<'a> GeectlObsGateway<'a> {
         self.gitea = Some(gitea);
         self
     }
+
+    /// One directory listing through geectl: the current files
+    /// (`rev` None) or the files at a revision. A file the listing
+    /// carries no md5 for reads `"-"`, like the gate stamp's
+    /// missing-file mark.
+    fn list_source_files(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<BTreeMap<String, String>, GeectlError> {
+        let listing = self.obs.list_files(project, package, rev, false)?;
+        Ok(listing
+            .entries
+            .into_iter()
+            .map(|file| (file.name, file.md5.unwrap_or_else(|| "-".to_string())))
+            .collect())
+    }
 }
 
 /// The failure a Gitea-arm operation returns when no Gitea client
@@ -184,6 +321,111 @@ impl ObsGateway for GeectlObsGateway<'_> {
         self.obs.has_open_sr(package)
     }
 
+    fn owners(&self, project: &str, package: &str) -> Result<Vec<Owner>, GeectlError> {
+        self.obs.owners(project, package)
+    }
+
+    fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+        self.obs.group_members(group)
+    }
+
+    fn reviewer_role(&self, project: &str, package: &str) -> Result<ReviewerRole, GeectlError> {
+        let project_meta = self.obs.project_meta(project)?;
+        let package_meta = match self.obs.package_meta(project, package) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let has_reviewer = |roles: &[NamedRole]| roles.iter().any(|role| role.role == "reviewer");
+        if let Some(meta) = &package_meta {
+            if has_reviewer(&meta.persons) {
+                return Ok(ReviewerRole::Package);
+            }
+            if has_reviewer(&meta.groups) {
+                return Ok(ReviewerRole::Group);
+            }
+        }
+        if has_reviewer(&project_meta.persons) {
+            return Ok(ReviewerRole::Project);
+        }
+        if has_reviewer(&project_meta.groups) {
+            return Ok(ReviewerRole::Group);
+        }
+        Ok(ReviewerRole::None)
+    }
+
+    fn package_scmsync(&self, project: &str, package: &str) -> Result<Option<String>, GeectlError> {
+        self.obs.package_scmsync(None, project, package)
+    }
+
+    fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError> {
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        gitea.maintainership(owner, repo)
+    }
+
+    fn workflow_reviewers(&self, owner: &str, repo: &str) -> Result<Vec<String>, GeectlError> {
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        match gitea.raw_file(owner, repo, "workflow.config", None) {
+            Ok(body) => parse_workflow_reviewers(&body),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // A 404 names either a missing file or a missing or
+                // private repo: verify the repo exists before
+                // reading "no workflow reviewers" — the empty set
+                // falls back to the OBS role, which can bypass
+                // ScmsyncWorkflow blocking. A missing or private
+                // repo is an error, never an empty set.
+                match gitea.repo_get(owner, repo) {
+                    Ok(_) => Ok(Vec::new()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn show_request(&self, id: &str) -> Result<Request, GeectlError> {
+        self.obs.show_request(id)
+    }
+
+    fn open_requests_for_package(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<String>, GeectlError> {
+        self.obs.open_requests_for_package(project, package)
+    }
+
+    fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
+        self.obs.search_requests(search)
+    }
+
+    fn source_file(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<RevisionSpec>,
+    ) -> Result<String, GeectlError> {
+        self.obs.cat(project, package, file, rev)
+    }
+
+    fn source_files(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<BTreeMap<String, String>, GeectlError> {
+        self.list_source_files(project, package, None)
+    }
+
+    fn source_files_at_rev(
+        &self,
+        project: &str,
+        package: &str,
+        rev: &RevisionSpec,
+    ) -> Result<BTreeMap<String, String>, GeectlError> {
+        self.list_source_files(project, package, Some(rev))
+    }
+
     fn maintained_instances(
         &self,
         package: &str,
@@ -200,6 +442,22 @@ impl ObsGateway for GeectlObsGateway<'_> {
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
         let filing = SrFiling::new(self.obs, &geectl_dry);
         let result = filing.file(payload);
+        dry_run.merge_plan(&geectl_dry.plan());
+        result
+    }
+
+    fn file_forward(
+        &self,
+        payload: &SrPayload,
+        dry_run: &DryRun,
+    ) -> Result<Option<FiledRequest>, GeectlError> {
+        // The forward entry point, not the plain submit: its
+        // supersede is scoped to the payload's hop, and a foreign
+        // open forward for the same hop is refused live, naming
+        // the open request. The dry-run handling is the same.
+        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+        let filing = SrFiling::new(self.obs, &geectl_dry);
+        let result = filing.file_forward(payload);
         dry_run.merge_plan(&geectl_dry.plan());
         result
     }
@@ -237,6 +495,44 @@ impl ObsGateway for GeectlObsGateway<'_> {
     fn gitea_login(&self) -> Result<String, GeectlError> {
         let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
         Ok(gitea.whoami()?.login)
+    }
+
+    fn gitea_branch_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<BTreeMap<String, String>, GeectlError> {
+        let Some(gitea) = self.gitea else {
+            return Err(missing_gitea_arm());
+        };
+        let head = gitea.branch_head(owner, repo, branch)?;
+        let tree = gitea.repo_tree(owner, repo, &head, true)?;
+        if tree.truncated {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("Gitea tree listing for {owner}/{repo}@{branch} is truncated"),
+            ));
+        }
+        Ok(tree
+            .entries
+            .into_iter()
+            .filter(|entry| entry.entry_type == "blob")
+            .map(|entry| (entry.path, entry.sha))
+            .collect())
+    }
+
+    fn gitea_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        path: &str,
+    ) -> Result<String, GeectlError> {
+        let Some(gitea) = self.gitea else {
+            return Err(missing_gitea_arm());
+        };
+        gitea.raw_file(owner, repo, path, Some(branch))
     }
 
     fn maintenance_branch(
@@ -302,8 +598,48 @@ pub struct FakeObsGateway {
     pub devel_project: Result<Option<(String, String)>, GeectlError>,
     pub devel_version: Result<Option<String>, GeectlError>,
     pub has_open_sr: Result<bool, GeectlError>,
+    pub owners: Result<Vec<Owner>, GeectlError>,
+    pub group_members: Result<Vec<String>, GeectlError>,
+    pub reviewer_role: Result<ReviewerRole, GeectlError>,
+    pub package_scmsync: Result<Option<String>, GeectlError>,
+    pub maintainership: Result<Maintainership, GeectlError>,
+    pub workflow_reviewers: Result<Vec<String>, GeectlError>,
+    pub show_request: Result<Request, GeectlError>,
+    pub open_requests_for_package: Result<Vec<String>, GeectlError>,
+    pub search_requests: Result<Vec<Request>, GeectlError>,
+    pub source_file: Result<String, GeectlError>,
+    /// File contents by (project, package, file), checked before
+    /// `source_file`: tests that need distinct branch vs target
+    /// content pin it here instead of the single canned file.
+    pub source_file_by_key: BTreeMap<(String, String, String), String>,
+    pub gitea_branch_files: Result<BTreeMap<String, String>, GeectlError>,
+    pub gitea_file: Result<String, GeectlError>,
+    /// File contents by (owner, repo, branch, path), checked before
+    /// `gitea_file`: tests that need distinct spec vs changes
+    /// content pin it here instead of the single canned file.
+    pub gitea_file_by_key: BTreeMap<(String, String, String, String), String>,
+    pub source_files: Result<BTreeMap<String, String>, GeectlError>,
+    /// Tree listings by (project, package), checked before
+    /// `source_files`: tests that need the listing to depend on
+    /// the package pin it here instead of the single canned listing.
+    pub source_files_by_key: BTreeMap<(String, String), BTreeMap<String, String>>,
+    /// Listing errors by (project, package), checked before
+    /// `source_files_by_key`: tests that need one package absent
+    /// (a gone devel package) while another is present pin the
+    /// NotFound here instead of failing every listing.
+    pub source_files_err_by_key: BTreeMap<(String, String), GeectlError>,
+    /// Tree listings by (project, package, revision), checked
+    /// before `source_files`: tests that need the listing at the
+    /// reviewed revision to differ from the current one pin it
+    /// here instead of the single canned listing.
+    pub source_files_by_rev: BTreeMap<(String, String, String), BTreeMap<String, String>>,
     pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
+    /// The canned `file_forward` answer, separate from
+    /// `file_submit`: forwards file through `file_forward`
+    /// only, so a test that cans only `file_submit` proves the
+    /// routing instead of passing on the wrong entry point.
+    pub file_forward: Result<Option<(String, Vec<String>)>, GeectlError>,
     pub file_maintenance_update: Result<Option<Submitted>, GeectlError>,
     pub maintenance_pool: Result<PoolResolution, GeectlError>,
     pub gitea_login: Result<String, GeectlError>,
@@ -338,6 +674,14 @@ pub struct FakeObsGateway {
     /// pin: the dispatcher must stop at the first auth rejection,
     /// so a later package is never checked).
     pub has_open_sr_calls: std::cell::RefCell<Vec<String>>,
+    /// (owner, repo) pairs `maintainership` was called for, in call
+    /// order (test pin: the scmsync owner/repo must reach the
+    /// gateway verbatim — a parser that flattens the OBS project
+    /// colon must fail the test, not pass on a canned answer).
+    pub maintainership_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// (owner, repo) pairs `workflow_reviewers` was called for, in
+    /// call order (same pin as `maintainership_calls`).
+    pub workflow_reviewers_calls: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -347,8 +691,30 @@ impl FakeObsGateway {
             devel_project: Ok(None),
             devel_version: Ok(None),
             has_open_sr: Ok(false),
+            owners: Ok(Vec::new()),
+            group_members: Ok(Vec::new()),
+            reviewer_role: Ok(ReviewerRole::None),
+            package_scmsync: Ok(None),
+            maintainership: Err(missing_gitea_arm()),
+            workflow_reviewers: Ok(Vec::new()),
+            show_request: Err(GeectlError::new(ErrorKind::NotFound, "no request canned")),
+            open_requests_for_package: Ok(Vec::new()),
+            search_requests: Ok(Vec::new()),
+            source_file: Err(GeectlError::new(ErrorKind::NotFound, "no file canned")),
+            source_file_by_key: BTreeMap::new(),
+            gitea_branch_files: Ok(BTreeMap::new()),
+            gitea_file: Err(GeectlError::new(
+                ErrorKind::NotFound,
+                "no gitea file canned",
+            )),
+            gitea_file_by_key: BTreeMap::new(),
+            source_files: Ok(BTreeMap::new()),
+            source_files_by_key: BTreeMap::new(),
+            source_files_err_by_key: BTreeMap::new(),
+            source_files_by_rev: BTreeMap::new(),
             maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
+            file_forward: Ok(None),
             file_maintenance_update: Ok(None),
             maintenance_pool: Err(missing_gitea_arm()),
             gitea_login: Err(missing_gitea_arm()),
@@ -358,6 +724,8 @@ impl FakeObsGateway {
             file_delete_request: Ok(None),
             auth_reject_for: None,
             has_open_sr_calls: std::cell::RefCell::new(Vec::new()),
+            maintainership_calls: std::cell::RefCell::new(Vec::new()),
+            workflow_reviewers_calls: std::cell::RefCell::new(Vec::new()),
             maintained_instances_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
@@ -369,9 +737,41 @@ impl FakeObsGateway {
 
 #[cfg(test)]
 impl FakeObsGateway {
+    /// The canned answer for one SR filing entry point: the filed
+    /// id and superseded ids, or the canned error. Shared by
+    /// `file_submit` and `file_forward` so the two entry points
+    /// answer identically — only the canned field differs.
+    fn canned_filed(
+        canned: &Result<Option<(String, Vec<String>)>, GeectlError>,
+    ) -> Result<Option<FiledRequest>, GeectlError> {
+        match canned {
+            Ok(Some((id, superseded))) => Ok(Some(FiledRequest {
+                id: id.clone(),
+                superseded: superseded.clone(),
+                // The fake wires no Gitea client into the filing path,
+                // so no freshness check runs; the target is a devel
+                // project, so no no-recorded-devel outcome applies.
+                freshness: geectl::obs::FreshnessOutcome::SkippedNoClient,
+                no_recorded_devel: None,
+            })),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
     /// Packages `has_open_sr` was called for, in call order.
     pub fn has_open_sr_calls(&self) -> Vec<String> {
         self.has_open_sr_calls.borrow().clone()
+    }
+
+    /// (owner, repo) pairs `maintainership` was called for, in call order.
+    pub fn maintainership_calls(&self) -> Vec<(String, String)> {
+        self.maintainership_calls.borrow().clone()
+    }
+
+    /// (owner, repo) pairs `workflow_reviewers` was called for, in call order.
+    pub fn workflow_reviewers_calls(&self) -> Vec<(String, String)> {
+        self.workflow_reviewers_calls.borrow().clone()
     }
 
     /// Packages `maintained_instances` was called for, in call order.
@@ -436,6 +836,136 @@ impl ObsGateway for FakeObsGateway {
         self.has_open_sr.clone()
     }
 
+    fn owners(&self, _project: &str, _package: &str) -> Result<Vec<Owner>, GeectlError> {
+        self.owners.clone()
+    }
+
+    fn group_members(&self, _group: &str) -> Result<Vec<String>, GeectlError> {
+        self.group_members.clone()
+    }
+
+    fn reviewer_role(&self, _project: &str, _package: &str) -> Result<ReviewerRole, GeectlError> {
+        self.reviewer_role.clone()
+    }
+
+    fn package_scmsync(
+        &self,
+        _project: &str,
+        _package: &str,
+    ) -> Result<Option<String>, GeectlError> {
+        self.package_scmsync.clone()
+    }
+
+    fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError> {
+        self.maintainership_calls
+            .borrow_mut()
+            .push((owner.to_string(), repo.to_string()));
+        self.maintainership.clone()
+    }
+
+    fn workflow_reviewers(&self, owner: &str, repo: &str) -> Result<Vec<String>, GeectlError> {
+        self.workflow_reviewers_calls
+            .borrow_mut()
+            .push((owner.to_string(), repo.to_string()));
+        self.workflow_reviewers.clone()
+    }
+
+    fn show_request(&self, _id: &str) -> Result<Request, GeectlError> {
+        self.show_request.clone()
+    }
+
+    fn open_requests_for_package(
+        &self,
+        _project: &str,
+        _package: &str,
+    ) -> Result<Vec<String>, GeectlError> {
+        self.open_requests_for_package.clone()
+    }
+
+    fn search_requests(&self, _search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
+        self.search_requests.clone()
+    }
+
+    fn source_file(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        _rev: Option<RevisionSpec>,
+    ) -> Result<String, GeectlError> {
+        if let Some(text) = self.source_file_by_key.get(&(
+            project.to_string(),
+            package.to_string(),
+            file.to_string(),
+        )) {
+            return Ok(text.clone());
+        }
+        self.source_file.clone()
+    }
+
+    fn source_files(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<BTreeMap<String, String>, GeectlError> {
+        if let Some(err) = self
+            .source_files_err_by_key
+            .get(&(project.to_string(), package.to_string()))
+        {
+            return Err(err.clone());
+        }
+        if let Some(listing) = self
+            .source_files_by_key
+            .get(&(project.to_string(), package.to_string()))
+        {
+            return Ok(listing.clone());
+        }
+        self.source_files.clone()
+    }
+
+    fn source_files_at_rev(
+        &self,
+        project: &str,
+        package: &str,
+        rev: &RevisionSpec,
+    ) -> Result<BTreeMap<String, String>, GeectlError> {
+        if let Some(listing) = self.source_files_by_rev.get(&(
+            project.to_string(),
+            package.to_string(),
+            rev.to_string(),
+        )) {
+            return Ok(listing.clone());
+        }
+        self.source_files(project, package)
+    }
+
+    fn gitea_branch_files(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<BTreeMap<String, String>, GeectlError> {
+        self.gitea_branch_files.clone()
+    }
+
+    fn gitea_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        path: &str,
+    ) -> Result<String, GeectlError> {
+        if let Some(text) = self.gitea_file_by_key.get(&(
+            owner.to_string(),
+            repo.to_string(),
+            branch.to_string(),
+            path.to_string(),
+        )) {
+            return Ok(text.clone());
+        }
+        self.gitea_file.clone()
+    }
+
     fn maintained_instances(
         &self,
         package: &str,
@@ -452,19 +982,15 @@ impl ObsGateway for FakeObsGateway {
         _payload: &SrPayload,
         _dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, GeectlError> {
-        match &self.file_submit {
-            Ok(Some((id, superseded))) => Ok(Some(FiledRequest {
-                id: id.clone(),
-                superseded: superseded.clone(),
-                // The fake wires no Gitea client into the filing path,
-                // so no freshness check runs; the target is a devel
-                // project, so no no-recorded-devel outcome applies.
-                freshness: geectl::obs::FreshnessOutcome::SkippedNoClient,
-                no_recorded_devel: None,
-            })),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e.clone()),
-        }
+        Self::canned_filed(&self.file_submit)
+    }
+
+    fn file_forward(
+        &self,
+        _payload: &SrPayload,
+        _dry_run: &DryRun,
+    ) -> Result<Option<FiledRequest>, GeectlError> {
+        Self::canned_filed(&self.file_forward)
     }
 
     fn file_maintenance_update(
@@ -700,5 +1226,239 @@ mod tests {
                 .contains("no Gitea client configured for maintenance"),
             "expected missing-arm refusal, got {err}"
         );
+    }
+
+    /// A 404 on the workflow file is a missing file only when the
+    /// repo exists: the verification read proves it, and the
+    /// reviewers read empty. A 404 on the repo too is an error,
+    /// never an empty set — a missing or private repo must not
+    /// fall back to the OBS role.
+    #[test]
+    fn workflow_reviewers_404_with_existing_repo_reads_empty() {
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://src.opensuse.org/api/v1/repos/pool/foo/raw/workflow.config",
+                404,
+                "404 page not found",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/pool/foo",
+                r#"{"owner": {"login": "pool"}, "name": "foo", "full_name": "pool/foo", "default_branch": "factory", "private": false, "clone_url": "https://src.opensuse.org/pool/foo.git", "ssh_url": "gitea@src.opensuse.org:pool/foo.git"}"#,
+            );
+        let obs = ObsClient::new(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        assert_eq!(
+            gateway.workflow_reviewers("pool", "foo").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn workflow_reviewers_404_with_missing_repo_errors() {
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://src.opensuse.org/api/v1/repos/pool/foo/raw/workflow.config",
+                404,
+                "404 page not found",
+            )
+            .with_status(
+                "https://src.opensuse.org/api/v1/repos/pool/foo",
+                404,
+                "404 page not found",
+            );
+        let obs = ObsClient::new(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        let err = gateway
+            .workflow_reviewers("pool", "foo")
+            .expect_err("a missing repo must fail, never read empty");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+}
+
+/// Parse the `Reviewers` list from a `workflow.config` body
+/// (JSON with comments and trailing commas, as the scmsync
+/// workflow files carry it). The list is an array of plain
+/// logins, or a dict whose keys are plain logins; absent means
+/// no workflow reviewers. A present list that is not plain
+/// logins — an autogits marker (`+`, `-`, `*`, `~`), a
+/// non-string entry, a non-object document — is an error: the
+/// gate fails closed, never "no reviewers".
+pub(crate) fn parse_workflow_reviewers(body: &str) -> Result<Vec<String>, GeectlError> {
+    let stripped = strip_json_comments_and_commas(body);
+    let value: serde_json::Value = serde_json::from_str(&stripped).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("workflow.config did not parse: {e}"),
+        )
+    })?;
+    let Some(object) = value.as_object() else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "workflow.config did not parse: not an object",
+        ));
+    };
+    let Some(reviewers) = object.get("Reviewers") else {
+        return Ok(Vec::new());
+    };
+    let mut names: Vec<String> = Vec::new();
+    match reviewers {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "workflow.config did not parse: Reviewers is not plain names",
+                    ));
+                };
+                names.push(plain_login(name)?);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for name in map.keys() {
+                names.push(plain_login(name)?);
+            }
+        }
+        _ => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "workflow.config did not parse: Reviewers is not a list or a dict",
+            ));
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// A plain login: no autogits marker, no empty name, only login
+/// characters. Anything else is a parse failure, never a name.
+fn plain_login(name: &str) -> Result<String, GeectlError> {
+    let invalid = name.is_empty()
+        || name.starts_with(['+', '-', '*', '~'])
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if invalid {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("workflow.config did not parse: {name:?} is not a plain login"),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// Strip `//` and `/* */` comments and trailing commas from a
+/// JSON-with-comments body, tracking strings so a `//` inside a
+/// value survives. A trailing comma is a comma followed only by
+/// whitespace and then `}` or `]`.
+fn strip_json_comments_and_commas(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+                i += 1;
+            }
+            '/' if i + 1 < chars.len() && chars[i + 1] == '/' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+            }
+            ',' => {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
+                    i += 1;
+                } else {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod workflow_reviewers_tests {
+    use super::parse_workflow_reviewers;
+
+    #[test]
+    fn workflow_reviewers_array_and_absent() {
+        let body = r#"{
+            // the reviewers for this repo
+            "Reviewers": ["alice", "bob"],
+        }"#;
+        assert_eq!(
+            parse_workflow_reviewers(body).unwrap(),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+        assert!(parse_workflow_reviewers("{}").unwrap().is_empty());
+        assert!(parse_workflow_reviewers(r#"{"Reviewers": []}"#)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn workflow_reviewers_dict_keys_and_markers_fail() {
+        let body = r#"{"Reviewers": {"alice": {}, "bob": {}}}"#;
+        assert_eq!(
+            parse_workflow_reviewers(body).unwrap(),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+        assert!(parse_workflow_reviewers(r#"{"Reviewers": ["+alice"]}"#).is_err());
+        assert!(parse_workflow_reviewers(r#"{"Reviewers": "alice"}"#).is_err());
+        assert!(parse_workflow_reviewers("not json").is_err());
+        assert!(parse_workflow_reviewers("[1, 2]").is_err());
+        // A // inside a string survives the strip.
+        let body = r#"{"Reviewers": ["a//b"]}"#;
+        assert!(parse_workflow_reviewers(body).is_err());
     }
 }

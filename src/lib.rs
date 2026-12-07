@@ -36,6 +36,7 @@ pub mod review_queue;
 pub mod scope;
 pub mod sources;
 pub mod status;
+pub mod submitter;
 pub mod target;
 pub mod version;
 pub mod waits;

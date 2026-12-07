@@ -528,6 +528,12 @@ pub struct ReviewRecord {
     /// `updated_at`). None until a verdict is recorded.
     #[serde(default)]
     pub forward_decided_at: Option<String>,
+    /// Epoch seconds before which the submitter must not retry
+    /// filing this record's forward (a failed filing attempt backs
+    /// off an hour). None means no backoff: the submitter evaluates
+    /// it every cycle.
+    #[serde(default)]
+    pub submitter_retry_after: Option<String>,
     /// The audit trail for state resets on this record (a binding
     /// change resetting the classification, an alias rebind
     /// dropping the record): `"<epoch>: <what happened>"` entries,
@@ -701,6 +707,7 @@ impl ReviewRecord {
             hold: false,
             forward_verdict: None,
             forward_decided_at: None,
+            submitter_retry_after: None,
             audit_log: Vec::new(),
             grace_periods: GracePeriods::default(),
             last_checked: now.clone(),
@@ -2075,12 +2082,49 @@ impl<'a> ReviewQueue<'a> {
     /// `cooldown_active` is false for it (hotfixes bypass the
     /// cooldown). Returns false when no such record exists. In
     /// dry-run, logs the would-do and changes nothing.
+    ///
+    /// The filed path: the forward was filed, so the recorded
+    /// forward verdict is spent — a DUE left standing would keep
+    /// the pipeline gate's stranded-forward signal set for the
+    /// whole 24h cooldown and gate new updates for the package.
+    /// The verdict is cleared alongside the verdict time; the next
+    /// evaluation after the cooldown re-decides from the live
+    /// state. A detection (see `record_self_filed_detected`)
+    /// never clears it: the verdict was not spent, only observed.
     pub fn record_self_filed(
         &mut self,
         instance: &str,
         reference: &str,
         now: u64,
         dry_run: &DryRun,
+    ) -> bool {
+        self.record_self_filed_inner(instance, reference, now, dry_run, true)
+    }
+
+    /// Mark the record as self-filed from a server-confirmed
+    /// detection (refresh): the filing exists on the server, so
+    /// the 24h cooldown starts — but the recorded forward verdict
+    /// is NOT spent, only observed. Clearing it here would drop a
+    /// valid DUE and hide the stranded-forward signal for the
+    /// cooldown, letting dispatch file over a stranded update.
+    /// Only the filed path (`record_self_filed`) clears it.
+    pub fn record_self_filed_detected(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> bool {
+        self.record_self_filed_inner(instance, reference, now, dry_run, false)
+    }
+
+    fn record_self_filed_inner(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        now: u64,
+        dry_run: &DryRun,
+        clear_verdict: bool,
     ) -> bool {
         if !dry_run.allow(&format!("record {reference} as self-filed")) {
             return false;
@@ -2090,6 +2134,10 @@ impl<'a> ReviewQueue<'a> {
         };
         let record = &mut self.records[i];
         record.self_filed = true;
+        if clear_verdict {
+            record.forward_verdict = None;
+            record.forward_decided_at = None;
+        }
         // Saturating: `now` is clock-derived, so overflow needs a
         // clock within a day of u64::MAX; saturating avoids an
         // unchecked addition here.
@@ -2745,6 +2793,25 @@ impl<'a> ReviewQueue<'a> {
                 Ok(true)
             }
             None => Ok(false),
+        }
+    }
+
+    /// Record the submitter's retry backoff for (`instance`,
+    /// `reference`): no filing retry before `until` (epoch seconds).
+    /// Returns false when no such record exists.
+    pub fn set_submitter_retry_after(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        until: &str,
+    ) -> bool {
+        match self.position(instance, reference) {
+            Some(i) => {
+                self.records[i].submitter_retry_after = Some(until.to_string());
+                self.records[i].updated_at = now_iso();
+                true
+            }
+            None => false,
         }
     }
 
@@ -5139,7 +5206,10 @@ fn refresh_on(
             // nothing, and an out-of-scope snapshot never reaches
             // here at all.
             if snapshot.author.is_own_filing == Some(true) && !record.self_filed {
-                queue.record_self_filed(instance_alias, &record.reference, now, dry_run);
+                // Detection only: the filing exists on the server,
+                // so the cooldown starts — but the recorded
+                // forward verdict is not spent, so it stays.
+                queue.record_self_filed_detected(instance_alias, &record.reference, now, dry_run);
             }
         }
     }
@@ -21731,6 +21801,33 @@ mod tests {
         assert!(!ReviewQueue::cooldown_active(record, 2000 + 86_400));
         assert!(!q.record_self_filed("default", "obs:999", 1000, &live()));
         assert!(!q.cooldown_expired("default", "obs:999", 1000 + 86_400));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn detection_keeps_the_forward_verdict_filed_path_clears_it() {
+        // Detection only observes the filing: the cooldown starts
+        // but a DUE verdict stays, so the stranded-forward signal
+        // survives the cooldown. The filed path spends the verdict.
+        let path = tmp_path("self-filed-detection-keeps-verdict");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = review_record("obs:123");
+        record.forward_verdict = Some("DUE".to_string());
+        record.forward_decided_at = Some("2026-12-07T00:00:00Z".to_string());
+        q.upsert(record);
+        assert!(q.record_self_filed_detected("default", "obs:123", 1000, &live()));
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.self_filed);
+        assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+        assert!(record.forward_decided_at.is_some());
+        // The filed path clears the verdict it spends.
+        assert!(q.record_self_filed("default", "obs:123", 2000, &live()));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.forward_verdict, None);
+        assert_eq!(record.forward_decided_at, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
