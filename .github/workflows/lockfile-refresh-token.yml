@@ -1,0 +1,32 @@
+# Merge gate for the lockfile-refresh workflow: the weekly refresh opens
+# its PR with secrets.SKILL_TAG_BUMP_PAT, so the secret must exist
+# before the workflow that relies on it lands. This check fails while
+# the secret is missing and passes once it exists. It never runs the
+# refresh logic and never touches the scheduled run.
+name: Check lockfile-refresh token configured
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/lockfile-refresh.yml
+      - .github/workflows/lockfile-refresh-token.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check-refresh-token:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Secrets are not passed to fork PRs, so an empty secret there says
+    # nothing about the repo: skip instead of failing.
+    if: github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
+    steps:
+      - name: Check SKILL_TAG_BUMP_PAT exists
+        env:
+          REFRESH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+        run: |
+          if [ -z "${REFRESH_TOKEN}" ]; then
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on geckonia/freshcrab and store it as SKILL_TAG_BUMP_PAT."
+            exit 1
+          fi
