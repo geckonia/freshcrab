@@ -41,6 +41,9 @@ jobs:
       # the Rust suite.
       - name: Run the lockfile crate-list parser tests
         run: bash .github/workflows/lockfile-crates-test.sh
+      # The token probe is a shell script, not Rust: its tests run
+      # here too - before the toolchain install - so a quoting
+      # regression fails fast instead of after the Rust suite.
       - name: Run the token liveness probe tests
         run: bash .github/workflows/check-refresh-token-test.sh
       # Pinned to the stable-branch HEAD so the toolchain
