@@ -19,7 +19,7 @@ freshcrab\-help\-status(1)
 print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows
 .TP
 freshcrab\-help\-clear\-backoff(1)
-clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry\-run by default, pass \-\-live to write
+clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry\-run by default; pass \-\-live before clear\-backoff to write (\-\-live is a top\-level flag, not a clear\-backoff flag)
 .TP
 freshcrab\-help\-decide(1)
 record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step

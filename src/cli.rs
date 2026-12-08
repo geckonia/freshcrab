@@ -106,7 +106,7 @@ pub enum Commands {
         limit: usize,
     },
 
-    /// clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default, pass --live to write
+    /// clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)
     #[command(args_override_self = true)]
     ClearBackoff {
         /// the package whose unreadable waits to clear
@@ -416,6 +416,16 @@ mod tests {
     fn help_lists_the_clear_backoff_subcommand() {
         let help = Cli::command().render_long_help().to_string();
         assert!(help.contains("clear-backoff"), "{help}");
+    }
+
+    #[test]
+    fn clear_backoff_help_says_live_goes_before_the_subcommand() {
+        let err = Cli::try_parse_from(["freshcrab", "clear-backoff", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        // --live is a top-level flag: the help must say where it
+        // goes, or `clear-backoff --live` is clap-rejected.
+        assert!(help.contains("before clear-backoff"));
     }
 
     #[test]
