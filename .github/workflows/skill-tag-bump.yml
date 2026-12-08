@@ -107,6 +107,10 @@ jobs:
           GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
         run: |
           set -euo pipefail
+          # The PR base must never be empty: an empty base opens the
+          # PR against the wrong branch. Fail fast, like the
+          # lockfile workflows' probe guard.
+          if [ -z "${DEFAULT_BRANCH}" ]; then echo "::error::DEFAULT_BRANCH is not set; set it from github.event.repository.default_branch in the job env." >&2; exit 1; fi
           # Authenticate git with the PAT for this step only (release.yml
           # precedent): the checkout persisted no credential, so the push
           # below needs it.

@@ -21,7 +21,11 @@ check() {
   # Guard the awk run: with `set -e` an awk failure (missing file,
   # syntax error) would abort the whole suite instead of failing
   # just this fixture.
-  if ! awk -f "${AWK_FILE}" "${input}" > "${actual_file}" 2>/dev/null; then
+  # awk stderr stays visible: a failed run must show why instead of
+  # only the AWK_FAILED marker.
+  if ! awk -f "${AWK_FILE}" "${input}" > "${actual_file}" 2>"${TMP}/awk.err"; then
+    echo "awk failed for ${name}:" >&2
+    cat "${TMP}/awk.err" >&2
     printf '%s\n' "AWK_FAILED" > "${actual_file}"
   fi
   if ! diff "${expected_file}" "${actual_file}" >/dev/null; then

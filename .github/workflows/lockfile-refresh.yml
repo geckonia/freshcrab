@@ -157,10 +157,43 @@ jobs:
           # Scope: the refresh touches Cargo.lock only. cargo update
           # must not modify anything else; refuse rather than commit
           # a stray change.
-          # Full paths, not whitespace-split fields: renames and
-          # spacey paths misreport under awk '{print $2}'. Untracked
-          # files are excluded: cargo update never creates them.
-          changed="$(git status --porcelain --untracked-files=no | sed -e 's/^...//' -e 's/^.* -> //' | sort)"
+          # Porcelain v1 with -z: NUL-separated, so spacey paths and
+          # exotic rename arrows parse exactly (no sed over the
+          # human-readable rename arrow). A rename carries both
+          # paths; either side outside Cargo.lock fails the guard.
+          # Untracked files fail the guard too: cargo update never
+          # creates them, so one is a stray change, not noise.
+          # The status goes to a file first: a failed git status
+          # must fail the run, not read as a clean tree.
+          if ! git status --porcelain=v1 -z --untracked-files=all > /tmp/status.txt; then
+            echo "::error::git status failed after cargo update" >&2; exit 1
+          fi
+          changed=""
+          untracked=""
+          expect_rename=0
+          while IFS= read -r -d '' field; do
+            if [ "${expect_rename}" = 1 ]; then
+              changed="${changed}${field}"$'\n'
+              expect_rename=0
+              continue
+            fi
+            xy="${field:0:2}"
+            path="${field:3}"
+            case "${xy}" in
+              '??') untracked="${untracked}${path}"$'\n' ;;
+              R*)
+                changed="${changed}${path}"$'\n'
+                expect_rename=1
+                ;;
+              *) changed="${changed}${path}"$'\n' ;;
+            esac
+          done < /tmp/status.txt
+          if [ -n "${untracked}" ]; then
+            echo "::error::unexpected untracked files after cargo update:" >&2
+            printf '%s' "${untracked}" >&2
+            exit 1
+          fi
+          changed="$(printf '%s' "${changed}" | sort -u)"
           if [ -n "${changed}" ] && [ "${changed}" != "Cargo.lock" ]; then
             echo "::error::unexpected changed files after cargo update:" >&2
             printf '%s\n' "${changed}" >&2
