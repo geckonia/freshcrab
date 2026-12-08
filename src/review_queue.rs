@@ -10747,6 +10747,68 @@ mod tests {
     }
 
     #[test]
+    fn warn_unreadable_wait_renders_both_arms() {
+        // The rendering half, behaviour: both arms of the warning
+        // render the record, field, and value — the package-bound
+        // arm names the clear-backoff remedy, the unbound arm says
+        // no remedy exists. The rendered bytes are pinned by
+        // `warn_unreadable_wait_warning_reaches_stderr` below.
+        let bound = ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                source_commit: None,
+                target_repository: "devel:foo/foo".to_string(),
+                target_commit: None,
+            }),
+        );
+        assert_eq!(bound.location(), "default obs:42");
+        assert_eq!(target_package("devel:foo/foo"), Some("foo"));
+        warn_unreadable_wait(&bound, "cooldown_until", Some("garbage"));
+        let unbound = ReviewRecord::new("obs:43", "default", "obs", "bump bar", "someone", None);
+        assert_eq!(unbound.location(), "default obs:43");
+        assert!(unbound.binding.is_none());
+        warn_unreadable_wait(&unbound, "cooldown_until", Some("garbage"));
+    }
+
+    #[test]
+    fn warn_unreadable_wait_warning_reaches_stderr() {
+        // The visibility half, pinned on the bytes: there is no
+        // in-process stderr capture in std, so run the warning test
+        // above in a child process — the test binary itself — and
+        // assert its stderr carries both rendered warnings. The
+        // child runs exactly one test (substring filter, unique
+        // name) with output uncaptured, so the warnings reach its
+        // stderr.
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("warn_unreadable_wait_renders_both_arms")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "warning test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(
+                "warning: cooldown_until unreadable for default obs:42: \"garbage\"; waiting (fail-closed), clear with freshcrab --live clear-backoff --package foo"
+            ),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "warning: cooldown_until unreadable for default obs:43: \"garbage\"; waiting (fail-closed); this record names no package, so clear-backoff cannot address it"
+            ),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
     fn record_loads_without_newer_fields() {
         // A record written before the grace periods, binding, and
         // tier fields existed loads with the defaults.
