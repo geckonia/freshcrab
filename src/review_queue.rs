@@ -10741,6 +10741,12 @@ mod tests {
     }
 
     #[test]
+    fn record_location_names_instance_and_reference() {
+        let record = ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        assert_eq!(record.location(), "default obs:42");
+    }
+
+    #[test]
     fn record_loads_without_newer_fields() {
         // A record written before the grace periods, binding, and
         // tier fields existed loads with the defaults.
