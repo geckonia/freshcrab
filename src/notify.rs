@@ -457,7 +457,7 @@ impl NotifyEvent {
     }
 
     /// The recovery event for an LLM-backend outage: the probe
-    /// completed without routing a handoff, so dispatch resumes.
+    /// completed cleanly, so dispatch resumes.
     /// The item names the backend outage, not the parked items;
     /// the fingerprint is the clear time, so one clear notifies
     /// once while a later episode's clear notifies again.
@@ -471,8 +471,7 @@ impl NotifyEvent {
                 author: String::new(),
                 url: None,
             },
-            reason: "LLM backend back: probe completed without a handoff; resuming LLM dispatch"
-                .to_string(),
+            reason: "LLM backend back: probe completed cleanly; resuming LLM dispatch".to_string(),
             fingerprint: Some(cleared_at.to_string()),
         }
     }
