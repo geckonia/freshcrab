@@ -1231,13 +1231,14 @@ fn cycle(
     ) {
         Ok(report) => {
             eprintln!(
-                "pipeline: dispatched {} filed {} planned {} skipped {} cap-stopped {} escalated {}",
+                "pipeline: dispatched {} filed {} planned {} skipped {} cap-stopped {} escalated {} stuck {}",
                 report.dispatched,
                 report.filed,
                 report.planned,
                 report.skipped,
                 report.cap_stopped,
-                report.escalated
+                report.escalated,
+                report.stuck
             );
             if report.save_failed {
                 eprintln!("pipeline: a reviewer-discovery or delta-watch save failed; the cycle-end save takes the rescue path");

@@ -68,6 +68,9 @@ pub struct PipelineReport {
     pub cap_stopped: usize,
     /// Entries escalated to a human.
     pub escalated: usize,
+    /// Entries parked with a handoff record for re-spawn with
+    /// context (the LLM-side takeover).
+    pub stuck: usize,
     /// A reviewer-discovery or delta-watch queue save failed
     /// mid-run: the in-memory queue holds a mutation the file
     /// lacks, so the cycle-end flush shortcut is unsafe and the
@@ -1042,6 +1045,7 @@ pub fn run_pipeline_once(
             skipped: 0,
             cap_stopped: 0,
             escalated: 0,
+            stuck: 0,
             save_failed,
             stdout_json: json,
         });
@@ -1141,13 +1145,14 @@ pub fn run_pipeline_once(
     // would persist nothing.
     queue.notifier().flush(dry_run);
     eprintln!(
-        "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} cap-stopped, {} escalated",
+        "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} cap-stopped, {} escalated, {} stuck",
         report.dispatched,
         report.filed,
         report.planned,
         report.skipped,
         report.cap_stopped,
-        report.escalated
+        report.escalated,
+        report.stuck
     );
     eprintln!(
         "submitter: filed {} direct + {} forward(s), {} planned, {} skipped, {} cap-stopped",
@@ -1170,6 +1175,7 @@ pub fn run_pipeline_once(
         skipped: report.skipped,
         cap_stopped: report.cap_stopped,
         escalated: report.escalated,
+        stuck: report.stuck,
         save_failed,
         stdout_json: json,
     })
@@ -4609,7 +4615,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
-            stuck: 0,
+            stuck: 1,
             cap_remaining: 10,
             outcomes: vec![
                 crate::dispatcher::DispatchEntryOutcome {
@@ -4668,6 +4674,10 @@ mod gate_tests {
         assert_eq!(report.planned, 1);
         assert_eq!(report.skipped, 2);
         assert_eq!(report.escalated, 1);
+        // The fold carries the stuck count through: a parked entry
+        // is neither filed nor escalated, so the fold must not
+        // drop it or count it twice.
+        assert_eq!(report.stuck, 1);
         assert_eq!(report.cap_remaining, 7);
         // A direct filing replaces the dispatcher's pending-filing
         // outcome for the same package; a forward filing appends.
