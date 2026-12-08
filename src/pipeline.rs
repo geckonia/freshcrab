@@ -1511,7 +1511,7 @@ fn scoped_discovery_budgets(set_len: usize) -> (usize, usize) {
 
 /// One direct source's polled rows for this run, shared across
 /// alias groups: the listing, or its failure, and whether the
-/// poll truncated at the row cap.
+/// poll truncated (the list may omit open items).
 struct PolledForgeRows {
     rows: Result<Vec<ReviewRow>, String>,
     truncated: bool,
@@ -1785,9 +1785,10 @@ fn run_reviewer_discovery_with(
             if polled.truncated && matches!(discovery.github_leg, LegOutcome::Known) {
                 let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
                 discovery.github_leg = LegOutcome::Truncated { shown };
-                discovery.warnings.push(format!(
-                    "WARNING: github reviewer-discovery leg truncated: poll truncated at {row_limit}: more items may exist"
-                ));
+                discovery.warnings.push(
+                    "WARNING: github reviewer-discovery leg truncated: poll truncated: more items may exist"
+                        .to_string(),
+                );
             }
         }
         if let Some(polled) = &gitlab_rows {
@@ -1806,9 +1807,10 @@ fn run_reviewer_discovery_with(
             if polled.truncated && matches!(discovery.gitlab_leg, LegOutcome::Known) {
                 let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
                 discovery.gitlab_leg = LegOutcome::Truncated { shown };
-                discovery.warnings.push(format!(
-                    "WARNING: gitlab reviewer-discovery leg truncated: poll truncated at {row_limit}: more items may exist"
-                ));
+                discovery.warnings.push(
+                    "WARNING: gitlab reviewer-discovery leg truncated: poll truncated: more items may exist"
+                        .to_string(),
+                );
             }
         }
         discovery.user = user.clone();

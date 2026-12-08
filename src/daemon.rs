@@ -447,8 +447,10 @@ pub struct PollSummary {
     pub skipped_bugs: usize,
     /// Items skipped for an unmappable handle or label.
     pub skipped_unknown: usize,
-    /// Forges whose poll truncated: a truncated poll is a prefix,
-    /// never a complete list, and the next cycle re-polls.
+    /// Forges whose poll truncated: a truncated poll may omit open
+    /// items (row limit reached, unkeyable row, unreadable repo,
+    /// or page cap), never a complete list, and the next cycle
+    /// re-polls.
     pub truncated_forges: usize,
     /// Items skipped because their target repository is outside
     /// the watch scope.
@@ -491,14 +493,16 @@ struct OutcomeCounts {
     /// Forges skipped because they answered with a malformed
     /// response (their items wait; the other forges still polled).
     skipped_wrong_response: usize,
-    /// Forges whose poll truncated at the scope's limit.
+    /// Forges whose poll truncated: the row limit reached, an
+    /// unkeyable row, an unreadable repo, or the page cap.
     truncated: usize,
 }
 
 /// Fold one poll's per-forge outcomes into the summary counts. A
-/// truncated poll is a prefix, never a complete list — it is
-/// counted here so the cycle log says the poll was partial instead
-/// of silently ingesting a prefix as if it were the whole list.
+/// truncated poll may omit open items, never a complete list — it
+/// is counted here so the cycle log says the poll was partial
+/// instead of silently ingesting a partial list as if it were the
+/// whole list.
 fn fold_poll_outcomes(outcomes: &[ForgePoll]) -> OutcomeCounts {
     let mut counts = OutcomeCounts::default();
     for outcome in outcomes {
