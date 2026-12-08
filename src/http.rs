@@ -126,13 +126,20 @@ pub fn basic_auth_header(username: &str, password: &str) -> String {
     )
 }
 
+/// The value for an HTTP `Authorization: Bearer ...` header.
+pub fn bearer_auth_header(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
 /// A synchronous HTTP client. Returns response bodies as strings.
 ///
 /// `get` is the unauthenticated read (collectors, the OBS public API).
 /// The authenticated calls are for the OBS API endpoints that 401
 /// without credentials: `get_auth` (the open-submit-request search) and
-/// `post` (filing a submit request). Credentials are passed per call and
-/// live outside the client, so collector requests stay unauthenticated.
+/// `post` (filing a submit request). `get_bearer` is the token-authenticated
+/// read for the forge APIs that take a bearer token. Credentials are passed
+/// per call and live outside the client, so collector requests stay
+/// unauthenticated.
 pub trait HttpClient {
     fn get(&self, url: &str) -> Result<String, HttpError>;
 
@@ -141,6 +148,16 @@ pub trait HttpClient {
     /// real clients apply the `Authorization` header.
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
         let _ = (username, password);
+        self.get(url)
+    }
+
+    /// A GET with a bearer token (`Authorization: Bearer <token>`).
+    /// The default implementation ignores the token and calls `get`
+    /// (for fakes without an auth model); real clients apply the
+    /// `Authorization` header. The token is never logged and never
+    /// appears in an error.
+    fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
+        let _ = token;
         self.get(url)
     }
 
@@ -201,6 +218,19 @@ impl HttpClient for UreqClient {
             .get(url)
             .header("User-Agent", USER_AGENT)
             .header("Authorization", basic_auth_header(username, password))
+            .call()
+            .map_err(map_ureq_auth_error)?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| HttpError::Other(e.to_string()))
+    }
+
+    fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
+        let mut resp = self
+            .agent
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Authorization", bearer_auth_header(token))
             .call()
             .map_err(map_ureq_auth_error)?;
         resp.body_mut()
@@ -269,6 +299,7 @@ pub struct FakeHttpClient {
     posted_json: Mutex<Vec<(String, String)>>,
     posted_auth: Mutex<Vec<bool>>,
     authed_gets: Mutex<Vec<String>>,
+    bearer_gets: Mutex<Vec<String>>,
     gets: Mutex<Vec<String>>,
     puts: Mutex<Vec<(String, String)>>,
     deletes: Mutex<Vec<String>>,
@@ -374,6 +405,13 @@ impl FakeHttpClient {
         self.authed_gets.lock().unwrap().clone()
     }
 
+    /// The URLs fetched with a bearer token, in order. Only the URL
+    /// is recorded, never the token. Tests assert on this; production
+    /// never calls it.
+    pub fn bearer_gets(&self) -> Vec<String> {
+        self.bearer_gets.lock().unwrap().clone()
+    }
+
     /// The URLs fetched with plain GETs, in order. Tests assert on
     /// this so a collector that queries the wrong URL cannot pass
     /// on a canned 404 for the right one; production never calls it.
@@ -470,6 +508,17 @@ impl HttpClient for FakeHttpClient {
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
         let _ = (username, password);
         self.authed_gets.lock().unwrap().push(url.to_string());
+        canned(&self.responses, url, "no canned response", true)
+    }
+
+    fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
+        // Only the URL is recorded, never the token: the token is a
+        // credential, and a recorded token would leak into test
+        // output on a failure. The canned status mapping is the
+        // credentialed one, like `get_auth`: a 401/403 is an auth
+        // rejection.
+        let _ = token;
+        self.bearer_gets.lock().unwrap().push(url.to_string());
         canned(&self.responses, url, "no canned response", true)
     }
 
@@ -779,6 +828,11 @@ mod tests {
     }
 
     #[test]
+    fn bearer_auth_header_format() {
+        assert_eq!(bearer_auth_header("tok-123"), "Bearer tok-123");
+    }
+
+    #[test]
     fn get_with_headers_truncates_to_range() {
         // A Range read models the server's 206: the canned body
         // is truncated to the requested range; a cut that lands
@@ -876,6 +930,60 @@ mod tests {
             .get("https://example.invalid/unknown")
             .unwrap_err()
             .is_auth_rejected());
+    }
+
+    #[test]
+    fn fake_bearer_get_records_url_and_maps_statuses() {
+        let http = FakeHttpClient::new()
+            .with_status("https://example.invalid/ok", 200, "body")
+            .with_status("https://example.invalid/denied", 401, "unauthorized")
+            .with_status("https://example.invalid/forbidden", 403, "forbidden")
+            .with_status("https://example.invalid/missing", 404, "not found")
+            .with_status("https://example.invalid/broken", 500, "boom");
+        assert_eq!(
+            http.get_bearer("https://example.invalid/ok", "tok-secret")
+                .unwrap(),
+            "body".to_string()
+        );
+        // The bearer call is recorded apart from plain and Basic
+        // GETs, like `authed_gets` records Basic calls.
+        assert_eq!(
+            http.bearer_gets(),
+            vec!["https://example.invalid/ok".to_string()]
+        );
+        assert!(http.gets().is_empty());
+        assert!(http.authed_gets().is_empty());
+        // A 401/403 on a bearer call is an auth rejection, like on
+        // a Basic call; a 500 is a plain failure.
+        assert!(http
+            .get_bearer("https://example.invalid/denied", "tok-secret")
+            .unwrap_err()
+            .is_auth_rejected());
+        assert!(http
+            .get_bearer("https://example.invalid/forbidden", "tok-secret")
+            .unwrap_err()
+            .is_auth_rejected());
+        assert!(!http
+            .get_bearer("https://example.invalid/broken", "tok-secret")
+            .unwrap_err()
+            .is_auth_rejected());
+        // A 404 is a not-found by status, on the fake as on the real client.
+        assert!(http
+            .get_bearer("https://example.invalid/missing", "tok-secret")
+            .unwrap_err()
+            .is_not_found());
+        // The token never appears in an error: a missing canned
+        // response and a rejection both carry only the URL and the
+        // status, never the credential.
+        let missing = http
+            .get_bearer("https://example.invalid/unknown", "tok-secret")
+            .unwrap_err();
+        assert!(!missing.is_auth_rejected());
+        assert!(!format!("{missing}").contains("tok-secret"));
+        let denied = http
+            .get_bearer("https://example.invalid/denied", "tok-secret")
+            .unwrap_err();
+        assert!(!format!("{denied}").contains("tok-secret"));
     }
 
     #[test]
