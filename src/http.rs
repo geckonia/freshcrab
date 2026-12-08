@@ -22,7 +22,11 @@ pub const USER_AGENT: &str = "freshcrab/0.1 (https://github.com/scarabeusiv/fres
 /// on an unauthenticated read is [`HttpError::Other`] — a proxy 401 on
 /// a public read leaves the run going. A 404 is a distinct variant too
 /// ([`HttpError::NotFound`]): the status, not the error text, decides
-/// it, so a mapping matches a missing resource only by its status. Any other failure is [`HttpError::Other`].
+/// it, so a mapping matches a missing resource only by its status.
+/// A 429 is a distinct variant as well ([`HttpError::RateLimited`]):
+/// rate-limit detection keys on the variant, never on the error
+/// text, so a reworded message cannot silently break it. Any other
+/// failure is [`HttpError::Other`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
     /// The server rejected the credentials (HTTP 401/403). Carries
@@ -31,6 +35,9 @@ pub enum HttpError {
     /// The server answered 404 (the resource does not exist). Carries
     /// the underlying error text (e.g. `http status: 404`).
     NotFound(String),
+    /// The server rate-limited the call (HTTP 429). Carries the
+    /// underlying error text (e.g. `http status: 429`).
+    RateLimited(String),
     /// Any other HTTP or transport failure (other statuses, timeouts,
     /// DNS, unreadable bodies). Carries the underlying error text.
     Other(String),
@@ -46,6 +53,11 @@ impl HttpError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, HttpError::NotFound(_))
     }
+
+    /// True when the server rate-limited the call (429).
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, HttpError::RateLimited(_))
+    }
 }
 
 impl fmt::Display for HttpError {
@@ -53,6 +65,7 @@ impl fmt::Display for HttpError {
         match self {
             HttpError::AuthRejected(msg) => write!(f, "http error (auth rejected): {msg}"),
             HttpError::NotFound(msg) => write!(f, "http error (not found): {msg}"),
+            HttpError::RateLimited(msg) => write!(f, "http error (rate limited): {msg}"),
             HttpError::Other(msg) => write!(f, "http error: {msg}"),
         }
     }
@@ -61,10 +74,13 @@ impl fmt::Display for HttpError {
 impl std::error::Error for HttpError {}
 
 /// Map a ureq error to [`HttpError`] for an unauthenticated read:
-/// every failure is a plain failure, 401/403 included.
+/// every failure is a plain failure, 401/403 included. A 429 is
+/// still its own variant: the status decides it here, so a caller
+/// that keys on the variant never reads the error text.
 fn map_ureq_error(e: ureq::Error) -> HttpError {
     match e {
         ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
+        ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
         other => HttpError::Other(other.to_string()),
     }
 }
@@ -102,16 +118,19 @@ fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
 }
 
 /// Map a ureq error to [`HttpError`] for a credentialed call
-/// (`get_auth`, `post` with credentials): 401/403 is an auth rejection, everything
-/// else is a plain failure. ureq reports non-2xx statuses as
-/// `Error::StatusCode` (its `http_status_as_error` default is on),
-/// so the status is available here without inspecting a response.
+/// (`get_auth`, `post` with credentials): 401/403 is an auth rejection, 429
+/// is a rate limit, everything else is a plain failure. ureq reports
+/// non-2xx statuses as `Error::StatusCode` (its `http_status_as_error`
+/// default is on), so the status is available here without inspecting
+/// a response — and the rate-limit check keys on that status, never
+/// on the error text.
 fn map_ureq_auth_error(e: ureq::Error) -> HttpError {
     match e {
         ureq::Error::StatusCode(401) | ureq::Error::StatusCode(403) => {
             HttpError::AuthRejected(e.to_string())
         }
         ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
+        ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
         other => HttpError::Other(other.to_string()),
     }
 }
@@ -460,10 +479,13 @@ fn truncate_to_range(
 }
 
 /// Turn a canned (status, body) pair into the `HttpClient` result:
-/// 2xx is the body, 404 is a not-found, and any other status is a
-/// plain failure — except on a credentialed call (`auth` true), where
-/// 401/403 is an auth rejection. A missing canned response is a plain
-/// failure.
+/// 2xx is the body, 404 is a not-found, 429 is a rate limit, and any
+/// other status is a plain failure — except on a credentialed call
+/// (`auth` true), where 401/403 is an auth rejection. A missing
+/// canned response is a plain failure. The status mapping mirrors
+/// the real client's (`map_ureq_error` / `map_ureq_auth_error`), so
+/// a test that cans a 429 exercises the same variant production
+/// reads.
 fn canned(
     responses: &HashMap<String, (u16, String)>,
     url: &str,
@@ -479,6 +501,9 @@ fn canned(
             "http status: {status} for {url}"
         ))),
         404 => Err(HttpError::NotFound(format!(
+            "http status: {status} for {url}"
+        ))),
+        429 => Err(HttpError::RateLimited(format!(
             "http status: {status} for {url}"
         ))),
         _ => Err(HttpError::Other(format!("http status: {status} for {url}"))),
@@ -550,6 +575,7 @@ fn map_geectl_error(e: &HttpError) -> geectl::error::GeectlError {
     match e {
         HttpError::AuthRejected(msg) => GeectlError::new(ErrorKind::AuthFailed, msg.clone()),
         HttpError::NotFound(msg) => GeectlError::new(ErrorKind::NotFound, msg.clone()),
+        HttpError::RateLimited(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
         HttpError::Other(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
     }
 }
@@ -1025,6 +1051,29 @@ mod tests {
         let err = map_ureq_error(ureq::Error::StatusCode(500));
         assert!(!err.is_not_found());
         assert!(!err.is_auth_rejected());
+    }
+
+    #[test]
+    fn ureq_mappers_map_429_to_the_rate_limited_variant() {
+        // A 429 maps to the RateLimited variant on both paths — the
+        // rate-limit check keys on the variant, never on the error
+        // text — and a 429 is neither an auth rejection nor a 404.
+        for err in [
+            map_ureq_error(ureq::Error::StatusCode(429)),
+            map_ureq_auth_error(ureq::Error::StatusCode(429)),
+        ] {
+            assert!(err.is_rate_limited());
+            assert!(!err.is_auth_rejected());
+            assert!(!err.is_not_found());
+        }
+        // The fake maps a canned 429 the same way, so a test that
+        // cans one exercises the variant production reads.
+        let http =
+            FakeHttpClient::new().with_status("https://example.invalid/limited", 429, "slow down");
+        let err = http.get("https://example.invalid/limited").unwrap_err();
+        assert!(err.is_rate_limited());
+        assert!(!err.is_auth_rejected());
+        assert!(!err.is_not_found());
     }
 
     #[test]

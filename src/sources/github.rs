@@ -19,10 +19,11 @@
 //! (`GET /orgs/{org}/teams/{team}/memberships/{username}`), cached
 //! per team per cycle.
 
+use crate::collectors::encode_path;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    github_handle, map_keyed_error, parse_failure_description, ForgeDescription, ForgeKind,
-    ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
+    github_handle, map_keyed_error, parse_failure_description, parse_list_rows, ForgeDescription,
+    ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
     MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
@@ -59,8 +60,9 @@ struct GitHubTeam {
 /// list carries `requested_reviewers` and `requested_teams` too,
 /// so the discovery classifier reads the asks off the row
 /// instead of a per-row detail read. The ask fields are required:
-/// a row without one of them is malformed, never an item with an
-/// empty ask — an unreadable ask reads UNKNOWN, never dropped.
+/// a row without one of them parses as no row at all — the poll
+/// skips it and reports truncated, so the incomplete list never
+/// reads as complete — never as an item with an empty ask.
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubPullRequest {
     number: u64,
@@ -98,6 +100,36 @@ pub(crate) fn normalize_host(host: &str) -> String {
         "" | "github" | "github.com" => "github.com".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Split a `github_repos` entry the way config validation does
+/// (`validate_github_repos` in `src/config.rs`): trimmed, exactly
+/// one `/`, non-empty owner and name, no whitespace anywhere. The
+/// poll guard is the backstop for a directly-constructed source;
+/// config load already rejects the same spellings, so a bad entry
+/// reaching the poll is a construction error, never a silent
+/// empty selection.
+fn split_repo_entry(repo: &str) -> Option<(&str, &str)> {
+    let trimmed = repo.trim();
+    let (owner, name) = trimmed.split_once('/')?;
+    if owner.is_empty()
+        || name.is_empty()
+        || name.contains('/')
+        || trimmed.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((owner, name))
+}
+
+/// Charge one skipped repo against the shared page budget: a 404
+/// is a request made, a malformed entry is a loop step spent, and
+/// neither may run past the cap for free. Returns true when the
+/// budget is spent and the repo loop must stop.
+fn count_skip(pages: &mut u32, truncated: &mut bool) -> bool {
+    *truncated = true;
+    *pages = pages.saturating_add(1);
+    *pages >= MAX_POLL_PAGES
 }
 
 /// The GitHub source: polls GitHub for open pull requests into the
@@ -161,7 +193,9 @@ impl<'a> GitHubSource<'a> {
     }
 
     /// The acting identity: `GET /user` once, cached. A 404 here
-    /// reads Down (the token is wrong); it is not a per-repo skip.
+    /// reads Down as an endpoint failure, never as a rejected
+    /// token: a missing identity endpoint cannot be an auth
+    /// failure. It is not a per-repo skip.
     fn fetch_identity(&self, token: &str) -> Result<String, SourceError> {
         if let Some(login) = self.identity.borrow().clone() {
             return Ok(login);
@@ -171,7 +205,9 @@ impl<'a> GitHubSource<'a> {
             .http
             .get_bearer(&url, token)
             .map_err(|error| match error {
-                HttpError::NotFound(_) => SourceError::Down("github token rejected".to_string()),
+                HttpError::NotFound(_) => {
+                    SourceError::Down("github user endpoint not found".to_string())
+                }
                 error => map_keyed_error(
                     error,
                     "github rate limit reached",
@@ -189,7 +225,12 @@ impl<'a> GitHubSource<'a> {
     /// One page of a repo's open pull requests. Page 1 omits the
     /// `page` parameter, so a single-page poll requests exactly the
     /// URL the list builds. `Ok(None)` is a 404: the repo is
-    /// skipped with a named warning, not a poll failure.
+    /// skipped with a named warning, not a poll failure. The
+    /// second element of `Ok(Some(..))` says whether a row was
+    /// skipped: one malformed row never fails the page — the poll
+    /// reports truncated for it instead. Path segments are
+    /// percent-encoded: a name carrying `/`, `?` or a space would
+    /// otherwise rewrite the request URL.
     fn fetch_pulls(
         &self,
         token: &str,
@@ -197,10 +238,12 @@ impl<'a> GitHubSource<'a> {
         repo: &str,
         page: u32,
         page_size: u32,
-    ) -> Result<Option<Vec<GitHubPullRequest>>, SourceError> {
+    ) -> Result<Option<(Vec<GitHubPullRequest>, bool)>, SourceError> {
         let mut url = format!(
-            "{}/repos/{owner}/{repo}/pulls?state=open&per_page={page_size}",
-            self.api_base()
+            "{}/repos/{}/{}/pulls?state=open&per_page={page_size}",
+            self.api_base(),
+            encode_path(owner),
+            encode_path(repo),
         );
         if page > 1 {
             url.push_str(&format!("&page={page}"));
@@ -217,17 +260,32 @@ impl<'a> GitHubSource<'a> {
                 ))
             }
         };
-        let pulls: Vec<GitHubPullRequest> = serde_json::from_str(&body).map_err(|error| {
-            SourceError::WrongResponse(parse_failure_description(&error, "github pulls response"))
-        })?;
-        Ok(Some(pulls))
+        let (pulls, skipped) = parse_list_rows(&body, "github", "github pulls response")?;
+        Ok(Some((pulls, skipped)))
+    }
+
+    /// The cached team-membership answer for (`org`, `team`,
+    /// `username`), when the cycle already read it: `Some` means
+    /// the membership is known without a read, so the classifier
+    /// checks this before spending from the detail budget — a
+    /// cached team read is free. `None` means no read yet.
+    pub(crate) fn cached_team_membership(
+        &self,
+        org: &str,
+        team: &str,
+        username: &str,
+    ) -> Option<bool> {
+        let key = (org.to_string(), team.to_string(), username.to_string());
+        self.memberships.borrow().get(&key).copied()
     }
 
     /// Whether `username` is an active member of the `org` team
     /// `team` (the team slug): the re-verification read for a team
     /// review ask, cached per team per cycle. A 404 is not a
     /// member, never a failure; a pending invitation is not a
-    /// membership.
+    /// membership. Path segments are percent-encoded: a slug or
+    /// login carrying `/`, `?` or a space would otherwise rewrite
+    /// the request URL.
     pub fn is_team_member(
         &self,
         org: &str,
@@ -244,8 +302,11 @@ impl<'a> GitHubSource<'a> {
             return Ok(*member);
         }
         let url = format!(
-            "{}/orgs/{org}/teams/{team}/memberships/{username}",
-            self.api_base()
+            "{}/orgs/{}/teams/{}/memberships/{}",
+            self.api_base(),
+            encode_path(org),
+            encode_path(team),
+            encode_path(username),
         );
         let member = match self.http.get_bearer(&url, token) {
             Ok(body) => {
@@ -312,67 +373,96 @@ impl ForgeSource for GitHubSource<'_> {
             ));
         }
         // The identity read opens the cycle: a rejected token
-        // fails the poll here, before any repo is read.
-        let _identity = self.fetch_identity(token)?;
+        // fails the poll here, before any repo is read. The
+        // identity is kept: the poll counts only foreign items
+        // against the limit, so the acting user's own items never
+        // starve the discovery leg of foreign rows.
+        let identity = self.fetch_identity(token)?;
         // The poll asks for one more than the limit per page and
-        // reports truncated when more in-scope items arrive than
-        // the limit takes, so a count of exactly the limit is a
-        // complete list, never a silent truncation. Pages are
-        // fetched per repo until the limit's worth of in-scope
-        // items is found or the repos are exhausted: the scope
-        // filter runs client-side before the truncation, so
-        // in-scope items past the first window are found instead
-        // of hidden by it. The sweep is capped at MAX_POLL_PAGES
-        // pages shared across the repos: a narrow scope over many
-        // repos must not turn one poll into an unbounded sweep,
-        // and hitting the cap reports truncated (more may exist).
-        // A repo the poll could not read reports truncated too:
-        // a 404 skips the repo, and a malformed entry is never
-        // read, so the list omits that repo's items and is a
-        // prefix, never a complete list.
+        // reports truncated when more foreign in-scope items
+        // arrive than the limit takes, so a count of exactly the
+        // limit is a complete list, never a silent truncation.
+        // Pages are fetched per repo until the limit's worth of
+        // foreign in-scope items is found or the repos are
+        // exhausted: the scope filter runs client-side before the
+        // truncation, so in-scope items past the first window are
+        // found instead of hidden by it. The sweep is capped at
+        // MAX_POLL_PAGES pages shared across the repos: a narrow
+        // scope over many repos must not turn one poll into an
+        // unbounded sweep, and hitting the cap reports truncated
+        // (more may exist). Each repo also gets only its fair
+        // share of that budget, so a busy first repo cannot eat
+        // every page and starve the tail repos: the sources are
+        // rebuilt each cycle, so no rotation state survives to
+        // carry a start offset, and the per-repo share is what
+        // bounds one repo within a single poll. The shares sum
+        // exactly to the cap: the first MAX_POLL_PAGES % n repos
+        // get one page over the floor, the rest get the floor, so
+        // every repo gets at least one page while n stays within
+        // the cap. A repo the poll
+        // could not read reports truncated too: a 404 skips the
+        // repo, and a malformed entry is never read, so the list
+        // omits that repo's items and is a prefix, never a
+        // complete list. A skipped repo consumes one page of the
+        // shared budget: a 404 is a request made, and a malformed
+        // entry is a loop step spent, so neither runs past the
+        // cap for free.
         let limit = scope
             .limit
             .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
             .unwrap_or(POLL_LIMIT);
         let page_size = limit.saturating_add(1).min(GITHUB_MAX_PER_PAGE);
+        let repo_count = self.repos.len() as u32;
+        let base_share = MAX_POLL_PAGES / repo_count;
+        let extra_pages = MAX_POLL_PAGES % repo_count;
         let mut items: Vec<SourceItem> = Vec::new();
+        let mut foreign: usize = 0;
         let mut truncated = false;
         let mut pages: u32 = 0;
-        'repos: for repo in &self.repos {
-            let Some((owner, name)) = repo.split_once('/') else {
+        'repos: for (index, repo) in self.repos.iter().enumerate() {
+            let Some((owner, name)) = split_repo_entry(repo) else {
                 eprintln!(
                     "github: skipping malformed github_repos entry {repo:?}: expected owner/repo"
                 );
-                truncated = true;
+                if count_skip(&mut pages, &mut truncated) {
+                    break 'repos;
+                }
                 continue;
             };
-            if owner.is_empty() || name.is_empty() {
-                eprintln!(
-                    "github: skipping malformed github_repos entry {repo:?}: expected owner/repo"
-                );
-                truncated = true;
-                continue;
-            }
             let target = format!("{owner}/{name}");
+            // The first `extra_pages` repos get one page over the
+            // floor; the rest get the floor.
+            let per_repo_pages = base_share + u32::from((index as u32) < extra_pages);
             let mut page: u32 = 1;
+            let mut repo_pages: u32 = 0;
             loop {
                 if pages >= MAX_POLL_PAGES {
                     truncated = true;
                     break 'repos;
                 }
-                let pulls = match self.fetch_pulls(token, owner, name, page, page_size)? {
-                    Some(pulls) => pulls,
-                    None => {
-                        eprintln!("github: skipping repo {target}: not found");
-                        truncated = true;
-                        break;
-                    }
-                };
+                let (pulls, skipped_row) =
+                    match self.fetch_pulls(token, owner, name, page, page_size)? {
+                        Some(pulls) => pulls,
+                        None => {
+                            eprintln!("github: skipping repo {target}: not found");
+                            if count_skip(&mut pages, &mut truncated) {
+                                break 'repos;
+                            }
+                            break;
+                        }
+                    };
                 pages += 1;
+                repo_pages += 1;
+                if skipped_row {
+                    truncated = true;
+                }
                 let exhausted = pulls.len() < page_size as usize;
                 for pull in pulls {
                     if !scope.admits(&target) {
                         continue;
+                    }
+                    if pull.user.login != identity {
+                        foreign += 1;
                     }
                     items.push(SourceItem {
                         handle: github_handle(&self.host, owner, name, pull.number),
@@ -404,17 +494,38 @@ impl ForgeSource for GitHubSource<'_> {
                             .collect(),
                     });
                 }
-                if items.len() > limit as usize {
+                if foreign > limit as usize {
                     truncated = true;
                     break 'repos;
                 }
                 if exhausted {
                     break;
                 }
+                if repo_pages >= per_repo_pages {
+                    // The repo's fair share is spent while its
+                    // list may continue: later repos still get
+                    // their pages this poll, and this repo resumes
+                    // next cycle. The list is a prefix, so it
+                    // reports truncated.
+                    truncated = true;
+                    break;
+                }
                 page = page.saturating_add(1);
             }
         }
-        items.truncate(limit as usize);
+        // The limit bounds foreign items only: the acting user's
+        // own items ride along past it (they are dropped by the
+        // discovery leg before its cap, and the queue keys them
+        // like any item).
+        let mut foreign_kept = 0usize;
+        items.retain(|item| {
+            if item.author == identity {
+                true
+            } else {
+                foreign_kept += 1;
+                foreign_kept <= limit as usize
+            }
+        });
         Ok(PollPage { items, truncated })
     }
 }
@@ -709,12 +820,17 @@ mod tests {
 
     #[test]
     fn identity_404_reads_down() {
-        // A 404 on the identity read is a wrong token, not a
-        // per-repo skip: the whole poll fails.
+        // A 404 on the identity read is an endpoint failure, not
+        // a rejected token: a missing identity endpoint cannot be
+        // an auth failure. The whole poll fails, never a per-repo
+        // skip.
         let http = FakeHttpClient::new().with_status(&user_url(), 404, "not found");
         let source = new_source(&http, &repos());
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert_eq!(err.to_string(), "source down: github token rejected");
+        assert_eq!(
+            err.to_string(),
+            "source down: github user endpoint not found"
+        );
     }
 
     #[test]
@@ -753,21 +869,23 @@ mod tests {
     }
 
     #[test]
-    fn malformed_response_data_error_carries_no_forge_text() {
-        // A serde data error quotes the offending value, so the
-        // error carries only a fixed description of the failure:
-        // neither the mistyped value nor any other field lands in
-        // the diagnostic.
-        let body = r#"[{"number": "not-a-number", "title": "t", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#;
+    fn malformed_row_is_skipped_and_truncates() {
+        // One malformed row never fails the page: the row is
+        // skipped, the poll reports truncated, and the good rows
+        // still come back. A serde data error quotes the
+        // offending value, so no forge text lands in the
+        // diagnostic — the skip is silent apart from the
+        // truncation flag.
+        let body = r#"[{"number": "not-a-number", "title": "t", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}, {"number": 12, "title": "good", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#;
         let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
             &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
             body,
         );
-        let source = new_source(&http, &repos());
-        let err = source.poll(&PollScope::default()).unwrap_err();
-        assert!(matches!(err, SourceError::WrongResponse(_)));
-        assert!(!err.to_string().contains("not-a-number"));
-        assert!(err.to_string().contains("unexpected value"));
+        let source = new_source(&http, &repos()[..1]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "good");
     }
 
     #[test]
@@ -780,12 +898,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_pull_request_field_is_wrong_response() {
+    fn missing_pull_request_field_skips_the_row_and_truncates() {
         // A list row without its number or one of its ask fields
-        // is malformed, never an item with a default: the fields
-        // are required, so a shape change fails loudly instead of
-        // polling a wrong handle or dropping the row silently.
-        // Each body omits exactly one required field.
+        // is malformed, never an item with a default — but it
+        // skips only itself: the poll still succeeds and reports
+        // truncated, so a shape change never fails the page nor
+        // drops the row silently. Each body omits exactly one
+        // required field.
         for body in [
             r#"[{"title": "t", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
             r#"[{"number": 12, "title": "t", "state": "open", "user": {"login": "alice"}, "requested_reviewers": [], "requested_teams": []}]"#,
@@ -796,11 +915,248 @@ mod tests {
                 &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
                 body,
             );
-            let source = new_source(&http, &repos());
-            let err = source.poll(&PollScope::default()).unwrap_err();
-            assert!(matches!(err, SourceError::WrongResponse(_)));
-            assert!(err.to_string().contains("unexpected value"));
+            let source = new_source(&http, &repos()[..1]);
+            let page = source.poll(&PollScope::default()).unwrap();
+            assert!(page.truncated);
+            assert!(page.items.is_empty());
         }
+    }
+
+    #[test]
+    fn poll_does_not_count_own_items_against_the_limit() {
+        // The acting user's own pull requests ride along past the
+        // limit: only foreign items count toward it, so the
+        // discovery leg still sees the foreign rows past a page
+        // of own items.
+        let scope = PollScope {
+            repositories: Vec::new(),
+            limit: Some(1),
+        };
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", 2),
+                r#"[{"number": 12, "title": "mine", "state": "open", "user": {"login": "octocat"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}, {"number": 13, "title": "theirs", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            )
+            // The page arrives full, so the poll reads page 2 to
+            // prove the repo exhausted: an empty second page.
+            .with(&pulls_url_page("geckonia", "freshcrab", 2, 2), "[]");
+        let source = new_source(&http, &repos()[..1]);
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].author, "octocat");
+        assert_eq!(page.items[1].author, "alice");
+        // A full first page of own items does not stop the poll:
+        // the next page's foreign row is still found.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", 2),
+                r#"[{"number": 12, "title": "mine", "state": "open", "user": {"login": "octocat"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}, {"number": 13, "title": "mine too", "state": "open", "user": {"login": "octocat"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            )
+            .with(
+                &pulls_url_page("geckonia", "freshcrab", 2, 2),
+                r#"[{"number": 14, "title": "theirs", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            );
+        let source = new_source(&http, &repos()[..1]);
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.items[2].author, "alice");
+    }
+
+    #[test]
+    fn poll_gives_each_repo_its_fair_share_of_pages() {
+        // Two repos share the page budget: a busy first repo
+        // cannot eat every page and starve the second. The scope
+        // admits only the second repo, and the first repo answers
+        // full pages of out-of-scope rows — without the per-repo
+        // share the poll would spend all ten pages on the first
+        // repo and never read the second.
+        let scope = PollScope {
+            repositories: vec!["geckonia/geectl".to_string()],
+            limit: None,
+        };
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json());
+        for page in 1..=MAX_POLL_PAGES {
+            let url = if page == 1 {
+                pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE)
+            } else {
+                pulls_url_page("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE, page)
+            };
+            http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+        }
+        http = http.with(
+            &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&scope).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "github:github.com:geckonia/geectl#12");
+        // The first repo's list may continue past its share, so
+        // the poll reports truncated.
+        assert!(page.truncated);
+        // The first repo was read for its fair share only (five
+        // of the ten pages), never the whole budget.
+        assert_eq!(
+            http.bearer_gets()
+                .iter()
+                .filter(|url| url.contains("repos/geckonia/freshcrab/pulls"))
+                .count(),
+            (MAX_POLL_PAGES / 2) as usize
+        );
+    }
+
+    #[test]
+    fn poll_exact_page_shares_reach_the_tail_repo() {
+        // Six repos share the ten-page budget: the exact split
+        // (the first four get two pages, the last two get one)
+        // sums to the cap, so every repo is read at least once.
+        // With the old ceil share (two pages each) the first five
+        // repos would spend all ten pages and the sixth would
+        // never be read. The scope admits only the last repo, and
+        // the first five answer full pages of out-of-scope rows.
+        let scope = PollScope {
+            repositories: vec!["geckonia/geectl".to_string()],
+            limit: None,
+        };
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json());
+        let mut repos = Vec::new();
+        for index in 0..5 {
+            let repo = format!("repo{index}");
+            for page in 1..=2 {
+                let url = if page == 1 {
+                    pulls_url("geckonia", &repo, GITHUB_MAX_PER_PAGE)
+                } else {
+                    pulls_url_page("geckonia", &repo, GITHUB_MAX_PER_PAGE, page)
+                };
+                http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+            }
+            repos.push(format!("geckonia/{repo}"));
+        }
+        repos.push("geckonia/geectl".to_string());
+        http = http.with(
+            &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(&http, &repos);
+        let page = source.poll(&scope).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "github:github.com:geckonia/geectl#12");
+        // The first repos' lists may continue past their shares,
+        // so the poll reports truncated.
+        assert!(page.truncated);
+        // The exact split: the first four repos get two pages,
+        // the last two get one — ten pages in total, and every
+        // repo is read at least once.
+        let gets = http.bearer_gets();
+        for index in 0..4 {
+            assert_eq!(
+                gets.iter()
+                    .filter(|url| url.contains(&format!("repos/geckonia/repo{index}/pulls")))
+                    .count(),
+                2
+            );
+        }
+        for repo in ["repo4", "geectl"] {
+            assert_eq!(
+                gets.iter()
+                    .filter(|url| url.contains(&format!("repos/geckonia/{repo}/pulls")))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            gets.iter().filter(|url| url.contains("/pulls")).count(),
+            MAX_POLL_PAGES as usize
+        );
+    }
+
+    #[test]
+    fn poll_skipped_repos_consume_the_page_budget() {
+        // Ten 404 repos spend the shared budget, so the eleventh
+        // repo — good — is never read this poll: a skip is a
+        // request made, and the poll reports truncated instead of
+        // sweeping past the cap.
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json());
+        let mut many_repos = Vec::new();
+        for index in 0..MAX_POLL_PAGES {
+            let repo = format!("repo{index}");
+            many_repos.push(format!("geckonia/{repo}"));
+            http = http.with_status(
+                &pulls_url("geckonia", &repo, GITHUB_MAX_PER_PAGE),
+                404,
+                "not found",
+            );
+        }
+        many_repos.push("geckonia/freshcrab".to_string());
+        http = http.with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(&http, &many_repos);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert!(page.items.is_empty());
+        assert!(!http
+            .bearer_gets()
+            .iter()
+            .any(|url| url.contains("repos/geckonia/freshcrab/pulls")));
+    }
+
+    #[test]
+    fn poll_guard_matches_config_validation() {
+        // The poll guard rejects what config validation rejects:
+        // a name with a second slash, or whitespace anywhere —
+        // and trims what config validation trims, so a padded
+        // entry still polls.
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(
+            &http,
+            &[
+                "geckonia/fresh crab".to_string(),
+                "geckonia/freshcrab/extra".to_string(),
+                " geckonia/freshcrab ".to_string(),
+            ],
+        );
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].target, "geckonia/freshcrab");
+    }
+
+    #[test]
+    fn team_membership_url_percent_encodes_segments() {
+        // A team slug carrying a space reaches the membership read
+        // encoded, never raw in the URL.
+        let url = "https://api.github.com/orgs/geckonia/teams/a%20team/memberships/octocat";
+        let http = FakeHttpClient::new().with(url, r#"{"state": "active", "role": "member"}"#);
+        let source = new_source(&http, &repos());
+        assert!(source
+            .is_team_member("geckonia", "a team", "octocat")
+            .unwrap());
+        assert_eq!(http.bearer_gets(), vec![url.to_string()]);
+    }
+
+    #[test]
+    fn pulls_url_percent_encodes_segments() {
+        // An owner carrying a character the guard admits but the
+        // URL must not carry raw reaches the list read encoded.
+        let url =
+            "https://api.github.com/repos/geckonia%21/freshcrab/pulls?state=open&per_page=100";
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(url, pulls_json());
+        let source = new_source(&http, &["geckonia!/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(http.bearer_gets().last().unwrap(), url);
     }
 
     #[test]

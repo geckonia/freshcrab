@@ -22,9 +22,9 @@
 
 use crate::config::Config;
 use crate::discovery::{
-    classify_github, classify_gitlab, discover_leg, fetch_final_states, reviewer_discovery_split,
-    split_repository, GateError, GateInput, LegOutcome, ProjectMetaRead, ReviewRow,
-    ReviewerDiscovery, ReviewerRoleRead,
+    classify_github, classify_gitlab, discover_leg, fetch_final_states, last_segment_package,
+    reviewer_discovery_split, split_repository, GateError, GateInput, LegOutcome, ProjectMetaRead,
+    ReviewRow, ReviewerDiscovery, ReviewerRoleRead,
 };
 use crate::dispatcher::Dispatcher;
 use crate::dispatcher::GateSource;
@@ -1271,19 +1271,19 @@ fn bucket_items(
 
 /// The stored bucket items for a GitHub/GitLab leg's rows: the
 /// reference plus the target package the gate matches on. The
-/// package comes from the strict `split_repository`, like
-/// `bucket_items`: an unparsable target stores `""` — the existing
-/// fail-closed encoding, which the gate matches to every package,
-/// so an item whose target cannot be read never files over
-/// silently.
+/// package comes from the last segment (`last_segment_package`),
+/// NOT the strict `split_repository` `bucket_items` uses: a
+/// GitLab project path is nested (`group/sub/project`), and the
+/// strict split would store `""` for it — matching every package
+/// — instead of its project. An unparsable target stores `""` —
+/// the existing fail-closed encoding, which the gate matches to
+/// every package, so an item whose target cannot be read never
+/// files over silently.
 fn review_bucket_items(rows: &[ReviewRow]) -> Vec<ReviewerDiscoveryBucketItem> {
     rows.iter()
         .map(|row| ReviewerDiscoveryBucketItem {
             reference: row.reference.clone(),
-            package: split_repository(&row.target)
-                .map(|(_, package)| package)
-                .unwrap_or("")
-                .to_string(),
+            package: last_segment_package(&row.target).to_string(),
         })
         .collect()
 }
@@ -6331,6 +6331,34 @@ mod gate_tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].package, "foo");
         assert_eq!(items[1].package, "");
+        assert_eq!(items[2].package, "");
+    }
+
+    #[test]
+    fn review_bucket_items_reads_the_last_segment() {
+        // A nested GitLab path stores its project, not the empty
+        // fail-closed package the strict split would give it: the
+        // gate matches the item to its project only. A two-segment
+        // target reads the same as before, and an unparsable
+        // target still stores "".
+        let row = |target: &str| ReviewRow {
+            handle: "gitlab:gitlab.example.com:42!7".to_string(),
+            author: "alice".to_string(),
+            target: target.to_string(),
+            reference: "gitlab:group/sub/project!7".to_string(),
+            status: "opened".to_string(),
+            asked_direct: Vec::new(),
+            asked_teams: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let items = review_bucket_items(&[
+            row("group/sub/project"),
+            row("geckonia/freshcrab"),
+            row("not-a-target"),
+        ]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].package, "project");
+        assert_eq!(items[1].package, "freshcrab");
         assert_eq!(items[2].package, "");
     }
 
