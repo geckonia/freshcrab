@@ -208,6 +208,7 @@ through the worker, and prints the dispatch report as JSON:
   "planned": 2,
   "skipped": 0,
   "escalated": 0,
+  "cap_stopped": 0,
   "cap_remaining": 20,
   "outcomes": [
     {

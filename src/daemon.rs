@@ -1090,6 +1090,43 @@ fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: bool) -> bo
     dry_run_override.unwrap_or(config_dry_run)
 }
 
+/// Finish one cycle: persist what the cycle recorded. When the
+/// cleanup recorded nothing and the queue entered the cycle clean,
+/// the save would persist nothing — and its failure path would
+/// discard the submitter's notifications for filings that already
+/// landed — so the run just flushes there. But a failed poll or
+/// pipeline may have mutated the queue without persisting it: the
+/// poll ingest and the submitter save inline, and either aborts on
+/// its save failure, so the in-memory queue can hold a filed
+/// decision the file lacks. Reviewer discovery and the delta watch
+/// save inline too, and log-and-continue on their save failure,
+/// so the same holds for a discovery record or a delta baseline —
+/// their failure rides the pipeline report into the mid-cycle
+/// flag below. The flush shortcut would then report
+/// clean and the next cycle's reload would drop the mutation, so
+/// a failed mid-cycle run takes the save path instead: the save is
+/// the rescue persist for that state, and a failed rescue reports
+/// dirty so the next cycle keeps the in-memory queue and retries
+/// the save.
+fn finish_cycle(
+    queue: &mut Queue,
+    dry_run: &DryRun,
+    run: &CleanupRun,
+    queue_clean: bool,
+    mid_cycle_failed: bool,
+) -> bool {
+    if run.newly_recorded.is_empty()
+        && queue.cleanup_last_run() == run.prev_last_run
+        && queue_clean
+        && !mid_cycle_failed
+    {
+        queue.notifier().flush(dry_run);
+        queue_clean
+    } else {
+        save_after_cleanup(queue, dry_run, &run.newly_recorded, run.prev_last_run)
+    }
+}
+
 /// Run one daemon cycle: the kill switch, the budget headroom
 /// probe, the forge poll with ingest, one pipeline pass, the
 /// cleanup triggers, and a queue save. A failed poll keeps the
@@ -1150,23 +1187,36 @@ fn cycle(
             return (CycleOutcome::Continue, queue_clean);
         }
     }
-    match poll_and_ingest(geectl_http, http, config, queue, dry_run) {
-        Ok(summary) => eprintln!(
-            "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} bugs pending #74, {} skipped, {} out of scope",
-            summary.items,
-            summary.polled_forges,
-            summary.skipped_down,
-            summary.skipped_not_configured,
-            summary.truncated_forges,
-            summary.upserted,
-            summary.updated,
-            summary.skipped_bugs,
-            summary.skipped_unknown,
-            summary.skipped_out_of_scope
-        ),
-        Err(e) => eprintln!("forge poll failed ({e}): continuing with the queue as-is"),
-    }
-    match run_pipeline_once(
+    // A failed poll or pipeline may have mutated the queue
+    // without persisting it (the ingest saves itself, the
+    // submitter saves inline, and either aborts on its save
+    // failure; reviewer discovery and the delta watch save
+    // inline and report their failure on the pipeline report),
+    // so the failure is carried to the cycle-end save: the flush
+    // shortcut below is only safe when nothing failed.
+    let poll_failed = match poll_and_ingest(geectl_http, http, config, queue, dry_run) {
+        Ok(summary) => {
+            eprintln!(
+                "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} bugs pending #74, {} skipped, {} out of scope",
+                summary.items,
+                summary.polled_forges,
+                summary.skipped_down,
+                summary.skipped_not_configured,
+                summary.truncated_forges,
+                summary.upserted,
+                summary.updated,
+                summary.skipped_bugs,
+                summary.skipped_unknown,
+                summary.skipped_out_of_scope
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("forge poll failed ({e}): continuing with the queue as-is");
+            true
+        }
+    };
+    let (pipeline_failed, pipeline_save_failed) = match run_pipeline_once(
         geectl_http,
         credentials,
         obs,
@@ -1179,18 +1229,34 @@ fn cycle(
         dry_run,
         Some(observer),
     ) {
-        Ok(report) => eprintln!(
-            "pipeline: dispatched {} filed {} planned {} skipped {} escalated {}",
-            report.dispatched, report.filed, report.planned, report.skipped, report.escalated
-        ),
-        Err(e) => eprintln!("pipeline failed ({e}): continuing next cycle"),
-    }
+        Ok(report) => {
+            eprintln!(
+                "pipeline: dispatched {} filed {} planned {} skipped {} cap-stopped {} escalated {}",
+                report.dispatched,
+                report.filed,
+                report.planned,
+                report.skipped,
+                report.cap_stopped,
+                report.escalated
+            );
+            if report.save_failed {
+                eprintln!("pipeline: a reviewer-discovery or delta-watch save failed; the cycle-end save takes the rescue path");
+            }
+            (false, report.save_failed)
+        }
+        Err(e) => {
+            eprintln!("pipeline failed ({e}): continuing next cycle");
+            (true, false)
+        }
+    };
     let run = run_cleanup_if_due(obs, config, queue, queue_path, now, dry_run, live);
-    // The save writes the whole store, so a success here means the
-    // in-memory queue matches the file — the next cycle may reload
-    // it. A failure leaves unsaved changes in memory, so the next
-    // cycle skips the reload and retries the save instead.
-    let queue_clean = save_after_cleanup(queue, dry_run, &run.newly_recorded, run.prev_last_run);
+    let queue_clean = finish_cycle(
+        queue,
+        dry_run,
+        &run,
+        queue_clean,
+        poll_failed || pipeline_failed || pipeline_save_failed,
+    );
     (CycleOutcome::Continue, queue_clean)
 }
 
@@ -1343,7 +1409,7 @@ mod tests {
         (notifier, client)
     }
 
-    use crate::queue::{DedupChecks, QueueEntry, UpdateKind};
+    use crate::queue::{now_iso, DecisionRecord, DedupChecks, QueueEntry, UpdateKind};
     use crate::review_queue::ReviewBinding;
     use crate::sources::{gitea_handle, obs_handle};
     use crate::target::Target;
@@ -2937,6 +3003,90 @@ mod tests {
             .contains_key("pkg:home:alice/broken"));
         // The save kept the last-run time the run set.
         assert_eq!(queue.cleanup_last_run(), Some(HYGIENE_NOW));
+    }
+
+    #[test]
+    fn finish_cycle_saves_when_the_poll_or_pipeline_failed() {
+        // A filed forward whose inline save failed leaves the
+        // filed decision in memory only: the cycle-end flush must
+        // not report clean without persisting it, or the next
+        // cycle's reload drops the decision and the forward
+        // refiles.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        queue.save(&live()).unwrap();
+        queue.record_decision(
+            DecisionRecord {
+                package: "foo".to_string(),
+                decision: "filed".to_string(),
+                landed_id: Some("1400001".to_string()),
+                at: now_iso(),
+            },
+            &live(),
+        );
+        let run = CleanupRun::not_run(None, None);
+        assert!(finish_cycle(&mut queue, &live(), &run, true, true));
+        // The rescue save landed the mutation: the next cycle's
+        // reload keeps it.
+        queue.load().unwrap();
+        assert_eq!(queue.decisions().len(), 1);
+        assert_eq!(queue.decisions()[0].package, "foo");
+        assert_eq!(queue.decisions()[0].decision, "filed");
+        assert_eq!(queue.srs_filed_today(), 1);
+    }
+
+    #[test]
+    fn finish_cycle_reports_dirty_when_the_rescue_save_fails() {
+        // The rescue save fails too: the cycle must report dirty,
+        // so the next cycle keeps the in-memory queue instead of
+        // reloading from disk and dropping the mutation.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue.save(&live()).unwrap();
+        queue.record_decision(
+            DecisionRecord {
+                package: "foo".to_string(),
+                decision: "filed".to_string(),
+                landed_id: Some("1400001".to_string()),
+                at: now_iso(),
+            },
+            &live(),
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let run = CleanupRun::not_run(None, None);
+        assert!(!finish_cycle(&mut queue, &live(), &run, true, true));
+        // The mutation is still in memory for the next cycle.
+        assert_eq!(queue.decisions().len(), 1);
+    }
+
+    #[test]
+    fn finish_cycle_flushes_without_saving_when_nothing_failed() {
+        // The flush shortcut stays: with no mid-cycle failure the
+        // poll ingest, dispatcher, and submitter already saved
+        // every mutation of theirs, so the cycle-end save would
+        // persist nothing and its failure path would discard the
+        // submitter's notifications for filings that already
+        // landed.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        queue.save(&live()).unwrap();
+        queue.record_decision(
+            DecisionRecord {
+                package: "foo".to_string(),
+                decision: "filed".to_string(),
+                landed_id: Some("1400001".to_string()),
+                at: now_iso(),
+            },
+            &live(),
+        );
+        let run = CleanupRun::not_run(None, None);
+        assert!(finish_cycle(&mut queue, &live(), &run, true, false));
+        // The flush persisted nothing: the reload drops the
+        // unsaved in-memory mutation, as before.
+        queue.load().unwrap();
+        assert!(queue.decisions().is_empty());
     }
 
     #[test]

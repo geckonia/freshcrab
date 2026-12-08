@@ -63,8 +63,16 @@ pub struct PipelineReport {
     pub planned: usize,
     /// Entries skipped (already handled).
     pub skipped: usize,
+    /// Forward candidates stopped by the daily SR cap, split out
+    /// of `skipped` so cap exhaustion is visible in the totals.
+    pub cap_stopped: usize,
     /// Entries escalated to a human.
     pub escalated: usize,
+    /// A reviewer-discovery or delta-watch queue save failed
+    /// mid-run: the in-memory queue holds a mutation the file
+    /// lacks, so the cycle-end flush shortcut is unsafe and the
+    /// cycle takes the rescue save instead (see `finish_cycle`).
+    pub save_failed: bool,
     /// The stdout JSON: the dispatch report, or the watcher
     /// entries in report-only mode.
     pub stdout_json: String,
@@ -79,9 +87,11 @@ pub struct PipelineReport {
 /// filings landed). A direct filing replaces the dispatcher's
 /// `pending-filing` outcome for the same package; a forward filing
 /// is appended (a forward is a review record, not a queue entry).
-/// A filing the submitter skips (retry backoff, cap stop) is
-/// replaced the same way, by the submitter's `skipped` row: both
-/// stages record the same event, so the fold counts it once.
+/// A filing the submitter skips (retry backoff, direct cap stop)
+/// is replaced the same way, by the submitter's `skipped` row:
+/// both stages record the same event, so the fold counts it once.
+/// A forward cap stop is appended as a `cap-stopped` row and
+/// counted apart, in `cap_stopped`.
 fn fold_submitter_report(
     report: &mut crate::dispatcher::DispatchReport,
     submitter: &crate::submitter::SubmitterReport,
@@ -90,6 +100,10 @@ fn fold_submitter_report(
     report.filed += submitter.direct_filed + submitter.forwards_filed;
     report.planned += submitter.direct_planned + submitter.forwards_planned;
     report.skipped += submitter.direct_skipped + submitter.forwards_skipped;
+    // Forward cap stops are counted apart from `skipped`, like the
+    // submitter counts them apart from `forwards_skipped`: the
+    // totals show cap exhaustion instead of folding it into skips.
+    report.cap_stopped += submitter.forwards_cap_stopped;
     report.escalated += submitter.escalated;
     for outcome in &submitter.outcomes {
         let mapped = crate::dispatcher::DispatchEntryOutcome {
@@ -528,11 +542,11 @@ pub fn run_pipeline_once(
     // On failure both stages log loudly and continue with no
     // instances, like before.
     let instance_scan = enumerate_instances();
-    let (identities, fresh_discovery) = match &instance_scan {
+    let (identities, fresh_discovery, discovery_save_failed) = match &instance_scan {
         Ok(scan) => run_reviewer_discovery(geectl_http, &mut *queue, dry_run, scan.clone()),
         Err(e) => {
             eprintln!("reviewer discovery: cannot enumerate instances: {e}");
-            (InstanceIdentities::new(), None)
+            (InstanceIdentities::new(), None, false)
         }
     };
 
@@ -639,7 +653,7 @@ pub fn run_pipeline_once(
             eprintln!("delta watch: cannot enumerate instances for final-state reads: {e}");
         }
     }
-    run_delta_watch(
+    let delta_save_failed = run_delta_watch(
         &mut *queue,
         &identities,
         &refresh_failed_obs,
@@ -647,6 +661,12 @@ pub fn run_pipeline_once(
         &delta_obs,
         dry_run,
     );
+    // A failed reviewer-discovery or delta-watch save leaves an
+    // in-memory mutation the file lacks: the cycle-end flush
+    // shortcut would report clean and the next cycle's reload
+    // would drop it, so the failure rides the report to the
+    // cycle-end save (see `finish_cycle`).
+    let save_failed = discovery_save_failed || delta_save_failed;
 
     // The review queue classifies every snapshot against the
     // ruleset (step 3, report-only: it records the tier and the
@@ -1020,7 +1040,9 @@ pub fn run_pipeline_once(
             filed: 0,
             planned: 0,
             skipped: 0,
+            cap_stopped: 0,
             escalated: 0,
+            save_failed,
             stdout_json: json,
         });
     }
@@ -1119,15 +1141,21 @@ pub fn run_pipeline_once(
     // would persist nothing.
     queue.notifier().flush(dry_run);
     eprintln!(
-        "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} escalated",
-        report.dispatched, report.filed, report.planned, report.skipped, report.escalated
+        "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} cap-stopped, {} escalated",
+        report.dispatched,
+        report.filed,
+        report.planned,
+        report.skipped,
+        report.cap_stopped,
+        report.escalated
     );
     eprintln!(
-        "submitter: filed {} direct + {} forward(s), {} planned, {} skipped",
+        "submitter: filed {} direct + {} forward(s), {} planned, {} skipped, {} cap-stopped",
         submitter_report.direct_filed,
         submitter_report.forwards_filed,
         submitter_report.direct_planned + submitter_report.forwards_planned,
-        submitter_report.direct_skipped + submitter_report.forwards_skipped
+        submitter_report.direct_skipped + submitter_report.forwards_skipped,
+        submitter_report.forwards_cap_stopped
     );
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("cannot serialize dispatch report: {e}"))?;
@@ -1136,7 +1164,9 @@ pub fn run_pipeline_once(
         filed: report.filed,
         planned: report.planned,
         skipped: report.skipped,
+        cap_stopped: report.cap_stopped,
         escalated: report.escalated,
+        save_failed,
         stdout_json: json,
     })
 }
@@ -1270,7 +1300,7 @@ fn run_reviewer_discovery(
     queue: &mut Queue,
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
-) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>) {
+) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>, bool) {
     run_reviewer_discovery_with(geectl_http, queue, dry_run, scan)
 }
 
@@ -1388,16 +1418,6 @@ fn queued_package_set(
 }
 
 /// True when a geectl error is transient: retrying may succeed.
-/// Server errors (5xx), timeouts, and network errors are
-/// transient; auth failures, not-found, and invalid input are
-/// not — retrying those only burns rate limit.
-fn is_transient_geectl_error(error: &GeectlError) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
-    )
-}
-
 /// Resolve one package's devel project, retrying transient forge
 /// errors up to three attempts, with a short backoff between
 /// attempts: a 429 (mapped to ServerError by geectl) retried at
@@ -1411,18 +1431,7 @@ fn devel_project_with_retry(
     project: &str,
     package: &str,
 ) -> Result<Option<(String, String)>, GeectlError> {
-    let mut last_error = None;
-    for attempt in 0..3 {
-        match obs.devel_project(project, package) {
-            Ok(found) => return Ok(found),
-            Err(e) if is_transient_geectl_error(&e) => last_error = Some(e),
-            Err(e) => return Err(e),
-        }
-        if attempt < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
-        }
-    }
-    Err(last_error.expect("three attempts leave an error"))
+    crate::obs_gateway::retry_transient(|| obs.devel_project(project, package))
 }
 
 /// The discovery budgets for a scoped run over `set_len` queued
@@ -1444,7 +1453,7 @@ fn run_reviewer_discovery_with(
     queue: &mut Queue,
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
-) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>) {
+) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>, bool) {
     let mut identities = InstanceIdentities::new();
     let mut instances = Vec::new();
     // Scope the legs to the queued packages (Factory name plus
@@ -1697,13 +1706,18 @@ fn run_reviewer_discovery_with(
             unresolved_devel_packages,
         })
     };
+    // A failed save leaves the fresh record in memory only: the
+    // flag rides the return to the cycle-end save, so the flush
+    // shortcut cannot drop it on the next cycle's reload.
+    let mut save_failed = false;
     if let Some(record) = &fresh {
         queue.record_reviewer_discovery(record.clone(), dry_run);
         if let Err(e) = queue.save(dry_run) {
             eprintln!("reviewer discovery: cannot save queue: {e}");
+            save_failed = true;
         }
     }
-    (identities, fresh)
+    (identities, fresh, save_failed)
 }
 
 /// The project half of a `project/package` (OBS) or `owner/repo`
@@ -1895,7 +1909,9 @@ fn baseline_maintenance(
 /// baseline itself stays per-handle, so a state change in one
 /// maintenance item still resolves it. A first run establishes
 /// the baseline without emitting NEW lines for everything it
-/// already holds.
+/// already holds. Returns true when a baseline save failed: the
+/// baseline is in memory only, so the caller must take the rescue
+/// save instead of the flush shortcut.
 fn run_delta_watch(
     queue: &mut Queue,
     identities: &InstanceIdentities,
@@ -1903,7 +1919,11 @@ fn run_delta_watch(
     refresh_failed_gitea: &std::collections::HashSet<String>,
     instance_obs: &std::collections::HashMap<String, geectl::obs::ObsClient<'_>>,
     dry_run: &DryRun,
-) {
+) -> bool {
+    // A failed baseline save leaves the baseline in memory only:
+    // the flag rides the return to the cycle-end save, so the
+    // flush shortcut cannot drop it on the next cycle's reload.
+    let mut save_failed = false;
     let mut outgoing: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     let mut incoming: std::collections::BTreeMap<String, String> =
@@ -2103,8 +2123,9 @@ fn run_delta_watch(
         );
         if let Err(e) = queue.save(dry_run) {
             eprintln!("delta watch: cannot save queue: {e}");
+            save_failed = true;
         }
-        return;
+        return save_failed;
     };
     // NEW and state changes per leg; maintenance items count into
     // one line instead of one line each.
@@ -2329,7 +2350,9 @@ fn run_delta_watch(
     );
     if let Err(e) = queue.save(dry_run) {
         eprintln!("delta watch: cannot save queue: {e}");
+        save_failed = true;
     }
+    save_failed
 }
 
 /// The production dispatch-gate source (issue #40, component 5):
@@ -3624,6 +3647,59 @@ mod delta_watch_tests {
         );
         assert!(!baseline.prs.contains_key("gitea:devel/foo#1"));
     }
+
+    #[test]
+    fn delta_watch_save_failure_is_reported_and_the_baseline_survives_a_rescue_save() {
+        // A failed baseline save leaves the baseline in memory
+        // only: the return flags it to the cycle-end save, so the
+        // flush shortcut cannot drop it on the next cycle's
+        // reload. Break the save by turning the queue path into
+        // a directory, as the daemon rescue tests do.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue.save(&dry_run).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let identities = InstanceIdentities::new();
+        let instance_obs = std::collections::HashMap::new();
+        let save_failed = run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert!(save_failed, "failed baseline save is reported");
+        assert!(
+            queue.submission_baseline().is_some(),
+            "baseline stays in memory after the failed save"
+        );
+        // The path heals: the next run saves cleanly and the
+        // reload keeps the baseline — the rescue save the flag
+        // forces lands the mutation instead of dropping it.
+        std::fs::remove_dir(&path).unwrap();
+        let save_failed_after_heal = run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert!(
+            !save_failed_after_heal,
+            "healed-path baseline save succeeds"
+        );
+        queue.load().unwrap();
+        assert!(
+            queue.submission_baseline().is_some(),
+            "rescue save lands the baseline for the next cycle"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
 }
 
 #[cfg(test)]
@@ -3677,8 +3753,9 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new();
-        let (identities, fresh) =
+        let (identities, fresh, save_failed) =
             run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        assert!(!save_failed, "healthy-path discovery save succeeds");
         // No acting identity on either arm: the map still names
         // the instance, with nothing resolved.
         assert_eq!(identities.get("api"), Some(&(None, None)));
@@ -3730,7 +3807,9 @@ mod discovery_tests {
                 "no creds\nforged line".to_string(),
             )],
         };
-        let (_identities, fresh) = run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        let (_identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
         // No production instance in the scan: the record also
         // carries the synthetic filing instance (see
@@ -3773,8 +3852,9 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let http = FakeHttpClient::new();
-        let (_identities, fresh) =
+        let (_identities, fresh, save_failed) =
             run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        assert!(!save_failed, "dry-run discovery save succeeds");
         assert!(queue.reviewer_discovery().is_none());
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 2);
@@ -3899,7 +3979,9 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (identities, fresh) = run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        let (identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        assert!(!save_failed, "healthy-path discovery save succeeds");
         // The staging OBS identity and the Gitea identity merge
         // under the default alias, as in the production config.
         assert_eq!(
@@ -3992,7 +4074,9 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (identities, fresh) = run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        let (identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+        assert!(!save_failed, "healthy-path discovery save succeeds");
         // The OBS identity survives the merge: without it the
         // second entry overwrote the first and the map read
         // (None, Some(..)) — the OBS identity lost.
@@ -4365,6 +4449,47 @@ mod discovery_tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
+
+    #[test]
+    fn reviewer_discovery_save_failure_is_reported() {
+        // A failed discovery save leaves the fresh record in
+        // memory only: the flag rides the return to the cycle-end
+        // save, so the flush shortcut cannot drop it on the next
+        // cycle's reload. Break the save by turning the queue
+        // path into a directory, as the daemon rescue tests do.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue.save(&dry_run).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let http = FakeHttpClient::new();
+        let (_identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        assert!(save_failed, "failed discovery save is reported");
+        assert!(
+            fresh.is_some(),
+            "fresh record returned despite the failed save"
+        );
+        assert!(
+            queue.reviewer_discovery().is_some(),
+            "fresh record stays in memory after the failed save"
+        );
+        // The path heals: the next run saves cleanly and the
+        // reload keeps the record — the rescue save the flag
+        // forces lands the mutation instead of dropping it.
+        std::fs::remove_dir(&path).unwrap();
+        let (_identities, _fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        assert!(!save_failed, "healed-path discovery save succeeds");
+        queue.load().unwrap();
+        assert!(
+            queue.reviewer_discovery().is_some(),
+            "rescue save lands the record for the next cycle"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
 }
 
 #[cfg(test)]
@@ -4403,6 +4528,7 @@ mod gate_tests {
             filed: 0,
             planned: 1,
             skipped: 1,
+            cap_stopped: 0,
             escalated: 0,
             cap_remaining: 10,
             outcomes: vec![
@@ -4430,6 +4556,7 @@ mod gate_tests {
             forwards_filed: 1,
             forwards_planned: 0,
             forwards_skipped: 0,
+            forwards_cap_stopped: 0,
             outcomes: vec![
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
@@ -4505,6 +4632,7 @@ mod gate_tests {
             filed: 0,
             planned: 0,
             skipped: 1,
+            cap_stopped: 0,
             escalated: 0,
             cap_remaining: 10,
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
@@ -4523,6 +4651,7 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            forwards_cap_stopped: 0,
             outcomes: vec![crate::submitter::SubmitterEntryOutcome {
                 package: "foo".to_string(),
                 outcome: "skipped".to_string(),
@@ -4536,6 +4665,74 @@ mod gate_tests {
         assert_eq!(report.skipped, 1);
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
+    }
+
+    #[test]
+    fn fold_submitter_report_splits_cap_stops_out_of_skipped() {
+        // Forward cap stops are counted apart from `skipped` in
+        // the totals: a `jq` consumer of the stdout JSON must see
+        // cap exhaustion, not a skip.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 1,
+            filed: 0,
+            planned: 0,
+            skipped: 1,
+            cap_stopped: 0,
+            escalated: 0,
+            cap_remaining: 0,
+            outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
+                package: "foo".to_string(),
+                outcome: "skipped".to_string(),
+                reason: "daily SR cap reached".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 0,
+            direct_planned: 0,
+            direct_skipped: 1,
+            forwards_evaluated: 2,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            forwards_cap_stopped: 2,
+            outcomes: vec![
+                crate::submitter::SubmitterEntryOutcome {
+                    package: "foo".to_string(),
+                    outcome: "skipped".to_string(),
+                    reason: "daily SR cap reached".to_string(),
+                    sr_id: None,
+                    forward: false,
+                },
+                crate::submitter::SubmitterEntryOutcome {
+                    package: "bar".to_string(),
+                    outcome: "cap-stopped".to_string(),
+                    reason: "daily SR cap reached".to_string(),
+                    sr_id: None,
+                    forward: true,
+                },
+                crate::submitter::SubmitterEntryOutcome {
+                    package: "baz".to_string(),
+                    outcome: "cap-stopped".to_string(),
+                    reason: "daily SR cap reached".to_string(),
+                    sr_id: None,
+                    forward: true,
+                },
+            ],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 0);
+        // The direct cap stop is the same event both stages
+        // recorded, so it counts once; the two forward cap stops
+        // count apart from skipped.
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.cap_stopped, 2);
+        assert_eq!(report.cap_remaining, 0);
+        assert_eq!(report.outcomes.len(), 3);
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert!(json.contains("\"cap_stopped\":2"), "{json}");
+        assert!(json.contains("\"skipped\":1"), "{json}");
     }
 
     /// An OBS client over canned reads for package `foo`: devel
@@ -4733,37 +4930,6 @@ mod gate_tests {
         let obs = geectl::obs::ObsClient::new(http);
         assert!(devel_project_with_retry(&obs, "openSUSE:Factory", "foo").is_err());
         assert_eq!(*http.calls.lock().unwrap(), 3);
-    }
-
-    #[test]
-    fn transient_error_classification() {
-        // Server errors, timeouts, and network errors are
-        // transient; auth failures, not-found, and invalid input
-        // are not — retrying those only burns rate limit.
-        assert!(is_transient_geectl_error(&GeectlError::new(
-            ErrorKind::ServerError,
-            "x"
-        )));
-        assert!(is_transient_geectl_error(&GeectlError::new(
-            ErrorKind::Timeout,
-            "x"
-        )));
-        assert!(is_transient_geectl_error(&GeectlError::new(
-            ErrorKind::NetworkError,
-            "x"
-        )));
-        assert!(!is_transient_geectl_error(&GeectlError::new(
-            ErrorKind::AuthFailed,
-            "x"
-        )));
-        assert!(!is_transient_geectl_error(&GeectlError::new(
-            ErrorKind::NotFound,
-            "x"
-        )));
-        assert!(!is_transient_geectl_error(&GeectlError::new(
-            ErrorKind::InvalidInput,
-            "x"
-        )));
     }
 
     fn discovery_record(bucket_c: Vec<ReviewerDiscoveryBucketItem>) -> ReviewerDiscoveryRecord {

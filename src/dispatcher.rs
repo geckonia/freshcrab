@@ -142,6 +142,10 @@ pub struct DispatchReport {
     pub planned: usize,
     /// Entries skipped (already handled: devel already new, open SR).
     pub skipped: usize,
+    /// Forward candidates stopped by the daily SR cap: counted
+    /// apart from `skipped`, so cap exhaustion is visible in the
+    /// totals (the per-row outcome is `cap-stopped`).
+    pub cap_stopped: usize,
     /// Entries escalated to a human.
     pub escalated: usize,
     /// Daily SR cap remaining after this run.
@@ -393,6 +397,7 @@ impl<'a> Dispatcher<'a> {
             filed: 0,
             planned: 0,
             skipped: 0,
+            cap_stopped: 0,
             escalated: 0,
             cap_remaining: remaining_cap,
             outcomes: Vec::new(),
