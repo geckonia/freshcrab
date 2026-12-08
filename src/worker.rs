@@ -490,11 +490,11 @@ impl<'a> Worker<'a> {
         }
         // 1. Resolve the devel project (public API read) against
         // Factory, the target the lookup reads.
-        let devel_project = match self
+        let (devel_project, devel_package) = match self
             .gateway
             .devel_project(geectl::obs::FACTORY_PROJECT, &entry.package)
         {
-            Ok(Some((project, _devel_package))) => project,
+            Ok(Some((project, package))) => (project, package),
             Ok(None) => return WorkerOutcome::NoDevelProject,
             Err(e) => {
                 return map_failure_to_outcome(
@@ -608,11 +608,16 @@ impl<'a> Worker<'a> {
                         reason: "cannot file: no branch project resolved".to_string(),
                     };
                 };
+                // The changelog target is the devel package
+                // under its own name: a renamed devel package's
+                // files carry the devel name, not the Factory name,
+                // so addressing the target by the entry name 404s
+                // into Unknown instead of reading the baseline.
                 let tree = match self.record_gate_for_completed(
                     queue,
                     &plan,
                     &steps,
-                    Some((&devel_project, plan.package.as_str())),
+                    Some((&devel_project, devel_package.as_str())),
                     None,
                 ) {
                     Ok(tree) => tree,
@@ -2489,6 +2494,85 @@ mod tests {
                 assert!(
                     reason.contains("changelog-validate"),
                     "escalation names the unproven changelog check: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_renamed_devel_reads_target_by_devel_name() {
+        // A renamed devel package (Factory `foo`, devel
+        // `foo-renamed`): the changelog target reads under the
+        // devel name, so the target-relative rules run — the
+        // escalation names no target-less skip. Without the fix
+        // the target read 404s under the Factory name and the
+        // leaf skips every target-relative rule,
+        // `SubmissionCarriesEntry` among them. The run still
+        // escalates: the changelog check reads Note until the
+        // identity is threaded through (see
+        // `run_live_with_completed_executor_escalates_on_unproven_gate`).
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo-renamed".to_string(),
+        )));
+        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(None),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Escalated { reason } => {
+                assert!(
+                    reason.contains("changelog-validate"),
+                    "escalation names the unproven changelog check: {reason}"
+                );
+                assert!(
+                    !reason.contains("SubmissionCarriesEntry"),
+                    "the target resolved under the devel name, so no target-less skip: {reason}"
                 );
             }
             other => panic!("expected Escalated, got {other:?}"),

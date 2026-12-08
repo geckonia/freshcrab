@@ -79,8 +79,9 @@ pub struct PipelineReport {
 /// filings landed). A direct filing replaces the dispatcher's
 /// `pending-filing` outcome for the same package; a forward filing
 /// is appended (a forward is a review record, not a queue entry).
-/// A filing the submitter never touched (retry backoff, cap stop)
-/// keeps its `pending-filing` outcome: it is still pending.
+/// A filing the submitter skips (retry backoff, cap stop) is
+/// replaced the same way, by the submitter's `skipped` row: both
+/// stages record the same event, so the fold counts it once.
 fn fold_submitter_report(
     report: &mut crate::dispatcher::DispatchReport,
     submitter: &crate::submitter::SubmitterReport,
@@ -96,6 +97,7 @@ fn fold_submitter_report(
             outcome: outcome.outcome.clone(),
             reason: outcome.reason.clone(),
             sr_id: outcome.sr_id.clone(),
+            forward: outcome.forward,
         };
         if outcome.forward {
             report.outcomes.push(mapped);
@@ -104,6 +106,21 @@ fn fold_submitter_report(
             .iter_mut()
             .find(|existing| existing.package == outcome.package)
         {
+            // The same event recorded by both stages (a retry
+            // backoff the dispatcher skips pre-worker and the
+            // submitter skips again over its pending filing, or a
+            // cap stop both stages record): the counts above added
+            // it twice, so take one back when the row matches —
+            // the outcome list already holds it once.
+            if existing.outcome == mapped.outcome && existing.reason == mapped.reason {
+                match mapped.outcome.as_str() {
+                    "filed" => report.filed = report.filed.saturating_sub(1),
+                    "planned" => report.planned = report.planned.saturating_sub(1),
+                    "skipped" => report.skipped = report.skipped.saturating_sub(1),
+                    "escalated" => report.escalated = report.escalated.saturating_sub(1),
+                    _ => {}
+                }
+            }
             *existing = mapped;
         } else {
             report.outcomes.push(mapped);
@@ -1094,6 +1111,13 @@ pub fn run_pipeline_once(
             .daily_sr_cap
             .saturating_sub(queue.srs_filed_today() as u32),
     );
+    // The submitter recorded notifications after the dispatcher's
+    // end-of-dispatch flush: flush them now. No save here — the
+    // submitter saves every mutation itself (the direct phase
+    // saves its outcomes, every forward mutation saves its
+    // reviews, a filed forward saves the queue), so a second save
+    // would persist nothing.
+    queue.notifier().flush(dry_run);
     eprintln!(
         "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} escalated",
         report.dispatched, report.filed, report.planned, report.skipped, report.escalated
@@ -4387,12 +4411,14 @@ mod gate_tests {
                     outcome: "pending-filing".to_string(),
                     reason: "submit request ready to file".to_string(),
                     sr_id: None,
+                    forward: false,
                 },
                 crate::dispatcher::DispatchEntryOutcome {
                     package: "bar".to_string(),
                     outcome: "pending-filing".to_string(),
                     reason: "submit request ready to file".to_string(),
                     sr_id: None,
+                    forward: false,
                 },
             ],
         };
@@ -4459,10 +4485,57 @@ mod gate_tests {
             .expect("baz outcome");
         assert_eq!(baz.outcome, "filed");
         assert_eq!(baz.sr_id.as_deref(), Some("1400002"));
+        assert!(
+            baz.forward,
+            "the forward filing keeps its marker through the fold"
+        );
         let json = serde_json::to_string(&report).expect("serialize");
         assert!(json.contains("\"filed\":2"), "{json}");
         assert!(json.contains("\"cap_remaining\":7"), "{json}");
         assert!(json.contains("\"sr_id\":\"1400001\""), "{json}");
+    }
+
+    #[test]
+    fn fold_submitter_report_counts_a_backoff_skip_once() {
+        // The dispatcher skips a backoff entry pre-worker and the
+        // submitter skips its pending filing again: one event, one
+        // row — the folded skipped count must be 1, not 2.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 1,
+            escalated: 0,
+            cap_remaining: 10,
+            outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
+                package: "foo".to_string(),
+                outcome: "skipped".to_string(),
+                reason: "retry backoff until 1799999999".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 0,
+            direct_planned: 0,
+            direct_skipped: 1,
+            forwards_evaluated: 0,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            outcomes: vec![crate::submitter::SubmitterEntryOutcome {
+                package: "foo".to_string(),
+                outcome: "skipped".to_string(),
+                reason: "retry backoff until 1799999999".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 10);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
     }
 
     /// An OBS client over canned reads for package `foo`: devel

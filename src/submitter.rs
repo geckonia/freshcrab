@@ -44,6 +44,7 @@ use crate::forward::{
     ForwardFiling, ForwardInput, ForwardProof, ForwardState, ForwardVerdict, ReviewerRole,
 };
 use crate::gates::{pool_gate_input, pool_route, record_pool_stamp_from_gate, PoolRoute};
+use crate::hygiene::is_branch_of;
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
     now_iso, now_unix, DecisionRecord, GateBuild, PendingFiling, Queue, QueueEntry,
@@ -232,14 +233,21 @@ fn run_direct_filings(
         .collect();
     for (package, filing) in pending {
         // The retry backoff: a filing the server refused transiently
-        // waits an hour before the submitter touches it again.
-        if let Some(until) = &filing.retry_after {
-            if let Ok(until) = until.parse::<u64>() {
-                if until > now_unix() {
-                    report.direct_skipped += 1;
-                    continue;
-                }
-            }
+        // waits an hour before the submitter touches it again. An
+        // unreadable backoff waits too (see `still_waiting`).
+        if crate::queue::still_waiting(filing.retry_after.as_deref(), now_unix()) {
+            report.direct_skipped += 1;
+            report.outcomes.push(SubmitterEntryOutcome {
+                package: package.clone(),
+                outcome: "skipped".to_string(),
+                reason: format!(
+                    "retry backoff until {}",
+                    filing.retry_after.as_deref().unwrap_or_default()
+                ),
+                sr_id: None,
+                forward: false,
+            });
+            continue;
         }
         // The daily SR cap bounds the run: OBS filings stop when
         // the cap is reached. Gitea pull requests are not SRs and
@@ -248,6 +256,13 @@ fn run_direct_filings(
             && queue.srs_filed_today() as u32 >= config.daily_sr_cap
         {
             report.direct_skipped += 1;
+            report.outcomes.push(SubmitterEntryOutcome {
+                package: package.clone(),
+                outcome: "skipped".to_string(),
+                reason: "daily SR cap reached".to_string(),
+                sr_id: None,
+                forward: false,
+            });
             continue;
         }
         let Some(entry) = queue
@@ -313,7 +328,15 @@ fn run_direct_filings(
                 });
             }
             FileOutcome::Stale(reason) => {
-                queue.clear_pending_filing(&package);
+                queue.clear_pending_filing(&package, dry_run);
+                // The leg-specific reason rides through as the
+                // message; the fixed message is the fallback for
+                // an empty reason.
+                let reason = if reason.is_empty() {
+                    "the gate stamp no longer proves its tree".to_string()
+                } else {
+                    reason
+                };
                 eprintln!("submitter: dropping the filing for {package}: {reason}");
                 report.direct_skipped += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
@@ -325,7 +348,7 @@ fn run_direct_filings(
                 });
             }
             FileOutcome::Duplicate { reason } | FileOutcome::Fatal { reason } => {
-                queue.clear_pending_filing(&package);
+                queue.clear_pending_filing(&package, dry_run);
                 queue
                     .escalate(&package, &reason, dry_run)
                     .map_err(|err| store_error(&format!("cannot escalate {package}: {err}")))?;
@@ -460,7 +483,22 @@ fn file_pending_filing(
         }
         Err(err) => {
             if is_auth_error(&err) {
-                return FileOutcome::AuthFailed { forge: "OBS" };
+                // The forge follows the filing: the Gitea arm's
+                // tree re-read ran against Gitea, so its auth
+                // outcome names the Gitea token, not OBS.
+                let forge = if filing.kind.as_str() == "maintenance-gitea" {
+                    "Gitea"
+                } else {
+                    "OBS"
+                };
+                return FileOutcome::AuthFailed { forge };
+            }
+            if err.kind() == ErrorKind::NotFound {
+                // The branch is gone (deleted branch project or
+                // fork branch): the filing is stale, not retryable
+                // — the worker rebuilds it next cycle instead of
+                // deferring it hourly forever.
+                return FileOutcome::Stale(format!("the branch tree is gone: {err}"));
             }
             return FileOutcome::Retryable {
                 reason: format!(
@@ -513,7 +551,9 @@ fn file_pending_filing(
 /// hashes to the filing's tree.
 ///
 /// A stale stamp returns `Ok(false)` (drop the filing); a failed
-/// branch listing returns `Err` (retryable).
+/// branch listing returns `Err` — the caller reads NotFound (a
+/// deleted branch project or fork branch) as Stale and any other
+/// failure as retryable.
 fn stamp_proves_tree(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
@@ -916,9 +956,10 @@ enum ForwardOutcome {
     /// the request: the record was escalated, with the reason.
     /// Counts as skipped for the filed tally — nothing was filed.
     Escalated(String),
-    /// Skipped: the cap is reached, or the filing failed and waits
-    /// for its retry.
-    Skipped,
+    /// Skipped, with the reason: the cap is reached (no retry is
+    /// set — the next cycle retries once the cap resets), or the
+    /// read or filing failed and the candidate waits out its retry.
+    Skipped(String),
     /// Authentication failed: stop the forward evaluations.
     AuthFailed,
 }
@@ -965,20 +1006,13 @@ fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCan
                 )
                 && record.verdict_role == "own-change"
                 // A self-filed record cools down for a day before
-                // its forward is evaluated again.
-                && !record
-                    .cooldown_until
-                    .as_deref()
-                    .and_then(|until| until.parse::<u64>().ok())
-                    .is_some_and(|until| until > now)
+                // its forward is evaluated again. An unreadable
+                // cooldown waits (see `still_waiting`).
+                && !crate::queue::still_waiting(record.cooldown_until.as_deref(), now)
                 // A deferred record waits out its retry: a failed
                 // read or filing is re-evaluated only after the
-                // hour is up.
-                && !record
-                    .submitter_retry_after
-                    .as_deref()
-                    .and_then(|until| until.parse::<u64>().ok())
-                    .is_some_and(|until| until > now)
+                // hour is up. An unreadable retry waits too.
+                && !crate::queue::still_waiting(record.submitter_retry_after.as_deref(), now)
         })
         .filter_map(|record| {
             let binding = record.binding.as_ref()?;
@@ -1186,7 +1220,16 @@ fn run_forward_evaluations(
                     forward: true,
                 });
             }
-            ForwardOutcome::Skipped => report.forwards_skipped += 1,
+            ForwardOutcome::Skipped(reason) => {
+                report.forwards_skipped += 1;
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: candidate.package.clone(),
+                    outcome: "skipped".to_string(),
+                    reason,
+                    sr_id: None,
+                    forward: true,
+                });
+            }
             ForwardOutcome::AuthFailed => {
                 // Auth stops the whole run with an error: every
                 // further evaluation would fail the same way, and
@@ -1227,16 +1270,12 @@ fn evaluate_forward_for_record(
             if is_auth_error(&err) {
                 return Ok(ForwardOutcome::AuthFailed);
             }
-            set_submitter_retry(
-                queue,
-                candidate,
-                &format!(
-                    "cannot read the forward state for {}: {err}",
-                    candidate.package
-                ),
-                dry_run,
-            )?;
-            return Ok(ForwardOutcome::Skipped);
+            let reason = format!(
+                "cannot read the forward state for {}: {err}",
+                candidate.package
+            );
+            set_submitter_retry(queue, candidate, &reason, dry_run)?;
+            return Ok(ForwardOutcome::Skipped(reason));
         }
     };
     {
@@ -1524,7 +1563,7 @@ fn build_forward_input_with_role(
     let mut open_foreign = false;
     for open_id in &open_ids {
         let request = gateway.show_request(open_id)?;
-        if !is_forward_to_factory(&request) {
+        if !is_forward_to_factory(&request, &candidate.devel_project) {
             continue;
         }
         if request.creator == acting_login {
@@ -1539,15 +1578,19 @@ fn build_forward_input_with_role(
     // no geectl leaf exposes), a declined foreign one is
     // FOREIGN-DECLINED either way (both ask). A truncated page
     // fails the state closed.
-    let (declined, declined_truncated) =
-        search_requests(gateway, &candidate.package, &[RequestState::Declined])?;
+    let (declined, declined_truncated) = search_requests(
+        gateway,
+        &candidate.devel_project,
+        &candidate.package,
+        &[RequestState::Declined],
+    )?;
     if declined_truncated {
         return Ok(None);
     }
     let mut declined_own = false;
     let mut declined_foreign = false;
     for request in &declined {
-        if !is_forward_to_factory(request) {
+        if !is_forward_to_factory(request, &candidate.devel_project) {
             continue;
         }
         if request.creator == acting_login {
@@ -1561,9 +1604,15 @@ fn build_forward_input_with_role(
     // `factory_ever_held` unknown (the decision fails closed to
     // UNKNOWN for a package new to Factory); a found forward still
     // counts.
-    let (accepted, accepted_truncated) =
-        search_requests(gateway, &candidate.package, &[RequestState::Accepted])?;
-    let accepted_forward = accepted.iter().any(is_forward_to_factory);
+    let (accepted, accepted_truncated) = search_requests(
+        gateway,
+        &candidate.devel_project,
+        &candidate.package,
+        &[RequestState::Accepted],
+    )?;
+    let accepted_forward = accepted
+        .iter()
+        .any(|request| is_forward_to_factory(request, &candidate.devel_project));
     let factory_ever_held = if accepted_truncated {
         None
     } else {
@@ -1607,27 +1656,48 @@ fn build_forward_input_with_role(
 }
 
 /// The forward state of one request: a submit action targeting
-/// Factory. Other actions (deletes, role grants) are not forwards.
-fn is_forward_to_factory(request: &Request) -> bool {
+/// Factory, from the devel project or a branch of it. Other actions
+/// (deletes, role grants) are not forwards, and a same-named package
+/// forwarded from another devel project is not this package's
+/// forward.
+fn is_forward_to_factory(request: &Request, devel_project: &str) -> bool {
     request.actions.iter().any(|action| {
-        matches!(action, RequestAction::Submit { target_project: Some(target), .. } if target == FACTORY_PROJECT)
+        matches!(action, RequestAction::Submit { target_project: Some(target), source_project, .. } if target == FACTORY_PROJECT && is_branch_of(source_project, devel_project))
     })
 }
 
 /// One page of requests for a package in the given states, with its
-/// truncation flag. A failed search is an error: the caller decides
-/// whether it reads UNKNOWN or defers the candidate.
+/// truncation flag. The search scopes by source package and the
+/// results filter by source project, like the hygiene
+/// ever-integrated check: a same-named package forwarded from
+/// another devel project must not poison this package's Forwarded
+/// and Declined verdicts. A failed search is an error: the caller
+/// decides whether it reads UNKNOWN or defers the candidate.
 fn search_requests(
     gateway: &dyn ObsGateway,
+    devel_project: &str,
     package: &str,
     states: &[RequestState],
 ) -> Result<(Vec<Request>, bool), GeectlError> {
     let mut search = RequestSearch::new();
-    search = search.packages(vec![package.to_string()]);
+    search = search.source_packages(vec![package.to_string()]);
     search = search.states(states.to_vec());
     search = search.limit(100);
     let found = gateway.search_requests(&search)?;
     let truncated = found.len() >= 100;
+    let found = found
+        .into_iter()
+        .filter(|request| {
+            request.actions.iter().any(|action| match action {
+                RequestAction::Submit {
+                    source_project,
+                    source_package,
+                    ..
+                } => source_package == package && is_branch_of(source_project, devel_project),
+                _ => false,
+            })
+        })
+        .collect();
     Ok((found, truncated))
 }
 
@@ -1758,13 +1828,13 @@ fn file_forward(
     // The daily SR cap bounds the run: forwards stop when the cap
     // is reached.
     if queue.srs_filed_today() as u32 >= config.daily_sr_cap {
-        return Ok(ForwardOutcome::Skipped);
+        return Ok(ForwardOutcome::Skipped("daily SR cap reached".to_string()));
     }
     let payload = match build_forward_payload(gateway, candidate, original) {
         Ok(payload) => payload,
         Err(ForwardBuildError::Retryable(reason)) => {
             set_submitter_retry(queue, candidate, &reason, dry_run)?;
-            return Ok(ForwardOutcome::Skipped);
+            return Ok(ForwardOutcome::Skipped(reason));
         }
         Err(ForwardBuildError::Fatal(reason)) => {
             let mut reviews = ReviewQueue::new(queue);
@@ -1861,13 +1931,9 @@ fn file_forward(
                 save_reviews(&mut reviews, dry_run)?;
                 return Ok(ForwardOutcome::Escalated(reason));
             }
-            set_submitter_retry(
-                queue,
-                candidate,
-                &format!("filing the forward for {} failed: {err}", candidate.package),
-                dry_run,
-            )?;
-            Ok(ForwardOutcome::Skipped)
+            let reason = format!("filing the forward for {} failed: {err}", candidate.package);
+            set_submitter_retry(queue, candidate, &reason, dry_run)?;
+            Ok(ForwardOutcome::Skipped(reason))
         }
     }
 }
@@ -1932,8 +1998,8 @@ fn build_forward_payload(
                 return Err(ForwardBuildError::AuthFailed);
             }
             return Err(ForwardBuildError::Retryable(format!(
-                "cannot build the forward for {}: cannot re-list the devel tree: {err}",
-                candidate.package
+                "cannot build the forward for {}: cannot re-list the devel tree in {}: {err}",
+                candidate.package, candidate.devel_project
             )));
         }
     };
@@ -1947,9 +2013,19 @@ fn build_forward_payload(
             if is_auth_error(&err) {
                 return Err(ForwardBuildError::AuthFailed);
             }
+            if err.kind() == ErrorKind::NotFound {
+                // The pinned revision is gone: retrying reads the
+                // same immutable revision and fails the same way
+                // forever, so the forward escalates like the
+                // missing `.changes` arm below.
+                return Err(ForwardBuildError::Fatal(format!(
+                    "cannot build the forward for {}: the devel tree at the reviewed revision {head} is gone",
+                    candidate.package
+                )));
+            }
             return Err(ForwardBuildError::Retryable(format!(
-                "cannot build the forward for {}: cannot list the devel tree at the reviewed revision {head}: {err}",
-                candidate.package
+                "cannot build the forward for {}: cannot list the devel tree in {} at the reviewed revision {head}: {err}",
+                candidate.package, candidate.devel_project
             )));
         }
     };
@@ -1977,8 +2053,8 @@ fn build_forward_payload(
                 return Err(ForwardBuildError::AuthFailed);
             }
             return Err(ForwardBuildError::Retryable(format!(
-                "cannot build the forward for {}: cannot read the devel .changes file: {err}",
-                candidate.package
+                "cannot build the forward for {}: cannot read the devel .changes file in {} at the reviewed revision {head}: {err}",
+                candidate.package, candidate.devel_project
             )));
         }
     };
@@ -2067,7 +2143,14 @@ pub fn latest_changes_entry(changes: &str) -> Option<String> {
 pub fn cves_in_changes_entry(entry: &str) -> Vec<CveId> {
     let mut cves = Vec::new();
     for token in entry.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-        let Some(rest) = token.strip_prefix("CVE-") else {
+        // The prefix folds case: a lowercase `cve-` id names the
+        // same CVE the canonical parser normalizes (see
+        // `CveId::parse`), so forwards keep their CVE metadata.
+        let Some(rest) = token
+            .get(..4)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("cve-"))
+            .map(|_| &token[4..])
+        else {
             continue;
         };
         let Some((year, number)) = rest.split_once('-') else {
@@ -2884,6 +2967,18 @@ mod tests {
     }
 
     #[test]
+    fn cves_in_changes_entry_folds_lowercase_cve() {
+        // A lowercase id names the same CVE the canonical parser
+        // normalizes: forwards keep their CVE metadata instead of
+        // dropping the id at the prefix check.
+        let entry = "- Fix cve-2026-12345 and CVE-2026-12345, see Cve-2026-99999.";
+        let cves = cves_in_changes_entry(entry);
+        assert_eq!(cves.len(), 2);
+        assert_eq!(cves[0].to_string(), "CVE-2026-12345");
+        assert_eq!(cves[1].to_string(), "CVE-2026-99999");
+    }
+
+    #[test]
     fn spec_version_uses_the_canonical_parser() {
         // The forward path reads versions through the one canonical
         // reader now: a trailing comment is never part of the
@@ -3021,6 +3116,230 @@ mod tests {
         assert_eq!(
             gateway.workflow_reviewers_calls(),
             vec![("devel:languages:python".to_string(), "foo".to_string())]
+        );
+    }
+
+    fn foreign_request_xml(state: &str) -> String {
+        format!(
+            r#"<request id="2001" creator="bob">
+  <action type="submit">
+    <source project="devel:other" package="foo" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="{state}" who="bob" when="2026-12-01T00:00:00" />
+  <description>Update foo to 2.0</description>
+</request>"#
+        )
+    }
+
+    #[test]
+    fn forward_foreign_same_name_forward_does_not_poison() {
+        // A same-named package forwarded from another devel
+        // project — one accepted, one declined — must not poison
+        // this package's Forwarded and Declined verdicts: the
+        // forward still files.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        gateway.search_requests = Ok(vec![
+            parse_request(&foreign_request_xml("accepted")).expect("parse foreign accepted"),
+            parse_request(&foreign_request_xml("declined")).expect("parse foreign declined"),
+        ]);
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 1);
+    }
+
+    #[test]
+    fn forward_unparsable_cooldown_and_retry_wait() {
+        // An unreadable cooldown or retry waits (fail-closed):
+        // the candidate is not evaluated this cycle.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.cooldown_until = Some("not-a-number".to_string());
+        record.submitter_retry_after = Some("also-not-a-number".to_string());
+        queue.reviews_mut().push(record);
+        let gateway = forward_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 0);
+        assert_eq!(report.forwards_filed, 0);
+    }
+
+    #[test]
+    fn direct_unparsable_retry_after_waits() {
+        // An unreadable direct backoff waits (fail-closed): the
+        // filing is not filed this cycle, and the skip is recorded
+        // as an outcome row so the pipeline fold counts it.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        let mut filing = submit_filing(tree);
+        filing.retry_after = Some("not-a-number".to_string());
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("retry backoff"),
+            "skip names the backoff: {}",
+            report.outcomes[0].reason
+        );
+        assert!(
+            queue
+                .entries()
+                .iter()
+                .find(|entry| entry.package == "foo")
+                .expect("entry")
+                .pending_filing
+                .is_some(),
+            "the filing stays for the next run"
+        );
+    }
+
+    #[test]
+    fn direct_deleted_branch_listing_drops_filing_as_stale() {
+        // A deleted branch project or fork branch (NotFound on the
+        // tree re-read) drops the filing as Stale, so the worker
+        // rebuilds it next cycle instead of deferring hourly
+        // forever.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no such package"));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(
+            entry.pending_filing.is_none(),
+            "the filing drops so the worker rebuilds it"
+        );
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn forward_pinned_rev_gone_escalates() {
+        // The devel tree at the reviewed revision is gone
+        // (NotFound on the pinned re-read): the forward escalates
+        // as Fatal instead of retrying a tree that no longer
+        // exists.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.source_files_at_rev_err_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "1".to_string(),
+            ),
+            GeectlError::new(ErrorKind::NotFound, "no such revision"),
+        );
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(
+            report.outcomes[0].forward,
+            "the escalation carries the forward marker"
         );
     }
 
