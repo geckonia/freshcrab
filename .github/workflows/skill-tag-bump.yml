@@ -21,9 +21,10 @@ on:
     - cron: '0 7 * * MON'
   workflow_dispatch:
 
+# GITHUB_TOKEN is read-only here: every write (push, PR open/edit)
+# authenticates with the PAT.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 # One bump at a time; a superseded run is cancelled.
 concurrency:
@@ -34,19 +35,23 @@ jobs:
   bump:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # The default branch, for the PR base. Never hardcode `main`.
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Push the bump branch with the PAT, not GITHUB_TOKEN: a
-          # push the PAT creates triggers workflows.
-          token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+          # No persisted credential: the PAT must not sit in
+          # .git/config. The PR step authenticates git with the
+          # PAT itself, only for the push.
+          persist-credentials: false
 
       - name: Check bump token is configured
         env:
           BUMP_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
         run: |
           if [ -z "${BUMP_TOKEN}" ]; then
-            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on geckonia/freshcrab and store it as SKILL_TAG_BUMP_PAT."
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on ${{ github.repository }} and store it as SKILL_TAG_BUMP_PAT."
             exit 1
           fi
 
@@ -102,6 +107,10 @@ jobs:
           GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
         run: |
           set -euo pipefail
+          # Authenticate git with the PAT for this step only (release.yml
+          # precedent): the checkout persisted no credential, so the push
+          # below needs it.
+          gh auth setup-git --hostname github.com
           latest="${{ steps.check.outputs.latest }}"
           current="${{ steps.check.outputs.current }}"
           sha="${{ steps.check.outputs.sha }}"
@@ -176,7 +185,7 @@ jobs:
           done
           if [ -z "${pr_list_ok}" ]; then echo "failed to list PRs for ${branch} after 3 attempts" >&2; exit 1; fi
           if [ -z "${pr}" ]; then
-            pr_url=$(gh pr create --base main --title "chore: bump opensuse-packaging-skill to ${latest}" --body "New tagged release ${latest} of openSUSE/openSUSE-packaging-skill.")
+            pr_url=$(gh pr create --base "${DEFAULT_BRANCH}" --title "chore: bump opensuse-packaging-skill to ${latest}" --body "New tagged release ${latest} of openSUSE/openSUSE-packaging-skill.")
             echo "opened PR: ${pr_url}"
           else
             echo "reusing PR #${pr}"

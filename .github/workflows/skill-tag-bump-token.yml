@@ -3,10 +3,21 @@
 # the workflow that relies on it lands. This check fails while the
 # secret is missing and passes once it exists. It never runs the bump
 # logic and never touches the scheduled run.
+#
+# Runs on pull_request_target, not pull_request: the step carries the
+# PAT, and pull_request would execute the PR-head version of this file
+# with the secret — a branch editing this file could exfiltrate it.
+# pull_request_target executes the base-branch version instead, so an
+# edited file in the PR never runs with the secret. The paths filter
+# still gates the trigger.
+#
+# Advisory only, never a required check: this workflow runs solely on
+# pull_request_target events whose paths touch the two workflow files,
+# so on any other PR it never reports at all.
 name: Check skill-tag-bump token configured
 
 on:
-  pull_request:
+  pull_request_target:
     paths:
       - .github/workflows/skill-tag-bump.yml
       - .github/workflows/skill-tag-bump-token.yml
@@ -27,6 +38,6 @@ jobs:
           BUMP_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
         run: |
           if [ -z "${BUMP_TOKEN}" ]; then
-            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on geckonia/freshcrab and store it as SKILL_TAG_BUMP_PAT."
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on ${{ github.repository }} and store it as SKILL_TAG_BUMP_PAT."
             exit 1
           fi
