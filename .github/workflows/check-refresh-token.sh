@@ -94,7 +94,7 @@ for attempt in 1 2 3; do
   # fail fast) from a transient API failure (retry). gh api exits
   # non-zero on any HTTP error without surfacing the status, so an
   # expired PAT read as "API unreachable" after 3 tries.
-  code="$(curl -s --connect-timeout 10 --max-time 30 -D "${hdr_file}" -o "${resp_file}" -w '%{http_code}' "https://api.github.com/repos/${REPOSITORY}" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" || true)"
+  code="$(curl -sS --connect-timeout 10 --max-time 30 -D "${hdr_file}" -o "${resp_file}" -w '%{http_code}' "https://api.github.com/repos/${REPOSITORY}" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" || true)"
   case "${code}" in
     200)
       # jq's status is captured separately: a parse failure is an
@@ -149,7 +149,7 @@ payload="$(jq -n --arg head "__lockfile-refresh-scope-probe~__" --arg base "${DE
 for attempt in 1 2 3; do
   # curl, not gh api: the probe needs the HTTP status code (403 vs
   # 422) and gh api does not surface it.
-  code="$(curl -s --connect-timeout 10 --max-time 30 -D "${hdr_file}" -o "${resp_file}" -w '%{http_code}' -X POST "https://api.github.com/repos/${REPOSITORY}/pulls" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -d "${payload}" || true)"
+  code="$(curl -sS --connect-timeout 10 --max-time 30 -D "${hdr_file}" -o "${resp_file}" -w '%{http_code}' -X POST "https://api.github.com/repos/${REPOSITORY}/pulls" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -d "${payload}" || true)"
   case "${code}" in
     422)
       # Authorized: validation failed on the nonexistent head. The
