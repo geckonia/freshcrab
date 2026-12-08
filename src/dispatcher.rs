@@ -1044,6 +1044,16 @@ impl<'a> Dispatcher<'a> {
                 self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
                 continue;
             }
+            // The batch clone predates the lock: refresh the entry
+            // from the store, so the worker's handoff record reads
+            // the lock just taken (worker identity, time remainder)
+            // instead of the pre-lock clone, which carries no lock.
+            // In dry-run the lock never lands, so the refresh reads
+            // back the same unlocked entry.
+            let entry = queue
+                .find(&entry.package)
+                .cloned()
+                .unwrap_or_else(|| entry.clone());
             report.dispatched += 1;
             // Whether this entry routed a handoff record: the
             // outage stop-gap reads it below (a probe clears the
@@ -1062,7 +1072,7 @@ impl<'a> Dispatcher<'a> {
             // used to do this inline; the shared cleanup is the same
             // pattern for every arm.
             let outcome_result: Result<(), QueueError> = (|| {
-                match self.worker.run(entry, queue) {
+                match self.worker.run(&entry, queue) {
                     WorkerOutcome::Skipped { reason } => {
                         // Already handled (devel already new, or an open SR
                         // targets it): nothing to file, mark done. The cap
@@ -5484,6 +5494,44 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn dispatch_stuck_handoff_reads_the_lock_just_taken() {
+        // The worker builds its handoff record from the entry it is
+        // handed: that entry must carry the lock this dispatch just
+        // took, so the record names the dispatcher and carries the
+        // remainder of the item's reclaim window — not the pre-lock
+        // clone, which names a bare worker and carries no remainder.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = StuckWorker;
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 1);
+        let record = queue.find("foo").unwrap().handoff.as_ref().unwrap();
+        assert_eq!(record.worker, "dispatcher");
+        let remaining = record.time_remaining_secs.unwrap();
+        assert!(
+            (3500..=3600).contains(&remaining),
+            "remainder {remaining} is not the fresh lock window"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     /// A worker that stops mid-item on a fresh unknown every time:
