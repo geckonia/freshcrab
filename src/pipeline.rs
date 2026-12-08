@@ -22,8 +22,9 @@
 
 use crate::config::Config;
 use crate::discovery::{
-    fetch_final_states, reviewer_discovery_split, split_repository, GateError, GateInput,
-    LegOutcome, ProjectMetaRead, ReviewerDiscovery, ReviewerRoleRead,
+    classify_github, classify_gitlab, discover_leg, fetch_final_states, reviewer_discovery_split,
+    split_repository, GateError, GateInput, LegOutcome, ProjectMetaRead, ReviewRow,
+    ReviewerDiscovery, ReviewerRoleRead,
 };
 use crate::dispatcher::Dispatcher;
 use crate::dispatcher::GateSource;
@@ -44,6 +45,9 @@ use crate::review_queue::{
     post_comments, refresh_signals, request_changes, review_stage_ready, ActionBudget, Instance,
     InstanceScan, PullRequestSource, ReviewStage,
 };
+use crate::sources::github::GitHubSource;
+use crate::sources::gitlab::GitLabSource;
+use crate::sources::{ForgeSource, PollScope};
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
@@ -297,6 +301,7 @@ fn maintenance_gitea_client<'a>(
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
+    http: &dyn crate::http::HttpClient,
     credentials: &Option<Credentials>,
     obs: &geectl::obs::ObsClient,
     factory: &FactoryClient,
@@ -542,8 +547,22 @@ pub fn run_pipeline_once(
     // On failure both stages log loudly and continue with no
     // instances, like before.
     let instance_scan = enumerate_instances();
+    // The GitHub/GitLab sources for reviewer discovery, built
+    // from the config's forges entries and the environment tokens
+    // (see `github_discovery_source`): the sources borrow the
+    // shared HTTP client, so they live in this scope and the
+    // discovery call below borrows them.
+    let github = github_discovery_source(http, config);
+    let gitlab = gitlab_discovery_source(http, config);
     let (identities, fresh_discovery, discovery_save_failed) = match &instance_scan {
-        Ok(scan) => run_reviewer_discovery(geectl_http, &mut *queue, dry_run, scan.clone()),
+        Ok(scan) => run_reviewer_discovery(
+            geectl_http,
+            github.as_ref(),
+            gitlab.as_ref(),
+            &mut *queue,
+            dry_run,
+            scan.clone(),
+        ),
         Err(e) => {
             eprintln!("reviewer discovery: cannot enumerate instances: {e}");
             (InstanceIdentities::new(), None, false)
@@ -1241,9 +1260,28 @@ fn bucket_items(
         .collect()
 }
 
+/// The stored bucket items for a GitHub/GitLab leg's rows: the
+/// reference plus the target package the gate matches on. The
+/// package comes from the strict `split_repository`, like
+/// `bucket_items`: an unparsable target stores `""` — the existing
+/// fail-closed encoding, which the gate matches to every package,
+/// so an item whose target cannot be read never files over
+/// silently.
+fn review_bucket_items(rows: &[ReviewRow]) -> Vec<ReviewerDiscoveryBucketItem> {
+    rows.iter()
+        .map(|row| ReviewerDiscoveryBucketItem {
+            reference: row.reference.clone(),
+            package: split_repository(&row.target)
+                .map(|(_, package)| package)
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect()
+}
+
 /// An explicit unknown reviewer-discovery entry for an instance
 /// this run could not scan: empty buckets, `complete` false, and
-/// the reason in both leg strings and `unknown_items`, so the
+/// the reason in all four leg strings and `unknown_items`, so the
 /// dispatch gate fails closed on it instead of reading the
 /// previous run's buckets — or an empty list — as current.
 fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryInstance {
@@ -1256,6 +1294,8 @@ fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryIns
         user: String::new(),
         obs_leg: format!("unknown: {reason}"),
         gitea_leg: format!("unknown: {reason}"),
+        github_leg: format!("unknown: {reason}"),
+        gitlab_leg: format!("unknown: {reason}"),
         unknown_items: vec![reason.to_string()],
         warnings: vec![format!(
             "reviewer discovery: {} skipped: {reason}",
@@ -1299,13 +1339,21 @@ fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryIns
 /// config file. Also returns this run's fresh record, for the
 /// dispatch gate: a dry run never persists it, so the gate reads
 /// it from here, not the store.
+/// `github` / `gitlab` are the direct sources the caller built
+/// from the config's forges entries (`None` when the forge is not
+/// configured: the leg stays at its default `Known`, it is not an
+/// arm of this deployment). A listed forge without a token still
+/// builds: its poll reads `NotConfigured` and the leg reads
+/// UNKNOWN, never "nothing pending".
 fn run_reviewer_discovery(
     geectl_http: &dyn geectl::http::HttpClient,
+    github: Option<&GitHubSource<'_>>,
+    gitlab: Option<&GitLabSource<'_>>,
     queue: &mut Queue,
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
 ) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>, bool) {
-    run_reviewer_discovery_with(geectl_http, queue, dry_run, scan)
+    run_reviewer_discovery_with(geectl_http, github, gitlab, queue, dry_run, scan)
 }
 
 /// The reviewer-discovery record the dispatch gate reads: this
@@ -1442,8 +1490,8 @@ fn devel_project_with_retry(
 /// package names: the row cap allows ten rows per name (at least
 /// the unscoped 50), and the detail budget allows four reads per
 /// kept row in each leg (one show plus up to three follow-up
-/// reads), shared across both legs — eight reads per kept row in
-/// total. The budgets are derived from the queued set size, never
+/// reads), shared across all four legs — eight reads per kept row
+/// in total. The budgets are derived from the queued set size, never
 /// uncapped: the search still returns every open row on the
 /// instance, and fetching the detail for each of them would
 /// exhaust rate limits and stall dispatch.
@@ -1452,8 +1500,93 @@ fn scoped_discovery_budgets(set_len: usize) -> (usize, usize) {
     (rows, rows.saturating_mul(8))
 }
 
+/// One direct source's polled rows for this run, shared across
+/// alias groups: the listing, or its failure, and whether the
+/// poll truncated at the row cap.
+struct PolledForgeRows {
+    rows: Result<Vec<ReviewRow>, String>,
+    truncated: bool,
+}
+
+/// Poll one direct source for this run's reviewer-discovery rows,
+/// capped at the discovery row cap: the poll fetches at most the
+/// rows the legs can keep. The rows are `ReviewRow`s built from
+/// the polled items, so the classifiers read the asks off the
+/// list instead of a per-row detail read. `None` when the forge
+/// is not configured: the caller skips the arm and the leg stays
+/// `Known`. A poll failure is kept as the listing error — the leg
+/// reads UNKNOWN from it, never an empty list — and is logged
+/// loudly here, once per run: the leg's own no-identity reason
+/// does not name why the poll failed.
+fn poll_forge_rows<S: ForgeSource>(
+    source: Option<&S>,
+    row_limit: usize,
+) -> Option<PolledForgeRows> {
+    let source = source?;
+    let polled = match source.poll(&PollScope {
+        repositories: Vec::new(),
+        limit: Some(row_limit),
+    }) {
+        Ok(page) => PolledForgeRows {
+            rows: Ok(page.items.iter().map(ReviewRow::from).collect()),
+            truncated: page.truncated,
+        },
+        Err(error) => PolledForgeRows {
+            rows: Err(error.to_string()),
+            truncated: false,
+        },
+    };
+    if let Err(reason) = &polled.rows {
+        eprintln!(
+            "reviewer discovery: {} poll failed: {reason}",
+            source.kind().as_str()
+        );
+    }
+    Some(polled)
+}
+
+/// The GitHub source reviewer discovery polls, when the config
+/// lists a GitHub forge: the first `github` forges entry, on its
+/// instance host, over the configured `github_repos`. `None` when
+/// no GitHub forge is configured: the leg stays at its default
+/// `Known`, it is not an arm of this deployment. A listed forge
+/// without a token still builds: its poll reads `NotConfigured`
+/// and the leg reads UNKNOWN, never "nothing pending".
+fn github_discovery_source<'a>(
+    http: &'a dyn crate::http::HttpClient,
+    config: &Config,
+) -> Option<GitHubSource<'a>> {
+    let entry = config.forges.iter().find(|entry| entry.forge == "github")?;
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    Some(GitHubSource::new(
+        http,
+        &entry.instance,
+        &config.github_repos,
+        token,
+    ))
+}
+
+/// The GitLab source reviewer discovery polls, when the config
+/// lists a GitLab forge: the first `gitlab` forges entry, on its
+/// instance host. `None` when no GitLab forge is configured, and
+/// a listed forge without a token still builds, like GitHub.
+fn gitlab_discovery_source<'a>(
+    http: &'a dyn crate::http::HttpClient,
+    config: &Config,
+) -> Option<GitLabSource<'a>> {
+    let entry = config.forges.iter().find(|entry| entry.forge == "gitlab")?;
+    let token = std::env::var("GITLAB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    Some(GitLabSource::new(http, &entry.instance, token))
+}
+
 fn run_reviewer_discovery_with(
     geectl_http: &dyn geectl::http::HttpClient,
+    github: Option<&GitHubSource<'_>>,
+    gitlab: Option<&GitLabSource<'_>>,
     queue: &mut Queue,
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
@@ -1473,7 +1606,7 @@ fn run_reviewer_discovery_with(
     // requests, so the row cap allows ten rows per name (at
     // least the unscoped 50); the detail budget allows four
     // reads per kept row in each leg (one show plus up to three
-    // follow-up reads), shared across both legs. A leg dropping
+    // follow-up reads), shared across all four legs. A leg dropping
     // any row at its cap still reads Truncated and warns loudly,
     // never silently drops rows: a dropped tail row is unproven,
     // its summary may predate a retarget into scope. Unscoped
@@ -1498,7 +1631,7 @@ fn run_reviewer_discovery_with(
     // Alias is documented as not-identity, so the entries merge
     // by alias: the OBS leg runs on the entry carrying OBS
     // credentials, the Gitea leg on the entry carrying Gitea
-    // credentials, and the merged record carries both legs.
+    // credentials, and the merged record carries all four legs.
     // Without the merge the second entry's identity overwrites
     // the first in `identities`, and the gate's filing filter
     // matches both records — each UNKNOWN on its missing arm —
@@ -1514,6 +1647,21 @@ fn run_reviewer_discovery_with(
             None => groups.push((instance.alias.clone(), vec![instance])),
         }
     }
+    // The GitHub/GitLab arms poll once per run, not once per alias
+    // group: the sources are single-instance (one host per forge),
+    // so every group classifies the same rows, and the GitHub team
+    // membership cache is shared across groups. No poll when there
+    // is no group to classify for.
+    let github_rows = if groups.is_empty() {
+        None
+    } else {
+        poll_forge_rows(github, row_limit)
+    };
+    let gitlab_rows = if groups.is_empty() {
+        None
+    } else {
+        poll_forge_rows(gitlab, row_limit)
+    };
     for (alias, members) in &groups {
         // One client per arm, and one acting login per arm: the
         // OBS leg drops the OBS identity's own items, the Gitea
@@ -1523,7 +1671,11 @@ fn run_reviewer_discovery_with(
         // error, never "nothing pending". Each arm is built from
         // the first member carrying credentials for it, so the OBS
         // leg reads on the OBS URL and the Gitea leg on the Gitea
-        // URL, never both on one entry's URL.
+        // URL, never both on one entry's URL. The GitHub/GitLab
+        // arms are not built from members: their sources are
+        // single-instance for the run, and their identities come
+        // from the sources' identity reads (the poll that listed
+        // this run's rows).
         let mut obs = None;
         let mut gitea = None;
         for entry in members {
@@ -1548,8 +1700,15 @@ fn run_reviewer_discovery_with(
             .iter()
             .find(|entry| entry.gitea_credentials.is_some())
             .and_then(|entry| acting_login(&gitea_client, PullRequestBackend::Gitea, entry));
+        let github_user = github.and_then(|source| source.identity_login());
+        let gitlab_user = gitlab.and_then(|source| source.identity_username());
         identities.insert(alias.clone(), (obs_user.clone(), gitea_user.clone()));
-        let Some(user) = obs_user.clone().or(gitea_user.clone()) else {
+        let Some(user) = obs_user
+            .clone()
+            .or(gitea_user.clone())
+            .or(github_user.clone())
+            .or(gitlab_user.clone())
+        else {
             // No acting identity: own items cannot be dropped, so
             // the buckets would be meaningless — record the miss
             // loudly and skip the instance, never an empty list.
@@ -1557,12 +1716,12 @@ fn run_reviewer_discovery_with(
             // dropping the instance would leave the previous run's
             // buckets standing as if they were current.
             eprintln!(
-                "reviewer discovery: {} skipped: no acting identity on either arm",
+                "reviewer discovery: {} skipped: no acting identity on any arm",
                 strip_newlines(alias)
             );
             instances.push(unknown_discovery_instance(
                 alias,
-                "no acting identity on either arm",
+                "no acting identity on any arm",
             ));
             continue;
         };
@@ -1571,7 +1730,12 @@ fn run_reviewer_discovery_with(
             Some(obs) => obs,
             None => &no_meta,
         };
-        let discovery: ReviewerDiscovery = reviewer_discovery_split(
+        // One detail budget across all four legs: the GitHub
+        // classifier's team-membership reads draw from the same
+        // counter the OBS/Gitea classifiers do, so the run never
+        // spends past the derived budget on any leg.
+        let mut lookups = 0usize;
+        let mut discovery: ReviewerDiscovery = reviewer_discovery_split(
             &obs_client,
             &gitea_client,
             meta,
@@ -1579,8 +1743,70 @@ fn run_reviewer_discovery_with(
             gitea_user.as_deref(),
             row_limit,
             max_detail_lookups,
+            &mut lookups,
             Some(&packages),
         );
+        // The GitHub/GitLab arms run alongside the OBS/Gitea arms
+        // on the same shared budget, over the rows polled once
+        // for the run. A forge with no source is not an arm of
+        // this deployment: its leg stays at the default `Known`,
+        // it is never read as a failure. A listed forge whose
+        // poll failed has no identity, so its leg reads UNKNOWN
+        // from the driver, never an empty list — the poll failure
+        // itself was already logged loudly when it was polled.
+        // A truncated poll reads `Truncated`, never a complete
+        // list the poll never saw.
+        if let (Some(source), Some(polled)) = (github, &github_rows) {
+            discovery.github_leg = discover_leg(
+                || polled.rows.clone(),
+                "github",
+                "GitHub",
+                github_user.as_deref(),
+                row_limit,
+                Some(&packages),
+                &mut discovery,
+                &mut |acting_user, row, leg_discovery| {
+                    classify_github(
+                        source,
+                        acting_user,
+                        row,
+                        &mut lookups,
+                        max_detail_lookups,
+                        Some(&packages),
+                        leg_discovery,
+                    );
+                },
+            );
+            if polled.truncated && matches!(discovery.github_leg, LegOutcome::Known) {
+                let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
+                discovery.github_leg = LegOutcome::Truncated { shown };
+                discovery.warnings.push(format!(
+                    "WARNING: github reviewer-discovery leg truncated: poll truncated at {row_limit}: more items may exist"
+                ));
+            }
+        }
+        if let Some(polled) = &gitlab_rows {
+            discovery.gitlab_leg = discover_leg(
+                || polled.rows.clone(),
+                "gitlab",
+                "GitLab",
+                gitlab_user.as_deref(),
+                row_limit,
+                Some(&packages),
+                &mut discovery,
+                &mut |acting_user, row, leg_discovery| {
+                    classify_gitlab(acting_user, row, Some(&packages), leg_discovery);
+                },
+            );
+            if polled.truncated && matches!(discovery.gitlab_leg, LegOutcome::Known) {
+                let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
+                discovery.gitlab_leg = LegOutcome::Truncated { shown };
+                discovery.warnings.push(format!(
+                    "WARNING: gitlab reviewer-discovery leg truncated: poll truncated at {row_limit}: more items may exist"
+                ));
+            }
+        }
+        discovery.user = user.clone();
         let complete = discovery.is_complete();
         // The warnings already carry their own `WARNING: `
         // prefix — no second one — and the leg reasons are
@@ -1601,13 +1827,17 @@ fn run_reviewer_discovery_with(
             );
         }
         eprintln!(
-            "reviewer discovery: {} obs={} gitea={} buckets A={} B={} C={} unknown={} complete={complete}",
+            "reviewer discovery: {} obs={} gitea={} github={} gitlab={} buckets A={} B={} C={} github={} gitlab={} unknown={} complete={complete}",
             strip_newlines(alias),
             strip_newlines(&leg_string(&discovery.obs_leg)),
             strip_newlines(&leg_string(&discovery.gitea_leg)),
+            strip_newlines(&leg_string(&discovery.github_leg)),
+            strip_newlines(&leg_string(&discovery.gitlab_leg)),
             discovery.bucket_a.len(),
             discovery.bucket_b.len(),
             discovery.bucket_c.len(),
+            discovery.bucket_github.len(),
+            discovery.bucket_gitlab.len(),
             discovery.unknown_items.len(),
         );
         if !complete {
@@ -1621,9 +1851,13 @@ fn run_reviewer_discovery_with(
             user,
             obs_leg: strip_newlines(&leg_string(&discovery.obs_leg)),
             gitea_leg: strip_newlines(&leg_string(&discovery.gitea_leg)),
+            github_leg: strip_newlines(&leg_string(&discovery.github_leg)),
+            gitlab_leg: strip_newlines(&leg_string(&discovery.gitlab_leg)),
             bucket_a: bucket_items(&discovery.bucket_a),
             bucket_b: bucket_items(&discovery.bucket_b),
             bucket_c: bucket_items(&discovery.bucket_c),
+            bucket_github: review_bucket_items(&discovery.bucket_github),
+            bucket_gitlab: review_bucket_items(&discovery.bucket_gitlab),
             unknown_items: discovery
                 .unknown_items
                 .iter()
@@ -3831,10 +4065,16 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new();
-        let (identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            None,
+            None,
+            &mut queue,
+            &dry_run,
+            unscannable_scan(),
+        );
         assert!(!save_failed, "healthy-path discovery save succeeds");
-        // No acting identity on either arm: the map still names
+        // No acting identity on any arm: the map still names
         // the instance, with nothing resolved.
         assert_eq!(identities.get("api"), Some(&(None, None)));
         // The fresh record is returned for the dispatch gate,
@@ -3851,9 +4091,13 @@ mod discovery_tests {
             assert!(instance.bucket_a.is_empty());
             assert!(instance.bucket_b.is_empty());
             assert!(instance.bucket_c.is_empty());
+            assert!(instance.bucket_github.is_empty());
+            assert!(instance.bucket_gitlab.is_empty());
             assert!(!instance.unknown_items.is_empty());
             assert!(instance.obs_leg.starts_with("unknown:"));
             assert!(instance.gitea_leg.starts_with("unknown:"));
+            assert!(instance.github_leg.starts_with("unknown:"));
+            assert!(instance.gitlab_leg.starts_with("unknown:"));
         }
         // The counterfactual: without the unknown entries the run
         // records nothing, and the gate keeps reading the previous
@@ -3886,7 +4130,7 @@ mod discovery_tests {
             )],
         };
         let (_identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+            run_reviewer_discovery_with(&http, None, None, &mut queue, &dry_run, scan);
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
         // No production instance in the scan: the record also
@@ -3906,10 +4150,16 @@ mod discovery_tests {
         assert!(!production.complete);
         assert!(production.obs_leg.starts_with("unknown:"));
         assert!(production.gitea_leg.starts_with("unknown:"));
+        assert!(production.github_leg.starts_with("unknown:"));
+        assert!(production.gitlab_leg.starts_with("unknown:"));
         assert!(!production.obs_leg.contains('\n'));
         assert!(!production.gitea_leg.contains('\n'));
+        assert!(!production.github_leg.contains('\n'));
+        assert!(!production.gitlab_leg.contains('\n'));
         assert!(!instance.obs_leg.contains('\n'));
         assert!(!instance.gitea_leg.contains('\n'));
+        assert!(!instance.github_leg.contains('\n'));
+        assert!(!instance.gitlab_leg.contains('\n'));
         assert!(instance.obs_leg.contains("no credsforged line"));
         assert!(instance
             .unknown_items
@@ -3930,8 +4180,14 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            None,
+            None,
+            &mut queue,
+            &dry_run,
+            unscannable_scan(),
+        );
         assert!(!save_failed, "dry-run discovery save succeeds");
         assert!(queue.reviewer_discovery().is_none());
         let fresh = fresh.expect("fresh discovery record returned");
@@ -4058,7 +4314,7 @@ mod discovery_tests {
             unscannable: Vec::new(),
         };
         let (identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+            run_reviewer_discovery_with(&http, None, None, &mut queue, &dry_run, scan);
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // The staging OBS identity and the Gitea identity merge
         // under the default alias, as in the production config.
@@ -4153,7 +4409,7 @@ mod discovery_tests {
             unscannable: Vec::new(),
         };
         let (identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, &mut queue, &dry_run, scan);
+            run_reviewer_discovery_with(&http, None, None, &mut queue, &dry_run, scan);
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // The OBS identity survives the merge: without it the
         // second entry overwrote the first and the map read
@@ -4172,6 +4428,441 @@ mod discovery_tests {
         assert_eq!(instance.obs_leg, "known");
         assert_eq!(instance.gitea_leg, "known");
         assert!(instance.complete);
+    }
+
+    /// The geectl HTTP fake for a default dual-forge scan: the OBS
+    /// search finds nothing, the Gitea identity read and search
+    /// find nothing. The OBS/Gitea legs read Known on it.
+    fn geectl_http_empty() -> FakeHttpClient {
+        FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                "{\"login\": \"scarabeusiv\"}",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "[]",
+            )
+    }
+
+    /// A scan with the default OBS and Gitea instances merged under
+    /// the `default` alias, as in the production config.
+    fn default_dual_scan() -> InstanceScan {
+        InstanceScan {
+            instances: vec![
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://api.opensuse.org".to_string(),
+                    obs_credentials: Some(Credentials::Basic {
+                        username: "scarabeusiv".to_string(),
+                        password: "secret".to_string(),
+                    }),
+                    gitea_credentials: None,
+                    obs_error: None,
+                    gitea_error: None,
+                },
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://src.opensuse.org".to_string(),
+                    obs_credentials: None,
+                    gitea_credentials: Some(Credentials::Bearer {
+                        token: "token".to_string(),
+                    }),
+                    obs_error: None,
+                    gitea_error: None,
+                },
+            ],
+            unscannable: Vec::new(),
+        }
+    }
+
+    /// Queue `packages` as pending entries, so the discovery scope
+    /// covers them: a row is in scope when its target package is
+    /// one of these names.
+    fn queue_pending(queue: &mut Queue, packages: &[&str]) {
+        let dry_run = DryRun::new(false);
+        for package in packages {
+            queue
+                .add(
+                    QueueEntry::new(
+                        package,
+                        "1.9",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &dry_run,
+                )
+                .unwrap();
+        }
+    }
+
+    /// The forge HTTP fake for the GitHub/GitLab arms: the identity
+    /// reads name `octocat`, the GitHub list carries a direct ask,
+    /// a team ask and the identity's own item in `geckonia/freshcrab`
+    /// plus an out-of-scope direct ask in `geckonia/geectl`, and
+    /// the GitLab list carries a direct reviewer ask, an assignee
+    /// ask and the identity's own item in `group/project`.
+    fn forge_http_with_rows() -> FakeHttpClient {
+        FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                r#"[
+                    {"number": 12, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "octocat"}], "requested_teams": []},
+                    {"number": 13, "state": "open", "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": [{"slug": "reviewers"}]},
+                    {"number": 14, "state": "open", "user": {"login": "octocat"}, "assignees": [], "requested_reviewers": [{"login": "carol"}], "requested_teams": []}
+                ]"#,
+            )
+            .with(
+                "https://api.github.com/repos/geckonia/geectl/pulls?state=open&per_page=51",
+                r#"[
+                    {"number": 21, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "octocat"}], "requested_teams": []}
+                ]"#,
+            )
+            .with(
+                "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat",
+                "{\"state\": \"active\"}",
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/user",
+                "{\"username\": \"octocat\"}",
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/merge_requests?state=opened&scope=all&per_page=51",
+                r#"[
+                    {"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [{"username": "octocat"}], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}},
+                    {"iid": 8, "project_id": 42, "title": "another", "state": "opened", "author": {"username": "dave"}, "assignees": [{"username": "octocat"}], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!8"}},
+                    {"iid": 9, "project_id": 42, "title": "third", "state": "opened", "author": {"username": "octocat"}, "assignees": [], "reviewers": [{"username": "carol"}], "references": {"short": "!9", "relative": "!9", "full": "group/project!9"}}
+                ]"#,
+            )
+    }
+
+    #[test]
+    fn github_and_gitlab_arms_run_alongside_obs_and_gitea() {
+        // The GitHub/GitLab arms run in the same per-alias record
+        // as the OBS/Gitea arms, with per-leg identity from the
+        // sources' identity reads (`octocat` on both forges) and
+        // the queued packages as their scope.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab", "project"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        let forge_http = forge_http_with_rows();
+        let github = GitHubSource::new(
+            &forge_http,
+            "github.com",
+            &[
+                "geckonia/freshcrab".to_string(),
+                "geckonia/geectl".to_string(),
+            ],
+            Some("test-token".to_string()),
+        );
+        let gitlab = GitLabSource::new(
+            &forge_http,
+            "gitlab.example.com",
+            Some("test-token".to_string()),
+        );
+        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            Some(&github),
+            Some(&gitlab),
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        assert_eq!(
+            identities.get("default"),
+            Some(&(
+                Some("scarabeusiv".to_string()),
+                Some("scarabeusiv".to_string())
+            ))
+        );
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 1);
+        let instance = &fresh.instances[0];
+        assert_eq!(instance.alias, "default");
+        assert_eq!(instance.user, "scarabeusiv");
+        assert_eq!(instance.obs_leg, "known");
+        assert_eq!(instance.gitea_leg, "known");
+        assert_eq!(instance.github_leg, "known");
+        assert_eq!(instance.gitlab_leg, "known");
+        assert!(instance.complete);
+        assert!(instance.unknown_items.is_empty());
+        assert!(instance.warnings.is_empty());
+        assert!(instance.bucket_a.is_empty());
+        assert!(instance.bucket_b.is_empty());
+        assert!(instance.bucket_c.is_empty());
+        // The direct ask and the team ask (re-verified through
+        // membership) bucket; the identity's own item drops, and
+        // the out-of-scope `geectl` ask drops on scope.
+        assert_eq!(instance.bucket_github.len(), 2);
+        assert_eq!(
+            instance
+                .bucket_github
+                .iter()
+                .map(|item| item.reference.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                "github:geckonia/freshcrab#12".to_string(),
+                "github:geckonia/freshcrab#13".to_string(),
+            ]
+        );
+        assert!(instance
+            .bucket_github
+            .iter()
+            .all(|item| item.package == "freshcrab"));
+        // The direct reviewer ask and the assignee ask bucket;
+        // the identity's own item drops.
+        assert_eq!(instance.bucket_gitlab.len(), 2);
+        assert_eq!(
+            instance
+                .bucket_gitlab
+                .iter()
+                .map(|item| item.reference.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                "gitlab:group/project!7".to_string(),
+                "gitlab:group/project!8".to_string(),
+            ]
+        );
+        assert!(instance
+            .bucket_gitlab
+            .iter()
+            .all(|item| item.package == "project"));
+        // The record is stored with the new legs and buckets.
+        let record = queue.reviewer_discovery().expect("discovery record stored");
+        assert_eq!(record.instances[0].bucket_github.len(), 2);
+        assert_eq!(record.instances[0].bucket_gitlab.len(), 2);
+    }
+
+    #[test]
+    fn github_leg_without_identity_reads_unknown_and_gitlab_stays_known() {
+        // A listed GitHub forge without a token has no identity:
+        // its leg reads UNKNOWN, never an empty list — and the run
+        // is incomplete, so the gate fails closed on it. A forge
+        // with no source at all is not an arm of this deployment:
+        // its leg stays at the default Known.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        let forge_http = FakeHttpClient::new();
+        let github = GitHubSource::new(
+            &forge_http,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            None,
+        );
+        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            Some(&github),
+            None,
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        assert_eq!(
+            identities.get("default"),
+            Some(&(
+                Some("scarabeusiv".to_string()),
+                Some("scarabeusiv".to_string())
+            ))
+        );
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 1);
+        let instance = &fresh.instances[0];
+        assert_eq!(instance.obs_leg, "known");
+        assert_eq!(instance.gitea_leg, "known");
+        assert!(instance.github_leg.starts_with("unknown:"));
+        assert_eq!(instance.gitlab_leg, "known");
+        assert!(!instance.complete);
+        assert!(instance.bucket_github.is_empty());
+        assert!(instance.bucket_gitlab.is_empty());
+        assert!(instance
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("GitHub")));
+    }
+
+    #[test]
+    fn github_poll_truncation_reads_truncated_not_known() {
+        // More open pull requests than the row cap: the poll
+        // truncates, so the leg reads Truncated — never a complete
+        // list the poll never saw — and the run is incomplete.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        let pulls: Vec<String> = (1..=51)
+            .map(|number| {
+                format!(
+                    r#"{{"number": {number}, "state": "open", "user": {{"login": "author{number}"}}, "assignees": [], "requested_reviewers": [{{"login": "octocat"}}], "requested_teams": []}}"#
+                )
+            })
+            .collect();
+        let forge_http = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                &format!("[{}]", pulls.join(",")),
+            );
+        let github = GitHubSource::new(
+            &forge_http,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            Some(&github),
+            None,
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 1);
+        let instance = &fresh.instances[0];
+        assert_eq!(instance.github_leg, "truncated: 50");
+        assert_eq!(instance.gitlab_leg, "known");
+        assert!(!instance.complete);
+        assert_eq!(instance.bucket_github.len(), 50);
+        assert!(instance
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("truncated")));
+    }
+
+    #[test]
+    fn github_and_gitlab_arms_run_in_every_alias_group() {
+        // Instance grouping is by alias: the single-instance
+        // GitHub/GitLab arms run in every alias group, so each
+        // group's record carries their legs and buckets, while
+        // the OBS/Gitea legs stay per-group.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab", "project"]);
+        let dry_run = DryRun::new(false);
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                "{\"login\": \"scarabeusiv\"}",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "[]",
+            )
+            .with(
+                "https://gitea.example.com/api/v1/user",
+                "{\"login\": \"scarabeusiv\"}",
+            )
+            .with(
+                "https://gitea.example.com/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "[]",
+            );
+        let forge_http = forge_http_with_rows();
+        let github = GitHubSource::new(
+            &forge_http,
+            "github.com",
+            &[
+                "geckonia/freshcrab".to_string(),
+                "geckonia/geectl".to_string(),
+            ],
+            Some("test-token".to_string()),
+        );
+        let gitlab = GitLabSource::new(
+            &forge_http,
+            "gitlab.example.com",
+            Some("test-token".to_string()),
+        );
+        let scan = InstanceScan {
+            instances: vec![
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://api.opensuse.org".to_string(),
+                    obs_credentials: Some(Credentials::Basic {
+                        username: "scarabeusiv".to_string(),
+                        password: "secret".to_string(),
+                    }),
+                    gitea_credentials: None,
+                    obs_error: None,
+                    gitea_error: None,
+                },
+                Instance {
+                    alias: "default".to_string(),
+                    url: "https://src.opensuse.org".to_string(),
+                    obs_credentials: None,
+                    gitea_credentials: Some(Credentials::Bearer {
+                        token: "token".to_string(),
+                    }),
+                    obs_error: None,
+                    gitea_error: None,
+                },
+                Instance {
+                    alias: "other".to_string(),
+                    url: "https://gitea.example.com".to_string(),
+                    obs_credentials: None,
+                    gitea_credentials: Some(Credentials::Bearer {
+                        token: "token".to_string(),
+                    }),
+                    obs_error: None,
+                    gitea_error: None,
+                },
+            ],
+            unscannable: Vec::new(),
+        };
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            Some(&github),
+            Some(&gitlab),
+            &mut queue,
+            &dry_run,
+            scan,
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 2);
+        for instance in &fresh.instances {
+            assert_eq!(instance.github_leg, "known");
+            assert_eq!(instance.gitlab_leg, "known");
+            assert_eq!(instance.bucket_github.len(), 2);
+            assert_eq!(instance.bucket_gitlab.len(), 2);
+        }
+        let default = fresh
+            .instances
+            .iter()
+            .find(|instance| instance.alias == "default")
+            .expect("default instance in the record");
+        assert_eq!(default.obs_leg, "known");
+        assert_eq!(default.gitea_leg, "known");
+        assert!(default.complete);
+        let other = fresh
+            .instances
+            .iter()
+            .find(|instance| instance.alias == "other")
+            .expect("other instance in the record");
+        // The other group has no OBS arm, so its OBS leg reads
+        // UNKNOWN and the group is incomplete — while its
+        // GitHub/GitLab arms still ran.
+        assert!(other.obs_leg.starts_with("unknown:"));
+        assert_eq!(other.gitea_leg, "known");
+        assert!(!other.complete);
     }
 
     #[test]
@@ -4542,8 +5233,14 @@ mod discovery_tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            None,
+            None,
+            &mut queue,
+            &dry_run,
+            unscannable_scan(),
+        );
         assert!(save_failed, "failed discovery save is reported");
         assert!(
             fresh.is_some(),
@@ -4557,8 +5254,14 @@ mod discovery_tests {
         // reload keeps the record — the rescue save the flag
         // forces lands the mutation instead of dropping it.
         std::fs::remove_dir(&path).unwrap();
-        let (_identities, _fresh, save_failed) =
-            run_reviewer_discovery_with(&http, &mut queue, &dry_run, unscannable_scan());
+        let (_identities, _fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            None,
+            None,
+            &mut queue,
+            &dry_run,
+            unscannable_scan(),
+        );
         assert!(!save_failed, "healed-path discovery save succeeds");
         queue.load().unwrap();
         assert!(
