@@ -1001,12 +1001,10 @@ impl<'a> Worker<'a> {
     /// check, Pass only on evidence the worker holds.
     ///
     /// Proven by the plan the worker built: Target/Tracked (the
-    /// plan resolved the target for a tracked entry) and
-    /// ChangesGuard/ChangesEntry (the worker built the one
-    /// `.changes` entry the plan carries). Proven by construction,
-    /// not by the executor: SkillScripts (the daemon's checks are
-    /// compiled in, so no separate script tree can drift) and
-    /// ParseSurface (never red). Proven by the executor's attested
+    /// plan resolved the target for a tracked entry). Proven by
+    /// construction, not by the executor: SkillScripts (the daemon's
+    /// checks are compiled in, so no separate script tree can drift)
+    /// and ParseSurface (never red). Proven by the executor's attested
     /// steps: SourceValidator and DownloadFiles need the bump step;
     /// Rpmspec needs the spec-cleaner parse plus the OBS build (no
     /// local rpmspec run on this host: its package-code execution
@@ -1015,12 +1013,17 @@ impl<'a> Worker<'a> {
     /// SpecComments, and PatchTags need the spec-cleaner step;
     /// BuildSummary needs the OBS build; SpecNotices needs the
     /// rpmcrab step. A step the executor did not attest leaves its
-    /// checks Unknown, so the run stays NOT-PROVEN. ChangelogValidate
+    /// checks Unknown, so the run stays NOT-PROVEN. ChangesGuard and
+    /// ChangesEntry need the branch, bump and adversarial-audit
+    /// steps attested and the branch tree's latest `.changes`
+    /// entry matching the plan's entry: the filing files the branch
+    /// tree, so a plan alone proves nothing about it. ChangelogValidate
     /// carries the real geectl validation outcome (see
     /// `changelog_outcome`); ChangesRange is a note only.
     fn completed_gate_outcomes(
         steps: &CompletedSteps,
         changelog: CheckOutcome,
+        branch_entry_matches: bool,
     ) -> Vec<(GateCheck, CheckOutcome)> {
         let pass_or_unknown = |attested: bool, steps_named: &str| {
             if attested {
@@ -1030,6 +1033,25 @@ impl<'a> Worker<'a> {
                     reason: format!("no {steps_named} attested by the executor"),
                 }
             }
+        };
+        // The `.changes` proof: the branch, bump and
+        // adversarial-audit steps attested, and the branch entry
+        // matching the plan's entry. An unattested step and a
+        // mismatched entry are different failures, so they read
+        // different reasons.
+        let changes_proof = || {
+            if !(steps.branch && steps.bump && steps.adversarial_audit) {
+                return CheckOutcome::Unknown {
+                    reason: "no branch, bump and adversarial-audit steps attested by the executor"
+                        .to_string(),
+                };
+            }
+            if !branch_entry_matches {
+                return CheckOutcome::Unknown {
+                    reason: "the branch .changes entry does not match the plan entry".to_string(),
+                };
+            }
+            CheckOutcome::Pass
         };
         vec![
             (GateCheck::Target, CheckOutcome::Pass),
@@ -1060,7 +1082,7 @@ impl<'a> Worker<'a> {
                 pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
             ),
             (GateCheck::ChangelogValidate, changelog),
-            (GateCheck::ChangesGuard, CheckOutcome::Pass),
+            (GateCheck::ChangesGuard, changes_proof()),
             (
                 GateCheck::ChangesRange,
                 CheckOutcome::Note {
@@ -1087,8 +1109,22 @@ impl<'a> Worker<'a> {
                 GateCheck::PatchTags,
                 pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
             ),
-            (GateCheck::ChangesEntry, CheckOutcome::Pass),
+            (GateCheck::ChangesEntry, changes_proof()),
         ]
+    }
+
+    /// The spec version the plan says the branch tree carries: the
+    /// upstream version for a Factory bump, the shipped version for
+    /// a Leap backport (a Release bump, no version change). The
+    /// UpstreamReleases whitelist (see
+    /// [`validate_changelog_snapshots`]) holds only for a tree at
+    /// this version.
+    fn planned_spec_version(plan: &UpdatePlan) -> &str {
+        if plan.target.is_leap() {
+            &plan.factory_version
+        } else {
+            &plan.upstream_version
+        }
     }
 
     /// Record the gate run for a completed plan and return the
@@ -1131,7 +1167,7 @@ impl<'a> Worker<'a> {
         // The files inside keep the base package's names after
         // branching, so the changelog read uses the entry package
         // as the file stem.
-        let (files, changelog) = match maintenance_target {
+        let (files, changelog, local_snapshot) = match maintenance_target {
             Some(MaintenanceTarget::Gitea { repo, options, .. }) => {
                 let Some((login, branch)) = options.head.split_once(':') else {
                     return Err(GeectlError::new(
@@ -1151,8 +1187,9 @@ impl<'a> Worker<'a> {
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
-                let changelog = self.gitea_changelog_outcome(plan, login, repo, branch)?;
-                (files, changelog)
+                let (changelog, local_snapshot) =
+                    self.gitea_changelog_outcome(plan, login, repo, branch)?;
+                (files, changelog, local_snapshot)
             }
             _ => {
                 let branch_project = plan.branch_project.as_deref().ok_or_else(|| {
@@ -1188,12 +1225,23 @@ impl<'a> Worker<'a> {
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
-                let changelog =
+                let (changelog, local_snapshot) =
                     self.changelog_outcome(plan, branch_project, branch_package, changelog_target)?;
-                (files, changelog)
+                (files, changelog, local_snapshot)
             }
         };
-        let outcomes = Self::completed_gate_outcomes(steps, changelog);
+        // The branch entry check: the branch tree's latest `.changes`
+        // entry must match the plan's entry — the filing files the
+        // branch tree, so a plan the executor never wrote proves
+        // nothing about it.
+        let branch_entry_matches = local_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .files
+                .get(&format!("{}.changes", plan.package))
+                .and_then(|changes| crate::submitter::latest_changes_entry(changes))
+                .is_some_and(|entry| entry.trim() == plan.changes_entry.trim())
+        });
+        let outcomes = Self::completed_gate_outcomes(steps, changelog, branch_entry_matches);
         let run = evaluate_gate(outcomes);
         let record = queue.stamp_gate_run(
             &plan.package,
@@ -1246,19 +1294,26 @@ impl<'a> Worker<'a> {
         owner: &str,
         repo: &str,
         branch: &str,
-    ) -> Result<CheckOutcome, GeectlError> {
+    ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
         let local = match self.read_gitea_changelog_snapshot(owner, repo, branch, &plan.package)? {
             Some(snapshot) => snapshot,
             None => {
-                return Ok(CheckOutcome::Unknown {
-                    reason: format!("no .changes file on the fix branch for {}", plan.package),
-                });
+                return Ok((
+                    CheckOutcome::Unknown {
+                        reason: format!("no .changes file on the fix branch for {}", plan.package),
+                    },
+                    None,
+                ));
             }
         };
-        Ok(validate_changelog_snapshots(
-            &local,
-            None,
-            &ValidateOptions::default(),
+        Ok((
+            validate_changelog_snapshots(
+                &local,
+                None,
+                &ValidateOptions::default(),
+                Self::planned_spec_version(plan),
+            ),
+            Some(local),
         ))
     }
 
@@ -1293,24 +1348,31 @@ impl<'a> Worker<'a> {
         branch_project: &str,
         branch_package: &str,
         target: Option<(&str, &str)>,
-    ) -> Result<CheckOutcome, GeectlError> {
+    ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
         let local =
             match self.read_changelog_snapshot(branch_project, branch_package, &plan.package)? {
                 Some(snapshot) => snapshot,
                 None => {
-                    return Ok(CheckOutcome::Unknown {
-                        reason: format!("no .changes file on the branch for {}", plan.package),
-                    });
+                    return Ok((
+                        CheckOutcome::Unknown {
+                            reason: format!("no .changes file on the branch for {}", plan.package),
+                        },
+                        None,
+                    ));
                 }
             };
         let target_snapshot = match target {
             None => None,
             Some((project, package)) => self.read_changelog_snapshot(project, package, package)?,
         };
-        Ok(validate_changelog_snapshots(
-            &local,
-            target_snapshot.as_ref(),
-            &ValidateOptions::default(),
+        Ok((
+            validate_changelog_snapshots(
+                &local,
+                target_snapshot.as_ref(),
+                &ValidateOptions::default(),
+                Self::planned_spec_version(plan),
+            ),
+            Some(local),
         ))
     }
 
@@ -2065,7 +2127,8 @@ mod tests {
     fn completed_gate_outcomes_all_steps_pass_except_changes_range() {
         // Every step attested and a real changelog Pass: every
         // check passes except ChangesRange, which is a note only.
-        let outcomes = Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass);
+        let outcomes =
+            Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass, true);
         assert_eq!(outcomes.len(), 18);
         for (check, outcome) in &outcomes {
             match check {
@@ -2089,6 +2152,7 @@ mod tests {
             CheckOutcome::Note {
                 detail: "skipped EntryAuthorMatchesSubmitter".to_string(),
             },
+            false,
         );
         for check in [
             GateCheck::SourceValidator,
@@ -2101,6 +2165,8 @@ mod tests {
             GateCheck::SpecHeader,
             GateCheck::SpecComments,
             GateCheck::PatchTags,
+            GateCheck::ChangesGuard,
+            GateCheck::ChangesEntry,
         ] {
             match outcome_for(&outcomes, check) {
                 CheckOutcome::Unknown { reason } => {
@@ -2117,8 +2183,6 @@ mod tests {
             GateCheck::Tracked,
             GateCheck::SkillScripts,
             GateCheck::ParseSurface,
-            GateCheck::ChangesGuard,
-            GateCheck::ChangesEntry,
         ] {
             assert_eq!(
                 *outcome_for(&outcomes, check),
@@ -2141,7 +2205,7 @@ mod tests {
             bump: true,
             ..Default::default()
         };
-        let outcomes = Worker::completed_gate_outcomes(&steps, CheckOutcome::Pass);
+        let outcomes = Worker::completed_gate_outcomes(&steps, CheckOutcome::Pass, true);
         assert_eq!(
             *outcome_for(&outcomes, GateCheck::SourceValidator),
             CheckOutcome::Pass
@@ -2164,6 +2228,59 @@ mod tests {
                 matches!(outcome_for(&outcomes, check), CheckOutcome::Unknown { .. }),
                 "{check:?} stays Unknown without its step"
             );
+        }
+    }
+
+    #[test]
+    fn completed_gate_outcomes_branch_mismatch_leaves_changes_checks_unknown() {
+        // Every step attested, but the branch entry is not the
+        // plan's entry: only ChangesGuard and ChangesEntry read
+        // Unknown, naming the mismatch — the rest still pass.
+        let outcomes =
+            Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass, false);
+        for check in [GateCheck::ChangesGuard, GateCheck::ChangesEntry] {
+            match outcome_for(&outcomes, check) {
+                CheckOutcome::Unknown { reason } => {
+                    assert!(
+                        reason.contains("does not match the plan entry"),
+                        "{check:?} names the mismatch: {reason}"
+                    );
+                }
+                other => panic!("{check:?} expected Unknown, got {other:?}"),
+            }
+        }
+        for (check, outcome) in &outcomes {
+            match check {
+                GateCheck::ChangesGuard | GateCheck::ChangesEntry => {}
+                GateCheck::ChangesRange => assert!(
+                    matches!(outcome, CheckOutcome::Note { .. }),
+                    "changes-range is a note: {outcome:?}"
+                ),
+                _ => assert_eq!(*outcome, CheckOutcome::Pass, "{check:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn completed_gate_outcomes_audit_unattested_leaves_changes_checks_unknown() {
+        // Every step but the adversarial audit attested, branch
+        // entry matching: ChangesGuard and ChangesEntry still read
+        // Unknown, naming the missing attestation.
+        let steps = CompletedSteps {
+            adversarial_audit: false,
+            ..CompletedSteps::all()
+        };
+        let outcomes = Worker::completed_gate_outcomes(&steps, CheckOutcome::Pass, true);
+        for check in [GateCheck::ChangesGuard, GateCheck::ChangesEntry] {
+            match outcome_for(&outcomes, check) {
+                CheckOutcome::Unknown { reason } => {
+                    assert!(
+                        reason.contains("attested by the executor"),
+                        "{check:?} names the missing attestation: {reason}"
+                    );
+                }
+                other => panic!("{check:?} expected Unknown, got {other:?}"),
+            }
         }
     }
 
