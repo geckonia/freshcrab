@@ -43,7 +43,7 @@ use crate::review_queue::{
     enumerate_instances, freshness_token, human_handoff_report, instance_clients,
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
     post_comments, record_pending_verdicts, refresh_signals, request_changes, review_stage_ready,
-    ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewStage,
+    route_hotfix_fix_work, ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewStage,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -770,6 +770,18 @@ pub fn run_pipeline_once(
         Err(e) => {
             eprintln!("review queue verdict recording failed: {e}");
         }
+    }
+
+    // The fix-work router (gap 1, leaf 4): a FIXABLE record's fix
+    // is dispatched through the LLM handoff and queued as a
+    // Hotfix update entry, so the dispatcher takes it before
+    // Routine work in the same run. It runs after the verdict
+    // stage, so the records it routes on are current. A routing
+    // failure is logged loudly and the run continues, like the
+    // other review stages: the record stays FIXABLE for the next
+    // cycle.
+    if let Err(e) = route_hotfix_fix_work(&mut *queue, dry_run) {
+        eprintln!("review queue fix-work routing failed: {e}");
     }
 
     // The cooldown-expired notifications (issue #38): once per

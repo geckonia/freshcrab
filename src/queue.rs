@@ -1753,7 +1753,10 @@ impl Queue {
         // version) skips the dedup API calls and the re-escalation on
         // every run. A newer
         // upstream version is a new update and refreshes the entry
-        // below (clearing the old escalation).
+        // below (clearing the old escalation). A Hotfix entry
+        // refreshes an escalated Hotfix entry the same way: the
+        // dead fix work is replaced by the new grade's, since no
+        // handoff decision unparks the old one.
         if let Some(existing) = self.entries.iter().find(|e| e.package == entry.package) {
             // Same update by rpmvercmp, not by spelling: "1.01" vs
             // "1.1" stays parked instead of re-escalating.
@@ -1762,9 +1765,15 @@ impl Queue {
             // folds the epoch into the version segments, so it can
             // call epoch-bearing versions Equal where `compare_evr`
             // reads them newer.
+            // Except a Hotfix entry refreshing an escalated
+            // Hotfix entry: the dead fix work is replaced by
+            // the new grade's — no handoff decision unparks
+            // the old one, so the same-version skip would park
+            // the package forever.
             if existing.status == "escalated"
                 && compare_evr(&existing.upstream_version, &entry.upstream_version)
                     == Ordering::Equal
+                && !(existing.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
             {
                 let reason = existing
                     .escalation_reason
@@ -1874,6 +1883,14 @@ impl Queue {
             // unknown, not the new one.
             existing.handoff = None;
             existing.handoff_decision = None;
+            // Unless the incoming entry carries one: the hotfix
+            // fix-work router enqueues with the handoff record
+            // that names the fix, and a refresh must not drop it —
+            // without it the dispatcher arm has no record to
+            // route and the fix work would never dispatch.
+            if let Some(handoff) = &entry.handoff {
+                existing.handoff = Some(handoff.clone());
+            }
             existing.status = "pending".to_string();
             existing.updated_at = now_iso();
             return Ok(Some(existing.clone()));
@@ -1948,7 +1965,11 @@ impl Queue {
     /// would otherwise occupy the scan bound every run and starve
     /// the tail forever, so the scan resumes where the last one
     /// stopped and wraps around. A cursor naming a package no
-    /// longer in the list starts from the beginning.
+    /// longer in the list starts from the beginning. Urgent
+    /// entries (an effective priority above Routine) never
+    /// rotate: the rotation only re-orders the Routine tail, so
+    /// a Hotfix entry the cursor already passed stays ahead of
+    /// Routine work instead of wrapping behind it.
     /// `pending_prioritized()` itself is unrotated.
     pub fn pending_prioritized_rotated(
         &self,
@@ -1956,15 +1977,22 @@ impl Queue {
         now: u64,
     ) -> Vec<&QueueEntry> {
         let pending = self.pending_prioritized(config, now);
+        let (urgent, routine): (Vec<&QueueEntry>, Vec<&QueueEntry>) =
+            pending.into_iter().partition(|e| {
+                config
+                    .effective_priority(&e.package, e.kind.default_priority())
+                    .rank()
+                    < Priority::Routine.rank()
+            });
         let Some(cursor) = &self.scan_cursor else {
-            return pending;
+            return urgent.into_iter().chain(routine).collect();
         };
-        let Some(pos) = pending.iter().position(|e| &e.package == cursor) else {
-            return pending;
+        let Some(pos) = routine.iter().position(|e| &e.package == cursor) else {
+            return urgent.into_iter().chain(routine).collect();
         };
-        let mut rotated = pending[pos + 1..].to_vec();
-        rotated.extend_from_slice(&pending[..=pos]);
-        rotated
+        let mut rotated = routine[pos + 1..].to_vec();
+        rotated.extend_from_slice(&routine[..=pos]);
+        urgent.into_iter().chain(rotated).collect()
     }
 
     /// The dispatch scan cursor: the package the last scan stopped
@@ -2376,8 +2404,12 @@ impl Queue {
     /// longer escalated — while the handoff record and the decision
     /// stay attached for the resumed worker. The decision is cleared
     /// only when the entry is refreshed with a new update (see
-    /// `add`). Errors when there is no entry, when the entry is not
-    /// escalated, or when the fingerprint does not match. Those
+    /// `add`). Hotfix entries take no decision: no worker applies
+    /// the answer, so recording one would silently discard it — the
+    /// fix work re-routes when new content arrives. Errors when
+    /// there is no entry, when the entry is not escalated, when the
+    /// entry is a Hotfix entry, or when the fingerprint does not
+    /// match. Those
     /// checks run before the dry-run gate, so a dry-run decision
     /// errors the same way; a valid decision in dry-run logs the
     /// would-do and changes nothing.
@@ -2387,10 +2419,11 @@ impl Queue {
         decision: HandoffDecision,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        // The entry existence, escalated status, and fingerprint
-        // checks run before the dry-run gate, so a dry-run decision
-        // for a missing, non-escalated, or mismatched entry errors
-        // like the live path instead of reporting a would-do.
+        // The entry existence, escalated status, Hotfix kind,
+        // and fingerprint checks run before the dry-run gate, so
+        // a dry-run decision for a missing, non-escalated,
+        // Hotfix, or mismatched entry errors like the live path
+        // instead of reporting a would-do.
         let at = self
             .entries
             .iter()
@@ -2400,6 +2433,11 @@ impl Queue {
             return Err(QueueError(format!(
                 "cannot record handoff decision for {package}: entry is {}, not escalated",
                 self.entries[at].status
+            )));
+        }
+        if self.entries[at].kind == UpdateKind::Hotfix {
+            return Err(QueueError(format!(
+                "cannot record handoff decision for {package}: Hotfix entries take no handoff decision; the fix work re-routes on new content"
             )));
         }
         if let Some(handoff) = &self.entries[at].handoff {
@@ -5308,6 +5346,46 @@ mod tests {
     }
 
     #[test]
+    fn record_handoff_decision_refuses_hotfix_entries() {
+        // A Hotfix entry has no worker to apply a decision: the
+        // dispatcher only routes its handoff, so recording one would
+        // silently discard it when the next routing re-parks or
+        // re-escalates. The refusal is loud and changes nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Hotfix,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let record = handoff_record();
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "fix work needs judgment", Some(record), &live())
+            .unwrap();
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "skip the fix", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("Hotfix"));
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.handoff_decision, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn record_handoff_decision_matches_a_long_unknown() {
         // An unknown past 2000 chars: the stored fingerprint is
         // step + unknown with each side capped (over the cap), while
@@ -5434,6 +5512,39 @@ mod tests {
         .unwrap();
         assert_eq!(q.find("foo").unwrap().status, "escalated");
         assert_eq!(q.find("foo").unwrap().handoff_decision, None);
+        // A Hotfix entry refuses a decision before the dry-run
+        // gate too: the refusal is a validity check, not a
+        // would-do.
+        q.add(
+            QueueEntry::new(
+                "bar",
+                "",
+                "",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Hotfix,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let hotfix_record = handoff_record();
+        let hotfix_fingerprint = hotfix_record.fingerprint.clone();
+        q.escalate_with_handoff(
+            "bar",
+            "fix work needs judgment",
+            Some(hotfix_record),
+            &live(),
+        )
+        .unwrap();
+        assert!(q
+            .record_handoff_decision(
+                "bar",
+                HandoffDecision::new(&hotfix_fingerprint, "go", "tom", None, None),
+                &dry_run,
+            )
+            .is_err());
+        assert_eq!(q.find("bar").unwrap().status, "escalated");
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -6758,6 +6869,91 @@ mod tests {
         let q = Queue::open(&path).unwrap();
         assert_eq!(q.scan_cursor(), Some("ccc"));
         assert_eq!(order(&q, &config), vec!["ddd", "aaa", "bbb", "ccc"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_prioritized_rotated_keeps_urgent_entries_first() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "aaa", UpdateKind::Routine);
+        add_entry(&mut q, "bbb", UpdateKind::Routine);
+        add_entry(&mut q, "ccc", UpdateKind::Hotfix);
+        add_entry(&mut q, "ddd", UpdateKind::Routine);
+        let config = crate::config::Config::default();
+        let order = |q: &Queue, config: &crate::config::Config| {
+            q.pending_prioritized_rotated(config, 0)
+                .iter()
+                .map(|e| e.package.clone())
+                .collect::<Vec<_>>()
+        };
+        // No cursor: the Hotfix entry leads, Routine follows.
+        assert_eq!(order(&q, &config), vec!["ccc", "aaa", "bbb", "ddd"]);
+        // Cursor at the Hotfix entry: it stays first — the
+        // rotation only re-orders the Routine tail.
+        q.set_scan_cursor(Some("ccc".to_string()));
+        assert_eq!(order(&q, &config), vec!["ccc", "aaa", "bbb", "ddd"]);
+        // Cursor at a Routine entry: the Routine tail rotates
+        // around it, the Hotfix entry still leads.
+        q.set_scan_cursor(Some("bbb".to_string()));
+        assert_eq!(order(&q, &config), vec!["ccc", "ddd", "aaa", "bbb"]);
+        // Cursor at the last Routine entry: the tail wraps.
+        q.set_scan_cursor(Some("ddd".to_string()));
+        assert_eq!(order(&q, &config), vec!["ccc", "aaa", "bbb", "ddd"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn add_refresh_carries_an_incoming_handoff() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let live = live();
+        // A done Routine entry refreshed by a Hotfix entry that
+        // carries a handoff keeps the handoff: the fix-work
+        // router enqueues with one, and the refresh must not
+        // drop it.
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "done", &live).unwrap();
+        let mut fix = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        fix.handoff = Some(HandoffRecord::from_entry(
+            &fix,
+            HandoffKind::Llm,
+            "fix",
+            Vec::new(),
+            "fix the graded finding on obs:42",
+            "",
+            None,
+        ));
+        q.add(fix, DedupChecks::none(), &live).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.kind, UpdateKind::Hotfix);
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff.is_some());
+        assert_eq!(entry.handoff.as_ref().unwrap().step, "fix");
+        // The reverse: a refresh without a handoff clears the
+        // old one — the old record belongs to the old version.
+        q.set_status("foo", "done", &live).unwrap();
+        let plain = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        q.add(plain, DedupChecks::none(), &live).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.kind, UpdateKind::Routine);
+        assert!(entry.handoff.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
