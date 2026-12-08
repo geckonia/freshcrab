@@ -19,6 +19,12 @@ a package list:
 podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo --packages bar
 ```
 
+The container never executes package code locally: it ships no
+sandbox tooling (`bubblewrap`, `rpm-build`) on purpose, because a
+container refuses the mounts a bwrap sandbox needs (`/proc` and
+`/dev/pts`). `rpmspec` and `%prep` are proven by the OBS build
+instead, and an unproven check reads UNKNOWN, never green.
+
 ## Configure the package set
 
 Copy `config.yaml` and edit it:
