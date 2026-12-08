@@ -81,8 +81,7 @@ pub struct SourceStateUpdate {
 }
 
 /// The outcome of one discovery leg: known, unknown (failed), or
-/// truncated at the row cap. A truncated leg reads UNKNOWN, never
-/// a complete list.
+/// truncated. A truncated leg reads UNKNOWN, never a complete list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LegOutcome {
     #[default]
@@ -90,8 +89,9 @@ pub enum LegOutcome {
     /// The leg's search failed: the list is UNKNOWN, never
     /// "nothing pending".
     Unknown(String),
-    /// The leg dropped a row at the row cap that may be in scope:
-    /// more in-scope rows may exist. A dropped tail row is unproven,
+    /// The leg's list is incomplete — a row dropped at the row cap,
+    /// or a truncated poll — so more in-scope rows may exist. A
+    /// dropped tail row is unproven,
     /// its summary target may predate a retarget into scope, so any
     /// dropped row truncates the leg, not only in-scope ones.
     Truncated { shown: usize },

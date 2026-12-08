@@ -357,8 +357,8 @@ pub struct ForgePoll {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollOutcome {
     /// Polled: the count of items found, and whether the poll
-    /// truncated at the scope's limit (a truncated poll is a
-    /// prefix, never a complete list).
+    /// truncated (a truncated poll may omit open items, never a
+    /// complete list).
     Polled { count: usize, truncated: bool },
     /// Skipped: the forge is down. Its items wait until it returns.
     SkippedDown { reason: String },

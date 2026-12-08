@@ -334,8 +334,9 @@ impl PollScope {
 }
 
 /// What one poll returns: the items found, and whether the poll
-/// truncated — more items matched than the limit asked for, so the
-/// list is a prefix, never a complete list. A truncated poll is
+/// truncated — the list may omit open items: more items matched
+/// than the limit asked for, a listed item cannot be keyed, a repo
+/// cannot be read, or the page cap was hit. A truncated poll is
 /// not a complete poll: the registry reports it, and the next
 /// cycle re-polls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,7 +376,7 @@ pub trait ForgeSource {
     /// [`SourceError::WrongResponse`]. A successful poll returns
     /// the items found (possibly none) — never an error for an
     /// empty forge — in a [`PollPage`] that says whether the poll
-    /// truncated at the scope's limit.
+    /// truncated (the list may omit open items).
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError>;
 }
 
