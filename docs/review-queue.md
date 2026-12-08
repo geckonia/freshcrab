@@ -486,6 +486,17 @@ reviewers decline.
   server-side review-event id, and the snapshot hash of the exact
   reviewed revision; without all three it is not auditable evidence
   and authorizes no follow-up.
+- The same return shape applies to the update queue: a worker that
+  stops mid-item leaves a handoff record on the queue entry (target
+  kind, step, progress refs, tried actions, unknown with fingerprint,
+  remaining time and token allocation), a human decision recorded with
+  `freshcrab decide` unparks the entry to `pending`, and the next
+  dispatch resumes from the unknown step with the decision applied.
+  A mechanical unknown for the LLM re-spawns the worker with the
+  record instead of escalating (one re-spawn per unknown by default);
+  an LLM-backend outage pauses LLM dispatch with one outage
+  escalation, and a probe run that completes without routing a
+  handoff resumes it.
 
 ## Notifications
 

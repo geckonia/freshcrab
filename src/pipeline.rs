@@ -4609,6 +4609,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            stuck: 0,
             cap_remaining: 10,
             outcomes: vec![
                 crate::dispatcher::DispatchEntryOutcome {
@@ -4714,6 +4715,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: true,
+            stuck: 0,
             cap_remaining: 0,
             outcomes: Vec::new(),
         };
@@ -4734,6 +4736,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            stuck: 0,
             cap_remaining: 10,
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
@@ -4780,6 +4783,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            stuck: 0,
             cap_remaining: 0,
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),

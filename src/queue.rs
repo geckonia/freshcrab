@@ -305,6 +305,303 @@ pub struct ReclaimReport {
     pub parked: usize,
 }
 
+/// The handoff caps: a handoff record is a summary, never a
+/// transcript — the tried list keeps the last actions, and the
+/// free-text fields are capped so one record cannot bloat the queue
+/// store.
+pub const HANDOFF_TRIED_CAP: usize = 8;
+pub const HANDOFF_TEXT_CAP: usize = 2000;
+
+/// Truncate `text` to at most `HANDOFF_TEXT_CAP` characters.
+fn truncate_handoff_text(text: &str) -> String {
+    if text.chars().count() <= HANDOFF_TEXT_CAP {
+        text.to_string()
+    } else {
+        text.chars().take(HANDOFF_TEXT_CAP).collect()
+    }
+}
+
+/// The durable artifacts a re-spawned worker re-verifies instead of
+/// redoing: refs, never contents. The branch project the work lives
+/// in, the gate-stamp tree key the work was judged against, and
+/// whether a filing was already handed to the submitter queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HandoffProgress {
+    #[serde(default)]
+    pub branch_project: Option<String>,
+    #[serde(default)]
+    pub gate_stamp_tree: Option<String>,
+    #[serde(default)]
+    pub pending_filing: bool,
+}
+
+impl HandoffProgress {
+    /// The progress refs the entry itself carries: the gate stamp's
+    /// tree key and whether a filing is pending. The branch project
+    /// is not on the entry; the caller fills it when the plan
+    /// resolved one.
+    pub fn from_entry(entry: &QueueEntry) -> Self {
+        HandoffProgress {
+            branch_project: None,
+            gate_stamp_tree: entry.gate_stamp.as_ref().map(|stamp| stamp.tree.clone()),
+            pending_filing: entry.pending_filing.is_some(),
+        }
+    }
+}
+
+/// Which target a handoff record is for. One record, one path —
+/// the kind is what tells the dispatcher and the reader which
+/// target the escalation is for, and the re-spawn / escalate /
+/// return transitions key on it where they differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HandoffKind {
+    /// A mechanical step hit unknown state and needs LLM judgment:
+    /// the record is for the LLM worker, which takes it over with
+    /// context (the re-spawn). When the re-spawn loop is exhausted,
+    /// the human is the fallback.
+    Llm,
+    /// The LLM hit an unknown it cannot resolve and needs a human
+    /// decision: the record is for the human, who answers it (the
+    /// decision unparks the entry).
+    #[default]
+    Human,
+}
+
+/// What a worker hands forward when it stops mid-item: the target
+/// the escalation is for, the step reached, the durable artifacts
+/// (refs, not contents), the bounded list of actions tried at the
+/// unknown (most recent first), the exact question with a pointer
+/// to the full evidence, the fingerprint identifying this unknown
+/// (step + question), and the remaining budget allocation in time
+/// and tokens, so a re-spawned worker knows what it has left and
+/// the dispatcher can refuse a re-spawn that cannot fit. The
+/// record is a summary, never a transcript: the tried list is
+/// capped at `HANDOFF_TRIED_CAP` and the free text at
+/// `HANDOFF_TEXT_CAP`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffRecord {
+    /// Which target the escalation is for (see [`HandoffKind`]).
+    /// Records without the field read as `Human`: the escalation
+    /// to a human is the original direction.
+    #[serde(default)]
+    pub kind: HandoffKind,
+    pub step: String,
+    #[serde(default)]
+    pub progress: HandoffProgress,
+    #[serde(default)]
+    pub tried: Vec<String>,
+    pub unknown: String,
+    #[serde(default)]
+    pub evidence: String,
+    pub fingerprint: String,
+    pub attempt: u32,
+    pub worker: String,
+    pub at: String,
+    /// Seconds left in the item's reclaim window when the record
+    /// was written: the remainder of `RECLAIM_AFTER_SECS` from the
+    /// lock's `locked_at`, not a fresh window per re-spawn — each
+    /// re-spawn inherits what is left of the item's hour, so the
+    /// loop cannot stretch one item across fresh hours. A
+    /// re-spawned worker decays the stored remainder by the time
+    /// since the record's `at` (see `from_entry`). None when the
+    /// entry carried no lock to measure from.
+    #[serde(default)]
+    pub time_remaining_secs: Option<u64>,
+    /// Raw tokens left in the observer's daily allowance when the
+    /// record was written. None when uncapped or when no observer
+    /// runs on this path. Written by the dispatcher, which owns the
+    /// observer — the worker never fills it (see
+    /// `with_tokens_remaining`).
+    #[serde(default)]
+    pub tokens_remaining: Option<u64>,
+}
+
+impl HandoffRecord {
+    /// The fingerprint for a step and a question: step + question,
+    /// the identity of the unknown. A re-spawned worker hitting the
+    /// same fingerprint is the same unknown again.
+    pub fn fingerprint_for(step: &str, unknown: &str) -> String {
+        format!(
+            "{}:{}",
+            truncate_handoff_text(step),
+            truncate_handoff_text(unknown)
+        )
+    }
+
+    // One argument per record field; the callers pass the full
+    // record, and a builder would obscure the call sites.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        kind: HandoffKind,
+        step: &str,
+        progress: HandoffProgress,
+        tried: Vec<String>,
+        unknown: &str,
+        evidence: &str,
+        attempt: u32,
+        worker: &str,
+        time_remaining_secs: Option<u64>,
+    ) -> Self {
+        let unknown = truncate_handoff_text(unknown);
+        let tried: Vec<String> = tried
+            .into_iter()
+            .map(|t| truncate_handoff_text(&t))
+            .take(HANDOFF_TRIED_CAP)
+            .collect();
+        HandoffRecord {
+            kind,
+            step: truncate_handoff_text(step),
+            progress,
+            tried,
+            unknown: unknown.clone(),
+            evidence: truncate_handoff_text(evidence),
+            fingerprint: Self::fingerprint_for(step, &unknown),
+            attempt,
+            worker: truncate_handoff_text(worker),
+            at: now_iso(),
+            time_remaining_secs,
+            tokens_remaining: None,
+        }
+    }
+
+    /// Stamp the tokens left in the observer's daily allowance onto
+    /// the record. The dispatcher writes it at routing time — the
+    /// worker never sees the observer — so the refuse decision reads
+    /// the record, never the live observer.
+    pub fn with_tokens_remaining(mut self, tokens_remaining: Option<u64>) -> Self {
+        self.tokens_remaining = tokens_remaining;
+        self
+    }
+
+    /// Seconds left in the item's reclaim window from the entry's
+    /// lock: the remainder of `RECLAIM_AFTER_SECS` from
+    /// `locked_at` at `now`. None when the entry carries no lock;
+    /// `Some(0)` when the lock's timestamp is unreadable (no time
+    /// left, fail-closed) or the window already elapsed.
+    fn time_remaining_from_lock(entry: &QueueEntry, now: u64) -> Option<u64> {
+        let lock = entry.lock.as_ref()?;
+        // An unreadable timestamp reads as taken at the epoch, so
+        // the window already elapsed (fail-closed, like `is_stale`).
+        let taken = lock.locked_at.parse::<u64>().unwrap_or(0);
+        Some(RECLAIM_AFTER_SECS.saturating_sub(now.saturating_sub(taken)))
+    }
+
+    /// Build the record for an entry that stops at `step` with
+    /// `unknown`: progress refs from the entry, the branch project
+    /// from the plan when one resolved, and the attempt number for
+    /// this unknown — one past the stored record's attempt when the
+    /// fingerprint matches (the same unknown again), else the first
+    /// attempt. The worker identity is the entry's lock holder when
+    /// the entry is locked, else `worker`. The time remainder is the
+    /// stored record's remainder decayed by the time since its
+    /// `at`, else the remainder of the item's reclaim window from
+    /// the lock; the tokens remainder carries over from the stored
+    /// record (the dispatcher refreshes it at routing time).
+    pub fn from_entry(
+        entry: &QueueEntry,
+        kind: HandoffKind,
+        step: &str,
+        tried: Vec<String>,
+        unknown: &str,
+        evidence: &str,
+        branch_project: Option<&str>,
+    ) -> Self {
+        let fingerprint = Self::fingerprint_for(step, unknown);
+        let attempt = match &entry.handoff {
+            Some(record) if record.fingerprint == fingerprint => record.attempt + 1,
+            _ => 1,
+        };
+        let mut progress = HandoffProgress::from_entry(entry);
+        if let Some(branch) = branch_project {
+            progress.branch_project = Some(branch.to_string());
+        }
+        let worker = entry
+            .lock
+            .as_ref()
+            .map(|lock| lock.locked_by.clone())
+            .unwrap_or_else(|| "worker".to_string());
+        let now = now_unix();
+        // The time remainder decays from the stored record's
+        // remainder by the time since its `at` (an unreadable `at`
+        // leaves no remainder, fail-closed); without a stored
+        // remainder it is the remainder of the item's reclaim
+        // window from the lock. The tokens remainder carries over
+        // from the stored record.
+        let time_remaining_secs = match &entry.handoff {
+            Some(record) => match record.time_remaining_secs {
+                Some(left) => {
+                    let elapsed = record
+                        .at
+                        .parse::<u64>()
+                        .map_or(u64::MAX, |at| now.saturating_sub(at));
+                    Some(left.saturating_sub(elapsed))
+                }
+                None => Self::time_remaining_from_lock(entry, now),
+            },
+            None => Self::time_remaining_from_lock(entry, now),
+        };
+        let tokens_remaining = entry
+            .handoff
+            .as_ref()
+            .and_then(|record| record.tokens_remaining);
+        let mut record = Self::new(
+            kind,
+            step,
+            progress,
+            tried,
+            unknown,
+            evidence,
+            attempt,
+            &worker,
+            time_remaining_secs,
+        );
+        record.tokens_remaining = tokens_remaining;
+        record
+    }
+}
+
+/// The answer that unblocks an escalated entry: the fingerprint of
+/// the unknown it answers, the decision itself (a value where the
+/// answer is one — approve / decline / a value — free text where it
+/// is not), who decided, and when. For review items the
+/// approval-evidence triple applies: the server-side review-event id
+/// and the snapshot hash of the exact reviewed revision, with the
+/// approver identity (`decided_by`) — without all three the decision
+/// is not auditable evidence and authorizes no follow-up. A decision
+/// persists until its unknown is resolved; it is cleared only when
+/// the entry is refreshed with a new update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffDecision {
+    pub fingerprint: String,
+    pub decision: String,
+    pub decided_by: String,
+    pub decided_at: String,
+    #[serde(default)]
+    pub review_event_id: Option<String>,
+    #[serde(default)]
+    pub snapshot_hash: Option<String>,
+}
+
+impl HandoffDecision {
+    pub fn new(
+        fingerprint: &str,
+        decision: &str,
+        decided_by: &str,
+        review_event_id: Option<String>,
+        snapshot_hash: Option<String>,
+    ) -> Self {
+        HandoffDecision {
+            fingerprint: truncate_handoff_text(fingerprint),
+            decision: truncate_handoff_text(decision),
+            decided_by: truncate_handoff_text(decided_by),
+            decided_at: now_iso(),
+            review_event_id,
+            snapshot_hash,
+        }
+    }
+}
+
 /// One queued update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -365,6 +662,20 @@ pub struct QueueEntry {
     /// Queue files without an `escalated_at` field load with `None`.
     #[serde(default)]
     pub escalated_at: Option<String>,
+    /// The handoff record the worker left when it stopped mid-item
+    /// (stuck or failed): the step reached, the progress refs, the
+    /// tried actions, and the unknown with its fingerprint. None
+    /// until a worker stops mid-item. Queue files without a
+    /// `handoff` field load with `None`.
+    #[serde(default)]
+    pub handoff: Option<HandoffRecord>,
+    /// The human decision answering the handoff's unknown, if one
+    /// was recorded: the entry unparks on it (see
+    /// `Queue::record_handoff_decision`). None until a decision is
+    /// recorded. Queue files without a `handoff_decision` field load
+    /// with `None`.
+    #[serde(default)]
+    pub handoff_decision: Option<HandoffDecision>,
     /// The pre-submit stamp for this entry's tree (gate.sh): the exact
     /// tree a GREEN run judged, with its separable review, build and
     /// RPM-check sub-records. None until a GREEN run stamps the tree;
@@ -562,6 +873,8 @@ impl QueueEntry {
             cves: Vec::new(),
             escalation_reason: None,
             escalated_at: None,
+            handoff: None,
+            handoff_decision: None,
             gate_stamp: None,
             pending_filing: None,
             created_at: now.clone(),
@@ -920,6 +1233,23 @@ where
         .collect())
 }
 
+/// A declared LLM-backend outage (the stop-gap): the backend was
+/// seen failing across distinct packages, so LLM dispatch is
+/// paused until a probe run completes without routing a handoff.
+/// Persisted in the queue store, so the pause and the single
+/// outage notification survive a daemon restart: a re-declaration
+/// (and a second notification) needs a new detection after a clear,
+/// not a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmBackendOutage {
+    /// When the outage was declared (epoch seconds, like `updated_at`).
+    pub declared_at: String,
+    /// How many distinct packages the detector saw when it
+    /// declared the outage.
+    #[serde(alias = "fingerprints")]
+    pub packages: usize,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct QueueStoreFile {
     #[serde(default)]
@@ -966,6 +1296,19 @@ struct QueueStoreFile {
     /// instead of enforcing on evidence nobody pinned.
     #[serde(default, deserialize_with = "deserialize_hygiene_first_seen")]
     cleanup_hygiene_first_seen: BTreeMap<String, HygieneFirstSeen>,
+    /// The declared LLM-backend outage, if one is in force (see
+    /// `Queue::declare_llm_outage`). Queue files without the field
+    /// load with none (no outage declared).
+    #[serde(default)]
+    llm_backend_outage: Option<LlmBackendOutage>,
+    /// Packages with LLM-kind handoffs seen since the last
+    /// outage declaration or clear (see
+    /// `Queue::note_llm_outage_package`): the detector accumulates
+    /// them across runs, so a batch smaller than the threshold
+    /// still trips the stop-gap. Queue files without the field load
+    /// with none.
+    #[serde(default)]
+    llm_outage_packages: std::collections::HashSet<String>,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -1020,6 +1363,13 @@ pub struct Queue {
     /// notified with, or absent when it never qualified or stopped
     /// qualifying. Persisted with the store (see `QueueStoreFile`).
     cleanup_hygiene_first_seen: BTreeMap<String, HygieneFirstSeen>,
+    /// The declared LLM-backend outage, if one is in force.
+    /// Persisted with the store (see `QueueStoreFile`).
+    llm_backend_outage: Option<LlmBackendOutage>,
+    /// Packages with LLM-kind handoffs seen since the last
+    /// outage declaration or clear. Persisted with the store (see
+    /// `QueueStoreFile`).
+    llm_outage_packages: std::collections::HashSet<String>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -1092,6 +1442,8 @@ impl Queue {
             decisions: Vec::new(),
             scan_cursor: None,
             cleanup_hygiene_first_seen: BTreeMap::new(),
+            llm_backend_outage: None,
+            llm_outage_packages: std::collections::HashSet::new(),
             lock_file: Some(lock_file),
             notifier: Notifier::disabled(),
         };
@@ -1134,6 +1486,8 @@ impl Queue {
                 decisions: Vec::new(),
                 scan_cursor: None,
                 cleanup_hygiene_first_seen: BTreeMap::new(),
+                llm_backend_outage: None,
+                llm_outage_packages: std::collections::HashSet::new(),
             }
         } else {
             serde_json::from_str(&text)
@@ -1154,6 +1508,8 @@ impl Queue {
         self.decisions = store.decisions;
         self.scan_cursor = store.scan_cursor;
         self.cleanup_hygiene_first_seen = store.cleanup_hygiene_first_seen;
+        self.llm_backend_outage = store.llm_backend_outage;
+        self.llm_outage_packages = store.llm_outage_packages;
         Ok(())
     }
 
@@ -1190,6 +1546,8 @@ impl Queue {
             decisions: self.decisions.clone(),
             scan_cursor: self.scan_cursor.clone(),
             cleanup_hygiene_first_seen: self.cleanup_hygiene_first_seen.clone(),
+            llm_backend_outage: self.llm_backend_outage.clone(),
+            llm_outage_packages: self.llm_outage_packages.clone(),
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -1478,6 +1836,11 @@ impl Queue {
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
             existing.escalated_at = None;
+            // A refresh is a new update: the handoff record and the
+            // decision answering it belong to the old version's
+            // unknown, not the new one.
+            existing.handoff = None;
+            existing.handoff_decision = None;
             existing.status = "pending".to_string();
             existing.updated_at = now_iso();
             return Ok(Some(existing.clone()));
@@ -1581,6 +1944,73 @@ impl Queue {
     /// this package. Persisted by the next queue save.
     pub fn set_scan_cursor(&mut self, package: Option<String>) {
         self.scan_cursor = package;
+    }
+
+    /// The declared LLM-backend outage, if one is in force: LLM
+    /// dispatch is paused until a probe run completes without
+    /// routing a handoff.
+    pub fn llm_backend_outage(&self) -> Option<&LlmBackendOutage> {
+        self.llm_backend_outage.as_ref()
+    }
+
+    /// Packages with LLM-kind handoffs seen since the last
+    /// outage declaration or clear, across runs (see
+    /// `note_llm_outage_package`).
+    pub fn llm_outage_packages(&self) -> &std::collections::HashSet<String> {
+        &self.llm_outage_packages
+    }
+
+    /// Note one package with an LLM-kind handoff for the outage
+    /// detector: the set accumulates across runs, so a batch
+    /// smaller than the threshold still trips the stop-gap once
+    /// enough distinct packages have been seen. A package already
+    /// in the set changes nothing — one item failing repeatedly is
+    /// the per-fingerprint cap's job, never the detector's. The
+    /// set clears when an outage is declared or cleared (see
+    /// `declare_llm_outage`, `clear_llm_outage`), so a new
+    /// detection starts from fresh evidence. A note while an
+    /// outage is declared is dropped: the detector already tripped,
+    /// and noting more packages only grows the set until the
+    /// outage clears. In-memory only; the next queue save persists it.
+    pub fn note_llm_outage_package(&mut self, package: &str) {
+        if self.llm_backend_outage.is_some() {
+            return;
+        }
+        self.llm_outage_packages.insert(package.to_string());
+    }
+
+    /// Declare the LLM backend down: LLM dispatch pauses, and the
+    /// single outage notification names this declaration (the
+    /// caller notifies once, keyed on `declared_at`). Re-declaring
+    /// while one is in force replaces it. Declaring clears the
+    /// accumulated package set, so the next detection starts
+    /// from fresh evidence. In dry-run, logs the would-do and
+    /// changes nothing.
+    pub fn declare_llm_outage(&mut self, declared_at: String, packages: usize, dry_run: &DryRun) {
+        if !dry_run.allow(&format!(
+            "declare LLM backend outage ({packages} distinct packages)"
+        )) {
+            return;
+        }
+        self.llm_backend_outage = Some(LlmBackendOutage {
+            declared_at,
+            packages,
+        });
+        self.llm_outage_packages.clear();
+    }
+
+    /// Clear a declared LLM-backend outage: the backend is back,
+    /// and the next dispatch resumes full LLM dispatch, re-driving
+    /// the parked items with their handoff records. Clearing also
+    /// clears the accumulated package set, so the next
+    /// detection starts from fresh evidence. In dry-run, logs the
+    /// would-do and changes nothing.
+    pub fn clear_llm_outage(&mut self, dry_run: &DryRun) {
+        if !dry_run.allow("clear LLM backend outage") {
+            return;
+        }
+        self.llm_backend_outage = None;
+        self.llm_outage_packages.clear();
     }
 
     /// All entries, in queue order.
@@ -1791,7 +2221,8 @@ impl Queue {
     /// reason and the time (epoch seconds). Unlike `set_status`, the
     /// reason is stored on the entry, not only in the run's stdout, so
     /// triage reads the reason from the entry — and the entry stays parked
-    /// (see `add`) until a newer upstream version arrives. In dry-run,
+    /// (see `add`) until a newer upstream version arrives or a human
+    /// decision unparks it (see `record_handoff_decision`). In dry-run,
     /// logs the would-do and changes nothing on the entry — but the
     /// notification the escalation would have sent is still recorded,
     /// so the flush notes the would-notify, like the review stages do.
@@ -1801,6 +2232,23 @@ impl Queue {
         &mut self,
         package: &str,
         reason: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.escalate_with_handoff(package, reason, None, dry_run)
+    }
+
+    /// Escalate with the handoff record the worker left: the reason
+    /// keeps the one-line summary; the record carries the full
+    /// context (step, progress refs, tried actions, unknown +
+    /// evidence pointer, fingerprint). A record passed as `Some`
+    /// replaces the stored one; `None` keeps the stored record, so
+    /// an escalation without its own context never drops the
+    /// context an earlier stop left.
+    pub fn escalate_with_handoff(
+        &mut self,
+        package: &str,
+        reason: &str,
+        handoff: Option<HandoffRecord>,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
         let at = self.entries.iter().position(|e| e.package == package);
@@ -1826,10 +2274,122 @@ impl Queue {
         entry.pending_filing = None;
         entry.escalation_reason = Some(reason.to_string());
         entry.escalated_at = Some(now_iso());
+        if let Some(handoff) = handoff {
+            // A new handoff answers a new unknown: the decision
+            // answering the previous unknown does not carry over.
+            // An escalation without its own record keeps the stored
+            // record and the decision answering it.
+            entry.handoff = Some(handoff);
+            entry.handoff_decision = None;
+        }
         entry.lock = None;
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
         self.notifier.notify(&event);
+        Ok(())
+    }
+
+    /// Park a stuck worker's handoff: the lock is released, the
+    /// entry returns to `pending` with the record attached, and the
+    /// next dispatch re-spawns the worker with the record as
+    /// context. The assignment count is not bumped here: locking
+    /// the entry at the next dispatch bumps it, so one stuck cycle
+    /// counts as one assignment. Errors when there is no entry for
+    /// the package. In dry-run, logs the would-do and changes
+    /// nothing.
+    pub fn record_stuck_handoff(
+        &mut self,
+        package: &str,
+        handoff: HandoffRecord,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!(
+            "park stuck handoff for {package} at step {} (attempt {})",
+            handoff.step, handoff.attempt
+        )) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        entry.status = "pending".to_string();
+        entry.lock = None;
+        // A parked entry keeps no pending filing: the re-spawn
+        // hands a fresh one when the worker completes, and the
+        // submitter must not file the stale one after the backoff
+        // clears (see `escalate_with_handoff`).
+        entry.pending_filing = None;
+        // A new handoff answers a new unknown: the decision
+        // answering the previous unknown does not carry over.
+        entry.handoff = Some(handoff);
+        entry.handoff_decision = None;
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Record a human decision answering the entry's handoff
+    /// unknown and unpark the entry: `escalated` → `pending`, so
+    /// the next dispatch re-drives it with the brief, the handoff
+    /// record, and the decision, resuming from the unknown step
+    /// instead of restarting. An escalated entry without a decision
+    /// stays parked until a newer upstream version arrives; a
+    /// recorded decision unparks it immediately. The decision's
+    /// fingerprint must match the stored handoff's when one is
+    /// stored, so a decision never answers the wrong unknown; an
+    /// entry escalated without a handoff accepts any fingerprint.
+    /// The escalation reason and time are cleared — the entry is no
+    /// longer escalated — while the handoff record and the decision
+    /// stay attached for the resumed worker. The decision is cleared
+    /// only when the entry is refreshed with a new update (see
+    /// `add`). Errors when there is no entry, when the entry is not
+    /// escalated, or when the fingerprint does not match. Those
+    /// checks run before the dry-run gate, so a dry-run decision
+    /// errors the same way; a valid decision in dry-run logs the
+    /// would-do and changes nothing.
+    pub fn record_handoff_decision(
+        &mut self,
+        package: &str,
+        decision: HandoffDecision,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        // The entry existence, escalated status, and fingerprint
+        // checks run before the dry-run gate, so a dry-run decision
+        // for a missing, non-escalated, or mismatched entry errors
+        // like the live path instead of reporting a would-do.
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        if self.entries[at].status != "escalated" {
+            return Err(QueueError(format!(
+                "cannot record handoff decision for {package}: entry is {}, not escalated",
+                self.entries[at].status
+            )));
+        }
+        if let Some(handoff) = &self.entries[at].handoff {
+            if handoff.fingerprint != decision.fingerprint {
+                return Err(QueueError(format!(
+                    "handoff decision fingerprint {:?} does not match the escalated unknown {:?}",
+                    decision.fingerprint, handoff.fingerprint
+                )));
+            }
+        }
+        if !dry_run.allow(&format!(
+            "record handoff decision for {package}: {}",
+            decision.decision
+        )) {
+            return Ok(());
+        }
+        let entry = &mut self.entries[at];
+        entry.handoff_decision = Some(decision);
+        entry.status = "pending".to_string();
+        entry.escalation_reason = None;
+        entry.escalated_at = None;
+        entry.lock = None;
+        entry.updated_at = now_iso();
         Ok(())
     }
 
@@ -4274,6 +4834,624 @@ mod tests {
             Some("devel version check failed for foo: boom")
         );
         assert!(entry.escalated_at.is_some());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    fn handoff_record() -> HandoffRecord {
+        HandoffRecord::new(
+            HandoffKind::Llm,
+            "build",
+            HandoffProgress::default(),
+            vec!["ran the OBS build".to_string()],
+            "is this build failure mechanical?",
+            "build log line 42",
+            1,
+            "dispatcher",
+            Some(3000),
+        )
+    }
+
+    fn add_foo(q: &mut Queue) {
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn escalate_with_handoff_attaches_the_record() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = handoff_record();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let stored = entry.handoff.as_ref().unwrap();
+        assert_eq!(stored.kind, HandoffKind::Llm);
+        assert_eq!(stored.step, "build");
+        assert_eq!(
+            stored.fingerprint,
+            "build:is this build failure mechanical?"
+        );
+        assert_eq!(stored.time_remaining_secs, Some(3000));
+        // It survives a save + reload.
+        q.save(&live()).unwrap();
+        drop(q);
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().handoff.as_ref().unwrap().step,
+            "build"
+        );
+        // An escalation without its own record keeps the stored one.
+        q.escalate("foo", "still needs judgment", &live()).unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().handoff.as_ref().unwrap().step,
+            "build"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_stuck_handoff_parks_with_the_record() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "dispatcher", now_unix(), &live())
+            .unwrap();
+        q.record_stuck_handoff("foo", handoff_record(), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_none());
+        assert_eq!(entry.handoff.as_ref().unwrap().step, "build");
+        // Unknown package errors; dry-run changes nothing.
+        assert!(q
+            .record_stuck_handoff("nope", handoff_record(), &live())
+            .is_err());
+        q.record_stuck_handoff("foo", handoff_record(), &dry())
+            .unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "pending");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_stuck_handoff_clears_stale_pending_filing() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        assert!(q.find("foo").unwrap().pending_filing.is_some());
+        q.record_stuck_handoff("foo", handoff_record(), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn new_stuck_handoff_clears_stale_decision() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = handoff_record();
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(
+                &fingerprint,
+                "mechanical: retry the build",
+                "tom",
+                None,
+                None,
+            ),
+            &live(),
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().handoff_decision.is_some());
+        // A new stuck handoff answers a new unknown: the decision
+        // answering the previous one does not survive it.
+        let second = HandoffRecord::new(
+            HandoffKind::Llm,
+            "build",
+            HandoffProgress::default(),
+            vec!["ran the OBS build".to_string()],
+            "is this second build failure mechanical?",
+            "build log line 99",
+            1,
+            "dispatcher",
+            Some(3000),
+        );
+        q.record_stuck_handoff("foo", second, &live()).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(
+            entry.handoff.as_ref().unwrap().fingerprint,
+            "build:is this second build failure mechanical?"
+        );
+        assert_eq!(entry.handoff_decision, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalate_with_new_handoff_clears_stale_decision() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = handoff_record();
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(
+                &fingerprint,
+                "mechanical: retry the build",
+                "tom",
+                None,
+                None,
+            ),
+            &live(),
+        )
+        .unwrap();
+        // An escalation without its own record keeps the stored
+        // record and the decision answering it.
+        q.escalate("foo", "still needs judgment", &live()).unwrap();
+        assert!(q.find("foo").unwrap().handoff_decision.is_some());
+        // A new handoff answers a new unknown: the decision
+        // answering the previous one does not survive it.
+        let second = HandoffRecord::new(
+            HandoffKind::Llm,
+            "build",
+            HandoffProgress::default(),
+            vec!["ran the OBS build".to_string()],
+            "is this second build failure mechanical?",
+            "build log line 99",
+            1,
+            "dispatcher",
+            Some(3000),
+        );
+        q.escalate_with_handoff(
+            "foo",
+            "second failure needs judgment",
+            Some(second),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(
+            entry.handoff.as_ref().unwrap().fingerprint,
+            "build:is this second build failure mechanical?"
+        );
+        assert_eq!(entry.handoff_decision, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_unparks_on_matching_fingerprint() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = handoff_record();
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(
+                &fingerprint,
+                "mechanical: retry the build",
+                "tom",
+                None,
+                None,
+            ),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.escalation_reason, None);
+        assert_eq!(entry.escalated_at, None);
+        let decision = entry.handoff_decision.as_ref().unwrap();
+        assert_eq!(decision.decision, "mechanical: retry the build");
+        assert_eq!(decision.decided_by, "tom");
+        // The record stays attached for the resumed worker, and the
+        // unpark survives a save + reload.
+        assert_eq!(entry.handoff.as_ref().unwrap().step, "build");
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "pending");
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .handoff_decision
+                .as_ref()
+                .unwrap()
+                .decision,
+            "mechanical: retry the build"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_rejects_mismatch_and_non_escalated() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        // Not escalated: no decision to record.
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("build:?", "go", "tom", None, None),
+                &live(),
+            )
+            .is_err());
+        q.escalate_with_handoff(
+            "foo",
+            "build failure needs judgment",
+            Some(handoff_record()),
+            &live(),
+        )
+        .unwrap();
+        // Wrong fingerprint: the decision answers another unknown.
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("validate:other?", "go", "tom", None, None),
+                &live(),
+            )
+            .is_err());
+        assert_eq!(q.find("foo").unwrap().status, "escalated");
+        // Unknown package errors.
+        assert!(q
+            .record_handoff_decision(
+                "nope",
+                HandoffDecision::new("build:?", "go", "tom", None, None),
+                &live(),
+            )
+            .is_err());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_validates_before_dry_run_gate() {
+        // Dry-run validates like live: a decision for a missing
+        // package, a non-escalated entry, or a mismatched
+        // fingerprint errors instead of reporting a would-do. A
+        // valid decision in dry-run succeeds and changes nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let dry_run = dry();
+        assert!(q
+            .record_handoff_decision(
+                "nope",
+                HandoffDecision::new("build:?", "go", "tom", None, None),
+                &dry_run,
+            )
+            .is_err());
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("build:?", "go", "tom", None, None),
+                &dry_run,
+            )
+            .is_err());
+        let record = handoff_record();
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("validate:other?", "go", "tom", None, None),
+                &dry_run,
+            )
+            .is_err());
+        assert_eq!(q.find("foo").unwrap().status, "escalated");
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "go", "tom", None, None),
+            &dry_run,
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "escalated");
+        assert_eq!(q.find("foo").unwrap().handoff_decision, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_queue_file_loads_without_handoff_fields() {
+        // A queue file without handoff/handoff_decision loads with
+        // None defaults, and a record without kind reads as Human.
+        let path = tmp_path();
+        let text = "[{\"package\": \"foo\", \"factory_version\": \"1.9\", \"upstream_version\": \"2.0\", \"source\": \"repology\", \"status\": \"escalated\", \"target\": \"factory\", \"kind\": \"routine\", \"handoff\": {\"step\": \"build\", \"progress\": {}, \"unknown\": \"is this failure mechanical?\", \"fingerprint\": \"build:is this failure mechanical?\", \"attempt\": 1, \"worker\": \"dispatcher\", \"at\": \"1\"}, \"created_at\": \"1\", \"updated_at\": \"1\"}]";
+        fs::write(&path, text).unwrap();
+        let q = Queue::open(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.handoff_decision, None);
+        let record = entry.handoff.as_ref().unwrap();
+        assert_eq!(record.kind, HandoffKind::Human);
+        assert_eq!(record.time_remaining_secs, None);
+        assert_eq!(record.tokens_remaining, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_queue_file_loads_outage_under_fingerprints_key() {
+        // A store whose outage names the count `fingerprints` loads
+        // it as `packages`: the alias keeps the count readable.
+        let path = tmp_path();
+        let text = "{\"entries\": [], \"llm_backend_outage\": {\"declared_at\": \"1\", \"fingerprints\": 3}}";
+        fs::write(&path, text).unwrap();
+        let q = Queue::open(&path).unwrap();
+        let outage = q.llm_backend_outage().unwrap();
+        assert_eq!(outage.declared_at.as_str(), "1");
+        assert_eq!(outage.packages, 3);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_queue_file_loads_handoff_record_without_progress() {
+        // A record without the progress key loads with the default
+        // progress instead of failing the whole queue load.
+        let path = tmp_path();
+        let text = "[{\"package\": \"foo\", \"factory_version\": \"1.9\", \"upstream_version\": \"2.0\", \"source\": \"repology\", \"status\": \"escalated\", \"target\": \"factory\", \"kind\": \"routine\", \"handoff\": {\"step\": \"build\", \"unknown\": \"is this failure mechanical?\", \"fingerprint\": \"build:is this failure mechanical?\", \"attempt\": 1, \"worker\": \"dispatcher\", \"at\": \"1\"}, \"created_at\": \"1\", \"updated_at\": \"1\"}]";
+        fs::write(&path, text).unwrap();
+        let q = Queue::open(&path).unwrap();
+        let record = q.find("foo").unwrap().handoff.as_ref().unwrap();
+        assert_eq!(record.progress, HandoffProgress::default());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refresh_clears_handoff_and_decision() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = handoff_record();
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        // A refresh while escalated clears the record: the new
+        // update is not the old version's unknown.
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "2.0",
+                "2.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.handoff, None);
+        assert_eq!(entry.upstream_version, "2.1");
+        // A decided entry is pending — queued for the resume — so
+        // `add` skips it as in flight and the record and decision
+        // survive for the resumed worker. They clear only when the
+        // item finishes and a newer update refreshes it.
+        q.escalate_with_handoff(
+            "foo",
+            "build failure needs judgment",
+            Some(handoff_record()),
+            &live(),
+        )
+        .unwrap();
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "mechanical: retry", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().handoff.is_some());
+        assert!(q.find("foo").unwrap().handoff_decision.is_some());
+        assert!(q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.2",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .is_none());
+        assert!(q.find("foo").unwrap().handoff.is_some());
+        assert!(q.find("foo").unwrap().handoff_decision.is_some());
+        q.set_status("foo", "done", &live()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "2.0",
+                "2.2",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.handoff, None);
+        assert_eq!(entry.handoff_decision, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn outage_packages_do_not_grow_while_declared() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.note_llm_outage_package("foo");
+        q.note_llm_outage_package("bar");
+        assert_eq!(q.llm_outage_packages().len(), 2);
+        q.declare_llm_outage(now_iso(), 2, &live());
+        assert!(q.llm_outage_packages().is_empty());
+        // Notes while declared are dropped: the set stays empty
+        // until the outage clears and a new detection starts.
+        q.note_llm_outage_package("baz");
+        assert!(q.llm_outage_packages().is_empty());
+        q.clear_llm_outage(&live());
+        q.note_llm_outage_package("baz");
+        assert_eq!(q.llm_outage_packages().len(), 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_record_caps_tried_and_text() {
+        let tried: Vec<String> = (0..12).map(|i| format!("action {i}")).collect();
+        let record = HandoffRecord::new(
+            HandoffKind::Human,
+            "validate",
+            HandoffProgress::default(),
+            tried,
+            &"q".repeat(2500),
+            "",
+            1,
+            &"w".repeat(2500),
+            None,
+        );
+        assert_eq!(record.tried.len(), HANDOFF_TRIED_CAP);
+        assert_eq!(record.tried[0], "action 0");
+        assert_eq!(record.unknown.chars().count(), HANDOFF_TEXT_CAP);
+        assert_eq!(record.worker.chars().count(), HANDOFF_TEXT_CAP);
+        assert_eq!(record.kind, HandoffKind::Human);
+    }
+
+    #[test]
+    fn handoff_decision_caps_text() {
+        let decision = HandoffDecision::new(
+            &"f".repeat(2500),
+            &"d".repeat(2500),
+            &"w".repeat(2500),
+            None,
+            None,
+        );
+        assert_eq!(decision.fingerprint.chars().count(), HANDOFF_TEXT_CAP);
+        assert_eq!(decision.decision.chars().count(), HANDOFF_TEXT_CAP);
+        assert_eq!(decision.decided_by.chars().count(), HANDOFF_TEXT_CAP);
+    }
+
+    #[test]
+    fn handoff_record_attempt_continues_for_the_same_unknown() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let entry = q.find("foo").unwrap().clone();
+        let first = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        assert_eq!(first.attempt, 1);
+        assert_eq!(first.time_remaining_secs, None);
+        // The same unknown again counts on from the stored record.
+        let mut stored = entry.clone();
+        stored.handoff = Some(first);
+        let second = HandoffRecord::from_entry(
+            &stored,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        assert_eq!(second.attempt, 2);
+        // A new unknown starts its own count.
+        let other = HandoffRecord::from_entry(
+            &stored,
+            HandoffKind::Llm,
+            "validate",
+            Vec::new(),
+            "is this finding a false positive?",
+            "",
+            None,
+        );
+        assert_eq!(other.attempt, 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_record_time_remainder_decays_across_respawns() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        // Locked 600s ago: 3000s left of the item's hour.
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "dispatcher", now_unix() - 600, &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap().clone();
+        let first = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        assert!((2990..=3000).contains(&first.time_remaining_secs.unwrap()));
+        // A record whose `at` is long past decays to no time left:
+        // the re-spawn cannot fit the remainder.
+        let mut stored = entry.clone();
+        let mut stale = first;
+        stale.at = "1".to_string();
+        stored.handoff = Some(stale);
+        let second = HandoffRecord::from_entry(
+            &stored,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        assert_eq!(second.time_remaining_secs, Some(0));
         drop(q);
         let _ = fs::remove_file(&path);
     }

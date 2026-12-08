@@ -24,8 +24,13 @@
 //! 5. applies the outcome to the queue status: `done` when the update
 //!    was already handled, `escalated` when a human must look, unchanged
 //!    when the run was a dry-run plan — and records the pending filing
-//!    (`pending-filing`) when the worker hands one over. The worker
-//!    never files: the submitter files the pending filing after
+//!    (`pending-filing`) when the worker hands one over. A handoff
+//!    record (`Stuck`, or `Escalated` with a record) is routed by its
+//!    kind and its remaining budget (see `route_handoff`): an `Llm`
+//!    record parks the entry with the record for re-spawn with context
+//!    (`stuck`), a `Human` record — or an `Llm` record whose attempts
+//!    or allocation are spent — escalates with the record attached.
+//!    The worker never files: the submitter files the pending filing after
 //!    re-checking the exact-tree stamp, and marks it `done` then.
 //!    The outcome is saved to the queue with the status.
 //!
@@ -79,9 +84,11 @@
 use crate::config::Config;
 use crate::discovery::{dispatch_gate, GateError, GateInput, GateKind};
 use crate::dry_run::DryRun;
-use crate::notify::strip_newlines;
+use crate::notify::{strip_newlines, NotifyEvent};
 use crate::observer::{BudgetDecision, Observer, Reservation};
-use crate::queue::{now_iso, now_unix, DecisionRecord, Queue, QueueEntry, QueueError};
+use crate::queue::{
+    now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, Queue, QueueEntry, QueueError,
+};
 use crate::target::MaintenanceRoute;
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
 use crate::worker::{AuthForge, Worker, WorkerOutcome};
@@ -113,14 +120,31 @@ pub trait GateSource {
     fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError>;
 }
 
+/// One queue entry, one outcome: the dispatcher's view of the
+/// worker. The dispatcher drives entries through this trait, not
+/// the concrete worker, so a test can report the outcome the
+/// live worker never produces yet (`Stuck`, the seam the LLM
+/// worker reports through). The production implementation is the
+/// concrete [`Worker`](crate::worker::Worker); tests substitute a
+/// stub returning a canned outcome.
+pub trait WorkerRunner {
+    fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome;
+}
+
+impl WorkerRunner for Worker<'_> {
+    fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+        Worker::run(self, entry, queue)
+    }
+}
+
 /// One entry's outcome in a dispatch run, for the report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DispatchEntryOutcome {
     pub package: String,
-    /// `filed`, `planned`, `skipped`, `escalated`, `gated`, `waiting`,
+    /// `filed`, `planned`, `skipped`, `escalated`, `stuck`, `gated`, `waiting`,
     /// or `pending-filing` (handed to the submitter, not yet filed).
     pub outcome: String,
-    /// Why (for skipped/escalated), or the SR id (for filed).
+    /// Why (for skipped/escalated/stuck), or the SR id (for filed).
     pub reason: String,
     /// The OBS request id, when an SR was filed.
     pub sr_id: Option<String>,
@@ -154,6 +178,9 @@ pub struct DispatchReport {
     /// stays false here — the pipeline sets it before the report
     /// prints.
     pub save_failed: bool,
+    /// Entries parked with a handoff record for re-spawn with
+    /// context (the LLM-side takeover).
+    pub stuck: usize,
     /// Daily SR cap remaining after this run.
     pub cap_remaining: u32,
     pub outcomes: Vec<DispatchEntryOutcome>,
@@ -162,6 +189,20 @@ pub struct DispatchReport {
 /// The executor id the dispatcher locks entries under: the
 /// assignment lock names the executor holding the item.
 const DISPATCHER_EXECUTOR: &str = "dispatcher";
+
+/// Distinct packages with LLM-kind handoffs that declare the LLM
+/// backend down (the outage stop-gap): repeated LLM-call failures
+/// across different items, not one item failing repeatedly (that
+/// is the per-fingerprint cap's job). The set accumulates across
+/// runs in the queue store, so a batch smaller than the threshold
+/// still trips the stop-gap once enough distinct packages have
+/// been seen. At default concurrency the batch is 3 entries, so 3
+/// is the whole batch failing — a shared-dependency signature,
+/// not a per-item problem. A uniform backend failure reports the
+/// same unknown for every item, so the key is the package, never
+/// the unknown: three different unknowns on one package is three
+/// per-item problems, the opposite signature.
+pub const LLM_OUTAGE_PACKAGES: usize = 3;
 
 /// Release a reservation without recording spend, when one was
 /// taken and an observer is present (the one-shot path has none):
@@ -189,7 +230,7 @@ fn gate_kind_name(kind: GateKind) -> &'static str {
 }
 
 pub struct Dispatcher<'a> {
-    worker: &'a Worker<'a>,
+    worker: &'a dyn WorkerRunner,
     config: &'a Config,
     dry_run: &'a DryRun,
     gate_source: &'a dyn GateSource,
@@ -197,7 +238,7 @@ pub struct Dispatcher<'a> {
 
 impl<'a> Dispatcher<'a> {
     pub fn new(
-        worker: &'a Worker<'a>,
+        worker: &'a dyn WorkerRunner,
         config: &'a Config,
         dry_run: &'a DryRun,
         gate_source: &'a dyn GateSource,
@@ -223,6 +264,97 @@ impl<'a> Dispatcher<'a> {
             queue.notifier().discard_pending();
         }
         queue.notifier().flush(self.dry_run);
+    }
+
+    /// Stamp the tokens remainder onto the handoff record, note the
+    /// package for the outage detector, and route the record by kind
+    /// and remaining budget (see `route_handoff`).
+    /// The `Stuck` arm and the `Escalated`-with-handoff arm route a
+    /// record the same way; the one helper keeps the two arms from
+    /// drifting.
+    // One argument per routing input; the two call sites pass the
+    // same context, and a bundle would obscure the call sites.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_and_route_handoff(
+        &self,
+        queue: &mut Queue,
+        observer: &Option<&mut Observer>,
+        package: &str,
+        reason: &str,
+        handoff: HandoffRecord,
+        outage_packages: &mut std::collections::HashSet<String>,
+        report: &mut DispatchReport,
+    ) -> Result<(), QueueError> {
+        let tokens = observer
+            .as_ref()
+            .and_then(|obs| obs.remaining_daily_tokens());
+        let handoff = handoff.with_tokens_remaining(tokens);
+        if handoff.kind == HandoffKind::Llm {
+            outage_packages.insert(package.to_string());
+            queue.note_llm_outage_package(package);
+        }
+        self.route_handoff(queue, package, reason, handoff, report)
+    }
+
+    /// Route a handoff record by its kind and its remaining budget.
+    /// One record, one path — the kind is what tells the dispatcher
+    /// which target the escalation is for:
+    ///
+    /// - an `Llm` record is the LLM-side takeover: park the entry
+    ///   with the record (`stuck`) for re-spawn with context on the
+    ///   next dispatch, while the unknown still has attempts left
+    ///   (`handoff_max_respawns` re-spawns per fingerprint) and the
+    ///   remaining allocation can fit a re-spawn;
+    /// - a `Human` record is the human escalation, and an `Llm`
+    ///   record whose attempts are spent, or whose remaining time in
+    ///   the item's window or remaining tokens in the day's
+    ///   allowance are zero, escalates the same way, with the record
+    ///   attached — a re-spawn that cannot fit the remaining
+    ///   allocation does not start (fail-closed, with the record
+    ///   intact for the human).
+    ///
+    /// The decision reads the record, never the live observer: the
+    /// tokens remainder is stamped on the record before routing (the
+    /// caller passes `remaining_daily_tokens`), and the time
+    /// remainder is the item-window remainder the record carries.
+    /// An uncapped allowance (`None` tokens) or an unmeasured time
+    /// remainder (`None`) refuses nothing — there is no allocation
+    /// to exceed.
+    fn route_handoff(
+        &self,
+        queue: &mut Queue,
+        package: &str,
+        reason: &str,
+        handoff: HandoffRecord,
+        report: &mut DispatchReport,
+    ) -> Result<(), QueueError> {
+        let respawn = handoff.kind == HandoffKind::Llm
+            && handoff.attempt <= self.config.handoff_max_respawns
+            && handoff.time_remaining_secs != Some(0)
+            && handoff.tokens_remaining != Some(0);
+        if respawn {
+            queue.record_stuck_handoff(package, handoff, self.dry_run)?;
+            report.stuck += 1;
+            report.outcomes.push(DispatchEntryOutcome {
+                package: package.to_string(),
+                outcome: "stuck".to_string(),
+                reason: reason.to_string(),
+                sr_id: None,
+                forward: false,
+            });
+        } else {
+            queue.escalate_with_handoff(package, reason, Some(handoff), self.dry_run)?;
+            report.escalated += 1;
+            report.outcomes.push(DispatchEntryOutcome {
+                package: package.to_string(),
+                outcome: "escalated".to_string(),
+                reason: reason.to_string(),
+                sr_id: None,
+                forward: false,
+            });
+        }
+        self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
+        Ok(())
     }
 
     /// Record one outcome in the decision ledger and save the queue
@@ -406,10 +538,25 @@ impl<'a> Dispatcher<'a> {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            stuck: 0,
             cap_remaining: remaining_cap,
             outcomes: Vec::new(),
         };
         let mut observer = observer;
+        // LLM-backend outage stop-gap: packages with LLM-kind
+        // handoffs seen since the last declaration, seeded from
+        // the store — the set accumulates across runs, so a batch
+        // smaller than the threshold still trips the stop-gap once
+        // enough distinct packages have been seen. At the
+        // threshold the backend is declared down: LLM dispatch
+        // pauses, parked items keep their records, and one outage
+        // notification names the outage (see the trip check at the
+        // loop bottom). While an outage is declared (durable flag,
+        // read at run start), the run probes with one item only; a
+        // probe that completes without routing a handoff clears it.
+        let mut outage_packages: std::collections::HashSet<String> =
+            queue.llm_outage_packages().clone();
+        let mut outage_active = queue.llm_backend_outage().is_some();
         for entry in batch.iter() {
             if report.dispatched >= batch_size {
                 // Batch full: only entries that reached the worker
@@ -419,6 +566,14 @@ impl<'a> Dispatcher<'a> {
                 // at twice the batch size (see the `take` above).
                 // The rest stay pending for the next run; no outcome
                 // is recorded for an entry that was never attempted.
+                break;
+            }
+            // Probe mode: while an LLM-backend outage is declared,
+            // only one item dispatches — the probe of the backend.
+            // Gated/waiting entries never reach the worker, so they
+            // never count as the probe (`dispatched` only counts
+            // entries that reached it).
+            if outage_active && report.dispatched > 0 {
                 break;
             }
             // This entry is evaluated from here on: the gate, the
@@ -890,6 +1045,10 @@ impl<'a> Dispatcher<'a> {
                 continue;
             }
             report.dispatched += 1;
+            // Whether this entry routed a handoff record: the
+            // outage stop-gap reads it below (a probe clears the
+            // outage only by completing without one).
+            let mut routed_handoff = false;
             // No pre-mark: the entry stays `pending` while the worker
             // runs (see the module docs — a crash mid-run leaves it
             // pending, so the next run retries it).
@@ -973,20 +1132,58 @@ impl<'a> Dispatcher<'a> {
                             report.outcomes.last().expect("outcome just pushed"),
                         )?;
                     }
-                    WorkerOutcome::Escalated { reason } => {
-                        queue.escalate(&entry.package, &reason, self.dry_run)?;
-                        report.escalated += 1;
-                        report.outcomes.push(DispatchEntryOutcome {
-                            package: entry.package.clone(),
-                            outcome: "escalated".to_string(),
-                            reason,
-                            sr_id: None,
-                            forward: false,
-                        });
-                        self.record_outcome(
+                    WorkerOutcome::Stuck { handoff } => {
+                        // The worker stopped mid-item: the reason is
+                        // the unknown itself — a stuck worker carries
+                        // no separate reason — and the record routes
+                        // by kind and remaining budget (the LLM-side
+                        // takeover, or the human escalation when the
+                        // attempts or allocation are spent).
+                        routed_handoff = true;
+                        let reason = handoff.unknown.clone();
+                        self.stamp_and_route_handoff(
                             queue,
-                            report.outcomes.last().expect("outcome just pushed"),
+                            &observer,
+                            &entry.package,
+                            &reason,
+                            handoff,
+                            &mut outage_packages,
+                            &mut report,
                         )?;
+                    }
+                    WorkerOutcome::Escalated { reason, handoff } => {
+                        match handoff {
+                            Some(handoff) => {
+                                // The stop carries a handoff record:
+                                // route it like a stuck one, by kind
+                                // and remaining budget.
+                                routed_handoff = true;
+                                self.stamp_and_route_handoff(
+                                    queue,
+                                    &observer,
+                                    &entry.package,
+                                    &reason,
+                                    handoff,
+                                    &mut outage_packages,
+                                    &mut report,
+                                )?;
+                            }
+                            None => {
+                                queue.escalate(&entry.package, &reason, self.dry_run)?;
+                                report.escalated += 1;
+                                report.outcomes.push(DispatchEntryOutcome {
+                                    package: entry.package.clone(),
+                                    outcome: "escalated".to_string(),
+                                    reason,
+                                    sr_id: None,
+                                    forward: false,
+                                });
+                                self.record_outcome(
+                                    queue,
+                                    report.outcomes.last().expect("outcome just pushed"),
+                                )?;
+                            }
+                        }
                     }
                     WorkerOutcome::AuthRejected { reason, forge } => {
                         // Auth rejection is a run-level failure (bad or
@@ -1100,6 +1297,42 @@ impl<'a> Dispatcher<'a> {
             // lock is the assignment marker while the worker runs,
             // not a status — a recorded outcome needs no lock.
             queue.unlock_entry(&entry.package, self.dry_run)?;
+            // LLM-backend outage stop-gap: the probe clears the
+            // outage only by completing without routing a handoff —
+            // a routed handoff (any kind) keeps it declared, and
+            // the parked items keep their records. Distinct
+            // LLM-kind handoffs across distinct packages declare it:
+            // the shared backend is down, not the items — so LLM
+            // dispatch pauses and one outage escalation names the
+            // outage, never one per item. A parked-by-outage item
+            // is not a per-item escalation and never re-escalates
+            // on return: the next dispatch re-drives it with its
+            // record through the normal loop.
+            if outage_active && !routed_handoff {
+                queue.clear_llm_outage(self.dry_run);
+                outage_active = false;
+                if self.dry_run.live() {
+                    eprintln!(
+                        "LLM backend back: probe completed without a handoff; resuming LLM dispatch"
+                    );
+                }
+            } else if !outage_active && outage_packages.len() >= LLM_OUTAGE_PACKAGES {
+                let declared_at = now_iso();
+                queue.declare_llm_outage(declared_at.clone(), outage_packages.len(), self.dry_run);
+                queue.notifier().notify(&NotifyEvent::llm_backend_outage(
+                    &declared_at,
+                    outage_packages.len(),
+                ));
+                if self.dry_run.live() {
+                    eprintln!(
+                        "LLM backend outage: {} distinct packages; pausing LLM dispatch",
+                        outage_packages.len()
+                    );
+                }
+                // The trip breaks the loop at once, so there is no
+                // later read of the flag to update.
+                break;
+            }
         }
         report.cap_remaining = remaining_cap;
         // Decision ledger (issue #40, component 7): one record per
@@ -1144,6 +1377,7 @@ mod tests {
     use crate::http::{FakeHttpClient, HttpClient, HttpError};
     use crate::notify::{Notifier, NotifyEvent};
     use crate::obs_gateway::{FakeObsGateway, ObsGateway};
+    use crate::queue::HandoffProgress;
     use crate::queue::{DedupChecks, PendingFiling, QueueEntry, UpdateKind};
     use crate::target::Target;
     use crate::worker::{CompletedSteps, DryRunExecutor, Execution, UpdateExecutor, UpdatePlan};
@@ -1886,26 +2120,35 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        // The dispatcher files nothing: both entries escalate
-        // on the unproven gate, and the cap is not consumed here —
-        // nothing files. Each escalation records an escalated
-        // decision with no landed id yet.
+        // First dispatch parks both with handoff records: the LLM
+        // re-spawn takes them, so no escalation is recorded yet.
+        assert_eq!(report.stuck, 2);
+        assert_eq!(report.escalated, 0);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The re-spawn hits the same unknown, so the cap is spent
+        // and both escalate. The dispatcher files nothing, and the
+        // cap is not consumed here — nothing files. Each escalation
+        // records an escalated decision with no landed id yet.
         assert_eq!(report.filed, 0);
         assert_eq!(report.dispatched, 2);
         let decisions = queue.decisions();
-        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions.len(), 4);
         assert_eq!(decisions[0].package, "foo");
-        assert_eq!(decisions[0].decision, "escalated");
-        assert_eq!(decisions[0].landed_id, None);
-        assert!(!decisions[0].at.is_empty());
+        assert_eq!(decisions[0].decision, "stuck");
         assert_eq!(decisions[1].package, "bar");
-        assert_eq!(decisions[1].decision, "escalated");
-        assert_eq!(decisions[1].landed_id, None);
+        assert_eq!(decisions[1].decision, "stuck");
+        assert_eq!(decisions[2].package, "foo");
+        assert_eq!(decisions[2].decision, "escalated");
+        assert_eq!(decisions[2].landed_id, None);
+        assert!(!decisions[2].at.is_empty());
+        assert_eq!(decisions[3].package, "bar");
+        assert_eq!(decisions[3].decision, "escalated");
+        assert_eq!(decisions[3].landed_id, None);
         // The ledger survives a save/load roundtrip.
         queue.save(&live).unwrap();
         drop(queue);
         let queue = Queue::open(&path).unwrap();
-        assert_eq!(queue.decisions().len(), 2);
+        assert_eq!(queue.decisions().len(), 4);
         assert_eq!(queue.decisions()[0].package, "foo");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -2353,8 +2596,14 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         // A gate that errors skips this package, never the batch:
         // foo's unreadable input records "skipped" and bar still
-        // runs — and escalates on its own unproven gate.
+        // runs — and parks stuck on its own unproven gate.
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.outcomes[1].outcome, "stuck");
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The re-spawn hits the same unknown, so bar escalates.
         assert_eq!(report.filed, 0);
         assert_eq!(report.skipped, 1);
         assert_eq!(report.outcomes.len(), 2);
@@ -2497,16 +2746,20 @@ mod tests {
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // First dispatch parks bar stuck; baz waits for the next
+        // run: bar spent the one slot.
         assert_eq!(report.outcomes.len(), 2);
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 0);
+        assert_eq!(report.stuck, 1);
         assert_eq!(report.outcomes[0].package, "foo");
         assert_eq!(report.outcomes[0].outcome, "gated");
         assert_eq!(report.outcomes[1].package, "bar");
-        assert_eq!(report.outcomes[1].outcome, "escalated");
+        assert_eq!(report.outcomes[1].outcome, "stuck");
         assert_eq!(queue.find("foo").unwrap().status, "pending");
-        assert_eq!(queue.find("bar").unwrap().status, "escalated");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+        assert!(queue.find("bar").unwrap().handoff.is_some());
         assert_eq!(queue.find("baz").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -2549,9 +2802,10 @@ mod tests {
             err.to_string().contains("authentication rejected"),
             "error was: {err}"
         );
-        // foo escalated before bar hit the bad credentials, and the
-        // escalation is saved — in memory and on disk.
-        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        // foo parked stuck before bar hit the bad credentials, and
+        // the park is saved — in memory and on disk.
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert!(queue.find("foo").unwrap().handoff.is_some());
         assert!(queue.find("foo").unwrap().pending_filing.is_none());
         assert_eq!(queue.find("bar").unwrap().status, "pending");
         // The batch stops at the first auth rejection: baz is never
@@ -2571,12 +2825,13 @@ mod tests {
         );
         drop(queue);
         let queue = Queue::open(&path).unwrap();
-        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert!(queue.find("foo").unwrap().handoff.is_some());
         assert!(queue.find("foo").unwrap().pending_filing.is_none());
         let decisions = queue.decisions();
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].package, "foo");
-        assert_eq!(decisions[0].decision, "escalated");
+        assert_eq!(decisions[0].decision, "stuck");
         assert_eq!(decisions[0].landed_id, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -3145,11 +3400,20 @@ mod tests {
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // foo parks stuck on the devel-version read failure; bar's
+        // gate then skips bar, and the run completes.
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert_eq!(report.outcomes[1].package, "bar");
+        assert_eq!(report.outcomes[1].outcome, "skipped");
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The re-spawn hits the same unknown, so foo escalates.
         assert_eq!(report.escalated, 1);
         assert_eq!(report.skipped, 1);
         assert_eq!(report.outcomes.len(), 2);
-        assert_eq!(report.outcomes[1].package, "bar");
-        assert_eq!(report.outcomes[1].outcome, "skipped");
+        assert_eq!(report.outcomes[0].outcome, "escalated");
         // Foo's escalation posts with foo's outcome (the
         // per-entry flush after a successful save), not only at
         // the end of the run: the parked escalation never
@@ -3459,6 +3723,14 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.wait.is_none());
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The re-spawn hits the same unknown, so it escalates.
+        assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
         let entry = queue.find("foo").unwrap();
@@ -3519,6 +3791,14 @@ mod tests {
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.wait.is_none());
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The re-spawn hits the same unknown, so it escalates.
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes.iter().all(|o| o.outcome != "waiting"));
@@ -3615,6 +3895,12 @@ mod tests {
         let cfg = config(4, 1);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // First dispatch parks both stuck; the cap is not consumed
+        // by a park, and nothing files.
+        assert_eq!(report.stuck, 2);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.cap_remaining, 1);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.dispatched, 2);
@@ -3909,7 +4195,14 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The stranded entry was reset to pending, dispatched,
-        // and escalated — not lost.
+        // and parked stuck — not lost.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert!(queue.find("foo").unwrap().handoff.is_some());
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The re-spawn hits the same unknown, so it escalates.
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "escalated");
@@ -3945,11 +4238,13 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
+        assert_eq!(report.stuck, 1);
         // The assignment lock is released once the outcome is
-        // recorded: the escalated entry carries no lock, and the
+        // recorded: the parked entry carries no lock, and the
         // assignment bumped the attempt count once.
         let found = queue.find("foo").unwrap();
-        assert_eq!(found.status, "escalated");
+        assert_eq!(found.status, "pending");
+        assert!(found.handoff.is_some());
         assert!(found.pending_filing.is_none());
         assert!(found.lock.is_none());
         assert_eq!(found.attempts, 1);
@@ -4032,7 +4327,13 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        // foo is skipped, not stolen; bar escalates.
+        // foo is skipped, not stolen; bar parks stuck.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.stuck, 1);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The re-spawn hits the same unknown, so bar escalates.
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 0);
@@ -4085,11 +4386,20 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "pending");
+        assert!(found.lock.is_none());
+        assert_eq!(found.attempts, 2);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // The re-spawn hits the same unknown, so it escalates; the
+        // re-dispatch bumped the attempt count once more.
+        assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "escalated");
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "escalated");
         assert!(found.lock.is_none());
-        assert_eq!(found.attempts, 2);
+        assert_eq!(found.attempts, 3);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -4208,6 +4518,11 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // First dispatch parks the failure with its handoff record;
+        // the re-spawn hits the same unknown, so it escalates.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.stuck, 1);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         let found = queue.find("foo").unwrap();
@@ -4259,6 +4574,11 @@ mod tests {
         let cfg = config(4, 20);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // First dispatch parks the failure with its handoff record;
+        // the re-spawn hits the same unknown, so it escalates.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.stuck, 1);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -4395,6 +4715,11 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // First dispatch parks stuck on the unproven gate; the
+        // re-spawn hits the same unknown, so it escalates.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.stuck, 1);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.filed, 0);
@@ -4433,6 +4758,11 @@ mod tests {
         let cfg = config(4, 20);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // First dispatch parks stuck; the re-spawn hits the same
+        // unknown, so it escalates.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.stuck, 1);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -4526,6 +4856,11 @@ mod tests {
         let cfg = config(4, 20);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // First dispatch parks stuck on the unproven gate; the
+        // re-spawn hits the same unknown, so it escalates.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.stuck, 1);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.filed, 0);
@@ -4672,12 +5007,23 @@ mod tests {
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
+        // First dispatch parks both stuck: the estimate still
+        // commits after each outcome, and no reservation is held.
         assert_eq!(report.dispatched, 2);
-        assert_eq!(report.escalated, 2);
-        // Two units at 30 tokens / 40 micros each: the estimate is
-        // the recorded spend, and no reservation is left held.
+        assert_eq!(report.stuck, 2);
         assert_eq!(observer.reserved(), (0, 0));
         assert_eq!(observer.spent_today(), (60, 80));
+        let report = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        // The re-spawn hits the same unknown, so both escalate;
+        // two more units commit.
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(report.escalated, 2);
+        // Four units at 30 tokens / 40 micros each: the estimate is
+        // the recorded spend, and no reservation is left held.
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today(), (120, 160));
     }
 
     #[test]
@@ -4703,11 +5049,12 @@ mod tests {
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
-        // The batch stopped after the first entry: foo escalated,
+        // The batch stopped after the first entry: foo parked stuck,
         // bar never attempted and still pending.
         assert_eq!(report.dispatched, 1);
-        assert_eq!(report.escalated, 1);
-        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert_eq!(report.stuck, 1);
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert!(queue.find("foo").unwrap().handoff.is_some());
         assert_eq!(queue.find("bar").unwrap().status, "pending");
         // The hold is kept — its estimate still counts — and no
         // spend is recorded: a failed commit changes nothing but
@@ -4741,7 +5088,7 @@ mod tests {
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
         assert_eq!(report.dispatched, 1);
-        assert_eq!(report.escalated, 1);
+        assert_eq!(report.stuck, 1);
         assert_eq!(observer.spent_today(), (estimate, estimate));
         // The second entry was never attempted: still pending.
         assert_eq!(queue.find("bar").unwrap().status, "pending");
@@ -4842,13 +5189,14 @@ mod tests {
         // The failed save funnels through the shared cleanup, so the
         // reservation and the lock are released, not leaked: without
         // the fix the reservation stays held at (30, 40) — the 20/10
-        // token estimate. The entry stays escalated in memory (the
-        // escalation succeeded in memory before the save failed)
-        // with no filing recorded.
+        // token estimate. The entry stays parked with its handoff
+        // record in memory (the park succeeded in memory before the
+        // save failed) with no filing recorded.
         assert_eq!(observer.reserved(), (0, 0));
         let found = queue.find("foo").unwrap();
         assert!(found.lock.is_none());
-        assert_eq!(found.status, "escalated");
+        assert_eq!(found.status, "pending");
+        assert!(found.handoff.is_some());
         assert!(found.pending_filing.is_none());
         assert_eq!(found.sr_id, None);
     }
@@ -4925,9 +5273,10 @@ mod tests {
             locked_at > start,
             "late lock carries batch-start timestamp: locked_at={locked_at} start={start}"
         );
-        // slow-a escalated before the crash; slow-b is still
+        // slow-a parked stuck before the crash; slow-b is still
         // pending with its stranded lock for the next run's reclaim.
-        assert_eq!(queue.find("slow-a").unwrap().status, "escalated");
+        assert_eq!(queue.find("slow-a").unwrap().status, "pending");
+        assert!(queue.find("slow-a").unwrap().handoff.is_some());
         assert!(queue.find("slow-a").unwrap().pending_filing.is_none());
         assert_eq!(queue.find("slow-b").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
@@ -4976,12 +5325,13 @@ mod tests {
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.skipped, 1);
-        // Foo's escalated decision and bar's skipped decision
+        assert_eq!(report.stuck, 1);
+        // Foo's stuck decision and bar's skipped decision
         // are both in the ledger — in memory and on disk.
         let decisions = queue.decisions();
         assert_eq!(decisions.len(), 2);
         assert_eq!(decisions[0].package, "foo");
-        assert_eq!(decisions[0].decision, "escalated");
+        assert_eq!(decisions[0].decision, "stuck");
         assert_eq!(decisions[0].landed_id, None);
         assert_eq!(decisions[1].package, "bar");
         assert_eq!(decisions[1].decision, "skipped");
@@ -4990,9 +5340,615 @@ mod tests {
         let decisions = queue.decisions();
         assert_eq!(decisions.len(), 2);
         assert_eq!(decisions[0].package, "foo");
-        assert_eq!(decisions[0].decision, "escalated");
+        assert_eq!(decisions[0].decision, "stuck");
         assert_eq!(decisions[1].package, "bar");
         assert_eq!(decisions[1].decision, "skipped");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+    #[test]
+    fn route_handoff_parks_llm_record_within_cap_and_budget() {
+        // Direct routing: an LLM record on its first attempt parks
+        // with its context; the same unknown on its second attempt,
+        // a spent time or token remainder, and a human record all
+        // escalate with the record attached.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["park", "capped", "no-time", "no-tokens", "human"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let mut report = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            cap_remaining: 20,
+            outcomes: Vec::new(),
+        };
+        let record = |kind: HandoffKind, attempt: u32, time: Option<u64>| {
+            HandoffRecord::new(
+                kind,
+                "build",
+                HandoffProgress::default(),
+                vec!["tried the build".to_string()],
+                "is this build failure mechanical?",
+                "build log line 42",
+                attempt,
+                "worker",
+                time,
+            )
+        };
+        dispatcher
+            .route_handoff(
+                &mut queue,
+                "park",
+                "is this build failure mechanical?",
+                record(HandoffKind::Llm, 1, Some(3000)),
+                &mut report,
+            )
+            .unwrap();
+        dispatcher
+            .route_handoff(
+                &mut queue,
+                "capped",
+                "is this build failure mechanical?",
+                record(HandoffKind::Llm, 2, Some(3000)),
+                &mut report,
+            )
+            .unwrap();
+        dispatcher
+            .route_handoff(
+                &mut queue,
+                "no-time",
+                "is this build failure mechanical?",
+                record(HandoffKind::Llm, 1, Some(0)),
+                &mut report,
+            )
+            .unwrap();
+        dispatcher
+            .route_handoff(
+                &mut queue,
+                "no-tokens",
+                "is this build failure mechanical?",
+                record(HandoffKind::Llm, 1, Some(3000)).with_tokens_remaining(Some(0)),
+                &mut report,
+            )
+            .unwrap();
+        dispatcher
+            .route_handoff(
+                &mut queue,
+                "human",
+                "is this build failure mechanical?",
+                record(HandoffKind::Human, 1, Some(3000)),
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 4);
+        assert_eq!(report.outcomes.len(), 5);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert!(report.outcomes[1..]
+            .iter()
+            .all(|o| o.outcome == "escalated"));
+        let parked = queue.find("park").unwrap();
+        assert_eq!(parked.status, "pending");
+        assert!(parked.lock.is_none());
+        assert_eq!(parked.handoff.as_ref().unwrap().attempt, 1);
+        for package in ["capped", "no-time", "no-tokens", "human"] {
+            let found = queue.find(package).unwrap();
+            assert_eq!(found.status, "escalated", "{package}");
+            assert!(found.handoff.is_some(), "{package}");
+            assert!(found.escalation_reason.is_some(), "{package}");
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A worker that always stops mid-item: the seam the LLM worker
+    /// reports through (`WorkerOutcome::Stuck`), which the live
+    /// worker never produces yet.
+    struct StuckWorker;
+
+    impl WorkerRunner for StuckWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            WorkerOutcome::Stuck {
+                handoff: HandoffRecord::from_entry(
+                    entry,
+                    HandoffKind::Llm,
+                    "execute",
+                    Vec::new(),
+                    "is this failure mechanical?",
+                    "",
+                    None,
+                ),
+            }
+        }
+    }
+
+    /// A worker that stops mid-item on a fresh unknown every time:
+    /// each call reports a distinct unknown. The detector keys on
+    /// the package, so repeated runs against different packages
+    /// accumulate distinct packages.
+    struct DistinctUnknownWorker {
+        calls: Mutex<usize>,
+    }
+
+    impl WorkerRunner for DistinctUnknownWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            let n = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            WorkerOutcome::Stuck {
+                handoff: HandoffRecord::from_entry(
+                    entry,
+                    HandoffKind::Llm,
+                    "execute",
+                    Vec::new(),
+                    &format!("unknown {n} needs judgment"),
+                    "",
+                    None,
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_routes_stuck_outcome_from_the_worker() {
+        // The Stuck arm itself: a worker that stops mid-item parks
+        // the entry with its record, the outcome is `stuck` with
+        // the unknown as the reason, and the package is noted for
+        // the outage detector.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = StuckWorker;
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert_eq!(report.outcomes[0].reason, "is this failure mechanical?");
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "pending");
+        assert!(found.lock.is_none());
+        let record = found.handoff.as_ref().unwrap();
+        assert_eq!(record.attempt, 1);
+        assert_eq!(record.unknown, "is this failure mechanical?");
+        assert_eq!(queue.llm_outage_packages().len(), 1);
+        assert!(queue.llm_backend_outage().is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_declares_llm_backend_outage_across_runs_below_the_batch_threshold() {
+        // Concurrency 1 dispatches one entry per run, so one run
+        // can never see the threshold of 3 distinct packages — but
+        // the packages accumulate across runs in the store, and
+        // the third distinct package declares the outage. The queue
+        // reopens between runs, so the accumulation survives a
+        // save/load roundtrip; the scan cursor rotates, so each run
+        // dispatches the next package.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["foo", "bar", "baz"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let worker = DistinctUnknownWorker {
+            calls: Mutex::new(0),
+        };
+        let cfg = config(1, 20);
+        let gate = allow_gate();
+        for run in 1..=3usize {
+            let mut queue = Queue::open(&path).unwrap();
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+            let report = dispatcher.dispatch(&mut queue, None).unwrap();
+            assert_eq!(report.stuck, 1, "run {run}");
+            if run < 3 {
+                assert!(queue.llm_backend_outage().is_none(), "run {run}");
+                assert_eq!(queue.llm_outage_packages().len(), run, "run {run}");
+            } else {
+                let outage = queue.llm_backend_outage().expect("outage declared");
+                assert_eq!(outage.packages, 3);
+                assert!(queue.llm_outage_packages().is_empty());
+            }
+            queue.save(&live).unwrap();
+            drop(queue);
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_repeated_unknown_never_declares_an_outage() {
+        // The same unknown failing again is one package, not
+        // three: repeated runs against it never trip the detector.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let worker = StuckWorker;
+        let cfg = config(1, 20);
+        let gate = allow_gate();
+        for _ in 0..3 {
+            let mut queue = Queue::open(&path).unwrap();
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+            dispatcher.dispatch(&mut queue, None).unwrap();
+            assert!(queue.llm_backend_outage().is_none());
+            assert_eq!(queue.llm_outage_packages().len(), 1);
+            queue.save(&live).unwrap();
+            drop(queue);
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_three_distinct_unknowns_on_one_package_never_declares_an_outage() {
+        // Three different unknowns on one package are three
+        // per-item problems, the opposite signature: the detector
+        // keys on packages, so one package never trips it.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let worker = DistinctUnknownWorker {
+            calls: Mutex::new(0),
+        };
+        let cfg = config(1, 20);
+        let gate = allow_gate();
+        for _ in 0..3 {
+            let mut queue = Queue::open(&path).unwrap();
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+            dispatcher.dispatch(&mut queue, None).unwrap();
+            assert!(queue.llm_backend_outage().is_none());
+            assert_eq!(queue.llm_outage_packages().len(), 1);
+            queue.save(&live).unwrap();
+            drop(queue);
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_declares_llm_backend_outage_on_three_packages() {
+        // Three packages with LLM handoffs in one run: the shared
+        // backend is down, not the items — all three park with
+        // their records, and one outage escalation names the
+        // outage, never one per item.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["foo", "bar", "baz"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
+        pin_changelog(&mut gateway, "bar");
+        pin_changelog(&mut gateway, "baz");
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 3);
+        assert_eq!(report.escalated, 0);
+        let outage = queue.llm_backend_outage().expect("outage declared");
+        assert_eq!(outage.packages, 3);
+        let posted = client.posted();
+        assert_eq!(
+            posted
+                .iter()
+                .filter(|(_, body)| body.contains("LLM backend outage"))
+                .count(),
+            1,
+            "posted was: {posted:?}"
+        );
+        for package in ["foo", "bar", "baz"] {
+            let found = queue.find(package).unwrap();
+            assert_eq!(found.status, "pending");
+            assert!(found.handoff.is_some());
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_declares_llm_backend_outage_on_one_unknown_across_three_packages() {
+        // A uniform backend failure reports the same unknown for
+        // every item: one fingerprint across three packages still
+        // trips the detector, because the key is the package.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["foo", "bar", "baz"] {
+            queue
+                .add(
+                    entry(package, UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = StuckWorker;
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 3);
+        let outage = queue.llm_backend_outage().expect("outage declared");
+        assert_eq!(outage.packages, 3);
+        assert!(queue.llm_outage_packages().is_empty());
+        for package in ["foo", "bar", "baz"] {
+            let found = queue.find(package).unwrap();
+            assert_eq!(found.status, "pending");
+            assert!(found.handoff.is_some());
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_probe_clears_declared_outage() {
+        // The backend is declared down; the probe entry completes
+        // without routing a handoff (devel already has its
+        // version), so the outage clears and dispatch resumes.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "bar",
+                    "1.8",
+                    "1.9",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.declare_llm_outage(now_iso(), 3, &live);
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(queue.find("bar").unwrap().status, "done");
+        assert!(queue.llm_backend_outage().is_none());
+        assert!(
+            client
+                .posted()
+                .iter()
+                .all(|(_, body)| !body.contains("LLM backend outage")),
+            "no outage escalation fires on a clean probe"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_probe_with_handoff_keeps_declared_outage() {
+        // The probe routes a handoff, so the outage stays declared
+        // and no new notification fires: one escalation per
+        // outage episode, never one per probe.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.declare_llm_outage(now_iso(), 3, &live);
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 1);
+        assert!(queue.llm_backend_outage().is_some());
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert!(
+            client
+                .posted()
+                .iter()
+                .all(|(_, body)| !body.contains("LLM backend outage")),
+            "a failing probe re-notifies nothing"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_parked_by_outage_item_redrives_after_the_backend_returns() {
+        // foo parks stuck while the backend is down; the next run's
+        // probe (bar, which completes clean) clears the outage
+        // mid-run, and foo re-drives with its record — escalating
+        // through the normal cap, not as an outage escalation.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "bar",
+                    "1.8",
+                    "1.9",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.declare_llm_outage(now_iso(), 3, &live);
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        let mut gateway = gateway_for("foo", "1.9", false);
+        pin_changelog(&mut gateway, "foo");
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        // First run: the probe is foo, which parks stuck on the
+        // gate failure — the outage stays declared.
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 1);
+        assert!(queue.llm_backend_outage().is_some());
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        // Second run: the probe is bar, which completes clean — the
+        // outage clears mid-run and foo re-drives, escalating on
+        // its second attempt through the normal loop.
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert!(queue.llm_backend_outage().is_none());
+        assert_eq!(queue.find("bar").unwrap().status, "done");
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert_eq!(report.escalated, 1);
+        assert!(
+            client
+                .posted()
+                .iter()
+                .all(|(_, body)| !body.contains("LLM backend outage")),
+            "the return re-escalates nothing about the outage"
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

@@ -1,0 +1,34 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-decide 1  "freshcrab-decide 0.1.2" 
+.SH NAME
+freshcrab\-decide \- record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step
+.SH SYNOPSIS
+\fBfreshcrab decide\fR [\fB\-\-packages\fR] [\fB\-\-review\-event\-id\fR] [\fB\-\-snapshot\-hash\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-fingerprint\fR> <\fB\-\-decision\fR> <\fB\-\-decided\-by\fR> <\fIpackage\fR> 
+.SH DESCRIPTION
+record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step
+.SH OPTIONS
+.TP
+\fB\-\-fingerprint\fR \fI<fingerprint>\fR
+the fingerprint of the unknown the decision answers (step + question, as recorded on the entry)
+.TP
+\fB\-\-decision\fR \fI<decision>\fR
+the decision itself: a value where the answer is one (approve / decline / a value), free text where it is not
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-decided\-by\fR \fI<who>\fR
+who decided
+.TP
+\fB\-\-review\-event\-id\fR \fI<id>\fR
+the server\-side review\-event id (review items: part of the approval\-evidence triple with \-\-snapshot\-hash)
+.TP
+\fB\-\-snapshot\-hash\fR \fI<hash>\fR
+the snapshot hash of the exact reviewed revision (review items: part of the approval\-evidence triple with \-\-review\-event\-id)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIpackage\fR>
+the package whose escalated entry the decision answers

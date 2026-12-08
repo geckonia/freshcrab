@@ -26,12 +26,25 @@ use freshcrab::dry_run::{parse_env_bool, resolve as resolve_dry_run};
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
-use freshcrab::queue::Queue;
+use freshcrab::queue::{HandoffDecision, Queue};
 use freshcrab::review_queue::ReviewQueue;
 use freshcrab::watcher::Watcher;
 use geectl::auth::Credentials;
 use geectl::error::GeectlError;
 use std::process::ExitCode;
+
+/// The `decide` subcommand's args (package, fingerprint, decision,
+/// decider, review-event id, snapshot hash), carried from detection
+/// — before the hygiene branch moves `cli.command` — to the decide
+/// arm below, after the config load and dry-run resolve.
+type DecideArgs = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
 
 fn main() -> ExitCode {
     // The prioritize subcommand predates the clap CLI: intercept it
@@ -90,6 +103,43 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         daemon_config = Some(config.clone());
+    }
+    // The decide subcommand is detected before the hygiene branch
+    // (which moves `cli.command`): it records a human decision on
+    // an escalated update-queue item, like `--review-decide`
+    // records one on a review item. `--packages` and
+    // `--review-ruleset` do not apply to it; `--queue` names the
+    // store the decision lands in, and `--live` / `--dry-run` set
+    // the mode like the one-shot path. The args are carried to the
+    // decide arm below (after the config load and dry-run resolve).
+    let mut decide_args: Option<DecideArgs> = None;
+    if let Some(freshcrab::cli::Commands::Decide {
+        package,
+        fingerprint,
+        decision,
+        decided_by,
+        review_event_id,
+        snapshot_hash,
+    }) = &cli.command
+    {
+        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
+            eprintln!("--packages has no effect on decide: the decision answers one package");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-ruleset has no effect on decide: the decision lands in the queue store"
+            );
+            return ExitCode::from(2);
+        }
+        decide_args = Some((
+            package.clone(),
+            fingerprint.clone(),
+            decision.clone(),
+            decided_by.clone(),
+            review_event_id.clone(),
+            snapshot_hash.clone(),
+        ));
     }
     // The status subcommand is detected before the hygiene branch
     // (which moves `cli.command`): status is live and read-only, so
@@ -391,6 +441,65 @@ fn main() -> ExitCode {
                     Err(e) => {
                         eprintln!("{e}");
                         return ExitCode::from(2);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    // A human decision on an escalated update-queue item (`decide`):
+    // record it on the queue entry and unpark it, then exit. This is
+    // an operator action on local state, not a pipeline stage, so it
+    // runs before the kill switch: a paused pipeline must not block
+    // recording what a human decided. The review-evidence pair
+    // (--review-event-id with --snapshot-hash) travels together:
+    // one without the other is a loud error, never a half-recorded
+    // triple. `--review-decide` with `decide` is refused: the two
+    // decision paths record on different queues.
+    if let Some((package, fingerprint, decision, decided_by, review_event_id, snapshot_hash)) =
+        decide_args
+    {
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!("--review-decide has no effect on decide: record one decision per run");
+            return ExitCode::from(2);
+        }
+        if review_event_id.is_some() != snapshot_hash.is_some() {
+            eprintln!("--review-event-id and --snapshot-hash travel together (the approval-evidence triple)");
+            return ExitCode::from(2);
+        }
+        match Queue::open(&queue_path) {
+            Ok(mut queue) => {
+                let record = HandoffDecision::new(
+                    &fingerprint,
+                    &decision,
+                    &decided_by,
+                    review_event_id,
+                    snapshot_hash,
+                );
+                match queue.record_handoff_decision(&package, record, &dry_run) {
+                    Ok(()) => {
+                        if let Err(e) = queue.save(&dry_run) {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                        if dry_run.enabled() {
+                            eprintln!(
+                                "would record handoff decision for {package} (fingerprint {fingerprint})"
+                            );
+                        } else {
+                            eprintln!(
+                                "recorded handoff decision for {package}; entry unparked to pending"
+                            );
+                        }
+                        return ExitCode::from(0);
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
                     }
                 }
             }

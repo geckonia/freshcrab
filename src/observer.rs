@@ -606,6 +606,17 @@ impl Observer {
         self.ledger.spent_on(&day_key(year, month, day))
     }
 
+    /// Raw tokens left in today's allowance: the daily allowance
+    /// minus spend today and live reservations. None when uncapped.
+    /// The handoff record carries this remainder, so the dispatcher
+    /// can refuse a re-spawn that cannot fit it.
+    pub fn remaining_daily_tokens(&self) -> Option<u64> {
+        let allowance = self.daily_allowance_tokens()?;
+        let (spent, _) = self.spent_today();
+        let (reserved, _) = self.reserved();
+        Some(allowance.saturating_sub(spent.saturating_add(reserved)))
+    }
+
     /// Spend in the ledger's month: (raw tokens, micro-dollars).
     pub fn spent_this_month(&self) -> (u64, u64) {
         self.ledger.spent_in_month()
@@ -1065,6 +1076,47 @@ mod tests {
 
     fn tmpdir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn remaining_daily_tokens_counts_allowance_minus_spent_and_reserved() {
+        // The handoff record carries this remainder, so the
+        // dispatcher can refuse a re-spawn that cannot fit it: the
+        // remainder is the daily allowance minus spend today and
+        // live reservations, and None when uncapped.
+        let dir = tmpdir();
+        let mut s = settings(31_000, u64::MAX);
+        s.action_unit_model = "test-model".to_string();
+        s.action_unit_estimate_input_tokens = 20;
+        s.action_unit_estimate_output_tokens = 10;
+        let mut observer = observer_in(dir.path(), s);
+        let allowance = observer.daily_allowance_tokens().unwrap();
+        assert_eq!(observer.remaining_daily_tokens(), Some(allowance));
+        // A live reservation counts against the remainder.
+        let BudgetDecision::Proceed(reservation) = observer.check_action_unit().unwrap() else {
+            panic!("expected a reservation");
+        };
+        assert_eq!(observer.remaining_daily_tokens(), Some(allowance - 30));
+        // Committing converts the hold into spend: the remainder
+        // is unchanged by the conversion itself.
+        observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 20,
+                    output: 10,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today().0, 30);
+        assert_eq!(observer.remaining_daily_tokens(), Some(allowance - 30));
+        // Uncapped: no allowance, no remainder.
+        let mut uncapped = settings(31_000, u64::MAX);
+        uncapped.token_cap = None;
+        let observer = observer_in(dir.path(), uncapped);
+        assert_eq!(observer.remaining_daily_tokens(), None);
     }
 
     #[test]

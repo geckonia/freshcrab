@@ -2259,7 +2259,7 @@ pub fn cves_in_changes_entry(entry: &str) -> Vec<CveId> {
 mod tests {
     use super::*;
     use crate::obs_gateway::FakeObsGateway;
-    use crate::queue::DedupChecks;
+    use crate::queue::{DedupChecks, HandoffKind, HandoffProgress, HandoffRecord};
     use crate::target::Target;
     use geectl::obs::parse_request;
 
@@ -2431,6 +2431,46 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.pending_filing.is_none());
+    }
+
+    fn stuck_handoff() -> HandoffRecord {
+        HandoffRecord::new(
+            HandoffKind::Llm,
+            "build",
+            HandoffProgress::default(),
+            vec!["ran the OBS build".to_string()],
+            "is this build failure mechanical?",
+            "build log line 42",
+            1,
+            "dispatcher",
+            Some(3000),
+        )
+    }
+
+    #[test]
+    fn submitter_does_not_file_stale_filing_cleared_by_stuck_park() {
+        // The worker parks stuck without handing a fresh filing:
+        // the park clears the stale one, so the same-run submitter
+        // has nothing to file.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue
+            .record_stuck_handoff("foo", stuck_handoff(), &dry)
+            .expect("park stuck");
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 0);
+        assert!(report.outcomes.is_empty());
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
     }
 
     #[test]
