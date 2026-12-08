@@ -2270,7 +2270,8 @@ mod tests {
     fn completed_gate_outcomes_audit_unattested_leaves_changes_checks_unknown() {
         // Every step but the adversarial audit attested, branch
         // entry matching: ChangesGuard and ChangesEntry still read
-        // Unknown, naming the missing attestation.
+        // Unknown, naming the missing attestation — the rest still
+        // pass.
         let steps = CompletedSteps {
             adversarial_audit: false,
             ..CompletedSteps::all()
@@ -2285,6 +2286,16 @@ mod tests {
                     );
                 }
                 other => panic!("{check:?} expected Unknown, got {other:?}"),
+            }
+        }
+        for (check, outcome) in &outcomes {
+            match check {
+                GateCheck::ChangesGuard | GateCheck::ChangesEntry => {}
+                GateCheck::ChangesRange => assert!(
+                    matches!(outcome, CheckOutcome::Note { .. }),
+                    "changes-range is a note: {outcome:?}"
+                ),
+                _ => assert_eq!(*outcome, CheckOutcome::Pass, "{check:?}"),
             }
         }
     }
