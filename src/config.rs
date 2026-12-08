@@ -268,10 +268,12 @@ pub struct Config {
     /// entry may carry the instance label after a colon —
     /// `obs:api.opensuse.org` — and the queue handle keys on it
     /// (`obs:api.opensuse.org:<id>`); a bare entry keys on the
-    /// forge name. Only `obs` and `gitea` entries take an instance
-    /// (they are the multi-instance forges); the others poll one
-    /// fixed host or are inert, so an instance there is a config
-    /// error. Duplicate entries (same forge, same instance) are
+    /// forge name. Only `obs`, `gitea`, `github`, and `gitlab`
+    /// entries take an instance: `obs` and `gitea` are the
+    /// multi-instance forges, `github` and `gitlab` take one host
+    /// label each; the others poll one fixed host or are inert, so
+    /// an instance there is a config error. Duplicate entries (same
+    /// forge, same instance) are
     /// dropped at load, so a doubled entry never double-polls.
     pub forges: Vec<ForgeEntry>,
     /// The Bugzilla search the bugwarden source polls
@@ -1547,11 +1549,11 @@ fn validate_github_repos(repos: Vec<String>) -> Result<Vec<String>, ConfigError>
 /// Validate the `forges` value at config load: every entry must
 /// name a forge the source registry knows (`src/sources/`):
 /// `obs`, `gitea`, `bugwarden`, `github`, `gitlab`, `jira`, with
-/// an optional `:instance` label after the name. Only `obs` and
-/// `gitea` take an instance; the label must be non-empty with no
-/// colon or whitespace. Duplicate entries (same forge, same
-/// instance) are dropped, first-seen order kept. An unknown name
-/// fails here, not at the first poll cycle.
+/// an optional `:instance` label after the name. Only `obs`,
+/// `gitea`, `github`, and `gitlab` take an instance; the label must
+/// be non-empty with no colon or whitespace. Duplicate entries
+/// (same forge, same instance) are dropped, first-seen order kept.
+/// An unknown name fails here, not at the first poll cycle.
 fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> {
     let mut entries = Vec::new();
     for forge in &forges {
@@ -1574,9 +1576,9 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
                         "invalid forges entry {forge:?}: the instance after ':' must be non-empty with no colon or whitespace"
                     )));
                 }
-                if !matches!(name, "obs" | "gitea") {
+                if !matches!(name, "obs" | "gitea" | "github" | "gitlab") {
                     return Err(ConfigError(format!(
-                        "invalid forges entry {forge:?}: only obs and gitea entries take an instance label"
+                        "invalid forges entry {forge:?}: only obs, gitea, github and gitlab entries take an instance label"
                     )));
                 }
                 label.to_string()
@@ -2001,6 +2003,25 @@ mod tests {
         assert!(load_config_text("forges:\n  - obs:a:b\n").is_err());
         assert!(load_config_text("forges:\n  - obs:a b\n").is_err());
         assert!(load_config_text("forges:\n  - bugwarden:x\n").is_err());
+        assert!(load_config_text("forges:\n  - jira:x\n").is_err());
+        // GitHub and GitLab take a host label; the others that take
+        // none still fail.
+        let cfg =
+            load_config_text("forges:\n  - github:gh.example.com\n  - gitlab:gitlab.example.com\n")
+                .unwrap();
+        assert_eq!(
+            cfg.forges,
+            vec![
+                ForgeEntry {
+                    forge: "github".to_string(),
+                    instance: "gh.example.com".to_string(),
+                },
+                ForgeEntry {
+                    forge: "gitlab".to_string(),
+                    instance: "gitlab.example.com".to_string(),
+                },
+            ]
+        );
     }
 
     #[test]

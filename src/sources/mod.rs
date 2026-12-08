@@ -18,8 +18,10 @@
 //! (`geectl::pull_request::PullRequestClient`). Bugzilla is not
 //! geectl-covered, so the bugwarden source reads it directly over
 //! the shared HTTP client, following the collectors' pattern
-//! (`src/http.rs`). GitHub, GitLab and Jira are registered as inert
-//! sources: they report NotConfigured and poll nothing. Jira stays
+//! (`src/http.rs`). GitHub and GitLab are not geectl-covered
+//! either, so their sources read them directly over the shared
+//! HTTP client the same way. Jira is registered as an inert
+//! source: it reports NotConfigured and polls nothing. Jira stays
 //! inert until plusky's Jira client lands — no Jira client is
 //! invented here.
 //!
@@ -46,10 +48,11 @@ pub enum ForgeKind {
     /// Bugwarden bugs, polled from Bugzilla directly (Bugzilla is
     /// not geectl-covered).
     Bugwarden,
-    /// GitHub: registered, inert — no client yet.
+    /// GitHub: polled directly over the shared HTTP client
+    /// (GitHub is not geectl-covered).
     GitHub,
-    /// GitLab: registered, inert — the registry constructs no
-    /// source for it.
+    /// GitLab: polled directly over the shared HTTP client
+    /// (GitLab is not geectl-covered).
     GitLab,
     /// Jira: the source interface is built, but plusky's Jira
     /// client is not up yet, so the source stays inert.
@@ -76,12 +79,10 @@ impl ForgeKind {
     }
 
     /// True for the forges with no client yet: they register so the
-    /// poll report names them, but they poll nothing.
+    /// poll report names them, but they poll nothing. Only Jira is
+    /// inert: GitHub and GitLab poll through their sources.
     pub fn is_inert(&self) -> bool {
-        matches!(
-            self,
-            ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::Jira
-        )
+        matches!(self, ForgeKind::Jira)
     }
 }
 
@@ -450,6 +451,16 @@ mod tests {
         assert!(ForgeKind::Gitea.is_geectl_covered());
         assert!(!ForgeKind::Bugwarden.is_geectl_covered());
         assert!(!ForgeKind::GitHub.is_geectl_covered());
+    }
+
+    #[test]
+    fn only_jira_is_inert() {
+        assert!(!ForgeKind::Obs.is_inert());
+        assert!(!ForgeKind::Gitea.is_inert());
+        assert!(!ForgeKind::Bugwarden.is_inert());
+        assert!(!ForgeKind::GitHub.is_inert());
+        assert!(!ForgeKind::GitLab.is_inert());
+        assert!(ForgeKind::Jira.is_inert());
     }
 
     #[test]
