@@ -363,6 +363,8 @@ impl ForgeSource for GitHubSource<'_> {
                             .into_iter()
                             .map(|assignee| assignee.login)
                             .collect(),
+                        asked_reviewers: Vec::new(),
+                        asked_teams: Vec::new(),
                     });
                 }
                 if items.len() > limit as usize {

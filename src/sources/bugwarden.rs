@@ -304,6 +304,8 @@ impl ForgeSource for BugwardenSource<'_> {
                     status: bug.status,
                     target,
                     assignees: Vec::new(),
+                    asked_reviewers: Vec::new(),
+                    asked_teams: Vec::new(),
                 });
             }
             if items.len() > limit as usize {

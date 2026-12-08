@@ -29,6 +29,7 @@
 
 pub mod bugwarden;
 pub mod github;
+pub mod gitlab;
 pub mod jira;
 pub mod registry;
 
@@ -47,7 +48,8 @@ pub enum ForgeKind {
     Bugwarden,
     /// GitHub: registered, inert — no client yet.
     GitHub,
-    /// GitLab: registered, inert — no client yet.
+    /// GitLab: registered, inert — the registry constructs no
+    /// source for it.
     GitLab,
     /// Jira: the source interface is built, but plusky's Jira
     /// client is not up yet, so the source stays inert.
@@ -182,6 +184,15 @@ pub struct SourceItem {
     /// (GitHub `assignees`); empty when the poll does not carry
     /// assignees. The assignee bucket selects on these logins.
     pub assignees: Vec<String>,
+    /// The logins asked to review the item, when the poll carries
+    /// them (GitLab `reviewers`); empty when the poll does not
+    /// carry review asks. The discovery leg selects on these
+    /// logins.
+    pub asked_reviewers: Vec<String>,
+    /// The teams asked to review the item, when the poll carries
+    /// them; empty when the poll does not carry team asks. GitLab
+    /// has no team review-request, so its poll leaves this empty.
+    pub asked_teams: Vec<String>,
 }
 
 /// A poll failure. A down forge is a skip (the registry records it
@@ -396,6 +407,13 @@ pub fn github_handle(instance: &str, owner: &str, repo: &str, number: u64) -> St
     format!("github:{instance}:{owner}/{repo}#{number}")
 }
 
+/// The queue handle for a GitLab merge request on `instance`.
+/// Identity keys on the numeric project id, stable across a
+/// rename.
+pub fn gitlab_handle(instance: &str, project_id: u64, iid: u64) -> String {
+    format!("gitlab:{instance}:{project_id}!{iid}")
+}
+
 /// The queue handle for a Bugzilla bug on `instance`.
 pub fn bugzilla_handle(instance: &str, id: u64) -> String {
     format!("bugzilla:{instance}:{id}")
@@ -461,6 +479,10 @@ mod tests {
         assert_eq!(
             github_handle("github.com", "geckonia", "freshcrab", 12),
             "github:github.com:geckonia/freshcrab#12"
+        );
+        assert_eq!(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            "gitlab:gitlab.example.com:42!7"
         );
         assert_eq!(
             bugzilla_handle("bugzilla.opensuse.org", 1285892),
