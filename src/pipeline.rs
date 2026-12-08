@@ -47,7 +47,7 @@ use crate::review_queue::{
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
-use crate::sources::{ForgeSource, PollScope};
+use crate::sources::{env_token, ForgeSource, PollScope};
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
@@ -1494,10 +1494,10 @@ fn devel_project_with_retry(
 
 /// The discovery budgets for a scoped run over `set_len` queued
 /// package names: the row cap allows ten rows per name (at least
-/// the unscoped 50), and the detail budget allows four reads per
-/// kept row in each leg (one show plus up to three follow-up
-/// reads), shared across all four legs — eight reads per kept row
-/// in total. The budgets are derived from the queued set size, never
+/// the unscoped 50), and the detail budget allows eight reads per
+/// kept row in total, shared across all four legs (two per row per
+/// leg on average; the GitHub/GitLab legs spend 0-1 reads per row).
+/// The budgets are derived from the queued set size, never
 /// uncapped: the search still returns every open row on the
 /// instance, and fetching the detail for each of them would
 /// exhaust rate limits and stall dispatch.
@@ -1563,9 +1563,7 @@ fn github_discovery_source<'a>(
     config: &Config,
 ) -> Option<GitHubSource<'a>> {
     let entry = config.forges.iter().find(|entry| entry.forge == "github")?;
-    let token = std::env::var("GITHUB_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
+    let token = env_token("GITHUB_TOKEN");
     Some(GitHubSource::new(
         http,
         &entry.instance,
@@ -1583,9 +1581,7 @@ fn gitlab_discovery_source<'a>(
     config: &Config,
 ) -> Option<GitLabSource<'a>> {
     let entry = config.forges.iter().find(|entry| entry.forge == "gitlab")?;
-    let token = std::env::var("GITLAB_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
+    let token = env_token("GITLAB_TOKEN");
     Some(GitLabSource::new(http, &entry.instance, token))
 }
 
@@ -1610,9 +1606,9 @@ fn run_reviewer_discovery_with(
     // and team reads) for each of them would exhaust rate limits
     // and stall dispatch. Each queued name can draw several open
     // requests, so the row cap allows ten rows per name (at
-    // least the unscoped 50); the detail budget allows four
-    // reads per kept row in each leg (one show plus up to three
-    // follow-up reads), shared across all four legs. A leg dropping
+    // least the unscoped 50); the detail budget allows eight
+    // reads per kept row in total, shared across all four legs.
+    // A leg dropping
     // any row at its cap still reads Truncated and warns loudly,
     // never silently drops rows: a dropped tail row is unproven,
     // its summary may predate a retarget into scope. Unscoped

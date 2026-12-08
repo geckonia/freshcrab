@@ -979,7 +979,7 @@ mod tests {
             .with("https://api.github.com/user", r#"{"login": "octocat"}"#)
             .with(
                 "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
-                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": []}]"#,
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
             );
         let registry = build_registry(
             &config,

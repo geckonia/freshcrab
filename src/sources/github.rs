@@ -21,8 +21,9 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    github_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
-    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+    github_handle, map_keyed_error, parse_failure_description, ForgeDescription, ForgeKind,
+    ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
+    MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -57,7 +58,9 @@ struct GitHubTeam {
 /// ignored; the answer shape is GitHub's, not freshcrab's. The
 /// list carries `requested_reviewers` and `requested_teams` too,
 /// so the discovery classifier reads the asks off the row
-/// instead of a per-row detail read.
+/// instead of a per-row detail read. The ask fields are required:
+/// a row without one of them is malformed, never an item with an
+/// empty ask — an unreadable ask reads UNKNOWN, never dropped.
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubPullRequest {
     number: u64,
@@ -66,11 +69,8 @@ struct GitHubPullRequest {
     #[serde(default)]
     state: String,
     user: GitHubUser,
-    #[serde(default)]
     assignees: Vec<GitHubUser>,
-    #[serde(default)]
     requested_reviewers: Vec<GitHubUser>,
-    #[serde(default)]
     requested_teams: Vec<GitHubTeam>,
 }
 
@@ -79,29 +79,6 @@ struct GitHubPullRequest {
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubTeamMembership {
     state: String,
-}
-
-/// True when a keyed failure is a rate-limit rejection: the HTTP
-/// layer reports the status in the message (`http status: 429`),
-/// on the fake and on the real client alike.
-fn is_rate_limited(error: &HttpError) -> bool {
-    match error {
-        HttpError::Other(message) => message.contains("http status: 429"),
-        _ => false,
-    }
-}
-
-/// Map a keyed-call failure to a source error with a fixed string:
-/// the error text may echo the request URL, and the token travels
-/// in the header, so no failure carries either.
-fn map_keyed_error(error: HttpError) -> SourceError {
-    if is_rate_limited(&error) {
-        return SourceError::Down("github rate limit reached".to_string());
-    }
-    match error {
-        HttpError::AuthRejected(_) => SourceError::Down("github token rejected".to_string()),
-        _ => SourceError::Down("github request failed".to_string()),
-    }
 }
 
 /// The host for a forges-entry instance label: the `github.com`
@@ -185,7 +162,12 @@ impl<'a> GitHubSource<'a> {
             .get_bearer(&url, token)
             .map_err(|error| match error {
                 HttpError::NotFound(_) => SourceError::Down("github token rejected".to_string()),
-                error => map_keyed_error(error),
+                error => map_keyed_error(
+                    error,
+                    "github rate limit reached",
+                    "github token rejected",
+                    "github request failed",
+                ),
             })?;
         let user: GitHubUser = serde_json::from_str(&body).map_err(|error| {
             SourceError::WrongResponse(parse_failure_description(&error, "github user response"))
@@ -216,7 +198,14 @@ impl<'a> GitHubSource<'a> {
         let body = match self.http.get_bearer(&url, token) {
             Ok(body) => body,
             Err(HttpError::NotFound(_)) => return Ok(None),
-            Err(error) => return Err(map_keyed_error(error)),
+            Err(error) => {
+                return Err(map_keyed_error(
+                    error,
+                    "github rate limit reached",
+                    "github token rejected",
+                    "github request failed",
+                ))
+            }
         };
         let pulls: Vec<GitHubPullRequest> = serde_json::from_str(&body).map_err(|error| {
             SourceError::WrongResponse(parse_failure_description(&error, "github pulls response"))
@@ -260,7 +249,14 @@ impl<'a> GitHubSource<'a> {
                 membership.state == "active"
             }
             Err(HttpError::NotFound(_)) => false,
-            Err(error) => return Err(map_keyed_error(error)),
+            Err(error) => {
+                return Err(map_keyed_error(
+                    error,
+                    "github rate limit reached",
+                    "github token rejected",
+                    "github request failed",
+                ))
+            }
         };
         self.memberships.borrow_mut().insert(key, member);
         Ok(member)
@@ -439,7 +435,7 @@ mod tests {
     fn pulls_json() -> &'static str {
         r#"[
             {"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [{"login": "octocat"}, {"login": "bob"}], "requested_reviewers": [{"login": "carol"}], "requested_teams": [{"slug": "reviewers"}]},
-            {"number": 13, "title": "another", "state": "open", "user": {"login": "dave"}, "assignees": []}
+            {"number": 13, "title": "another", "state": "open", "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
         ]"#
     }
 
@@ -451,7 +447,7 @@ mod tests {
         let pulls: Vec<String> = (1..=count)
             .map(|number| {
                 format!(
-                    r#"{{"number": {number}, "title": "pr {number}", "state": "open", "user": {{"login": "author{number}"}}, "assignees": []}}"#
+                    r#"{{"number": {number}, "title": "pr {number}", "state": "open", "user": {{"login": "author{number}"}}, "assignees": [], "requested_reviewers": [], "requested_teams": []}}"#
                 )
             })
             .collect();
@@ -657,7 +653,7 @@ mod tests {
         // error carries only a fixed description of the failure:
         // neither the mistyped value nor any other field lands in
         // the diagnostic.
-        let body = r#"[{"number": "not-a-number", "title": "t", "state": "open", "user": {"login": "alice"}, "assignees": []}]"#;
+        let body = r#"[{"number": "not-a-number", "title": "t", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#;
         let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
             &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
             body,
@@ -680,20 +676,26 @@ mod tests {
 
     #[test]
     fn missing_pull_request_field_is_wrong_response() {
-        // A list row without its number is malformed, never an
-        // item with a default number: the field is required, so a
-        // shape change fails loudly instead of polling a wrong
-        // handle.
-        let body =
-            r#"[{"title": "t", "state": "open", "user": {"login": "alice"}, "assignees": []}]"#;
-        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
-            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
-            body,
-        );
-        let source = new_source(&http, &repos());
-        let err = source.poll(&PollScope::default()).unwrap_err();
-        assert!(matches!(err, SourceError::WrongResponse(_)));
-        assert!(err.to_string().contains("unexpected value"));
+        // A list row without its number or one of its ask fields
+        // is malformed, never an item with a default: the fields
+        // are required, so a shape change fails loudly instead of
+        // polling a wrong handle or dropping the row silently.
+        // Each body omits exactly one required field.
+        for body in [
+            r#"[{"title": "t", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            r#"[{"number": 12, "title": "t", "state": "open", "user": {"login": "alice"}, "requested_reviewers": [], "requested_teams": []}]"#,
+            r#"[{"number": 12, "title": "t", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_teams": []}]"#,
+            r#"[{"number": 12, "title": "t", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": []}]"#,
+        ] {
+            let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                body,
+            );
+            let source = new_source(&http, &repos());
+            let err = source.poll(&PollScope::default()).unwrap_err();
+            assert!(matches!(err, SourceError::WrongResponse(_)));
+            assert!(err.to_string().contains("unexpected value"));
+        }
     }
 
     #[test]
@@ -714,7 +716,7 @@ mod tests {
         // Exactly the limit: complete, never truncated.
         let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
             &pulls_url("geckonia", "freshcrab", 2),
-            r#"[{"number": 12, "title": "only", "state": "open", "user": {"login": "alice"}, "assignees": []}]"#,
+            r#"[{"number": 12, "title": "only", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
         );
         let source = new_source(&http, &repos()[..1]);
         let page = source.poll(&scope).unwrap();
@@ -771,7 +773,7 @@ mod tests {
             many_repos.push(format!("geckonia/{repo}"));
             http = http.with(
                 &pulls_url("geckonia", &repo, GITHUB_MAX_PER_PAGE),
-                r#"[{"number": 1, "title": "one", "state": "open", "user": {"login": "alice"}, "assignees": []}]"#,
+                r#"[{"number": 1, "title": "one", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
             );
         }
         let source = new_source(&http, &many_repos);

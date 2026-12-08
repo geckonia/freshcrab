@@ -188,13 +188,17 @@ incomplete instead of reporting nothing pending.
 - The GitHub record reference is `github:<owner>/<repo>#<number>`;
   the GitLab reference is `gitlab:<project-path>!<iid>`, keyed on
   the project path, while the handle keys on the numeric project id
-  (stable across a rename). A GitLab merge request with no derivable
-  project path maps to no record.
+  (stable across a rename). A project rename upserts a second
+  record under the new reference; the old-path record is marked
+  terminal by the next complete poll of that instance. A GitLab
+  merge request with no derivable project path maps to no record.
 - The GitHub and GitLab polls list open items only. A pull request
   or merge request that closes or merges stops appearing in the
-  poll, and its record keeps its last status: no refresh arm
-  re-reads it. The discovery buckets are recomputed from the polled
-  rows each run, so a closed item leaves the buckets on the next run.
+  poll, and the next complete poll of that forge marks its record
+  terminal; a truncated poll never sweeps, so an absent record is
+  never marked terminal on an incomplete read. The discovery
+  buckets are recomputed from the polled rows each run, so a closed
+  item leaves the buckets on the next run.
 - A multi-action OBS request reads only its first action's endpoints
   (geectl `PullRequest::from_obs`): a request whose first action
   targets an excluded or maintenance package but a later action

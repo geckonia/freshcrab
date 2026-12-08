@@ -1174,7 +1174,7 @@ fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, ConfigError> 
     for package in &packages {
         if !valid_package_entry(package) {
             return Err(ConfigError(format!(
-                "invalid packages entry {package:?}: expected a valid OBS package name or a qualified repository (project/package)"
+                "invalid packages entry {package:?}: expected a valid OBS package name or a qualified repository (project/package, or a nested path)"
             )));
         }
     }
@@ -1182,23 +1182,17 @@ fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, ConfigError> 
 }
 
 /// A `packages` entry is a bare package name, or a qualified
-/// repository `project/package` (OBS) or `owner/repo` (Gitea):
-/// exactly one `/`, with a valid OBS name on each side. The
-/// qualified form is what `watched_repository` matches against, so
-/// rejecting it here would break narrowing the watch to one
-/// repository.
+/// repository: `project/package` (OBS), `owner/repo` (Gitea,
+/// GitHub), or a nested GitLab path (`group/subgroup/project`).
+/// Every segment is a valid OBS name, and no segment is empty.
+/// The qualified form is what `watched_repository` matches
+/// against, so rejecting it here would break narrowing the watch
+/// to one repository.
 fn valid_package_entry(entry: &str) -> bool {
     if valid_obs_name(entry) {
         return true;
     }
-    let Some((project, package)) = entry.split_once('/') else {
-        return false;
-    };
-    !project.is_empty()
-        && !package.is_empty()
-        && !package.contains('/')
-        && valid_obs_name(project)
-        && valid_obs_name(package)
+    entry.contains('/') && entry.split('/').all(valid_obs_name)
 }
 
 /// Validate the `hygiene_projects` value at config load: every
@@ -1566,9 +1560,17 @@ fn validate_github_repos(repos: Vec<String>) -> Result<Vec<String>, ConfigError>
 /// `gitea`, `github`, and `gitlab` take an instance; the label must
 /// be non-empty with no colon or whitespace. Duplicate entries
 /// (same forge, same instance) are dropped, first-seen order kept.
-/// An unknown name fails here, not at the first poll cycle.
+/// `github` and `gitlab` take one host each: a second distinct
+/// host fails here, so a host discovery would never read cannot
+/// load. An unknown name fails here, not at the first poll cycle.
 fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> {
     let mut entries = Vec::new();
+    // One host per forge for github and gitlab, by normalized
+    // label: the registry polls every distinct host while
+    // discovery reads only the first, and one token is shared
+    // across hosts, so a second host loads items that never
+    // bucket. `github` and `github:github.com` are one host.
+    let mut hosts: Vec<(String, String)> = Vec::new();
     for forge in &forges {
         let (name, instance) = match forge.split_once(':') {
             Some((name, instance)) => (name, Some(instance)),
@@ -1598,6 +1600,22 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
             }
             None => name.to_string(),
         };
+        if matches!(name, "github" | "gitlab") {
+            let host = if name == "github" {
+                crate::sources::github::normalize_host(&instance)
+            } else {
+                crate::sources::gitlab::normalize_host(&instance)
+            };
+            if let Some((_, seen)) = hosts.iter().find(|(forge, _)| forge == name) {
+                if seen != &host {
+                    return Err(ConfigError(format!(
+                        "invalid forges entry {forge:?}: {name} takes one host; {host} is a second one"
+                    )));
+                }
+            } else {
+                hosts.push((name.to_string(), host));
+            }
+        }
         let entry = ForgeEntry {
             forge: name.to_string(),
             instance,
@@ -1722,7 +1740,10 @@ mod tests {
         // Malformed qualified forms are rejected, not passed through.
         assert!(load_config_text("packages:\n  - /foo\n").is_err());
         assert!(load_config_text("packages:\n  - foo/\n").is_err());
-        assert!(load_config_text("packages:\n  - a/b/c\n").is_err());
+        // A nested path loads: it names a repository in a nested
+        // group, like the two-segment form.
+        let cfg = load_config_text("packages:\n  - a/b/c\n").unwrap();
+        assert_eq!(cfg.packages, vec!["a/b/c"]);
     }
 
     #[test]
@@ -1871,6 +1892,50 @@ mod tests {
         // A bare entry matches no repository.
         let cfg = load_config_text("packages:\n  - foo\n").unwrap();
         assert!(!cfg.watched_repository("devel:foo/foo"));
+    }
+
+    #[test]
+    fn packages_accept_nested_paths() {
+        // A nested GitLab path narrows the watch to one
+        // repository, like a two-segment path: the broad default
+        // watches it, so the load must too.
+        let cfg = load_config_text("packages:\n  - group/subgroup/project\n").unwrap();
+        assert!(cfg.watched_repository("group/subgroup/project"));
+        assert!(!cfg.watched_repository("group/other/project"));
+        // A four-segment path loads the same way.
+        load_config_text("packages:\n  - a/b/c/d\n").unwrap();
+        // An empty segment names no repository, so it still fails
+        // at load, as before.
+        assert!(load_config_text("packages:\n  - group//project\n").is_err());
+        assert!(load_config_text("packages:\n  - group/project/\n").is_err());
+        assert!(load_config_text("packages:\n  - /group/project\n").is_err());
+        // A dot segment still fails at load.
+        assert!(load_config_text("packages:\n  - group/./project\n").is_err());
+        // The OBS forms are unchanged: a two-segment entry and a
+        // bare name still load.
+        load_config_text("packages:\n  - devel:foo/foo\n  - foo\n").unwrap();
+    }
+
+    #[test]
+    fn forges_reject_a_second_github_or_gitlab_host() {
+        // One host per forge: a second distinct host loads items
+        // discovery never reads, so it fails at load.
+        assert!(
+            load_config_text("forges:\n  - github:github.com\n  - github:ghe.example.com\n")
+                .is_err()
+        );
+        assert!(load_config_text(
+            "forges:\n  - gitlab:gitlab.com\n  - gitlab:gitlab.example.com\n"
+        )
+        .is_err());
+        // The same host under two spellings is one host, not two.
+        let cfg = load_config_text("forges:\n  - github\n  - github:github.com\n").unwrap();
+        assert_eq!(cfg.forges.len(), 2);
+        // One host per forge each is fine.
+        load_config_text("forges:\n  - github:ghe.example.com\n  - gitlab:gitlab.example.com\n")
+            .unwrap();
+        // OBS and Gitea stay multi-instance.
+        load_config_text("forges:\n  - obs:api.opensuse.org\n  - obs:other.example.com\n").unwrap();
     }
 
     #[test]

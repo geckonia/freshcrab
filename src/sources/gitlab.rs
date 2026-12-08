@@ -20,8 +20,9 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    gitlab_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
-    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+    gitlab_handle, map_keyed_error, parse_failure_description, ForgeDescription, ForgeKind,
+    ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
+    MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -51,10 +52,10 @@ struct GitLabReferences {
 
 /// One merge request from the global list answer. Unknown fields
 /// are ignored; the answer shape is GitLab's, not freshcrab's.
-/// `author`, `project_id`, and `iid` are required: a row without
-/// one of them is malformed, never an item with a default. The
-/// `references` block is not required: a row without it carries
-/// an empty target.
+/// `author`, `project_id`, `iid`, `assignees`, and `reviewers`
+/// are required: a row without one of them is malformed, never
+/// an item with a default. The `references` block is not
+/// required: a row without it carries an empty target.
 #[derive(Debug, Clone, Deserialize)]
 struct GitLabMergeRequest {
     iid: u64,
@@ -64,9 +65,7 @@ struct GitLabMergeRequest {
     #[serde(default)]
     state: String,
     author: GitLabUser,
-    #[serde(default)]
     assignees: Vec<GitLabUser>,
-    #[serde(default)]
     reviewers: Vec<GitLabUser>,
     #[serde(default)]
     references: Option<GitLabReferences>,
@@ -86,29 +85,6 @@ fn project_path(mr: &GitLabMergeRequest) -> String {
         .strip_suffix(&suffix)
         .unwrap_or("")
         .to_string()
-}
-
-/// True when a keyed failure is a rate-limit rejection: the HTTP
-/// layer reports the status in the message (`http status: 429`),
-/// on the fake and on the real client alike.
-fn is_rate_limited(error: &HttpError) -> bool {
-    match error {
-        HttpError::Other(message) => message.contains("http status: 429"),
-        _ => false,
-    }
-}
-
-/// Map a keyed-call failure to a source error with a fixed string:
-/// the error text may echo the request URL, and the token travels
-/// in the header, so no failure carries either.
-fn map_keyed_error(error: HttpError) -> SourceError {
-    if is_rate_limited(&error) {
-        return SourceError::Down("gitlab rate limit reached".to_string());
-    }
-    match error {
-        HttpError::AuthRejected(_) => SourceError::Down("gitlab token rejected".to_string()),
-        _ => SourceError::Down("gitlab request failed".to_string()),
-    }
 }
 
 /// The host for a forges-entry instance label: a bare host, the
@@ -183,7 +159,12 @@ impl<'a> GitLabSource<'a> {
             .get_bearer(&url, token)
             .map_err(|error| match error {
                 HttpError::NotFound(_) => SourceError::Down("gitlab token rejected".to_string()),
-                error => map_keyed_error(error),
+                error => map_keyed_error(
+                    error,
+                    "gitlab rate limit reached",
+                    "gitlab token rejected",
+                    "gitlab request failed",
+                ),
             })?;
         let user: GitLabUser = serde_json::from_str(&body).map_err(|error| {
             SourceError::WrongResponse(parse_failure_description(&error, "gitlab user response"))
@@ -210,7 +191,14 @@ impl<'a> GitLabSource<'a> {
         if page > 1 {
             url.push_str(&format!("&page={page}"));
         }
-        let body = self.http.get_bearer(&url, token).map_err(map_keyed_error)?;
+        let body = self.http.get_bearer(&url, token).map_err(|error| {
+            map_keyed_error(
+                error,
+                "gitlab rate limit reached",
+                "gitlab token rejected",
+                "gitlab request failed",
+            )
+        })?;
         let mrs: Vec<GitLabMergeRequest> = serde_json::from_str(&body).map_err(|error| {
             SourceError::WrongResponse(parse_failure_description(
                 &error,
@@ -521,7 +509,7 @@ mod tests {
         // error carries only a fixed description of the failure:
         // neither the mistyped value nor any other field lands in
         // the diagnostic.
-        let body = r#"[{"iid": "not-a-number", "project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": []}]"#;
+        let body = r#"[{"iid": "not-a-number", "project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []}]"#;
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
@@ -543,14 +531,18 @@ mod tests {
 
     #[test]
     fn missing_merge_request_field_is_wrong_response() {
-        // A list row without its author, project id, or iid is
-        // malformed, never an item with a default: the fields are
-        // required, so a shape change fails loudly instead of
-        // polling a wrong handle.
+        // A list row without its author, project id, iid, or one
+        // of its ask fields is malformed, never an item with a
+        // default: the fields are required, so a shape change
+        // fails loudly instead of polling a wrong handle or
+        // dropping the row silently. Each body omits exactly one
+        // required field.
         for body in [
-            r#"[{"iid": 7, "project_id": 42, "title": "t", "state": "opened", "assignees": []}]"#,
-            r#"[{"iid": 7, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": []}]"#,
-            r#"[{"project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": []}]"#,
+            r#"[{"iid": 7, "project_id": 42, "title": "t", "state": "opened", "assignees": [], "reviewers": []}]"#,
+            r#"[{"iid": 7, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []}]"#,
+            r#"[{"project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []}]"#,
+            r#"[{"iid": 7, "project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "reviewers": []}]"#,
+            r#"[{"iid": 7, "project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": []}]"#,
         ] {
             let http = FakeHttpClient::new()
                 .with(&user_url(), user_json())
