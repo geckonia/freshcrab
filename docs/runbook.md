@@ -402,8 +402,9 @@ The watcher prints the queue as JSON (one entry per package behind):
 
 `target` is the distribution (`factory`; Leap targets are planned —
 see `docs/leap-and-cve.md`). `kind` is
-`routine` (version bump) or `security` (CVE-driven); security
-entries are dispatched before routine ones. The persistent queue
+`routine` (version bump), `security` (CVE-driven), or `hotfix`
+(fix work for a FIXABLE review record); security entries dispatch
+first, then hotfix, then routine. The persistent queue
 state file (`queue.json`, written by the queue module) holds the
 same entries plus `created_at` / `updated_at` and the full status
 set: `pending`, `in_progress`, `done`, `blocked`, `escalated`.
@@ -419,6 +420,26 @@ manual run racing the scheduled one, or the same process opening the
 queue twice) fails fast with a lock error and exits 1 — that run is
 skipped, not partial, and nothing is lost. Just re-run it; the next
 scheduled run picks the packages up.
+
+## Hotfix arrivals
+
+A hotfix arrival means a review record was graded FIXABLE: an
+OCR/review-graded low or nit, confined to the item under review.
+The Factory forward for that submission is held while the target
+still equals the reviewed source; a superseding PASS or BLOCK
+verdict clears the hold and the hotfix membership. The fix work is
+queued as a `hotfix` entry (see Read the queue) and dispatched
+ahead of routine work, behind security work, through the LLM
+handoff. The arrival notifies once per arrival (see Credentials);
+a re-arrival after a PASS notifies again. A hotfix record still
+gets the self-filed cooldown recorded, but the cooldown never
+holds it back.
+
+Nothing needs doing for an arrival: the hold, the queueing, and
+the dispatch are automatic. Watch the `hotfix` entry in the queue:
+while it is `pending` the fix work is queued; `blocked` or
+`escalated` means it needs a human (see `worker/brief.md` for what
+escalates).
 
 ## Tools in the container
 

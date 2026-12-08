@@ -586,6 +586,14 @@ pub struct ReviewRecord {
     /// `gitea_stamp_key`). None until a verdict is recorded.
     #[serde(default)]
     pub stamp_key: Option<String>,
+    /// The stamp key the fix work was last routed for: set by
+    /// `route_hotfix_fix_work` when it enqueues the Hotfix entry,
+    /// so a record whose fix work already ran is not routed
+    /// again for the same reviewed content. A re-grade under a
+    /// new stamp key differs from the marker and routes again;
+    /// a stamp-key move drops the verdict, so nothing routes.
+    #[serde(default)]
+    pub fix_work_routed_key: Option<String>,
     /// The verdict grade waiting for the daemon reviewer stage
     /// to record it (see `PendingGrade`). None when no grade is
     /// staged. A binding change clears it with the verdict: a
@@ -791,6 +799,7 @@ impl ReviewRecord {
             verdict_role: String::new(),
             verdict_grader: String::new(),
             stamp_key: None,
+            fix_work_routed_key: None,
             pending_grade: None,
             hold: false,
             forward_verdict: None,
@@ -6456,10 +6465,9 @@ pub struct VerdictStageReport {
 /// fingerprint the next classification would clear. A refused
 /// grade is cleared with a loud log: the refusal is final for
 /// that grade, and re-grading stages a new one. A ruleset that
-/// fails to load refuses the run, like classification: the
-/// failure is logged loudly by the caller and the grades stay
-/// staged. A failure is logged loudly and the run continues,
-/// like the other review stages.
+/// fails to load fails the stage, like classification: the error
+/// is returned, the caller logs it loudly, the grades stay
+/// staged, and the run continues, like the other review stages.
 pub fn record_pending_verdicts(
     queue: &mut Queue,
     dry_run: &DryRun,
@@ -6595,7 +6603,10 @@ pub struct FixWorkRouteReport {
     /// update entry (or would be, in dry-run).
     pub routed: usize,
     /// FIXABLE records skipped because an entry for the package
-    /// is already pending, in progress, or escalated.
+    /// is already pending, in progress, or escalated (an
+    /// escalated Hotfix entry is refreshed, not skipped) — or
+    /// because the fix work already ran for the reviewed content
+    /// (the stamp key matches the routed marker).
     pub already_routed: usize,
     /// FIXABLE records with no fix work to route: terminal
     /// records (the submission is gone, so there is nothing to
@@ -6626,21 +6637,32 @@ pub struct FixWorkRouteReport {
 ///
 /// Membership is the live verdict: a FIXABLE verdict with the
 /// hotfix flag, on a non-terminal record. A record whose update
-/// entry is already pending, in progress, or escalated is
-/// skipped: refreshing it into a Hotfix entry would destroy
-/// the update in flight, so the fix waits for the next cycle.
-/// A record with no readable package defers: without a package
-/// there is nothing to enqueue. The finding text itself is not
-/// on the record (the staged grade's finding is cleared when
-/// the verdict is recorded), so the handoff names the
-/// submission and the stamp key that pins the reviewed content;
-/// the worker re-reads both.
+/// entry is already pending or in progress is skipped:
+/// refreshing it into a Hotfix entry would destroy the update
+/// in flight, so the fix waits for the next cycle. An escalated
+/// entry that is not a Hotfix entry is skipped the same way. An
+/// escalated Hotfix entry is refreshed instead: its fix work is
+/// dead — no handoff decision unparks it — so the new grade
+/// replaces it rather than waiting on an entry that never moves.
+/// A record whose fix work already ran for the reviewed content
+/// — its stamp key matches the routed marker set when the
+/// Hotfix entry was enqueued — is skipped the same way: the
+/// fix runs once per grade, and a repeat FIXABLE under the
+/// same key is the same content, not a new arrival. A record
+/// with no readable package defers: without a package there
+/// is nothing to enqueue. The finding text itself is not on
+/// the record (the staged grade's finding is cleared when the
+/// verdict is recorded), so the handoff names the submission
+/// and the stamp key that pins the reviewed content; the worker
+/// re-derives which finding was graded by re-reviewing the
+/// pinned content.
 pub fn route_hotfix_fix_work(
     queue: &mut Queue,
     dry_run: &DryRun,
 ) -> Result<FixWorkRouteReport, ReviewQueueError> {
     struct Candidate {
         reference: String,
+        instance: String,
         package: String,
         grader: String,
         role: String,
@@ -6662,6 +6684,15 @@ pub fn route_hotfix_fix_work(
                 report.deferred += 1;
                 return None;
             }
+            // A record whose fix work already ran for the reviewed
+            // content — its stamp key matches the routed marker —
+            // routes nothing again: the fix runs once per grade.
+            if let (Some(marker), Some(key)) = (&record.fix_work_routed_key, &record.stamp_key) {
+                if marker == key {
+                    report.already_routed += 1;
+                    return None;
+                }
+            }
             let package = record
                 .signal_snapshot
                 .as_ref()
@@ -6674,6 +6705,7 @@ pub fn route_hotfix_fix_work(
             };
             Some(Candidate {
                 reference: record.reference.clone(),
+                instance: record.instance.clone(),
                 package,
                 grader: record.verdict_grader.clone(),
                 role: record.verdict_role.clone(),
@@ -6747,6 +6779,14 @@ pub fn route_hotfix_fix_work(
                     "review queue: routed fix work for {} ({}) as a Hotfix entry",
                     candidate.package, candidate.reference
                 );
+                // The fix work ran for this stamp key: mark the
+                // record so the next cycle does not route it again
+                // for the same reviewed content.
+                if let Some(record) = queue.reviews_mut().iter_mut().find(|record| {
+                    record.reference == candidate.reference && record.instance == candidate.instance
+                }) {
+                    record.fix_work_routed_key = candidate.stamp_key.clone();
+                }
                 report.routed += 1;
             }
             Ok(None) => {
@@ -12157,6 +12197,78 @@ mod tests {
         let handoff = entry.handoff.as_ref().unwrap();
         assert_eq!(handoff.kind, HandoffKind::Llm);
         assert_eq!(handoff.step, "fix");
+        // The routing marks the record with the stamp key it
+        // routed for, so the fix runs once per grade.
+        let record = store
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:42")
+            .unwrap();
+        assert_eq!(record.fix_work_routed_key, Some("a".repeat(64)));
+        // Once the Hotfix entry completes, the record is not
+        // routed again for the same reviewed content.
+        store.set_status("foo", "done", &live).unwrap();
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 1);
+        let entry = store.find("foo").unwrap();
+        assert_eq!(entry.kind, UpdateKind::Hotfix);
+        assert_eq!(entry.status, "done");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_skips_a_record_whose_fix_work_already_ran() {
+        // A FIXABLE record whose fix work already ran for the
+        // reviewed content — the routed marker matches the stamp
+        // key — routes nothing, with no entry at all.
+        let path = tmp_path("fix-work-already-routed");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = fixable_record("obs:42", "foo");
+        record.fix_work_routed_key = record.stamp_key.clone();
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 1);
+        assert!(store.find("foo").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_routes_again_on_a_new_stamp_key() {
+        // A re-grade under a new stamp key is new content: the
+        // routed marker names the old key, so the fix routes
+        // again and the marker moves to the new key.
+        let path = tmp_path("fix-work-new-stamp-key");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = fixable_record("obs:42", "foo");
+        record.fix_work_routed_key = Some("b".repeat(64));
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 1);
+        assert_eq!(report.already_routed, 0);
+        let record = store
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:42")
+            .unwrap();
+        assert_eq!(record.fix_work_routed_key, Some("a".repeat(64)));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

@@ -332,6 +332,32 @@ All signals are read through geectl:
   reviewer role on the package or project (see Authority).
 - A FIXABLE verdict holds the Factory forward while the target still
   equals the reviewed source; a PR FIXABLE hold always stays.
+- A verdict is recorded by the daemon reviewer stage, which records
+  each staged grade through `record_graded_verdict` with the stamp
+  key the grader derived from fresh forge reads. `freshcrab
+  record-verdict` stages a grade; the daemon stage records it on
+  the next cycle. The verdict records its grader: a FIXABLE graded
+  by the submission's author is refused and records nothing, a
+  borderline FIXABLE grade escalates to a human for the grade, and
+  a FIXABLE grade touching secrets, auth, or the secrecy rule is
+  refused.
+- A FIXABLE record's fix work is queued as an `UpdateKind::Hotfix`
+  entry and dispatched through the LLM handoff, ahead of routine
+  work and behind security work. The handoff names the submission
+  and the stamp key that pins the reviewed content; the graded
+  finding text is not carried, so the worker re-derives which
+  finding was graded by re-reviewing the pinned content. The
+  dispatcher never runs a Hotfix entry as a version bump: the
+  entry carries the handoff record, and an entry without one is
+  skipped. The record starts un-attempted, and each dispatch
+  routing advances its attempt, so unresolvable fix work escalates
+  once the per-fingerprint budget is spent instead of parking
+  forever; router-created records are tasks, not failure evidence,
+  so they never count toward the LLM-backend outage threshold. An
+  escalated Hotfix entry takes no handoff decision (`freshcrab
+  decide` refuses it): no worker applies the answer, so the fix
+  work re-routes only when new content arrives, replacing the
+  escalated entry.
 
 ## Ruleset
 
@@ -469,6 +495,8 @@ reviewers decline.
   verdict (the `ForwardVerdict` spelling decided by
   `forward::evaluate_forward`, with its decision time — submitter
   input, not an act: a recorded DUE files nothing by itself),
+  review verdict (verdict, grader, stamp key, staged grade,
+  hotfix membership, hold — see Trivial fixes),
   last-checked, action history (each posted comment or review with
   its server-side id).
 - `inconclusive` means reconciliation could not determine whether a
