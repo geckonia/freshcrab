@@ -501,6 +501,14 @@ pub struct ReviewRecord {
     /// collapsed: an own-change record never carries FIXABLE.
     #[serde(default)]
     pub verdict_role: String,
+    /// Who graded this verdict: the OCR run or the review identity
+    /// that graded it. Empty until a verdict is recorded. A FIXABLE
+    /// verdict is refused when the grader is the submission's
+    /// author (see `ReviewQueue::record_verdict`): the grade comes
+    /// from the independent OCR or review, never self-graded by
+    /// the fixing agent.
+    #[serde(default)]
+    pub verdict_grader: String,
     /// The sha256 key the verdict is bound to: the canonical-JSON
     /// digest over the reviewed content (see `obs_stamp_key` /
     /// `gitea_stamp_key`). None until a verdict is recorded.
@@ -702,6 +710,7 @@ impl ReviewRecord {
             binding,
             verdict: None,
             verdict_role: String::new(),
+            verdict_grader: String::new(),
             stamp_key: None,
             hold: false,
             forward_verdict: None,
@@ -1677,6 +1686,7 @@ impl<'a> ReviewQueue<'a> {
                     existing.escalation_fingerprint = None;
                     existing.verdict = None;
                     existing.verdict_role = String::new();
+                    existing.verdict_grader = String::new();
                     existing.stamp_key = None;
                     // The forward verdict was decided for the old
                     // content, so it goes with the classification:
@@ -2681,14 +2691,20 @@ impl<'a> ReviewQueue<'a> {
     }
 
     /// Record a review verdict on the record for (`instance`,
-    /// `reference`): the role, the verdict, and the stamp key
+    /// `reference`): the role, the verdict, the grader that graded
+    /// it (the OCR run or the review identity), and the stamp key
     /// re-derived from the reviewed content (see `obs_stamp_key` /
     /// `gitea_stamp_key` — the caller derives it from fresh forge
     /// reads). The two shapes are not collapsed: an own-change
     /// verdict is binary PASS/BLOCK, so FIXABLE is refused there;
     /// a contributor verdict is ternary PASS/FIXABLE/BLOCK. A
     /// FIXABLE verdict sets the hold (see `fixable_holds`) and the
-    /// hotfix membership; any other verdict clears both.
+    /// hotfix membership; any other verdict clears both. A FIXABLE
+    /// verdict is refused when the grader is the submission's
+    /// author: the grade comes from the independent OCR or review,
+    /// never self-graded by the fixing agent. The refusal records
+    /// nothing — no verdict, no hold, no hotfix membership — and
+    /// leaves any earlier verdict in place.
     /// Becoming a hotfix marks the arrival un-notified (see
     /// `hotfix_arrival_notified`); the `notify_hotfix_arrivals`
     /// sweep is what emits it, once per arrival (see
@@ -2722,6 +2738,7 @@ impl<'a> ReviewQueue<'a> {
         reference: &str,
         role: &str,
         verdict: &str,
+        grader: &str,
         key: &str,
     ) -> Result<bool, ReviewQueueError> {
         if !VERDICT_ROLES.contains(&role) {
@@ -2746,10 +2763,16 @@ impl<'a> ReviewQueue<'a> {
         match self.position(instance, reference) {
             Some(i) => {
                 let existing = &mut self.records[i];
+                if verdict == "FIXABLE" && grader == existing.author {
+                    return Err(ReviewQueueError(format!(
+                        "self-graded FIXABLE refused for {reference} ({instance}): the grader {grader:?} is the submission's author; the grade comes from the independent OCR or review"
+                    )));
+                }
                 if let Some(stored) = &existing.stamp_key {
                     if stored != key {
                         existing.verdict = None;
                         existing.verdict_role = String::new();
+                        existing.verdict_grader = String::new();
                         existing.stamp_key = None;
                         existing.hold = false;
                         // The verdict the membership rested on is
@@ -2780,6 +2803,7 @@ impl<'a> ReviewQueue<'a> {
                 }
                 existing.verdict = Some(verdict.to_string());
                 existing.verdict_role = role.to_string();
+                existing.verdict_grader = grader.to_string();
                 existing.stamp_key = Some(key.to_string());
                 existing.hold = verdict == "FIXABLE";
                 // Hotfix membership follows the live verdict
@@ -11118,7 +11142,14 @@ mod tests {
         ));
         // No such record: false, not an error.
         assert!(!queue
-            .record_verdict("default", "obs:999", "contributor", "PASS", &"a".repeat(64))
+            .record_verdict(
+                "default",
+                "obs:999",
+                "contributor",
+                "PASS",
+                "ocr",
+                &"a".repeat(64)
+            )
             .unwrap());
         // A contributor FIXABLE sets the hold.
         assert!(queue
@@ -11127,19 +11158,28 @@ mod tests {
                 "obs:42",
                 "contributor",
                 "FIXABLE",
+                "ocr",
                 &"a".repeat(64)
             )
             .unwrap());
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_role, "contributor");
+        assert_eq!(record.verdict_grader, "ocr");
         assert_eq!(record.stamp_key.as_deref(), Some("a".repeat(64).as_str()));
         assert!(record.hold);
         assert!(record.hotfix);
         // Recording again under the same key replaces the verdict
         // and clears the hold.
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "PASS", &"a".repeat(64))
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "PASS",
+                "ocr",
+                &"a".repeat(64)
+            )
             .unwrap());
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("PASS"));
@@ -11152,11 +11192,19 @@ mod tests {
                 "obs:42",
                 "own-change",
                 "FIXABLE",
+                "ocr",
                 &"a".repeat(64)
             )
             .is_err());
         assert!(queue
-            .record_verdict("default", "obs:42", "own-change", "BLOCK", &"a".repeat(64))
+            .record_verdict(
+                "default",
+                "obs:42",
+                "own-change",
+                "BLOCK",
+                "ocr",
+                &"a".repeat(64)
+            )
             .unwrap());
         assert_eq!(
             queue.find("default", "obs:42").unwrap().verdict.as_deref(),
@@ -11165,10 +11213,24 @@ mod tests {
         assert!(!queue.find("default", "obs:42").unwrap().hotfix);
         // Unknown roles and verdicts are refused, never stored.
         assert!(queue
-            .record_verdict("default", "obs:42", "reviewer", "PASS", &"a".repeat(64))
+            .record_verdict(
+                "default",
+                "obs:42",
+                "reviewer",
+                "PASS",
+                "ocr",
+                &"a".repeat(64)
+            )
             .is_err());
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "MAYBE", &"a".repeat(64))
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "MAYBE",
+                "ocr",
+                &"a".repeat(64)
+            )
             .is_err());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -11202,6 +11264,7 @@ mod tests {
                 "obs:42",
                 "contributor",
                 "FIXABLE",
+                "ocr",
                 &"a".repeat(64)
             )
             .unwrap());
@@ -11213,6 +11276,160 @@ mod tests {
         let snapshot: SignalSnapshot =
             serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
         assert!(!snapshot.diff.trivial_only);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_refuses_self_graded_fixable() {
+        let path = tmp_path("verdict-self-graded");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        // The grader is the submission's author: a self-graded
+        // FIXABLE is refused, and records nothing — no verdict,
+        // no hold, no hotfix membership.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "someone",
+                &"a".repeat(64)
+            )
+            .is_err());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.verdict_role, "");
+        assert_eq!(record.verdict_grader, "");
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        assert!(!record.hotfix);
+        assert_eq!(record.hotfix_arrivals, 0);
+        // The refusal left no state behind: an independent
+        // FIXABLE under the same key is still accepted.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert_eq!(record.verdict_grader, "ocr");
+        assert!(record.hold);
+        assert!(record.hotfix);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_records_grader_with_the_verdict() {
+        let path = tmp_path("verdict-grader");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        // The grader is recorded with the verdict: an independent
+        // FIXABLE carries the OCR run that graded it.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert_eq!(record.verdict_grader, "ocr");
+        assert!(record.hotfix);
+        // Re-recording under the same key replaces the verdict
+        // and the grader with it.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "PASS",
+                "bob",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("PASS"));
+        assert_eq!(record.verdict_grader, "bob");
+        assert!(!record.hotfix);
+        // The refusal is FIXABLE-only: a self-graded PASS is
+        // accepted — the grade that carries hotfix membership is
+        // the one that must come from an independent grader.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "PASS",
+                "someone",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("PASS"));
+        assert_eq!(record.verdict_grader, "someone");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_self_graded_fixable_keeps_prior_verdict() {
+        let path = tmp_path("verdict-self-graded-prior");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        assert!(queue.find("default", "obs:42").unwrap().hotfix);
+        // A self-graded FIXABLE under the same key is refused,
+        // and the earlier verdict stands: the refusal changes
+        // nothing, not even the grader.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "someone",
+                &"a".repeat(64)
+            )
+            .is_err());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert_eq!(record.verdict_role, "contributor");
+        assert_eq!(record.verdict_grader, "ocr");
+        assert_eq!(record.stamp_key.as_deref(), Some("a".repeat(64).as_str()));
+        assert!(record.hold);
+        assert!(record.hotfix);
+        assert_eq!(record.hotfix_arrivals, 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -11281,6 +11498,7 @@ mod tests {
                 "obs:42",
                 "contributor",
                 "FIXABLE",
+                "ocr",
                 &"a".repeat(64)
             )
             .unwrap());
@@ -11289,11 +11507,19 @@ mod tests {
         // The content moved: the re-derived key differs, so the
         // verdict is refused and the old stamp is dropped.
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "PASS", &"b".repeat(64))
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "PASS",
+                "ocr",
+                &"b".repeat(64)
+            )
             .is_err());
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.verdict_role, "");
+        assert_eq!(record.verdict_grader, "");
         assert_eq!(record.stamp_key, None);
         assert!(!record.hold);
         assert!(!record.hotfix);
@@ -11379,6 +11605,7 @@ mod tests {
                 "obs:42",
                 "contributor",
                 "FIXABLE",
+                "ocr",
                 &"a".repeat(64)
             )
             .unwrap());
@@ -11400,6 +11627,7 @@ mod tests {
         ));
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
+        assert_eq!(record.verdict_grader, "");
         assert_eq!(record.stamp_key, None);
         assert!(!record.hold);
         assert!(!record.hotfix);
@@ -11481,7 +11709,7 @@ mod tests {
         queue.upsert(record);
         let key = &"a".repeat(64);
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
@@ -11509,7 +11737,7 @@ mod tests {
         queue.record_self_filed("default", "obs:123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         assert!(queue.find("default", "obs:123").unwrap().hotfix);
         assert!(
@@ -11525,7 +11753,7 @@ mod tests {
         assert_eq!(client.posted().len(), 2);
         let mut queue = ReviewQueue::new(&mut store);
         assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "PASS", key)
+            .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", key)
             .unwrap());
         let record = queue.find("default", "obs:123").unwrap();
         assert!(!record.hotfix);
@@ -11556,10 +11784,10 @@ mod tests {
         queue.record_self_filed("default", "obs:123", 1_900_000_000, &live());
         let key = &"a".repeat(64);
         assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "PASS", key)
+            .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", key)
             .unwrap());
         assert!(
             !queue
@@ -11600,7 +11828,7 @@ mod tests {
         queue.record_self_filed("default", "obs:123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         assert!(queue.find("default", "obs:123").unwrap().hotfix);
         // The sweep takes the store, so save the view first.
@@ -11611,7 +11839,7 @@ mod tests {
         let mut queue = ReviewQueue::new(&mut store);
         let moved = &"b".repeat(64);
         assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "PASS", moved)
+            .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", moved)
             .is_err());
         let record = queue.find("default", "obs:123").unwrap();
         assert!(!record.hotfix);
@@ -11641,7 +11869,7 @@ mod tests {
         // The FIXABLE verdict makes the record a hotfix: the
         // sweep notifies once, one post per channel.
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         // The sweep takes the store, so save the view first.
         queue.save(&live()).unwrap();
@@ -11661,7 +11889,7 @@ mod tests {
         // A repeat FIXABLE verdict is not a new arrival: nothing
         // more is posted.
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         // The sweep takes the store, so save the view first.
         queue.save(&live()).unwrap();
@@ -11674,10 +11902,10 @@ mod tests {
         // arrival count discriminates it even in the same second
         // as the previous arrival.
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "PASS", key)
+            .record_verdict("default", "obs:42", "contributor", "PASS", "ocr", key)
             .unwrap());
         assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         // The sweep takes the store, so save the view first.
         queue.save(&live()).unwrap();
@@ -11928,7 +12156,7 @@ mod tests {
             queue.upsert(review_record("obs:123"));
             let key = &"a".repeat(64);
             assert!(queue
-                .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
                 .unwrap());
             queue.save(&live()).unwrap();
         }
@@ -11970,7 +12198,7 @@ mod tests {
             queue.upsert(review_record("obs:123"));
             let key = &"a".repeat(64);
             assert!(queue
-                .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
                 .unwrap());
             queue.save(&live()).unwrap();
         }
@@ -11993,7 +12221,7 @@ mod tests {
             queue.upsert(review_record("obs:123"));
             let key = &"a".repeat(64);
             assert!(queue
-                .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
                 .unwrap());
             queue.save(&live()).unwrap();
         }
@@ -12026,7 +12254,7 @@ mod tests {
         queue.upsert(review_record("obs:123"));
         let key = &"a".repeat(64);
         assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         // The sweep takes the store, so save the view first: the
         // disabled sink must see the arrival and still report
@@ -12064,7 +12292,7 @@ mod tests {
             queue.upsert(review_record("obs:123"));
             let key = &"a".repeat(64);
             assert!(queue
-                .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
                 .unwrap());
             queue.save(&live()).unwrap();
         }
@@ -12110,7 +12338,7 @@ mod tests {
         queue.upsert(review_record("obs:123"));
         let key = &"a".repeat(64);
         assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         assert!(queue.mark_terminal("default", "obs:123"));
         queue.save(&live()).unwrap();
@@ -22541,7 +22769,7 @@ mod tests {
         q.record_self_filed("default", "obs:123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         assert!(q.find("default", "obs:123").unwrap().hotfix);
         // The sweep takes the store, so save the view first.
@@ -22584,7 +22812,7 @@ mod tests {
         q.record_self_filed("default", "obs:123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         assert!(q.find("default", "obs:123").unwrap().hotfix);
         // The sweep takes the store, so save the view first.
@@ -22623,7 +22851,7 @@ mod tests {
         assert!(q.mark_terminal("default", "obs:123"));
         let key = &"a".repeat(64);
         assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         assert!(q.find("default", "obs:123").unwrap().hotfix);
         q.notifier().flush(&live());
@@ -22635,7 +22863,7 @@ mod tests {
         assert_eq!(record.status, "open");
         assert!(!record.hotfix);
         assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         // The sweep takes the store, so save the view first.
         q.save(&live()).unwrap();
@@ -22663,7 +22891,7 @@ mod tests {
         assert!(q.mark_terminal("default", "obs:123"));
         let key = &"a".repeat(64);
         assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         assert!(q.find("default", "obs:123").unwrap().hotfix);
         q.notifier().flush(&live());
@@ -22708,7 +22936,7 @@ mod tests {
         q.record_self_filed("default", "obs:123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", key)
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
             .unwrap());
         let record = q.find("default", "obs:123").unwrap();
         assert!(record.hotfix);
