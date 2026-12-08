@@ -1319,8 +1319,15 @@ impl<'a> Dispatcher<'a> {
             // on return: the next dispatch re-drives it with its
             // record through the normal loop.
             if outage_active && !routed_handoff {
+                // Declaring notifies; clearing must too, or the
+                // operator is told the backend is down and never
+                // told it is back.
+                let cleared_at = now_iso();
                 queue.clear_llm_outage(self.dry_run);
                 outage_active = false;
+                queue
+                    .notifier()
+                    .notify(&NotifyEvent::llm_backend_back(&cleared_at));
                 if self.dry_run.live() {
                     eprintln!(
                         "LLM backend back: probe completed without a handoff; resuming LLM dispatch"
@@ -5924,6 +5931,16 @@ mod tests {
                 .iter()
                 .all(|(_, body)| !body.contains("LLM backend outage")),
             "no outage escalation fires on a clean probe"
+        );
+        assert_eq!(
+            client
+                .posted()
+                .iter()
+                .filter(|(_, body)| body.contains("LLM backend back"))
+                .count(),
+            1,
+            "one recovery notification fires on a clean probe: {:?}",
+            client.posted()
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

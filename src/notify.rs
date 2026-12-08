@@ -456,6 +456,27 @@ impl NotifyEvent {
         }
     }
 
+    /// The recovery event for an LLM-backend outage: the probe
+    /// completed without routing a handoff, so dispatch resumes.
+    /// The item names the backend outage, not the parked items;
+    /// the fingerprint is the clear time, so one clear notifies
+    /// once while a later episode's clear notifies again.
+    pub fn llm_backend_back(cleared_at: &str) -> Self {
+        NotifyEvent::BlockedEscalated {
+            item: NotifyItem {
+                instance: "default".to_string(),
+                instance_url: String::new(),
+                reference: "llm-backend".to_string(),
+                title: "LLM backend back: LLM dispatch resumed".to_string(),
+                author: String::new(),
+                url: None,
+            },
+            reason: "LLM backend back: probe completed without a handoff; resuming LLM dispatch"
+                .to_string(),
+            fingerprint: Some(cleared_at.to_string()),
+        }
+    }
+
     /// The hygiene-candidate item: the reference names the project
     /// and the package or repository, the title carries the reason,
     /// and the link is the package or project page on the default
