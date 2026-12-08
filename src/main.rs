@@ -27,7 +27,7 @@ use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
 use freshcrab::queue::{HandoffDecision, Queue};
-use freshcrab::review_queue::ReviewQueue;
+use freshcrab::review_queue::{PendingGrade, ReviewQueue, VerdictFinding};
 use freshcrab::watcher::Watcher;
 use geectl::auth::Credentials;
 use geectl::error::GeectlError;
@@ -44,6 +44,26 @@ type DecideArgs = (
     String,
     Option<String>,
     Option<String>,
+);
+
+/// The `record-verdict` subcommand's args (instance, reference,
+/// role, verdict, grader, grade, touches-secrets, touches-auth,
+/// touches-secrecy, borderline, stamp key), carried from detection
+/// — before the hygiene branch moves `cli.command` — to the
+/// record-verdict arm below, after the config load and dry-run
+/// resolve.
+type RecordVerdictArgs = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    bool,
+    bool,
+    bool,
+    bool,
+    String,
 );
 
 fn main() -> ExitCode {
@@ -200,6 +220,56 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         clear_backoff_package = Some(package.clone());
+    }
+    // The record-verdict subcommand is detected before the hygiene
+    // branch (which moves `cli.command`): it stages a verdict grade
+    // on a review record, like --review-decide records a decision,
+    // so only its args are kept here and the run happens after the
+    // dry-run mode resolves.
+    let mut record_verdict_args: Option<RecordVerdictArgs> = None;
+    if let Some(freshcrab::cli::Commands::RecordVerdict {
+        instance,
+        reference,
+        role,
+        verdict,
+        grader,
+        grade,
+        touches_secrets,
+        touches_auth,
+        touches_secrecy,
+        borderline,
+        stamp_key,
+    }) = &cli.command
+    {
+        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
+            eprintln!("--packages has no effect on record-verdict: the grade answers one record");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-ruleset has no effect on record-verdict: the grade stages on the queue store"
+            );
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-decide has no effect on record-verdict: record one verdict per run"
+            );
+            return ExitCode::from(2);
+        }
+        record_verdict_args = Some((
+            instance.clone(),
+            reference.clone(),
+            role.clone(),
+            verdict.clone(),
+            grader.clone(),
+            grade.clone(),
+            *touches_secrets,
+            *touches_auth,
+            *touches_secrecy,
+            *borderline,
+            stamp_key.clone(),
+        ));
     }
     if let Some(freshcrab::cli::Commands::Hygiene {
         config,
@@ -397,12 +467,94 @@ fn main() -> ExitCode {
         }
     }
 
+    // Stage a verdict grade on a review record (record-verdict):
+    // an operator action on local state, not a pipeline stage, so
+    // it runs before the kill switch like --review-decide: a paused
+    // pipeline must not block staging what a reviewer graded. The
+    // grade records on the next daemon cycle. `--review-decide`
+    // with `record-verdict` is refused: the two paths record
+    // different things on the same record.
+    if let Some((
+        instance,
+        reference,
+        role,
+        verdict,
+        grader,
+        grade,
+        touches_secrets,
+        touches_auth,
+        touches_secrecy,
+        borderline,
+        stamp_key,
+    )) = &record_verdict_args
+    {
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-decide has no effect on record-verdict: record one verdict per run"
+            );
+            return ExitCode::from(2);
+        }
+        match Queue::open(&queue_path) {
+            Ok(mut store) => {
+                let mut queue = ReviewQueue::new(&mut store);
+                let grade = PendingGrade {
+                    role: role.clone(),
+                    verdict: verdict.clone(),
+                    grader: grader.clone(),
+                    finding: VerdictFinding {
+                        grade: grade.clone().unwrap_or_default(),
+                        touches_secrets: *touches_secrets,
+                        touches_auth: *touches_auth,
+                        touches_secrecy: *touches_secrecy,
+                        borderline: *borderline,
+                    },
+                    stamp_key: stamp_key.clone(),
+                };
+                match queue.stage_pending_grade(instance, reference, grade) {
+                    Ok(true) => {
+                        if let Err(e) = queue.save(&dry_run) {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                        if dry_run.enabled() {
+                            eprintln!("would stage {verdict} verdict for {reference} ({instance})");
+                        } else {
+                            eprintln!("staged {verdict} verdict for {reference} ({instance})");
+                        }
+                        return ExitCode::from(0);
+                    }
+                    Ok(false) => {
+                        eprintln!("no review record for {reference} on {instance}");
+                        return ExitCode::from(1);
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     // A human decision on a review item (--review-decide): record
     // it on the queue record and exit. This is an operator action
     // on local state, not a pipeline stage, so it runs before the
     // kill switch: a paused pipeline must not block recording what
     // a human decided.
     if let Some(values) = &cli.review_decide {
+        // `record-verdict` with `--review-decide` is refused in the
+        // record-verdict arm; this is the symmetric refusal, so the
+        // two paths stay one-verdict-per-run if the arms reorder.
+        if record_verdict_args.is_some() {
+            eprintln!(
+                "record-verdict has no effect with --review-decide: record one verdict per run"
+            );
+            return ExitCode::from(2);
+        }
         // A repeated flag keeps only the last triple (the clap
         // action is Set, so an earlier triple is replaced, never
         // accumulated); any other count is a loud error, never a

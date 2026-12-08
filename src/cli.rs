@@ -140,6 +140,59 @@ pub enum Commands {
         #[arg(long, value_name = "hash")]
         snapshot_hash: Option<String>,
     },
+
+    /// stage a verdict grade for a review record: the daemon
+    /// reviewer stage records it on the next cycle; dry-run by
+    /// default, pass --live before record-verdict to write
+    /// (--live is a top-level flag, not a record-verdict flag)
+    RecordVerdict {
+        /// the instance the record belongs to
+        #[arg(value_name = "instance")]
+        instance: String,
+
+        /// the reference the verdict grades
+        #[arg(value_name = "ref")]
+        reference: String,
+
+        /// the role the verdict grades
+        #[arg(value_name = "role")]
+        role: String,
+
+        /// the verdict: PASS | FIXABLE | BLOCK
+        #[arg(value_name = "verdict")]
+        verdict: String,
+
+        /// who graded it
+        #[arg(value_name = "grader")]
+        grader: String,
+
+        /// the grade of the finding the verdict grades: low | nit
+        /// (FIXABLE only)
+        #[arg(long, value_name = "grade")]
+        grade: Option<String>,
+
+        /// the finding touches secrets (FIXABLE only)
+        #[arg(long)]
+        touches_secrets: bool,
+
+        /// the finding touches authentication (FIXABLE only)
+        #[arg(long)]
+        touches_auth: bool,
+
+        /// the finding touches secrecy (FIXABLE only)
+        #[arg(long)]
+        touches_secrecy: bool,
+
+        /// the grade is borderline: escalate to a human for the
+        /// grade instead of recording (FIXABLE only)
+        #[arg(long)]
+        borderline: bool,
+
+        /// the stamp key derived from fresh forge reads
+        /// contemporaneous with the grade
+        #[arg(long, value_name = "key")]
+        stamp_key: String,
+    },
 }
 
 /// The shared clap `Command` definition, for the generator.
@@ -815,5 +868,126 @@ mod tests {
             !containerfile.contains("ca-certificates"),
             "Containerfile installs ca-certificates, but TLS uses the bundled webpki-roots"
         );
+    }
+
+    #[test]
+    fn record_verdict_parsed() {
+        let key = "a".repeat(64);
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "record-verdict",
+            "default",
+            "obs:42",
+            "contributor",
+            "FIXABLE",
+            "ocr",
+            "--grade",
+            "low",
+            "--stamp-key",
+            key.as_str(),
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::RecordVerdict {
+                instance,
+                reference,
+                role,
+                verdict,
+                grader,
+                grade,
+                touches_secrets,
+                touches_auth,
+                touches_secrecy,
+                borderline,
+                stamp_key,
+            }) => {
+                assert_eq!(instance, "default");
+                assert_eq!(reference, "obs:42");
+                assert_eq!(role, "contributor");
+                assert_eq!(verdict, "FIXABLE");
+                assert_eq!(grader, "ocr");
+                assert_eq!(grade.as_deref(), Some("low"));
+                assert!(!touches_secrets);
+                assert!(!touches_auth);
+                assert!(!touches_secrecy);
+                assert!(!borderline);
+                assert_eq!(stamp_key, key);
+            }
+            _ => panic!("expected the record-verdict subcommand"),
+        }
+    }
+
+    #[test]
+    fn record_verdict_flags_parsed() {
+        let key = "a".repeat(64);
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "record-verdict",
+            "default",
+            "obs:42",
+            "contributor",
+            "FIXABLE",
+            "ocr",
+            "--grade",
+            "nit",
+            "--touches-secrets",
+            "--touches-auth",
+            "--touches-secrecy",
+            "--borderline",
+            "--stamp-key",
+            key.as_str(),
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::RecordVerdict {
+                touches_secrets,
+                touches_auth,
+                touches_secrecy,
+                borderline,
+                ..
+            }) => {
+                assert!(touches_secrets);
+                assert!(touches_auth);
+                assert!(touches_secrecy);
+                assert!(borderline);
+            }
+            _ => panic!("expected the record-verdict subcommand"),
+        }
+    }
+
+    #[test]
+    fn record_verdict_without_stamp_key_rejected() {
+        let err = Cli::try_parse_from([
+            "freshcrab",
+            "record-verdict",
+            "default",
+            "obs:42",
+            "contributor",
+            "FIXABLE",
+            "ocr",
+            "--grade",
+            "low",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn record_verdict_missing_positional_rejected() {
+        let key = "a".repeat(64);
+        let err = Cli::try_parse_from([
+            "freshcrab",
+            "record-verdict",
+            "default",
+            "obs:42",
+            "contributor",
+            "FIXABLE",
+            "--grade",
+            "low",
+            "--stamp-key",
+            key.as_str(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 }

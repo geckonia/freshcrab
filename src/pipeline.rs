@@ -42,8 +42,8 @@ use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover, effective_obs_url,
     enumerate_instances, freshness_token, human_handoff_report, instance_clients,
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
-    post_comments, refresh_signals, request_changes, review_stage_ready, ActionBudget, Instance,
-    InstanceScan, PullRequestSource, ReviewStage,
+    post_comments, record_pending_verdicts, refresh_signals, request_changes, review_stage_ready,
+    ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewStage,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -740,6 +740,35 @@ pub fn run_pipeline_once(
         }
         Err(e) => {
             eprintln!("review queue classification failed: {e}");
+        }
+    }
+
+    // The daemon reviewer stage (gap 1, leaf 3): once per run,
+    // after classification, record the verdict grades staged on
+    // review records (see `PendingGrade`). It runs after
+    // classification, so the records it records on are current,
+    // and before the hotfix-arrival notifications, so a newly
+    // recorded FIXABLE notifies in the same run. A ruleset that
+    // fails to load refuses the run, like classification: the
+    // failure is logged loudly and the grades stay staged. A
+    // failure is logged loudly and the run continues, like the
+    // other review stages.
+    match record_pending_verdicts(&mut *queue, dry_run, review_ruleset_path) {
+        Ok(report) => {
+            if report.pending > 0 {
+                eprintln!(
+                    "review queue: {} pending verdict grade(s): {} recorded, {} escalated, {} refused, {} deferred, {} not found",
+                    report.pending,
+                    report.recorded,
+                    report.escalated,
+                    report.refused,
+                    report.deferred,
+                    report.not_found
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("review queue verdict recording failed: {e}");
         }
     }
 
