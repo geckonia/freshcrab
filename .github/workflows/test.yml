@@ -41,6 +41,8 @@ jobs:
       # the Rust suite.
       - name: Run the lockfile crate-list parser tests
         run: bash .github/workflows/lockfile-crates-test.sh
+      - name: Run the token liveness probe tests
+        run: bash .github/workflows/check-refresh-token-test.sh
       # Pinned to the stable-branch HEAD so the toolchain
       # action is reproducible; update the SHA to move it. The toolchain
       # itself comes from rust-toolchain.toml (stable + rustfmt/clippy),
