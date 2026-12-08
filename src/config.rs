@@ -53,6 +53,7 @@ const KNOWN_KEYS: &[&str] = &[
     "concurrency",
     "daily_sr_cap",
     "handoff_max_respawns",
+    "llm_outage_packages",
     "kill_switch",
     "report_only",
     "dry_run",
@@ -217,6 +218,11 @@ pub struct Config {
     /// per unknown, then the entry escalates with the record. A new
     /// unknown after a decision gets its own budget.
     pub handoff_max_respawns: u32,
+    /// Distinct packages with LLM-kind handoffs that declare the
+    /// LLM backend down (the outage stop-gap): 3 by default — the
+    /// whole default batch failing. Lower it when the batch is
+    /// smaller than the threshold, raise it when the batch is larger.
+    pub llm_outage_packages: usize,
     pub kill_switch: bool,
     /// Report-only mode: the watcher runs and the dispatcher does not.
     /// This gates ONLY the dispatcher — the watcher still enqueues, and
@@ -312,6 +318,7 @@ impl Default for Config {
             concurrency: 3,
             daily_sr_cap: 10,
             handoff_max_respawns: 1,
+            llm_outage_packages: crate::dispatcher::LLM_OUTAGE_PACKAGES,
             kill_switch: false,
             report_only: true,
             dry_run: true,
@@ -853,6 +860,7 @@ fn require_int(
             "concurrency" => 3,
             "daily_sr_cap" => 10,
             "handoff_max_respawns" => 1,
+            "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
             "cleanup_interval_hours" => 168,
             _ => 0,
         }),
@@ -913,6 +921,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         concurrency: require_int(map, "concurrency", 1, u32::MAX as i64)? as u32,
         daily_sr_cap: require_int(map, "daily_sr_cap", 0, u32::MAX as i64)? as u32,
         handoff_max_respawns: require_int(map, "handoff_max_respawns", 0, u32::MAX as i64)? as u32,
+        llm_outage_packages: require_int(map, "llm_outage_packages", 1, u32::MAX as i64)? as usize,
         kill_switch: require_bool(map, "kill_switch", false)?,
         report_only: require_bool(map, "report_only", true)?,
         dry_run: require_bool(map, "dry_run", true)?,
@@ -1714,6 +1723,18 @@ mod tests {
         assert_eq!(cfg.handoff_max_respawns, 3);
         assert!(load_config_text("handoff_max_respawns: -1\n").is_err());
         assert!(load_config_text("handoff_max_respawns: 4294967296\n").is_err());
+    }
+
+    #[test]
+    fn llm_outage_packages_defaults_to_three_packages() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.llm_outage_packages, 3);
+        let cfg = load_config_text("llm_outage_packages: 1\n").unwrap();
+        assert_eq!(cfg.llm_outage_packages, 1);
+        let cfg = load_config_text("llm_outage_packages: 5\n").unwrap();
+        assert_eq!(cfg.llm_outage_packages, 5);
+        assert!(load_config_text("llm_outage_packages: 0\n").is_err());
+        assert!(load_config_text("llm_outage_packages: 4294967296\n").is_err());
     }
 
     #[test]
