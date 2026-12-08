@@ -1326,7 +1326,7 @@ impl<'a> Dispatcher<'a> {
                         "LLM backend back: probe completed without a handoff; resuming LLM dispatch"
                     );
                 }
-            } else if !outage_active && outage_packages.len() >= LLM_OUTAGE_PACKAGES {
+            } else if !outage_active && outage_packages.len() >= self.config.llm_outage_packages {
                 let declared_at = now_iso();
                 queue.declare_llm_outage(declared_at.clone(), outage_packages.len(), self.dry_run);
                 queue.notifier().notify(&NotifyEvent::llm_backend_outage(
@@ -5822,6 +5822,57 @@ mod tests {
         }
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_outage_threshold_comes_from_config() {
+        // The trip threshold is the configured
+        // `llm_outage_packages`, not a fixed 3: at 1 a single LLM
+        // handoff declares the outage (and stops the batch at once),
+        // at 5 three packages in one run do not.
+        for (threshold, declares) in [(1usize, true), (5usize, false)] {
+            let path = tmp_path();
+            let mut queue = Queue::open(&path).unwrap();
+            let live = DryRun::new(false);
+            for package in ["foo", "bar", "baz"] {
+                queue
+                    .add(
+                        entry(package, UpdateKind::Routine),
+                        DedupChecks::none(),
+                        &live,
+                    )
+                    .unwrap();
+            }
+            queue.save(&live).unwrap();
+            drop(queue);
+
+            let mut queue = Queue::open(&path).unwrap();
+            let worker = DistinctUnknownWorker {
+                calls: Mutex::new(0),
+            };
+            let cfg = Config {
+                llm_outage_packages: threshold,
+                ..config(4, 20)
+            };
+            let gate = allow_gate();
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+            let report = dispatcher.dispatch(&mut queue, None).unwrap();
+            assert_eq!(
+                report.stuck,
+                if declares { 1 } else { 3 },
+                "threshold {threshold}"
+            );
+            assert_eq!(
+                queue.llm_backend_outage().is_some(),
+                declares,
+                "threshold {threshold}"
+            );
+            if declares {
+                assert_eq!(queue.llm_backend_outage().unwrap().packages, 1);
+            }
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
     }
 
     #[test]
