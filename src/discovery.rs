@@ -31,6 +31,8 @@
 
 use crate::collectors::Collector;
 use crate::review_queue::PullRequestSource;
+use crate::sources::github::GitHubSource;
+use crate::sources::{ForgeKind, SourceItem};
 use geectl::error::GeectlError;
 use geectl::obs::{NamedRole, ObsClient, RevisionSpec};
 use geectl::pull_request::{
@@ -108,39 +110,143 @@ pub struct UnknownItem {
 // Reviewer discovery
 // ---------------------------------------------------------------------
 
-/// The three reviewer-discovery buckets, from
+/// One row a reviewer-discovery leg lists, across forges. The
+/// OBS/Gitea legs list `PullRequestSummary` rows; the GitHub and
+/// GitLab legs list these rows, built from the polled
+/// `SourceItem`: the list already carries the asks, so the
+/// classifiers need no per-row detail read for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRow {
+    /// The queue handle for the row.
+    pub handle: String,
+    /// The author login.
+    pub author: String,
+    /// Where the change goes to (`owner/repo` on GitHub, the
+    /// project full path on GitLab).
+    pub target: String,
+    /// The forge-native ref for detail reads: the review-record
+    /// reference (`github:<owner>/<repo>#<number>`,
+    /// `gitlab:<project-path>!<iid>`).
+    pub reference: String,
+    /// The open spelling the list carried (`open`, `opened` on
+    /// GitLab).
+    pub status: String,
+    /// Logins asked to review, when the list carries them.
+    pub asked_direct: Vec<String>,
+    /// Team slugs asked to review, when the list carries them;
+    /// empty when the list carries no team asks.
+    pub asked_teams: Vec<String>,
+    /// Logins assigned to the item, when the list carries them.
+    pub assignees: Vec<String>,
+}
+
+impl From<&SourceItem> for ReviewRow {
+    fn from(item: &SourceItem) -> Self {
+        // The reference is the review-record spelling, not the
+        // handle: the handle keys on the instance and (GitLab)
+        // the numeric project id, while the record keys on the
+        // target. A handle that does not parse keeps the handle
+        // as its reference, never a guessed ref; a row with no
+        // target keeps the handle too, since a path-less record
+        // would collide with every other path-less one.
+        let reference = match item.forge {
+            ForgeKind::GitHub if !item.target.is_empty() => item
+                .handle
+                .rsplit_once('#')
+                .map(|(_, number)| format!("github:{}#{number}", item.target)),
+            ForgeKind::GitLab if !item.target.is_empty() => item
+                .handle
+                .rsplit_once('!')
+                .map(|(_, iid)| format!("gitlab:{}!{iid}", item.target)),
+            _ => None,
+        }
+        .unwrap_or_else(|| item.handle.clone());
+        ReviewRow {
+            handle: item.handle.clone(),
+            author: item.author.clone(),
+            target: item.target.clone(),
+            reference,
+            status: item.status.clone(),
+            asked_direct: item.asked_reviewers.clone(),
+            asked_teams: item.asked_teams.clone(),
+            assignees: item.assignees.clone(),
+        }
+    }
+}
+
+/// A row one discovery leg lists: the driver needs only the
+/// author (own-item drop) and the target repository (scope sort
+/// and cap); the classifier reads the rest. `PullRequestSummary`
+/// is a row for the OBS/Gitea legs; `ReviewRow` is a row for the
+/// GitHub/GitLab legs.
+pub(crate) trait DiscoveryRow {
+    fn author(&self) -> &str;
+    fn target_repository(&self) -> &str;
+}
+
+impl DiscoveryRow for PullRequestSummary {
+    fn author(&self) -> &str {
+        &self.author
+    }
+
+    fn target_repository(&self) -> &str {
+        &self.target.repository
+    }
+}
+
+impl DiscoveryRow for ReviewRow {
+    fn author(&self) -> &str {
+        &self.author
+    }
+
+    fn target_repository(&self) -> &str {
+        &self.target
+    }
+}
+
+/// The reviewer-discovery buckets, from
 /// `incoming-requests.py`: A (OBS submit request `new`, no
 /// reviewer, the user an explicit person `maintainer` of the
 /// target), B (OBS `review`, a review pending of the user — by
 /// user, or by project/package the user maintains; `by_group`
 /// skipped even as a member), C (Gitea PR `open`, the user in
 /// `requested_reviewers` by exact login; team-only asks are
-/// re-verified per PR through team membership).
+/// re-verified per PR through team membership). The GitHub and
+/// GitLab legs bucket the same way into `bucket_github` and
+/// `bucket_gitlab`: open, asked of the user by exact login — or
+/// a team ask re-verified per PR on GitHub — or assigned to the
+/// user.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewerDiscovery {
     pub user: String,
     pub bucket_a: Vec<PullRequestSummary>,
     pub bucket_b: Vec<PullRequestSummary>,
     pub bucket_c: Vec<PullRequestSummary>,
+    pub bucket_github: Vec<ReviewRow>,
+    pub bucket_gitlab: Vec<ReviewRow>,
     /// Items whose detail fetch failed: rows with state "?" and a
     /// reason, while the leg still counts as known.
     pub unknown_items: Vec<UnknownItem>,
     pub obs_leg: LegOutcome,
     pub gitea_leg: LegOutcome,
+    pub github_leg: LegOutcome,
+    pub gitlab_leg: LegOutcome,
     /// Loud warnings: truncations and leg failures, for the daemon
     /// to surface, never swallow.
     pub warnings: Vec<String>,
 }
 
 impl ReviewerDiscovery {
-    /// True when both legs are known and no item is unreadable:
-    /// only then may a caller read "nothing pending" from empty
-    /// buckets. Known legs with non-empty `unknown_items` still
-    /// leave items unproven.
+    /// True when all four legs are known and no item is
+    /// unreadable: only then may a caller read "nothing pending"
+    /// from empty buckets. Known legs with non-empty
+    /// `unknown_items` still leave items unproven.
     pub fn is_complete(&self) -> bool {
         self.unknown_items.is_empty()
             && matches!(self.obs_leg, LegOutcome::Known)
             && matches!(self.gitea_leg, LegOutcome::Known)
+            && matches!(self.github_leg, LegOutcome::Known)
+            && matches!(self.gitlab_leg, LegOutcome::Known)
     }
 
     /// Fail closed on a partial read: an empty-buckets report from
@@ -155,7 +261,12 @@ impl ReviewerDiscovery {
                 first.reason
             )));
         }
-        for (leg, outcome) in [("obs", &self.obs_leg), ("gitea", &self.gitea_leg)] {
+        for (leg, outcome) in [
+            ("obs", &self.obs_leg),
+            ("gitea", &self.gitea_leg),
+            ("github", &self.github_leg),
+            ("gitlab", &self.gitlab_leg),
+        ] {
             match outcome {
                 LegOutcome::Known => {}
                 LegOutcome::Unknown(reason) => {
@@ -173,9 +284,13 @@ impl ReviewerDiscovery {
         Ok(())
     }
 
-    /// Items found across the three buckets.
+    /// Items found across the five buckets.
     pub fn total(&self) -> usize {
-        self.bucket_a.len() + self.bucket_b.len() + self.bucket_c.len()
+        self.bucket_a.len()
+            + self.bucket_b.len()
+            + self.bucket_c.len()
+            + self.bucket_github.len()
+            + self.bucket_gitlab.len()
     }
 }
 
@@ -324,8 +439,17 @@ pub fn reviewer_discovery_split(
     };
     let mut lookups = 0usize;
     discovery.obs_leg = discover_leg(
-        obs_source,
-        PullRequestBackend::Obs,
+        || {
+            obs_source
+                .search(&PullRequestSearch {
+                    backend: Some(PullRequestBackend::Obs),
+                    states: vec![PullRequestStatus::Open],
+                    ..PullRequestSearch::default()
+                })
+                .map_err(|error| error.to_string())
+        },
+        "obs",
+        "OBS",
         obs_user,
         row_limit,
         packages,
@@ -344,8 +468,17 @@ pub fn reviewer_discovery_split(
         },
     );
     discovery.gitea_leg = discover_leg(
-        gitea_source,
-        PullRequestBackend::Gitea,
+        || {
+            gitea_source
+                .search(&PullRequestSearch {
+                    backend: Some(PullRequestBackend::Gitea),
+                    states: vec![PullRequestStatus::Open],
+                    ..PullRequestSearch::default()
+                })
+                .map_err(|error| error.to_string())
+        },
+        "gitea",
+        "Gitea",
         gitea_user,
         row_limit,
         packages,
@@ -389,14 +522,18 @@ fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
     }
 }
 
-/// One discovery-leg driver, parameterized by forge: the OBS and
-/// Gitea legs share this shape and differ only in the backend, the
-/// classifier, and the warning strings. A leg with no identity
-/// (`None`) reads UNKNOWN, never "nothing pending": without an
-/// identity its own items cannot be dropped, so its buckets cannot
-/// be trusted. (`LegOutcome` defaults to `Known`, so the outcome is
-/// returned and the caller assigns it to the leg's field.) A search
-/// failure reads UNKNOWN the same way. Own items are dropped before
+/// One discovery-leg driver, parameterized by forge: the legs
+/// share this shape and differ only in the row listing, the
+/// classifier, and the warning strings. The listing is a closure
+/// over the leg's row source: the OBS/Gitea call sites adapt
+/// `PullRequestSource::search` to rows through it, and the
+/// GitHub/GitLab call sites list `ReviewRow`s from the polled
+/// items. A leg with no identity (`None`) reads UNKNOWN, never
+/// "nothing pending": without an identity its own items cannot
+/// be dropped, so its buckets cannot be trusted. (`LegOutcome`
+/// defaults to `Known`, so the outcome is returned and the
+/// caller assigns it to the leg's field.) A listing failure
+/// reads UNKNOWN the same way. Own items are dropped before
 /// the row cap, so the cap covers foreign rows, not the author's
 /// own. Scoped (`packages` Some): the scope decision is made on
 /// the fetched detail target in the classifier, not on the summary
@@ -413,21 +550,20 @@ fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
 /// The classifier takes the acting identity as its first argument:
 /// the driver unwraps it, so the closure is never called without
 /// one. `classify_obs` needs the project metadata, `classify_gitea`
-/// does not — that difference lives in the closure, not the driver.
-fn discover_leg(
-    source: &dyn PullRequestSource,
-    backend: PullRequestBackend,
+/// does not, and `classify_github` needs the GitHub source for
+/// team-membership re-verification — those differences live in the
+/// closure, not the driver.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_leg<R: DiscoveryRow>(
+    list: impl FnOnce() -> Result<Vec<R>, String>,
+    leg: &str,
+    name: &str,
     user: Option<&str>,
     row_limit: usize,
     packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
-    classify: &mut dyn FnMut(&str, &PullRequestSummary, &mut ReviewerDiscovery),
+    classify: &mut dyn FnMut(&str, &R, &mut ReviewerDiscovery),
 ) -> LegOutcome {
-    let leg = backend.as_str();
-    let name = match backend {
-        PullRequestBackend::Obs => "OBS",
-        PullRequestBackend::Gitea => "Gitea",
-    };
     let Some(user) = user else {
         let reason = format!("no acting identity on the {name} arm: own items cannot be dropped");
         discovery.warnings.push(format!(
@@ -435,22 +571,17 @@ fn discover_leg(
         ));
         return LegOutcome::Unknown(reason);
     };
-    match source.search(&PullRequestSearch {
-        backend: Some(backend),
-        states: vec![PullRequestStatus::Open],
-        ..PullRequestSearch::default()
-    }) {
-        Err(error) => {
-            let reason = error.to_string();
+    match list() {
+        Err(reason) => {
             discovery.warnings.push(format!(
                 "WARNING: {name} reviewer-discovery leg UNKNOWN: {reason}"
             ));
             LegOutcome::Unknown(reason)
         }
-        Ok(summaries) => {
-            let mut summaries: Vec<PullRequestSummary> = summaries
+        Ok(rows) => {
+            let mut rows: Vec<R> = rows
                 .into_iter()
-                .filter(|summary| summary.author != user)
+                .filter(|row| row.author() != user)
                 .collect();
             // Scope is a pre-filter hint for the cap, not a drop:
             // rows whose summary target is in scope sort first
@@ -460,11 +591,11 @@ fn discover_leg(
             // confirmation stays in the classifier: a row sorted
             // last on a stale summary target still classifies on
             // its fresh detail target when the cap covers it.
-            summaries.sort_by_key(|summary| !in_scope(&summary.target.repository, packages));
-            let (kept, truncated) = cap_leg(summaries, row_limit, leg, packages, discovery);
+            rows.sort_by_key(|row| !in_scope(row.target_repository(), packages));
+            let (kept, truncated) = cap_leg(rows, row_limit, leg, packages, discovery);
             let shown = kept.len();
-            for summary in kept {
-                classify(user, &summary, discovery);
+            for row in kept {
+                classify(user, &row, discovery);
             }
             if truncated {
                 LegOutcome::Truncated { shown }
@@ -493,17 +624,17 @@ fn discover_leg(
 /// truncation is reported. The detail budget still bounds the
 /// reads: an in-scope row past it reads UNKNOWN in `detail`,
 /// never silently dropped.
-fn cap_leg(
-    summaries: Vec<PullRequestSummary>,
+fn cap_leg<R: DiscoveryRow>(
+    rows: Vec<R>,
     row_limit: usize,
     leg: &str,
     packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
-) -> (Vec<PullRequestSummary>, bool) {
-    if row_limit == 0 || summaries.len() <= row_limit {
-        return (summaries, false);
+) -> (Vec<R>, bool) {
+    if row_limit == 0 || rows.len() <= row_limit {
+        return (rows, false);
     }
-    let total = summaries.len();
+    let total = rows.len();
     // Scope decides which rows the cap exempts, not which drops
     // the leg survives: a dropped tail row is unproven, its
     // summary target may predate a retarget into scope, so the
@@ -512,18 +643,18 @@ fn cap_leg(
     // before and the same rule applies there.
     let in_scope_total = match packages {
         None => total,
-        Some(packages) => summaries
+        Some(packages) => rows
             .iter()
-            .filter(|summary| in_scope(&summary.target.repository, Some(packages)))
+            .filter(|row| in_scope(row.target_repository(), Some(packages)))
             .count(),
     };
-    let kept: Vec<PullRequestSummary> = match packages {
+    let kept: Vec<R> = match packages {
         None => {
             // Unscoped: no scope to exempt on — the cap binds
             // every row as before.
-            let mut summaries = summaries;
-            summaries.truncate(row_limit);
-            summaries
+            let mut rows = rows;
+            rows.truncate(row_limit);
+            rows
         }
         Some(packages) => {
             // Scoped: in-scope-by-summary rows are exempt from
@@ -535,12 +666,12 @@ fn cap_leg(
             let allowance = row_limit.saturating_sub(in_scope_total);
             let mut kept = Vec::with_capacity(total.min(row_limit.max(in_scope_total)));
             let mut out_kept = 0usize;
-            for summary in summaries {
-                if in_scope(&summary.target.repository, Some(packages)) {
-                    kept.push(summary);
+            for row in rows {
+                if in_scope(row.target_repository(), Some(packages)) {
+                    kept.push(row);
                 } else if out_kept < allowance {
                     out_kept += 1;
-                    kept.push(summary);
+                    kept.push(row);
                 }
             }
             kept
@@ -900,6 +1031,121 @@ fn classify_gitea(
             handle: handle.clone(),
             reason,
         });
+    }
+}
+
+/// Classify one GitHub row into `bucket_github`: open, asked of
+/// the user by exact login, or a team ask re-verified per row
+/// through team membership, or assigned to the user by exact
+/// login. No bucket A: there is no maintainer-read equivalent.
+/// No bucket B: GitHub asks are by reviewer, not by project or
+/// package. The list item already carries the asks, so no
+/// per-row detail read is needed: the shared detail budget is
+/// spent only on membership re-verification, cached per team per
+/// cycle by the source.
+pub fn classify_github(
+    source: &GitHubSource,
+    user: &str,
+    row: &ReviewRow,
+    lookups: &mut usize,
+    max_detail_lookups: usize,
+    packages: Option<&BTreeSet<String>>,
+    discovery: &mut ReviewerDiscovery,
+) {
+    // Only open rows classify: the poll lists open pull
+    // requests, so a row carrying another state is stale input,
+    // never a bucketed item.
+    if row.status != "open" {
+        return;
+    }
+    // Scope is decided on the list target: the list is fresh, so
+    // no detail fetch stands between the row and its scope. A
+    // target naming no package is kept — it cannot be proven
+    // irrelevant, so dropping it would be a silent loss.
+    if !in_scope(&row.target, packages) {
+        return;
+    }
+    // Asked of the user by exact login.
+    if row.asked_direct.iter().any(|login| login == user) {
+        discovery.bucket_github.push(row.clone());
+        return;
+    }
+    // Assigned to the user by exact login.
+    if row.assignees.iter().any(|assignee| assignee == user) {
+        discovery.bucket_github.push(row.clone());
+        return;
+    }
+    // Team asks: re-verified per row through team membership. A
+    // member is in; a non-member is out; a failed membership read
+    // is UNKNOWN, never silently skipped. A team ask without a
+    // resolvable org cannot be verified at all, so it reads
+    // UNKNOWN. A match buckets the item; an unverifiable ask
+    // never aborts the scan — a later ask may still name the
+    // user.
+    let org = row.target.split_once('/').map(|(org, _)| org);
+    let mut unknown: Option<String> = None;
+    for team in &row.asked_teams {
+        let Some(org) = org else {
+            unknown = Some(format!(
+                "team review {team} carries no resolvable org: membership cannot be verified"
+            ));
+            continue;
+        };
+        if team.is_empty() {
+            unknown =
+                Some("team review carries no team slug: membership cannot be verified".to_string());
+            continue;
+        }
+        if !spend_lookup(lookups, max_detail_lookups) {
+            unknown = Some("detail budget reached".to_string());
+            continue;
+        }
+        match source.is_team_member(org, team, user) {
+            Ok(true) => {
+                discovery.bucket_github.push(row.clone());
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                unknown = Some(format!("team membership read failed: {error}"));
+            }
+        }
+    }
+    if let Some(reason) = unknown {
+        discovery.unknown_items.push(UnknownItem {
+            handle: row.handle.clone(),
+            reason,
+        });
+    }
+}
+
+/// Classify one GitLab row into `bucket_gitlab`: open, the user
+/// in the MR's reviewer list by exact username, or assigned to
+/// the user by exact username. GitLab MR reviewers are users;
+/// there is no team review-request on that forge, so no team
+/// re-verification exists here. No bucket A or B, for the same
+/// reason as GitHub. The list item already carries the asks, so
+/// this classifier spends no detail budget.
+pub fn classify_gitlab(
+    user: &str,
+    row: &ReviewRow,
+    packages: Option<&BTreeSet<String>>,
+    discovery: &mut ReviewerDiscovery,
+) {
+    // GitLab spells the open state `opened`.
+    if row.status != "open" && row.status != "opened" {
+        return;
+    }
+    // Scope is decided on the list target — see
+    // `classify_github`: only fresh data can drop a row, and the
+    // list target is the fresh data here.
+    if !in_scope(&row.target, packages) {
+        return;
+    }
+    if row.asked_direct.iter().any(|login| login == user)
+        || row.assignees.iter().any(|assignee| assignee == user)
+    {
+        discovery.bucket_gitlab.push(row.clone());
     }
 }
 
@@ -3690,6 +3936,463 @@ mod tests {
         assert!(matches!(discovery.obs_leg, LegOutcome::Known));
         assert!(!discovery.warnings.iter().any(|w| w.contains("truncated")));
         assert!(discovery.is_complete());
+    }
+
+    // -- GitHub/GitLab reviewer legs ----------------------------------
+
+    fn review_row(
+        handle: &str,
+        author: &str,
+        target: &str,
+        status: &str,
+        asked_direct: &[&str],
+        asked_teams: &[&str],
+        assignees: &[&str],
+    ) -> ReviewRow {
+        ReviewRow {
+            handle: handle.to_string(),
+            author: author.to_string(),
+            target: target.to_string(),
+            reference: handle.to_string(),
+            status: status.to_string(),
+            asked_direct: asked_direct.iter().map(|login| login.to_string()).collect(),
+            asked_teams: asked_teams.iter().map(|team| team.to_string()).collect(),
+            assignees: assignees.iter().map(|login| login.to_string()).collect(),
+        }
+    }
+
+    fn github_source(http: &FakeHttpClient) -> GitHubSource<'_> {
+        GitHubSource::new(
+            http,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("tok-secret".to_string()),
+        )
+    }
+
+    fn github_row(
+        author: &str,
+        asked_direct: &[&str],
+        asked_teams: &[&str],
+        assignees: &[&str],
+    ) -> ReviewRow {
+        review_row(
+            "github:github.com:geckonia/freshcrab#12",
+            author,
+            "geckonia/freshcrab",
+            "open",
+            asked_direct,
+            asked_teams,
+            assignees,
+        )
+    }
+
+    fn gitlab_row(author: &str, asked_direct: &[&str], assignees: &[&str]) -> ReviewRow {
+        review_row(
+            "gitlab:gitlab.example.com:42!7",
+            author,
+            "group/project",
+            "opened",
+            asked_direct,
+            &[],
+            assignees,
+        )
+    }
+
+    fn classify_github_row(
+        source: &GitHubSource,
+        row: &ReviewRow,
+        max_detail_lookups: usize,
+    ) -> (ReviewerDiscovery, usize) {
+        let mut discovery = ReviewerDiscovery::default();
+        let mut lookups = 0usize;
+        classify_github(
+            source,
+            "octocat",
+            row,
+            &mut lookups,
+            max_detail_lookups,
+            None,
+            &mut discovery,
+        );
+        (discovery, lookups)
+    }
+
+    #[test]
+    fn review_row_maps_source_item_handles_to_references() {
+        let github = SourceItem {
+            handle: "github:github.com:geckonia/freshcrab#12".to_string(),
+            forge: ForgeKind::GitHub,
+            instance: "github.com".to_string(),
+            title: "fix the thing".to_string(),
+            author: "alice".to_string(),
+            kind: crate::sources::ItemKind::Submission,
+            status: "open".to_string(),
+            target: "geckonia/freshcrab".to_string(),
+            assignees: vec!["octocat".to_string()],
+            asked_reviewers: vec!["carol".to_string()],
+            asked_teams: vec!["reviewers".to_string()],
+        };
+        let row = ReviewRow::from(&github);
+        assert_eq!(row.handle, "github:github.com:geckonia/freshcrab#12");
+        assert_eq!(row.reference, "github:geckonia/freshcrab#12");
+        assert_eq!(row.author, "alice");
+        assert_eq!(row.target, "geckonia/freshcrab");
+        assert_eq!(row.status, "open");
+        assert_eq!(row.assignees, vec!["octocat"]);
+        assert_eq!(row.asked_direct, vec!["carol"]);
+        assert_eq!(row.asked_teams, vec!["reviewers"]);
+        // The GitLab reference keys on the project path, not the
+        // numeric project id — including a nested-group path.
+        let mut gitlab = github.clone();
+        gitlab.handle = "gitlab:gitlab.example.com:42!7".to_string();
+        gitlab.forge = ForgeKind::GitLab;
+        gitlab.target = "group/subgroup/project".to_string();
+        gitlab.status = "opened".to_string();
+        let row = ReviewRow::from(&gitlab);
+        assert_eq!(row.reference, "gitlab:group/subgroup/project!7");
+        assert_eq!(row.status, "opened");
+        // A row with no target keeps the handle as its reference:
+        // a path-less record would collide with every other
+        // path-less one.
+        gitlab.target = String::new();
+        let row = ReviewRow::from(&gitlab);
+        assert_eq!(row.reference, "gitlab:gitlab.example.com:42!7");
+    }
+
+    #[test]
+    fn classify_github_direct_ask_and_assignee_bucket() {
+        let http = FakeHttpClient::new();
+        let source = github_source(&http);
+        // Asked of the user by exact login.
+        let (discovery, lookups) =
+            classify_github_row(&source, &github_row("alice", &["octocat"], &[], &[]), 10);
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert_eq!(
+            discovery.bucket_github[0].handle,
+            "github:github.com:geckonia/freshcrab#12"
+        );
+        assert!(discovery.unknown_items.is_empty());
+        // No per-row detail read: the asks ride on the list item.
+        assert_eq!(lookups, 0);
+        // Assigned to the user by exact login.
+        let (discovery, _) =
+            classify_github_row(&source, &github_row("alice", &[], &[], &["octocat"]), 10);
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert!(discovery.unknown_items.is_empty());
+        // Asked of someone else, assigned to someone else: no
+        // bucket, no unknown — the item is simply not the user's.
+        let (discovery, _) =
+            classify_github_row(&source, &github_row("alice", &["carol"], &[], &["bob"]), 10);
+        assert!(discovery.bucket_github.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn classify_github_team_ask_reverified_per_row() {
+        let url = "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat";
+        // An active member is in.
+        let http = FakeHttpClient::new().with(url, r#"{"state": "active"}"#);
+        let source = github_source(&http);
+        let (discovery, lookups) =
+            classify_github_row(&source, &github_row("alice", &[], &["reviewers"], &[]), 10);
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert!(discovery.unknown_items.is_empty());
+        assert_eq!(lookups, 1);
+        // A non-member is out — and reads no unknown item.
+        let http = FakeHttpClient::new().with_status(url, 404, "not found");
+        let source = github_source(&http);
+        let (discovery, _) =
+            classify_github_row(&source, &github_row("alice", &[], &["reviewers"], &[]), 10);
+        assert!(discovery.bucket_github.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+        // A pending invitation is not a membership either.
+        let http = FakeHttpClient::new().with(url, r#"{"state": "pending"}"#);
+        let source = github_source(&http);
+        let (discovery, _) =
+            classify_github_row(&source, &github_row("alice", &[], &["reviewers"], &[]), 10);
+        assert!(discovery.bucket_github.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn classify_github_team_ask_without_org_is_unknown() {
+        // A team ask on a row whose target names no org cannot be
+        // verified at all: it reads UNKNOWN, never dropped.
+        let http = FakeHttpClient::new();
+        let source = github_source(&http);
+        let row = review_row(
+            "github:github.com:geckonia/freshcrab#12",
+            "alice",
+            "not-a-target",
+            "open",
+            &[],
+            &["reviewers"],
+            &[],
+        );
+        let (discovery, _) = classify_github_row(&source, &row, 10);
+        assert!(discovery.bucket_github.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert!(discovery.unknown_items[0]
+            .reason
+            .contains("no resolvable org"));
+    }
+
+    #[test]
+    fn classify_github_failed_membership_is_unknown() {
+        // A failed membership read is UNKNOWN, never silently
+        // skipped — and the direct and assignee arms still win
+        // when they match, so the failure only surfaces when
+        // nothing else names the user.
+        let url = "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat";
+        let http = FakeHttpClient::new().with_status(url, 401, "unauthorized");
+        let source = github_source(&http);
+        let (discovery, _) =
+            classify_github_row(&source, &github_row("alice", &[], &["reviewers"], &[]), 10);
+        assert!(discovery.bucket_github.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert!(discovery.unknown_items[0]
+            .reason
+            .contains("team membership read failed"));
+        // A direct ask on the same row buckets it despite the
+        // failed team read.
+        let (discovery, _) = classify_github_row(
+            &source,
+            &github_row("alice", &["octocat"], &["reviewers"], &[]),
+            10,
+        );
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn classify_github_detail_budget_reached_is_unknown() {
+        // Past the shared detail budget the membership read is not
+        // attempted: the item reads UNKNOWN with the budget reason.
+        let url = "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat";
+        let http = FakeHttpClient::new().with(url, r#"{"state": "active"}"#);
+        let source = github_source(&http);
+        let (discovery, lookups) =
+            classify_github_row(&source, &github_row("alice", &[], &["reviewers"], &[]), 0);
+        assert!(discovery.bucket_github.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].reason, "detail budget reached");
+        assert_eq!(lookups, 0);
+        assert!(http.bearer_gets().is_empty());
+    }
+
+    #[test]
+    fn classify_github_non_open_row_is_skipped() {
+        let http = FakeHttpClient::new();
+        let source = github_source(&http);
+        let mut row = github_row("alice", &["octocat"], &[], &[]);
+        row.status = "closed".to_string();
+        let (discovery, _) = classify_github_row(&source, &row, 10);
+        assert!(discovery.bucket_github.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn classify_gitlab_reviewer_ask_and_assignee_bucket() {
+        // Asked of the user by exact username — with GitLab's
+        // `opened` spelling.
+        let mut discovery = ReviewerDiscovery::default();
+        classify_gitlab(
+            "octocat",
+            &gitlab_row("alice", &["octocat"], &[]),
+            None,
+            &mut discovery,
+        );
+        assert_eq!(discovery.bucket_gitlab.len(), 1);
+        assert!(discovery.unknown_items.is_empty());
+        // The `open` spelling classifies the same way.
+        let mut row = gitlab_row("alice", &["octocat"], &[]);
+        row.status = "open".to_string();
+        let mut discovery = ReviewerDiscovery::default();
+        classify_gitlab("octocat", &row, None, &mut discovery);
+        assert_eq!(discovery.bucket_gitlab.len(), 1);
+        // Assigned to the user by exact username.
+        let mut discovery = ReviewerDiscovery::default();
+        classify_gitlab(
+            "octocat",
+            &gitlab_row("alice", &[], &["octocat"]),
+            None,
+            &mut discovery,
+        );
+        assert_eq!(discovery.bucket_gitlab.len(), 1);
+        // Asked of someone else: no bucket, no unknown.
+        let mut discovery = ReviewerDiscovery::default();
+        classify_gitlab(
+            "octocat",
+            &gitlab_row("alice", &["carol"], &["bob"]),
+            None,
+            &mut discovery,
+        );
+        assert!(discovery.bucket_gitlab.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn classify_gitlab_closed_row_is_skipped() {
+        let mut row = gitlab_row("alice", &["octocat"], &[]);
+        row.status = "merged".to_string();
+        let mut discovery = ReviewerDiscovery::default();
+        classify_gitlab("octocat", &row, None, &mut discovery);
+        assert!(discovery.bucket_gitlab.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn classify_gitlab_nested_group_target_reaches_the_leg() {
+        // A merge request in a nested GitLab group keeps its full
+        // path as the target, and the leg buckets it on the
+        // reviewer ask — the multi-segment path is not dropped
+        // before classification.
+        let row = review_row(
+            "gitlab:gitlab.example.com:42!7",
+            "alice",
+            "group/subgroup/project",
+            "opened",
+            &["octocat"],
+            &[],
+            &[],
+        );
+        let mut discovery = ReviewerDiscovery::default();
+        classify_gitlab("octocat", &row, None, &mut discovery);
+        assert_eq!(discovery.bucket_gitlab.len(), 1);
+        assert_eq!(discovery.bucket_gitlab[0].target, "group/subgroup/project");
+    }
+
+    #[test]
+    fn discover_leg_over_review_rows_drops_own_items_and_truncates() {
+        let mut discovery = ReviewerDiscovery::default();
+        let rows = vec![
+            github_row("alice", &["octocat"], &[], &[]),
+            github_row("octocat", &["octocat"], &[], &[]),
+            github_row("bob", &["octocat"], &[], &[]),
+        ];
+        let outcome = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(rows),
+            "github",
+            "GitHub",
+            Some("octocat"),
+            1,
+            None,
+            &mut discovery,
+            &mut |_user, row: &ReviewRow, leg_discovery| {
+                leg_discovery.bucket_github.push(row.clone());
+            },
+        );
+        // The own row drops before the cap, so the cap covers the
+        // two foreign rows and truncates at one shown.
+        assert_eq!(outcome, LegOutcome::Truncated { shown: 1 });
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert_eq!(discovery.bucket_github[0].author, "alice");
+        assert!(discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("truncated")));
+    }
+
+    #[test]
+    fn discover_leg_listing_failure_is_unknown() {
+        let mut discovery = ReviewerDiscovery::default();
+        discovery.gitlab_leg = discover_leg(
+            || Err::<Vec<ReviewRow>, String>("poll failed".to_string()),
+            "gitlab",
+            "GitLab",
+            Some("octocat"),
+            0,
+            None,
+            &mut discovery,
+            &mut |_user, _row: &ReviewRow, _leg_discovery| {},
+        );
+        assert_eq!(
+            discovery.gitlab_leg,
+            LegOutcome::Unknown("poll failed".to_string())
+        );
+        assert!(discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("poll failed")));
+        assert!(!discovery.is_complete());
+    }
+
+    #[test]
+    fn discover_leg_without_identity_is_unknown() {
+        let mut discovery = ReviewerDiscovery::default();
+        let outcome: LegOutcome = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(vec![github_row("alice", &["octocat"], &[], &[])]),
+            "github",
+            "GitHub",
+            None,
+            0,
+            None,
+            &mut discovery,
+            &mut |_user, _row, _leg_discovery| {},
+        );
+        assert!(matches!(outcome, LegOutcome::Unknown(_)));
+        assert!(discovery.bucket_github.is_empty());
+    }
+
+    #[test]
+    fn four_leg_completion_covers_every_leg() {
+        let discovery = ReviewerDiscovery::default();
+        assert!(discovery.is_complete());
+        assert!(discovery.check_complete().is_ok());
+        assert_eq!(discovery.total(), 0);
+        // One unknown leg fails closed, whichever leg it is.
+        for set_unknown in [
+            |discovery: &mut ReviewerDiscovery| {
+                discovery.obs_leg = LegOutcome::Unknown("obs down".to_string());
+            },
+            |discovery: &mut ReviewerDiscovery| {
+                discovery.gitea_leg = LegOutcome::Unknown("gitea down".to_string());
+            },
+            |discovery: &mut ReviewerDiscovery| {
+                discovery.github_leg = LegOutcome::Unknown("github down".to_string());
+            },
+            |discovery: &mut ReviewerDiscovery| {
+                discovery.gitlab_leg = LegOutcome::Unknown("gitlab down".to_string());
+            },
+        ] {
+            let mut discovery = ReviewerDiscovery::default();
+            set_unknown(&mut discovery);
+            assert!(!discovery.is_complete());
+            assert!(discovery.check_complete().is_err());
+        }
+        // A truncated leg fails closed too.
+        let discovery = ReviewerDiscovery {
+            gitlab_leg: LegOutcome::Truncated { shown: 2 },
+            ..ReviewerDiscovery::default()
+        };
+        assert!(!discovery.is_complete());
+        assert!(discovery.check_complete().is_err());
+        // Unreadable items fail closed even with known legs.
+        let mut discovery = ReviewerDiscovery::default();
+        discovery.unknown_items.push(UnknownItem {
+            handle: "github:github.com:geckonia/freshcrab#12".to_string(),
+            reason: "detail budget reached".to_string(),
+        });
+        assert!(!discovery.is_complete());
+        assert!(discovery.check_complete().is_err());
+        // All four legs known, buckets filled: complete, and the
+        // total sums all five buckets.
+        let mut discovery = ReviewerDiscovery::default();
+        discovery.bucket_a.push(summary(
+            PullRequestRef::Obs(1),
+            "alice",
+            PullRequestStatus::Open,
+        ));
+        discovery
+            .bucket_github
+            .push(github_row("alice", &["octocat"], &[], &[]));
+        discovery
+            .bucket_gitlab
+            .push(gitlab_row("alice", &["octocat"], &[]));
+        assert!(discovery.is_complete());
+        assert!(discovery.check_complete().is_ok());
+        assert_eq!(discovery.total(), 3);
     }
 
     // -- Updater discovery -------------------------------------------

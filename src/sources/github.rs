@@ -46,11 +46,18 @@ struct GitHubUser {
     login: String,
 }
 
+/// One team from a pull request's `requested_teams`: the list
+/// carries the slug, which is what the membership read takes.
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubTeam {
+    slug: String,
+}
+
 /// One pull request from the list answer. Unknown fields are
 /// ignored; the answer shape is GitHub's, not freshcrab's. The
-/// list carries `requested_reviewers` and `requested_teams` too;
-/// this poll does not read them — the discovery classifier does —
-/// so they stay unread here.
+/// list carries `requested_reviewers` and `requested_teams` too,
+/// so the discovery classifier reads the asks off the row
+/// instead of a per-row detail read.
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubPullRequest {
     number: u64,
@@ -61,6 +68,10 @@ struct GitHubPullRequest {
     user: GitHubUser,
     #[serde(default)]
     assignees: Vec<GitHubUser>,
+    #[serde(default)]
+    requested_reviewers: Vec<GitHubUser>,
+    #[serde(default)]
+    requested_teams: Vec<GitHubTeam>,
 }
 
 /// A team membership answer: `state` is `active` for a member,
@@ -368,8 +379,16 @@ impl ForgeSource for GitHubSource<'_> {
                             .into_iter()
                             .map(|assignee| assignee.login)
                             .collect(),
-                        asked_reviewers: Vec::new(),
-                        asked_teams: Vec::new(),
+                        asked_reviewers: pull
+                            .requested_reviewers
+                            .into_iter()
+                            .map(|reviewer| reviewer.login)
+                            .collect(),
+                        asked_teams: pull
+                            .requested_teams
+                            .into_iter()
+                            .map(|team| team.slug)
+                            .collect(),
                     });
                 }
                 if items.len() > limit as usize {
@@ -465,7 +484,11 @@ mod tests {
         assert_eq!(item.status, "open");
         assert_eq!(item.target, "geckonia/freshcrab");
         assert_eq!(item.assignees, vec!["octocat", "bob"]);
+        assert_eq!(item.asked_reviewers, vec!["carol"]);
+        assert_eq!(item.asked_teams, vec!["reviewers"]);
         assert!(page.items[1].assignees.is_empty());
+        assert!(page.items[1].asked_reviewers.is_empty());
+        assert!(page.items[1].asked_teams.is_empty());
         assert_eq!(page.items[2].handle, "github:github.com:geckonia/geectl#12");
         // The identity read ran, and the reads went over the bearer
         // path: no plain GET was made.
