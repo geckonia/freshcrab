@@ -528,12 +528,12 @@ impl<'a> Dispatcher<'a> {
                     );
                     // A gated entry's pending filing was recorded
                     // under legs that just failed: the submitter
-                    // re-checks only tree/open-SR/cap/backoff, never
-                    // the stranded/landed/build legs, so the filing
-                    // must not reach it — the worker rebuilds it
-                    // next cycle if the gate passes then. The clear
-                    // lands before the outcome save below, so it
-                    // persists with the gated outcome.
+                    // re-checks tree/open-SR/cap/backoff and the
+                    // stranded/landed legs, never the build leg, so
+                    // the filing must not reach it — the worker
+                    // rebuilds it next cycle if the gate passes then.
+                    // The clear lands before the outcome save below,
+                    // so it persists with the gated outcome.
                     queue.clear_pending_filing(&entry.package);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
