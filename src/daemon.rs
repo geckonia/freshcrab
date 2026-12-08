@@ -263,7 +263,11 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// GitHub or GitLab record the cycle's complete poll did not list
 /// is marked terminal: the polls list open items only, so a
 /// record absent from a complete, untruncated poll left the
-/// server (closed or merged) or the watch. `complete_polls`
+/// server (closed or merged) or the poll-level watch (its repo
+/// left the configured repos, or the poll-level packages
+/// narrowed). The delivered set holds every polled item, before
+/// the ingest-side filters, so a listed-but-skipped item still
+/// counts as delivered and its record stays open. `complete_polls`
 /// names the (forge, instance alias) pairs that polled
 /// completely; a truncated, down, or unconfigured forge is never
 /// in it, so an absent record is never marked terminal on an
@@ -279,6 +283,9 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// in-scope records on its own search, own filings included), so
 /// dropping one here loses nothing the pipeline would act on — it
 /// only skips the show/refresh an out-of-scope record would cost.
+/// The skip is ingest-only: the item still counts as delivered,
+/// so the sweep leaves its record open, like the OBS/Gitea arm
+/// leaves an open-but-out-of-scope ref untouched.
 /// The ingest saves the queue, so the records survive a pipeline
 /// that fails before its own save.
 pub fn ingest_poll_items(
@@ -300,6 +307,16 @@ pub fn ingest_poll_items(
             );
             continue;
         }
+        // The delivered set keys on the polled item, before the
+        // ingest-side filters: the poll listed the ref, so an
+        // item the filters skip is still on the server, and the
+        // sweep must not retire its record on that absence. Only
+        // a record a complete poll did not list at all left the
+        // server or the poll-level watch.
+        let key = ingest_key(item, label_to_alias);
+        if let Some((instance, reference)) = &key {
+            delivered.insert((instance.clone(), reference.clone()));
+        }
         if !config.watched_repository(&item.target) {
             report.skipped_out_of_scope += 1;
             eprintln!(
@@ -308,7 +325,7 @@ pub fn ingest_poll_items(
             );
             continue;
         }
-        let Some((instance, reference)) = ingest_key(item, label_to_alias) else {
+        let Some((instance, reference)) = key else {
             report.skipped_unknown += 1;
             eprintln!(
                 "ingest: cannot map {} to a review record; skipped",
@@ -338,13 +355,14 @@ pub fn ingest_poll_items(
         } else {
             report.updated += 1;
         }
-        delivered.insert((instance.clone(), reference.clone()));
     }
     // The terminal sweep: a GitHub or GitLab record a complete
-    // poll did not list left the server or the watch. The
-    // delivered set keys on (instance, reference), the record
-    // key, so a GitLab rename retires the old-path record while
-    // the new-path one upserts above.
+    // poll did not list left the server or the poll-level watch.
+    // The delivered set keys on (instance, reference), the record
+    // key, and holds every polled item, including ones the
+    // ingest-side filters skipped, so a GitLab rename retires the
+    // old-path record while the new-path one upserts above, and a
+    // listed-but-excluded item never retires its record.
     let missing: Vec<(String, String)> = review
         .entries()
         .iter()
@@ -2069,6 +2087,162 @@ mod tests {
         assert_eq!(
             review
                 .record("default", "gitlab:group/renamed/project!7")
+                .unwrap()
+                .status,
+            "open"
+        );
+    }
+
+    #[test]
+    fn ingest_excluded_item_keeps_its_record_open_on_a_complete_poll() {
+        // The poll lists the item and ingest skips it as
+        // excluded: the ref is still on the server, so the
+        // complete poll must not sweep its record terminal.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        let complete = [(ForgeKind::GitHub, "default".to_string())];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.marked_terminal, 0);
+        // The target is excluded after the record exists: the
+        // next complete poll still lists the item, ingest skips
+        // it, and the record stays open.
+        let config = load_config_text("exclusions:\n  - freshcrab\n").unwrap();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &config,
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 0);
+        assert_eq!(report.skipped_out_of_scope, 1);
+        assert_eq!(report.marked_terminal, 0);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "open"
+        );
+    }
+
+    #[test]
+    fn ingest_false_absence_never_sweeps_a_human_decided_record_and_redelivery_reopens() {
+        // A human decision is final: the upsert never re-opens a
+        // human-decided record, so the sweep must never mark one
+        // terminal on a false absence. An ordinarily swept record
+        // re-opens on re-delivery.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let complete = [(ForgeKind::GitHub, "default".to_string())];
+        let mut decided = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "title",
+            "author",
+            None,
+        );
+        decided.human_decision = Some("approved".to_string());
+        assert!(review.upsert(decided));
+        let mut listed = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        listed.target = "geckonia/freshcrab".to_string();
+        let mut ordinary = submission(
+            github_handle("github.com", "geckonia", "geectl", 7),
+            ForgeKind::GitHub,
+        );
+        ordinary.target = "geckonia/geectl".to_string();
+        // Both items listed: the decided record refreshes in
+        // place (its decision is final) and the ordinary one
+        // upserts; neither is swept.
+        let report = ingest_poll_items(
+            &mut review,
+            &[listed.clone(), ordinary.clone()],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.updated, 1);
+        assert_eq!(report.marked_terminal, 0);
+        // The decided record's item is listed but excluded at
+        // ingest: the record stays open.
+        let config = load_config_text("exclusions:\n  - freshcrab\n").unwrap();
+        // The ordinary record's item is listed too, so the
+        // exclusion is the only absence in this ingest.
+        let report = ingest_poll_items(
+            &mut review,
+            &[listed.clone(), ordinary.clone()],
+            &labels(),
+            &config,
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.skipped_out_of_scope, 1);
+        assert_eq!(report.marked_terminal, 0);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "open"
+        );
+        // Honest absence sweeps the ordinary record, and
+        // re-delivery re-opens it.
+        let report = ingest_poll_items(
+            &mut review,
+            &[listed],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.marked_terminal, 1);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/geectl#7")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        let report = ingest_poll_items(
+            &mut review,
+            &[ordinary],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/geectl#7")
                 .unwrap()
                 .status,
             "open"

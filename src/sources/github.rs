@@ -81,9 +81,18 @@ struct GitHubTeamMembership {
     state: String,
 }
 
-/// The host for a forges-entry instance label: the `github.com`
-/// default, or the Enterprise host the entry names.
+/// The host for a forges-entry instance label: a bare host, the
+/// `github.com` default, or a full base URL
+/// (`https://<host>/api/v3`), reduced to the host so the instance
+/// key stays one spelling. Mirrors the GitLab spelling.
 pub(crate) fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+        .unwrap_or(host);
+    let host = host.trim_end_matches('/');
+    let host = host.strip_suffix("/api/v3").unwrap_or(host);
     match host {
         "" | "github" | "github.com" => "github.com".to_string(),
         other => other.to_string(),
@@ -316,6 +325,10 @@ impl ForgeSource for GitHubSource<'_> {
         // pages shared across the repos: a narrow scope over many
         // repos must not turn one poll into an unbounded sweep,
         // and hitting the cap reports truncated (more may exist).
+        // A repo the poll could not read reports truncated too:
+        // a 404 skips the repo, and a malformed entry is never
+        // read, so the list omits that repo's items and is a
+        // prefix, never a complete list.
         let limit = scope
             .limit
             .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
@@ -329,12 +342,14 @@ impl ForgeSource for GitHubSource<'_> {
                 eprintln!(
                     "github: skipping malformed github_repos entry {repo:?}: expected owner/repo"
                 );
+                truncated = true;
                 continue;
             };
             if owner.is_empty() || name.is_empty() {
                 eprintln!(
                     "github: skipping malformed github_repos entry {repo:?}: expected owner/repo"
                 );
+                truncated = true;
                 continue;
             }
             let target = format!("{owner}/{name}");
@@ -348,6 +363,7 @@ impl ForgeSource for GitHubSource<'_> {
                     Some(pulls) => pulls,
                     None => {
                         eprintln!("github: skipping repo {target}: not found");
+                        truncated = true;
                         break;
                     }
                 };
@@ -494,6 +510,64 @@ mod tests {
     }
 
     #[test]
+    fn poll_reports_truncated_when_a_repo_entry_is_malformed() {
+        // A malformed entry is never read, so the list omits its
+        // items and reports truncated the same way a 404 does.
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(
+            &http,
+            &["geckonia/freshcrab".to_string(), "not-a-repo".to_string()],
+        );
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
+    }
+
+    #[test]
+    fn normalize_host_trims_and_strips_scheme_and_slash() {
+        assert_eq!(normalize_host(""), "github.com");
+        assert_eq!(normalize_host("github"), "github.com");
+        assert_eq!(normalize_host("github.com"), "github.com");
+        assert_eq!(normalize_host("github.com/"), "github.com");
+        assert_eq!(normalize_host("github.com/api/v3"), "github.com");
+        assert_eq!(normalize_host("https://github.com"), "github.com");
+        assert_eq!(normalize_host("https://github.com/"), "github.com");
+        assert_eq!(normalize_host("http://github.com"), "github.com");
+        assert_eq!(normalize_host("ghe.example.com/"), "ghe.example.com");
+        assert_eq!(
+            normalize_host("https://ghe.example.com/api/v3"),
+            "ghe.example.com"
+        );
+        assert_eq!(
+            normalize_host("https://ghe.example.com/api/v3/"),
+            "ghe.example.com"
+        );
+        assert_eq!(normalize_host("  ghe.example.com  "), "ghe.example.com");
+        // A host that is not the default never silently resolves
+        // to it: it stays verbatim and fails loudly downstream.
+        assert_eq!(normalize_host("not-a-host"), "not-a-host");
+    }
+
+    #[test]
+    fn respelled_host_builds_the_same_base_url() {
+        // `github:github.com/` is the same host as `github`, and
+        // builds the cloud base, never a doubled-slash URL.
+        let http = FakeHttpClient::new();
+        let source = GitHubSource::new(&http, "github.com/", &repos(), Some(TOKEN.to_string()));
+        assert_eq!(source.api_base(), "https://api.github.com");
+        assert_eq!(source.describe().instance, "github.com");
+        let enterprise = GitHubSource::new(
+            &http,
+            "https://ghe.example.com/api/v3/",
+            &repos(),
+            Some(TOKEN.to_string()),
+        );
+        assert_eq!(enterprise.api_base(), "https://ghe.example.com/api/v3");
+    }
+    #[test]
     fn identity_read_once_per_cycle() {
         // The identity is cached on the source: a second poll on
         // the same source re-reads the repos, not the identity.
@@ -557,7 +631,9 @@ mod tests {
     fn repo_404_skipped_with_named_warning() {
         // One bad repo must not blind the others: the 404 repo is
         // skipped and the poll still returns the other repo's
-        // items.
+        // items. The skipped repo makes the list incomplete, so
+        // the poll reports truncated and the sweep never treats
+        // it as a complete list.
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with_status(
@@ -571,9 +647,13 @@ mod tests {
             );
         let source = new_source(&http, &repos());
         let page = source.poll(&PollScope::default()).unwrap();
-        assert!(!page.truncated);
+        assert!(page.truncated);
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].handle, "github:github.com:geckonia/geectl#12");
+        assert!(page
+            .items
+            .iter()
+            .all(|item| item.target == "geckonia/geectl"));
     }
 
     #[test]

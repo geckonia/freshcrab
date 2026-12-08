@@ -1910,6 +1910,13 @@ mod tests {
         // The same host under two spellings is one host, not two.
         let cfg = load_config_text("forges:\n  - github\n  - github:github.com\n").unwrap();
         assert_eq!(cfg.forges.len(), 2);
+        // A trailing slash is the same spelling, not a second host.
+        load_config_text("forges:\n  - github\n  - github:github.com/\n").unwrap();
+        // A respelled second host is still a second host.
+        assert!(load_config_text(
+            "forges:\n  - github:ghe.example.com/\n  - github:other.example.com\n"
+        )
+        .is_err());
         // One host per forge each is fine.
         load_config_text("forges:\n  - github:ghe.example.com\n  - gitlab:gitlab.example.com\n")
             .unwrap();
