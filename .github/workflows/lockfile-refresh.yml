@@ -45,6 +45,15 @@ jobs:
       # base. Never hardcode `main`.
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
+      # The ref pin below must never be empty: an empty ref makes
+      # the checkout follow the triggering ref. Fail closed first,
+      # before any checkout.
+      - name: Check default branch is set
+        run: |
+          if [ -z "${DEFAULT_BRANCH:-}" ]; then
+            echo "::error::DEFAULT_BRANCH is not set"
+            exit 1
+          fi
       # The token check runs the shared probe script from the repo,
       # so the repo must be present first. Shallow: a missing PAT
       # still fails fast, before the full-history checkout below.
