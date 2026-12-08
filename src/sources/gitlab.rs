@@ -20,8 +20,8 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    gitlab_handle, map_keyed_error, parse_failure_description, ForgeDescription, ForgeKind,
-    ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
+    gitlab_handle, map_keyed_error, parse_failure_description, parse_list_rows, ForgeDescription,
+    ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
     MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
@@ -53,9 +53,11 @@ struct GitLabReferences {
 /// One merge request from the global list answer. Unknown fields
 /// are ignored; the answer shape is GitLab's, not freshcrab's.
 /// `author`, `project_id`, `iid`, `assignees`, and `reviewers`
-/// are required: a row without one of them is malformed, never
-/// an item with a default. The `references` block is not
-/// required: a row without it carries an empty target.
+/// are required: a row without one of them parses as no row at
+/// all — the poll skips it and reports truncated, so the
+/// incomplete list never reads as complete — never as an item
+/// with a default. The `references` block is not required: a row
+/// without it carries an empty target.
 #[derive(Debug, Clone, Deserialize)]
 struct GitLabMergeRequest {
     iid: u64,
@@ -149,7 +151,9 @@ impl<'a> GitLabSource<'a> {
     }
 
     /// The acting identity: `GET /user` once, cached. A 404 here
-    /// reads Down (the token is wrong).
+    /// reads Down as an endpoint failure, never as a rejected
+    /// token: a missing identity endpoint cannot be an auth
+    /// failure.
     fn fetch_identity(&self, token: &str) -> Result<String, SourceError> {
         if let Some(username) = self.identity.borrow().clone() {
             return Ok(username);
@@ -159,7 +163,9 @@ impl<'a> GitLabSource<'a> {
             .http
             .get_bearer(&url, token)
             .map_err(|error| match error {
-                HttpError::NotFound(_) => SourceError::Down("gitlab token rejected".to_string()),
+                HttpError::NotFound(_) => {
+                    SourceError::Down("gitlab user endpoint not found".to_string())
+                }
                 error => map_keyed_error(
                     error,
                     "gitlab rate limit reached",
@@ -178,13 +184,15 @@ impl<'a> GitLabSource<'a> {
     /// omits the `page` parameter, so a single-page poll requests
     /// exactly the URL the list builds. The default scope is the
     /// acting user's own merge requests, so `scope=all` is
-    /// required.
+    /// required. The second element says whether a row was
+    /// skipped: one malformed row never fails the page — the poll
+    /// reports truncated for it instead.
     fn fetch_mrs(
         &self,
         token: &str,
         page: u32,
         page_size: u32,
-    ) -> Result<Vec<GitLabMergeRequest>, SourceError> {
+    ) -> Result<(Vec<GitLabMergeRequest>, bool), SourceError> {
         let mut url = format!(
             "{}/merge_requests?state=opened&scope=all&per_page={page_size}",
             self.api_base()
@@ -200,13 +208,7 @@ impl<'a> GitLabSource<'a> {
                 "gitlab request failed",
             )
         })?;
-        let mrs: Vec<GitLabMergeRequest> = serde_json::from_str(&body).map_err(|error| {
-            SourceError::WrongResponse(parse_failure_description(
-                &error,
-                "gitlab merge requests response",
-            ))
-        })?;
-        Ok(mrs)
+        parse_list_rows(&body, "gitlab", "gitlab merge requests response")
     }
 }
 
@@ -240,29 +242,35 @@ impl ForgeSource for GitLabSource<'_> {
             ));
         };
         // The identity read opens the cycle: a rejected token
-        // fails the poll here, before the list is read.
-        let _identity = self.fetch_identity(token)?;
+        // fails the poll here, before the list is read. The
+        // identity is kept: the poll counts only foreign items
+        // against the limit, so the acting user's own items never
+        // starve the discovery leg of foreign rows.
+        let identity = self.fetch_identity(token)?;
         // The poll asks for one more than the limit per page and
-        // reports truncated when more in-scope items arrive than
-        // the limit takes, so a count of exactly the limit is a
-        // complete list, never a silent truncation. A row with no
-        // derivable project path reports truncated too: the row
-        // cannot be keyed, so the poll cannot enumerate identities
-        // completely. Pages are
-        // fetched until the limit's worth of in-scope items is
-        // found or the list is exhausted: the scope filter runs
-        // client-side on the project path before the truncation,
-        // so in-scope items past the first window are found
-        // instead of hidden by it. The sweep is capped at
-        // MAX_POLL_PAGES pages: a busy instance must not turn one
-        // poll into an unbounded sweep, and hitting the cap
-        // reports truncated (more may exist).
+        // reports truncated when more foreign in-scope items
+        // arrive than the limit takes, so a count of exactly the
+        // limit is a complete list, never a silent truncation. A
+        // row with no derivable project path reports truncated
+        // too: the row cannot be keyed, so the poll cannot
+        // enumerate identities completely — and the row is
+        // dropped before counting toward the limit, so an
+        // unkeyable row never consumes a slot a keyable row
+        // needs. Pages are fetched until the limit's worth of
+        // foreign in-scope items is found or the list is
+        // exhausted: the scope filter runs client-side on the
+        // project path before the truncation, so in-scope items
+        // past the first window are found instead of hidden by
+        // it. The sweep is capped at MAX_POLL_PAGES pages: a busy
+        // instance must not turn one poll into an unbounded sweep,
+        // and hitting the cap reports truncated (more may exist).
         let limit = scope
             .limit
             .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
             .unwrap_or(POLL_LIMIT);
         let page_size = limit.saturating_add(1).min(GITLAB_MAX_PER_PAGE);
         let mut items: Vec<SourceItem> = Vec::new();
+        let mut foreign: usize = 0;
         let mut truncated = false;
         let mut pages: u32 = 0;
         let mut page: u32 = 1;
@@ -271,22 +279,31 @@ impl ForgeSource for GitLabSource<'_> {
                 truncated = true;
                 break;
             }
-            let mrs = self.fetch_mrs(token, page, page_size)?;
+            let (mrs, skipped_row) = self.fetch_mrs(token, page, page_size)?;
             pages += 1;
+            if skipped_row {
+                truncated = true;
+            }
             let exhausted = mrs.len() < page_size as usize;
             for mr in mrs {
                 let target = project_path(&mr);
                 // A row with no derivable project path cannot be
                 // keyed, so the poll cannot enumerate identities
-                // completely: it reports truncated, before the
-                // scope filter drops the row, so a named scope
-                // that cannot admit an empty target still blocks
-                // the sweep.
+                // completely: it reports truncated — before the
+                // scope filter, so a named scope that cannot admit
+                // an empty target still blocks the sweep — and
+                // the row is dropped before counting toward the
+                // limit, so an unkeyable row never consumes a slot
+                // a keyable row needs.
                 if target.is_empty() {
                     truncated = true;
+                    continue;
                 }
                 if !scope.admits(&target) {
                     continue;
+                }
+                if mr.author.username != identity {
+                    foreign += 1;
                 }
                 items.push(SourceItem {
                     handle: gitlab_handle(&self.host, mr.project_id, mr.iid),
@@ -314,7 +331,7 @@ impl ForgeSource for GitLabSource<'_> {
                     asked_teams: Vec::new(),
                 });
             }
-            if items.len() > limit as usize {
+            if foreign > limit as usize {
                 truncated = true;
                 break;
             }
@@ -323,7 +340,19 @@ impl ForgeSource for GitLabSource<'_> {
             }
             page = page.saturating_add(1);
         }
-        items.truncate(limit as usize);
+        // The limit bounds foreign items only: the acting user's
+        // own items ride along past it (they are dropped by the
+        // discovery leg before its cap, and the queue keys them
+        // like any item).
+        let mut foreign_kept = 0usize;
+        items.retain(|item| {
+            if item.author == identity {
+                true
+            } else {
+                foreign_kept += 1;
+                foreign_kept <= limit as usize
+            }
+        });
         Ok(PollPage { items, truncated })
     }
 }
@@ -478,12 +507,17 @@ mod tests {
 
     #[test]
     fn identity_404_reads_down() {
-        // A 404 on the identity read is a wrong token, not a
-        // skipped list: the whole poll fails.
+        // A 404 on the identity read is an endpoint failure, not
+        // a rejected token: a missing identity endpoint cannot be
+        // an auth failure. The whole poll fails, never a skipped
+        // list.
         let http = FakeHttpClient::new().with_status(&user_url(), 404, "not found");
         let source = new_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert_eq!(err.to_string(), "source down: gitlab token rejected");
+        assert_eq!(
+            err.to_string(),
+            "source down: gitlab user endpoint not found"
+        );
     }
 
     #[test]
@@ -517,20 +551,22 @@ mod tests {
     }
 
     #[test]
-    fn malformed_response_data_error_carries_no_forge_text() {
-        // A serde data error quotes the offending value, so the
-        // error carries only a fixed description of the failure:
-        // neither the mistyped value nor any other field lands in
-        // the diagnostic.
-        let body = r#"[{"iid": "not-a-number", "project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []}]"#;
+    fn malformed_row_is_skipped_and_truncates() {
+        // One malformed row never fails the page: the row is
+        // skipped, the poll reports truncated, and the good rows
+        // still come back. A serde data error quotes the
+        // offending value, so no forge text lands in the
+        // diagnostic — the skip is silent apart from the
+        // truncation flag.
+        let body = r#"[{"iid": "not-a-number", "project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []}, {"iid": 7, "project_id": 42, "title": "good", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}}]"#;
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
         let source = new_source(&http);
-        let err = source.poll(&PollScope::default()).unwrap_err();
-        assert!(matches!(err, SourceError::WrongResponse(_)));
-        assert!(!err.to_string().contains("not-a-number"));
-        assert!(err.to_string().contains("unexpected value"));
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "good");
     }
 
     #[test]
@@ -543,13 +579,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_merge_request_field_is_wrong_response() {
+    fn missing_merge_request_field_skips_the_row_and_truncates() {
         // A list row without its author, project id, iid, or one
         // of its ask fields is malformed, never an item with a
-        // default: the fields are required, so a shape change
-        // fails loudly instead of polling a wrong handle or
-        // dropping the row silently. Each body omits exactly one
-        // required field.
+        // default — but it skips only itself: the poll still
+        // succeeds and reports truncated, so a shape change never
+        // fails the page nor drops the row silently. Each body
+        // omits exactly one required field.
         for body in [
             r#"[{"iid": 7, "project_id": 42, "title": "t", "state": "opened", "assignees": [], "reviewers": []}]"#,
             r#"[{"iid": 7, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []}]"#,
@@ -561,10 +597,54 @@ mod tests {
                 .with(&user_url(), user_json())
                 .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
             let source = new_source(&http);
-            let err = source.poll(&PollScope::default()).unwrap_err();
-            assert!(matches!(err, SourceError::WrongResponse(_)));
-            assert!(err.to_string().contains("unexpected value"));
+            let page = source.poll(&PollScope::default()).unwrap();
+            assert!(page.truncated);
+            assert!(page.items.is_empty());
         }
+    }
+
+    #[test]
+    fn poll_does_not_count_own_items_against_the_limit() {
+        // The acting user's own merge requests ride along past the
+        // limit: only foreign items count toward it, so the
+        // discovery leg still sees the foreign rows past a page
+        // of own items.
+        let scope = PollScope {
+            repositories: Vec::new(),
+            limit: Some(1),
+        };
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &mrs_url(2),
+                r#"[{"iid": 7, "project_id": 42, "title": "mine", "state": "opened", "author": {"username": "octocat"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}}, {"iid": 8, "project_id": 42, "title": "theirs", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!8"}}]"#,
+            )
+            // The page arrives full, so the poll reads page 2 to
+            // prove the list exhausted: an empty second page.
+            .with(&mrs_url_page(2, 2), "[]");
+        let source = new_source(&http);
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].author, "octocat");
+        assert_eq!(page.items[1].author, "alice");
+        // A full first page of own items does not stop the poll:
+        // the next page's foreign row is still found.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &mrs_url(2),
+                r#"[{"iid": 7, "project_id": 42, "title": "mine", "state": "opened", "author": {"username": "octocat"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}}, {"iid": 8, "project_id": 42, "title": "mine too", "state": "opened", "author": {"username": "octocat"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!8"}}]"#,
+            )
+            .with(
+                &mrs_url_page(2, 2),
+                r#"[{"iid": 9, "project_id": 42, "title": "theirs", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!9", "relative": "!9", "full": "group/project!9"}}]"#,
+            );
+        let source = new_source(&http);
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.items[2].author, "alice");
     }
 
     #[test]
@@ -691,16 +771,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_target_kept_under_broad_scope() {
-        // A row without a derivable project path carries an empty
-        // target and still enters the queue under the broad scope;
-        // a named scope drops it, since no project can be proven
-        // in scope. Either way the poll reports truncated: the row
-        // cannot be keyed, so the poll cannot enumerate identities
-        // completely, and the sweep never runs on it.
+    fn empty_target_dropped_but_truncates() {
+        // A row without a derivable project path is dropped before
+        // counting toward the limit — an unkeyable row never
+        // consumes a slot a keyable row needs — under the broad
+        // scope as well as a named one. Either way the poll reports
+        // truncated: the row cannot be keyed, so the poll cannot
+        // enumerate identities completely, and the sweep never runs
+        // on it. A keyable row on the same page still comes back.
         let body = r#"[
             {"iid": 7, "project_id": 42, "title": "no references", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []},
-            {"iid": 8, "project_id": 42, "title": "mismatched references", "state": "opened", "author": {"username": "dave"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!99"}}
+            {"iid": 8, "project_id": 42, "title": "mismatched references", "state": "opened", "author": {"username": "dave"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!99"}},
+            {"iid": 9, "project_id": 42, "title": "keyable", "state": "opened", "author": {"username": "carol"}, "assignees": [], "reviewers": [], "references": {"short": "!9", "relative": "!9", "full": "group/project!9"}}
         ]"#;
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
@@ -708,17 +790,16 @@ mod tests {
         let source = new_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.truncated);
-        assert_eq!(page.items.len(), 2);
-        assert_eq!(page.items[0].target, "");
-        assert_eq!(page.items[0].handle, "gitlab:gitlab.example.com:42!7");
-        assert_eq!(page.items[1].target, "");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].handle, "gitlab:gitlab.example.com:42!9");
+        assert_eq!(page.items[0].target, "group/project");
         let scope = PollScope {
             repositories: vec!["group/project".to_string()],
             limit: None,
         };
         let page = source.poll(&scope).unwrap();
         assert!(page.truncated);
-        assert!(page.items.is_empty());
+        assert_eq!(page.items.len(), 1);
     }
 
     #[test]

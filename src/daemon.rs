@@ -2689,14 +2689,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
-        assert_eq!(summary.items, 2);
+        // The empty-target row is dropped by the poll before
+        // counting, so only the GitHub item arrives; the GitLab
+        // poll still reports truncated, and the truncation — not
+        // the dropped row — is what blocks the sweep.
+        assert_eq!(summary.items, 1);
         assert_eq!(summary.truncated_forges, 1);
-        // The empty target names no package, so the ingest scope
-        // check skips the row before the key check: it counts as
-        // out of scope, not unknown. The truncation, not the skip
-        // bucket, is what blocks the sweep.
         assert_eq!(summary.skipped_unknown, 0);
-        assert_eq!(summary.skipped_out_of_scope, 1);
+        assert_eq!(summary.skipped_out_of_scope, 0);
         assert_eq!(summary.upserted, 0);
         assert_eq!(summary.updated, 1);
         assert_eq!(summary.marked_terminal, 0);

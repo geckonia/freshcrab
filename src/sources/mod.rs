@@ -236,10 +236,12 @@ impl fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
-/// How many items one poll returns at most. The poll is a discovery
-/// sweep, not a full dump; it asks for one more than the limit and
-/// reports truncated when the extra arrives, so a count of exactly
-/// the limit is a complete list, never a silent truncation.
+/// How many foreign items one poll returns at most: the acting
+/// user's own items ride along past it (see [`PollPage`]). The poll
+/// is a discovery sweep, not a full dump; it asks for one more than
+/// the limit and reports truncated when the extra arrives, so a
+/// count of exactly the limit is a complete list, never a silent
+/// truncation.
 pub(crate) const POLL_LIMIT: u32 = 100;
 
 /// The most pages one poll fetches. A narrow scope over a huge
@@ -247,6 +249,37 @@ pub(crate) const POLL_LIMIT: u32 = 100;
 /// hitting the cap reports truncated, so the next cycle re-polls
 /// instead of the poll claiming a complete list it never saw.
 pub(crate) const MAX_POLL_PAGES: u32 = 10;
+
+/// Parse a list answer row by row: the body must be a JSON array,
+/// but one bad row skips only itself instead of failing the page.
+/// Returns the parsed rows and whether any row was skipped; a
+/// skipped row is reported by the caller through `truncated`, so
+/// the incomplete list never reads as complete. The skip warning
+/// names only the forge and the response: a serde error quotes
+/// the offending value, so its text never lands in the diagnostic.
+pub(crate) fn parse_list_rows<T>(
+    body: &str,
+    forge: &str,
+    response: &str,
+) -> Result<(Vec<T>, bool), SourceError>
+where
+    T: for<'de> serde::Deserialize<'de>,
+{
+    let values: Vec<serde_json::Value> = serde_json::from_str(body)
+        .map_err(|error| SourceError::WrongResponse(parse_failure_description(&error, response)))?;
+    let mut rows = Vec::with_capacity(values.len());
+    let mut skipped = false;
+    for value in values {
+        match serde_json::from_value(value) {
+            Ok(row) => rows.push(row),
+            Err(_) => {
+                eprintln!("{forge}: skipping a malformed row in the {response}");
+                skipped = true;
+            }
+        }
+    }
+    Ok((rows, skipped))
+}
 
 /// A fixed description of a JSON parse failure in `response`,
 /// classified by kind: syntax, data (a mistyped or missing value),
@@ -267,13 +300,11 @@ pub(crate) fn parse_failure_description(e: &serde_json::Error, response: &str) -
 }
 
 /// True when a keyed failure is a rate-limit rejection: the HTTP
-/// layer reports the status in the message (`http status: 429`),
-/// on the fake and on the real client alike.
+/// layer maps a 429 to the [`HttpError::RateLimited`] variant by
+/// status, on the fake and on the real client alike — the check
+/// keys on the variant, never on the error text.
 pub(crate) fn is_rate_limited(error: &HttpError) -> bool {
-    match error {
-        HttpError::Other(message) => message.contains("http status: 429"),
-        _ => false,
-    }
+    error.is_rate_limited()
 }
 
 /// Map a keyed-call failure to a source error with fixed strings:
@@ -341,7 +372,11 @@ impl PollScope {
 /// cycle re-polls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollPage {
-    /// The items found (at most the scope's limit).
+    /// The items found. The limit bounds the foreign items: the
+    /// acting user's own items ride along past it, because the
+    /// discovery leg drops them before its cap — counting them
+    /// against the limit would starve the leg of foreign rows.
+    /// The queue keys them like any item.
     pub items: Vec<SourceItem>,
     /// True when the list is not complete: more items matched
     /// than the limit asked for, or a listed item cannot be

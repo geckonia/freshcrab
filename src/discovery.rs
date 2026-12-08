@@ -532,12 +532,13 @@ fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
 /// over the leg's row source: the OBS/Gitea call sites adapt
 /// `PullRequestSource::search` to rows through it, and the
 /// GitHub/GitLab call sites list `ReviewRow`s from the polled
-/// items. A leg with no identity (`None`) reads UNKNOWN, never
+/// items. The listing runs first: a listing failure reads UNKNOWN
+/// with the poll's own reason, never shadowed behind a missing
+/// identity. A leg with no identity (`None`) reads UNKNOWN, never
 /// "nothing pending": without an identity its own items cannot
 /// be dropped, so its buckets cannot be trusted. (`LegOutcome`
 /// defaults to `Known`, so the outcome is returned and the
-/// caller assigns it to the leg's field.) A listing failure
-/// reads UNKNOWN the same way. Own items are dropped before
+/// caller assigns it to the leg's field.) Own items are dropped before
 /// the row cap, so the cap covers foreign rows, not the author's
 /// own. Scoped (`packages` Some): the scope decision is made on
 /// the fetched detail target in the classifier, not on the summary
@@ -568,6 +569,18 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     discovery: &mut ReviewerDiscovery,
     classify: &mut dyn FnMut(&str, &R, &mut ReviewerDiscovery),
 ) -> LegOutcome {
+    // The listing runs before the identity check: a poll failure
+    // surfaces with its own reason instead of hiding behind the
+    // no-identity UNKNOWN.
+    let rows = match list() {
+        Err(reason) => {
+            discovery.warnings.push(format!(
+                "WARNING: {name} reviewer-discovery leg UNKNOWN: {reason}"
+            ));
+            return LegOutcome::Unknown(reason);
+        }
+        Ok(rows) => rows,
+    };
     let Some(user) = user else {
         let reason = format!("no acting identity on the {name} arm: own items cannot be dropped");
         discovery.warnings.push(format!(
@@ -575,38 +588,28 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
         ));
         return LegOutcome::Unknown(reason);
     };
-    match list() {
-        Err(reason) => {
-            discovery.warnings.push(format!(
-                "WARNING: {name} reviewer-discovery leg UNKNOWN: {reason}"
-            ));
-            LegOutcome::Unknown(reason)
-        }
-        Ok(rows) => {
-            let mut rows: Vec<R> = rows
-                .into_iter()
-                .filter(|row| row.author() != user)
-                .collect();
-            // Scope is a pre-filter hint for the cap, not a drop:
-            // rows whose summary target is in scope sort first
-            // (stable, so list order is kept within each group),
-            // and `cap_leg` exempts them from the cap — only the
-            // out-of-scope tail counts against it. Retarget-safe
-            // confirmation stays in the classifier: a row sorted
-            // last on a stale summary target still classifies on
-            // its fresh detail target when the cap covers it.
-            rows.sort_by_key(|row| !in_scope(row.target_repository(), packages));
-            let (kept, truncated) = cap_leg(rows, row_limit, leg, packages, discovery);
-            let shown = kept.len();
-            for row in kept {
-                classify(user, &row, discovery);
-            }
-            if truncated {
-                LegOutcome::Truncated { shown }
-            } else {
-                LegOutcome::Known
-            }
-        }
+    let mut rows: Vec<R> = rows
+        .into_iter()
+        .filter(|row| row.author() != user)
+        .collect();
+    // Scope is a pre-filter hint for the cap, not a drop:
+    // rows whose summary target is in scope sort first
+    // (stable, so list order is kept within each group),
+    // and `cap_leg` exempts them from the cap — only the
+    // out-of-scope tail counts against it. Retarget-safe
+    // confirmation stays in the classifier: a row sorted
+    // last on a stale summary target still classifies on
+    // its fresh detail target when the cap covers it.
+    rows.sort_by_key(|row| !in_scope(row.target_repository(), packages));
+    let (kept, truncated) = cap_leg(rows, row_limit, leg, packages, discovery);
+    let shown = kept.len();
+    for row in kept {
+        classify(user, &row, discovery);
+    }
+    if truncated {
+        LegOutcome::Truncated { shown }
+    } else {
+        LegOutcome::Known
     }
 }
 
@@ -747,6 +750,24 @@ pub(crate) fn split_repository(repository: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((project, package))
+}
+
+/// The package of a repository name by its last segment:
+/// `group/sub/project` reads `project`, `owner/repo` reads
+/// `repo`. Unlike the strict `split_repository` this admits
+/// nested paths — a GitLab project path names its project by the
+/// last segment, the way `watched_repository` reads it. A name
+/// with a leading or trailing slash, an empty segment, or no
+/// slash at all names no package and reads `""`: the fail-closed
+/// encoding the gate matches to every package.
+pub(crate) fn last_segment_package(repository: &str) -> &str {
+    if repository.starts_with('/') || repository.ends_with('/') || repository.contains("//") {
+        return "";
+    }
+    repository
+        .rsplit_once('/')
+        .map(|(_, package)| package)
+        .unwrap_or("")
 }
 
 /// True when `user` is an explicit person `maintainer` of
@@ -1100,18 +1121,31 @@ pub(crate) fn classify_github(
                 Some("team review carries no team slug: membership cannot be verified".to_string());
             continue;
         }
-        if !spend_lookup(lookups, max_detail_lookups) {
-            unknown = Some("detail budget reached".to_string());
-            continue;
-        }
-        match source.is_team_member(org, team, user) {
-            Ok(true) => {
+        // A cached membership is free: the per-team cache is
+        // checked before spending from the detail budget, so a
+        // team re-verified on an earlier row costs nothing on
+        // the next one.
+        match source.cached_team_membership(org, team, user) {
+            Some(true) => {
                 discovery.bucket_github.push(row.clone());
                 return;
             }
-            Ok(false) => {}
-            Err(error) => {
-                unknown = Some(format!("team membership read failed: {error}"));
+            Some(false) => {}
+            None => {
+                if !spend_lookup(lookups, max_detail_lookups) {
+                    unknown = Some("detail budget reached".to_string());
+                    continue;
+                }
+                match source.is_team_member(org, team, user) {
+                    Ok(true) => {
+                        discovery.bucket_github.push(row.clone());
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        unknown = Some(format!("team membership read failed: {error}"));
+                    }
+                }
             }
         }
     }
@@ -3593,6 +3627,22 @@ mod tests {
     }
 
     #[test]
+    fn last_segment_package_reads_nested_paths() {
+        // A nested GitLab path names its project by the last
+        // segment; a two-segment target reads the same as the
+        // strict split; a name with no package reads empty.
+        assert_eq!(last_segment_package("group/sub/project"), "project");
+        assert_eq!(last_segment_package("geckonia/freshcrab"), "freshcrab");
+        assert_eq!(last_segment_package("devel:foo/foo"), "foo");
+        assert_eq!(last_segment_package("a/b/c"), "c");
+        assert_eq!(last_segment_package("devel:foo"), "");
+        assert_eq!(last_segment_package("/foo"), "");
+        assert_eq!(last_segment_package("devel:foo/"), "");
+        assert_eq!(last_segment_package("a//b"), "");
+        assert_eq!(last_segment_package(""), "");
+    }
+
+    #[test]
     fn reviewer_by_group_skipped_even_as_member() {
         let mut source = FakeSource::new();
         let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
@@ -4208,6 +4258,52 @@ mod tests {
     }
 
     #[test]
+    fn classify_github_cached_team_ask_spends_no_lookup() {
+        // The first team re-verification spends one lookup and
+        // caches the membership; the second row asking the same
+        // team buckets on the cache without spending — past a
+        // spent budget, the cached read still buckets instead of
+        // reading UNKNOWN.
+        let url = "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat";
+        let http = FakeHttpClient::new().with(url, r#"{"state": "active"}"#);
+        let source = github_source(&http);
+        let mut discovery = ReviewerDiscovery::default();
+        let mut lookups = 0usize;
+        classify_github(
+            &source,
+            "octocat",
+            &github_row("alice", &[], &["reviewers"], &[]),
+            &mut lookups,
+            1,
+            None,
+            &mut discovery,
+        );
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert_eq!(lookups, 1);
+        classify_github(
+            &source,
+            "octocat",
+            &github_row("bob", &[], &["reviewers"], &[]),
+            &mut lookups,
+            1,
+            None,
+            &mut discovery,
+        );
+        assert_eq!(discovery.bucket_github.len(), 2);
+        assert!(discovery.unknown_items.is_empty());
+        assert_eq!(lookups, 1);
+        // The membership was read once: the second row served
+        // from the cache.
+        assert_eq!(
+            http.bearer_gets()
+                .iter()
+                .filter(|got| got.as_str() == url)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn classify_github_non_open_row_is_skipped() {
         let http = FakeHttpClient::new();
         let source = github_source(&http);
@@ -4359,6 +4455,29 @@ mod tests {
         );
         assert!(matches!(outcome, LegOutcome::Unknown(_)));
         assert!(discovery.bucket_github.is_empty());
+    }
+
+    #[test]
+    fn discover_leg_listing_failure_beats_missing_identity() {
+        // The listing runs before the identity check: a poll
+        // failure surfaces with its own reason instead of hiding
+        // behind the no-identity UNKNOWN.
+        let mut discovery = ReviewerDiscovery::default();
+        let outcome: LegOutcome = discover_leg(
+            || Err::<Vec<ReviewRow>, String>("poll failed".to_string()),
+            "github",
+            "GitHub",
+            None,
+            0,
+            None,
+            &mut discovery,
+            &mut |_user, _row, _leg_discovery| {},
+        );
+        assert_eq!(outcome, LegOutcome::Unknown("poll failed".to_string()));
+        assert!(discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("poll failed")));
     }
 
     #[test]
