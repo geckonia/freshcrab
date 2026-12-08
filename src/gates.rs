@@ -71,6 +71,7 @@
 //! gate stamp alone never authorizes a filing.
 
 use crate::dry_run::DryRun;
+use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
 use crate::queue::{GateBuild, Queue, QueueEntry};
 use geectl::changelog::validate::ValidationReport;
@@ -534,21 +535,24 @@ fn fail_outcome(report: &ValidationReport, skipped: &[&str]) -> CheckOutcome {
 /// carries no package yet (a Gitea pool filing has no OBS target
 /// snapshot). The mapping differs from [`validate_changelog`] on
 /// skipped rules only in the whitelist: a report with no findings
-/// passes when the only skipped rule is UpstreamReleases — the
-/// daemon cannot fetch the upstream release list (the plan
-/// carries the confirmed upstream version, not the list), so that
-/// rule always skips here, and the release-list comparison is the
-/// collector's already-done job (the version was confirmed against
-/// it before the plan was built). Any other skipped rule reads
-/// Note, never Pass: an unjudged rule is not a proven one. The
-/// skipped rules are named in the run log, never silently passed:
-/// a Pass here means no rule failed and nothing but the
+/// passes when the only skipped rule is UpstreamReleases and the
+/// local spec carries the planned version — the daemon cannot fetch
+/// the upstream release list (the plan carries the confirmed
+/// upstream version, not the list), so that rule always skips here,
+/// and the release-list comparison is the collector's already-done
+/// job (the version was confirmed against it before the plan was
+/// built). A tree at another version was never confirmed against
+/// the list, so the skip proves nothing about it. Any other skipped
+/// rule reads Note, never Pass: an unjudged rule is not a proven
+/// one. The skipped rules are named in the run log, never silently
+/// passed: a Pass here means no rule failed and nothing but the
 /// whitelisted rule skipped. An unreadable snapshot is the
 /// caller's Unknown, never a Pass.
 pub fn validate_changelog_snapshots(
     local: &PackageSnapshot,
     target: Option<&PackageSnapshot>,
     options: &ValidateOptions<'_>,
+    planned_version: &str,
 ) -> CheckOutcome {
     let report = geectl::changelog::validate::validate(local, target, options);
     if !report.findings.is_empty() {
@@ -567,17 +571,20 @@ pub fn validate_changelog_snapshots(
             .map(|skip| format!("{}: {}", skip.rule.id(), strip_newlines(&skip.reason)))
             .collect();
         skipped_notes.sort_unstable();
-        // Only the documented UpstreamReleases skip reads Pass:
-        // the daemon cannot fetch the upstream release list — the
-        // plan carries the confirmed upstream version, not the
-        // list — so that rule always skips here. Any other skipped
-        // rule is unjudged, so the check is not proven — Note,
-        // never Pass.
+        // Only the documented UpstreamReleases skip reads Pass,
+        // and only when the branch tree carries the planned
+        // version: the daemon cannot fetch the upstream release
+        // list — the plan carries the confirmed upstream version,
+        // not the list — so that rule always skips here. Any other
+        // skipped rule is unjudged, so the check is not proven —
+        // Note, never Pass.
         let only_upstream_releases = report
             .skipped
             .iter()
             .all(|skip| skip.rule.id() == "UpstreamReleases");
-        if only_upstream_releases {
+        let version_matches =
+            local_spec_version(local).is_some_and(|version| version == planned_version);
+        if only_upstream_releases && version_matches {
             eprintln!(
                 "changelog validate: no findings; skipped {}",
                 skipped_notes.join("; ")
@@ -589,6 +596,18 @@ pub fn validate_changelog_snapshots(
         };
     }
     CheckOutcome::Pass
+}
+
+/// The `Version:` of the local snapshot's spec, when the snapshot
+/// carries a spec that names one: the version the branch tree
+/// actually ships, for the UpstreamReleases whitelist (see
+/// [`validate_changelog_snapshots`]).
+fn local_spec_version(local: &PackageSnapshot) -> Option<String> {
+    local
+        .files
+        .iter()
+        .find(|(name, _)| name.ends_with(".spec"))
+        .and_then(|(_, text)| parse_spec_version(text))
 }
 
 /// Why a pool PR may not open: the skill's refusal set, plus the
@@ -1349,9 +1368,36 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            validate_changelog_snapshots(&local, Some(&target), &options),
+            validate_changelog_snapshots(&local, Some(&target), &options, "1.1"),
             CheckOutcome::Pass
         );
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_notes_upstream_releases_skip_on_version_mismatch() {
+        // Only UpstreamReleases skips, but the local spec carries
+        // 1.1 against a planned 2.0: the tree was never confirmed
+        // against the release list, so the skip reads Note, never
+        // Pass.
+        let (local_dir, target_dir) = changelog_pair(true);
+        let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
+        let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        match validate_changelog_snapshots(&local, Some(&target), &options, "2.0") {
+            CheckOutcome::Note { detail } => {
+                assert!(
+                    detail.contains("UpstreamReleases"),
+                    "note names the skipped releases rule: {detail}"
+                );
+            }
+            other => panic!("expected Note on the version mismatch, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&local_dir);
         let _ = std::fs::remove_dir_all(&target_dir);
     }
@@ -1363,7 +1409,7 @@ mod tests {
         let (local_dir, target_dir) = changelog_pair(true);
         let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
         let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
-        match validate_changelog_snapshots(&local, Some(&target), &validate_options()) {
+        match validate_changelog_snapshots(&local, Some(&target), &validate_options(), "1.1") {
             CheckOutcome::Note { detail } => {
                 assert!(
                     detail.contains("EntryAuthorMatchesSubmitter"),
@@ -1382,7 +1428,7 @@ mod tests {
         let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
         let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
         assert_eq!(
-            validate_changelog_snapshots(&local, Some(&target), &validate_options_full()),
+            validate_changelog_snapshots(&local, Some(&target), &validate_options_full(), "1.1"),
             CheckOutcome::Pass
         );
         let _ = std::fs::remove_dir_all(&local_dir);
