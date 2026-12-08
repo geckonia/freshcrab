@@ -29,7 +29,7 @@
 //! the cleanup last-run time too, so a restart does not re-run a
 //! sweep on the first cycle.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use crate::cleanup::{
@@ -49,7 +49,7 @@ use crate::review_queue::{
     enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
 };
 use crate::sources::registry::{build_registry, ForgePoll, PollOutcome};
-use crate::sources::{ForgeKind, ItemKind, PollScope, SourceItem};
+use crate::sources::{env_token, ForgeKind, ItemKind, PollScope, SourceItem};
 use crate::watcher::Watcher;
 use geectl::auth::Credentials;
 use geectl::gitea::GiteaClient;
@@ -185,6 +185,10 @@ pub struct IngestReport {
     /// discovery would drop them before acting, so ingesting them
     /// only buys a wasted show/refresh per record.
     pub skipped_out_of_scope: usize,
+    /// GitHub or GitLab records marked terminal because the
+    /// cycle's complete poll did not list them: the ref left the
+    /// server (closed or merged) or the watch.
+    pub marked_terminal: usize,
 }
 
 /// Map a polled submission to its review-record key: the instance
@@ -255,7 +259,17 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// status follows the item: `open` (`opened` on GitLab) stays open,
 /// anything else (`merged`, …) is terminal — `discover()` re-opens a record
 /// the server still shows open, and the upsert re-opens a
-/// terminal record the same way, so either order converges. An
+/// terminal record the same way, so either order converges. A
+/// GitHub or GitLab record the cycle's complete poll did not list
+/// is marked terminal: the polls list open items only, so a
+/// record absent from a complete, untruncated poll left the
+/// server (closed or merged) or the watch. `complete_polls`
+/// names the (forge, instance alias) pairs that polled
+/// completely; a truncated, down, or unconfigured forge is never
+/// in it, so an absent record is never marked terminal on an
+/// incomplete read. The sweep covers GitHub and GitLab only:
+/// the OBS/Gitea arms re-check their records through
+/// `discover()`. An
 /// existing record keeps its binding (and with it its
 /// classification): upserting with no binding would reset it.
 /// Bugs are not review records — they are logged and skipped,
@@ -272,9 +286,11 @@ pub fn ingest_poll_items(
     items: &[SourceItem],
     label_to_alias: &HashMap<String, String>,
     config: &Config,
+    complete_polls: &[(ForgeKind, String)],
     dry_run: &DryRun,
 ) -> Result<IngestReport, ReviewQueueError> {
     let mut report = IngestReport::default();
+    let mut delivered: HashSet<(String, String)> = HashSet::new();
     for item in items {
         if item.kind == ItemKind::Bug {
             report.skipped_bugs += 1;
@@ -321,6 +337,42 @@ pub fn ingest_poll_items(
             report.upserted += 1;
         } else {
             report.updated += 1;
+        }
+        delivered.insert((instance.clone(), reference.clone()));
+    }
+    // The terminal sweep: a GitHub or GitLab record a complete
+    // poll did not list left the server or the watch. The
+    // delivered set keys on (instance, reference), the record
+    // key, so a GitLab rename retires the old-path record while
+    // the new-path one upserts above.
+    let missing: Vec<(String, String)> = review
+        .entries()
+        .iter()
+        .filter_map(|record| {
+            if record.status == "terminal" {
+                return None;
+            }
+            let forge = match record.backend.as_str() {
+                "github" => ForgeKind::GitHub,
+                "gitlab" => ForgeKind::GitLab,
+                _ => return None,
+            };
+            if !complete_polls
+                .iter()
+                .any(|(poll_forge, instance)| *poll_forge == forge && instance == &record.instance)
+            {
+                return None;
+            }
+            if delivered.contains(&(record.instance.clone(), record.reference.clone())) {
+                return None;
+            }
+            Some((record.instance.clone(), record.reference.clone()))
+        })
+        .collect();
+    for (instance, reference) in missing {
+        if review.mark_terminal(&instance, &reference) {
+            report.marked_terminal += 1;
+            eprintln!("ingest: {reference} on {instance} is no longer listed: marked terminal");
         }
     }
     review.save(dry_run)?;
@@ -377,6 +429,9 @@ pub struct PollSummary {
     /// Items skipped because their target repository is outside
     /// the watch scope.
     pub skipped_out_of_scope: usize,
+    /// GitHub or GitLab records marked terminal because the
+    /// cycle's complete poll did not list them.
+    pub marked_terminal: usize,
 }
 
 /// The poll scope for this cycle, from the config's watch list:
@@ -464,6 +519,30 @@ pub fn poll_and_ingest(
     queue: &mut Queue,
     dry_run: &DryRun,
 ) -> Result<PollSummary, String> {
+    poll_and_ingest_with_tokens(
+        geectl_http,
+        http,
+        config,
+        queue,
+        dry_run,
+        env_token("GITHUB_TOKEN"),
+        env_token("GITLAB_TOKEN"),
+    )
+}
+
+/// Poll the forges and ingest the submissions, with the GitHub and
+/// GitLab tokens passed in explicitly. `poll_and_ingest` reads them
+/// from the environment; tests call this form directly, so the
+/// covered path never depends on ambient environment.
+fn poll_and_ingest_with_tokens(
+    geectl_http: &UreqClient,
+    http: &dyn crate::http::HttpClient,
+    config: &Config,
+    queue: &mut Queue,
+    dry_run: &DryRun,
+    github_token: Option<String>,
+    gitlab_token: Option<String>,
+) -> Result<PollSummary, String> {
     let scan =
         enumerate_instances().map_err(|e| format!("cannot enumerate geectl instances: {e}"))?;
     for (alias, reason) in &scan.unscannable {
@@ -550,12 +629,6 @@ pub fn poll_and_ingest(
     let bugzilla_api_key = std::env::var("BUGZILLA_API_KEY")
         .ok()
         .filter(|key| !key.is_empty());
-    let github_token = std::env::var("GITHUB_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
-    let gitlab_token = std::env::var("GITLAB_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
     let registry = build_registry(
         config,
         &obs_pairs,
@@ -566,6 +639,26 @@ pub fn poll_and_ingest(
         gitlab_token,
     );
     let report = registry.poll_all(&watch_scope(config));
+    // The GitHub/GitLab polls that ran completely this cycle: a
+    // complete poll lists every open item on the instance, so a
+    // record it did not list left the server or the watch. A
+    // truncated, down, or unconfigured forge is never in the set.
+    let complete_polls: Vec<(ForgeKind, String)> = report
+        .outcomes
+        .iter()
+        .filter_map(|outcome| match &outcome.outcome {
+            PollOutcome::Polled {
+                truncated: false, ..
+            } => {
+                if !matches!(outcome.forge, ForgeKind::GitHub | ForgeKind::GitLab) {
+                    return None;
+                }
+                let alias = label_to_alias.get(outcome.instance.as_str())?;
+                Some((outcome.forge, alias.clone()))
+            }
+            _ => None,
+        })
+        .collect();
     let counts = fold_poll_outcomes(&report.outcomes);
     for outcome in &report.outcomes {
         if let PollOutcome::SkippedDown { reason } = &outcome.outcome {
@@ -593,13 +686,21 @@ pub fn poll_and_ingest(
         ..PollSummary::default()
     };
     let mut review = ReviewQueue::new(queue);
-    let ingest = ingest_poll_items(&mut review, &report.items, &label_to_alias, config, dry_run)
-        .map_err(|e| e.0)?;
+    let ingest = ingest_poll_items(
+        &mut review,
+        &report.items,
+        &label_to_alias,
+        config,
+        &complete_polls,
+        dry_run,
+    )
+    .map_err(|e| e.0)?;
     summary.upserted = ingest.upserted;
     summary.updated = ingest.updated;
     summary.skipped_bugs = ingest.skipped_bugs;
     summary.skipped_unknown = ingest.skipped_unknown;
     summary.skipped_out_of_scope = ingest.skipped_out_of_scope;
+    summary.marked_terminal = ingest.marked_terminal;
     Ok(summary)
 }
 
@@ -1666,8 +1767,15 @@ mod tests {
             },
             submission(obs_handle("unknown.example", 999), ForgeKind::Obs),
         ];
-        let report =
-            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        let report = ingest_poll_items(
+            &mut review,
+            &items,
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
         assert_eq!(report.upserted, 2);
         assert_eq!(report.updated, 0);
         assert_eq!(report.skipped_bugs, 1);
@@ -1679,8 +1787,15 @@ mod tests {
         let stored = review.record("default", "gitea:openSUSE/foo#7").unwrap();
         assert_eq!(stored.backend, "gitea");
         // A second ingest of the same items refreshes, never dupes.
-        let report =
-            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        let report = ingest_poll_items(
+            &mut review,
+            &items,
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
         assert_eq!(report.upserted, 0);
         assert_eq!(report.updated, 2);
         assert_eq!(report.skipped_bugs, 1);
@@ -1723,8 +1838,15 @@ mod tests {
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
         }];
-        let report =
-            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        let report = ingest_poll_items(
+            &mut review,
+            &items,
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
         assert_eq!(report.upserted, 0);
         assert_eq!(report.updated, 1);
         let stored = review.record("default", "obs:1400001").unwrap();
@@ -1745,15 +1867,212 @@ mod tests {
             &[merged],
             &labels(),
             &Config::default(),
+            &[],
             &live(),
         )
         .unwrap();
         let stored = review.record("default", "obs:1400001").unwrap();
         assert_eq!(stored.status, "terminal");
         let open = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
-        ingest_poll_items(&mut review, &[open], &labels(), &Config::default(), &live()).unwrap();
+        ingest_poll_items(
+            &mut review,
+            &[open],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
         let stored = review.record("default", "obs:1400001").unwrap();
         assert_eq!(stored.status, "open");
+    }
+
+    #[test]
+    fn ingest_marks_unlisted_github_and_gitlab_terminal_on_a_complete_poll() {
+        // A complete poll that does not list a known open record
+        // marks it terminal: the polls list open items only, so
+        // absence from a complete poll means the ref left the
+        // server.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        let mut gitlab = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        gitlab.target = "group/project".to_string();
+        gitlab.status = "opened".to_string();
+        let complete = [
+            (ForgeKind::GitHub, "default".to_string()),
+            (ForgeKind::GitLab, "default".to_string()),
+        ];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github, gitlab],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 2);
+        assert_eq!(report.marked_terminal, 0);
+        // The next complete poll lists neither: both records go
+        // terminal.
+        let report = ingest_poll_items(
+            &mut review,
+            &[],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.marked_terminal, 2);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        assert_eq!(
+            review
+                .record("default", "gitlab:group/project!7")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+    }
+
+    #[test]
+    fn ingest_sweep_skips_incomplete_polls_and_other_forges() {
+        // No complete poll for the forge: an absent record stays
+        // open. An OBS record stays open too: its arm re-checks
+        // through discover(), never through this sweep.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
+        let report = ingest_poll_items(
+            &mut review,
+            &[github, obs],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 2);
+        let report = ingest_poll_items(
+            &mut review,
+            &[],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.marked_terminal, 0);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "open"
+        );
+        // A complete GitHub poll sweeps only the GitHub record.
+        let complete = [(ForgeKind::GitHub, "default".to_string())];
+        let report = ingest_poll_items(
+            &mut review,
+            &[],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.marked_terminal, 1);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        assert_eq!(
+            review.record("default", "obs:1400001").unwrap().status,
+            "open"
+        );
+    }
+
+    #[test]
+    fn ingest_sweep_retires_the_old_gitlab_reference_on_rename() {
+        // A project rename upserts a second record under the new
+        // reference; the complete poll does not list the old one,
+        // so the sweep marks it terminal.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut gitlab = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        gitlab.target = "group/project".to_string();
+        gitlab.status = "opened".to_string();
+        let complete = [(ForgeKind::GitLab, "default".to_string())];
+        let report = ingest_poll_items(
+            &mut review,
+            &[gitlab],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.marked_terminal, 0);
+        let mut renamed = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        renamed.target = "group/renamed/project".to_string();
+        renamed.status = "opened".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[renamed],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.marked_terminal, 1);
+        assert_eq!(
+            review
+                .record("default", "gitlab:group/project!7")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        assert_eq!(
+            review
+                .record("default", "gitlab:group/renamed/project!7")
+                .unwrap()
+                .status,
+            "open"
+        );
     }
 
     #[test]
@@ -1774,8 +2093,15 @@ mod tests {
         // The GitLab source carries the forge-native open spelling.
         gitlab.status = "opened".to_string();
         let items = vec![github.clone(), gitlab.clone()];
-        let report =
-            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        let report = ingest_poll_items(
+            &mut review,
+            &items,
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
         assert_eq!(report.upserted, 2);
         assert_eq!(report.updated, 0);
         assert_eq!(report.skipped_unknown, 0);
@@ -1794,8 +2120,15 @@ mod tests {
         // records.
         github.title = "new title".to_string();
         let items = vec![github, gitlab];
-        let report =
-            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        let report = ingest_poll_items(
+            &mut review,
+            &items,
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
         assert_eq!(report.upserted, 0);
         assert_eq!(report.updated, 2);
         let stored = review
@@ -1824,6 +2157,7 @@ mod tests {
             &[gitlab],
             &labels(),
             &Config::default(),
+            &[],
             &live(),
         )
         .unwrap();
@@ -1858,6 +2192,7 @@ mod tests {
             &[github.clone(), gitlab.clone()],
             &labels(),
             &Config::default(),
+            &[],
             &live(),
         )
         .unwrap();
@@ -1885,6 +2220,7 @@ mod tests {
             &[github, gitlab],
             &labels(),
             &Config::default(),
+            &[],
             &live(),
         )
         .unwrap();
@@ -2058,7 +2394,8 @@ mod tests {
             submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs),
             out_of_scope,
         ];
-        let report = ingest_poll_items(&mut review, &items, &labels(), &config, &live()).unwrap();
+        let report =
+            ingest_poll_items(&mut review, &items, &labels(), &config, &[], &live()).unwrap();
         assert_eq!(report.upserted, 1);
         assert_eq!(report.skipped_out_of_scope, 1);
         assert!(review.record("default", "obs:1400001").is_some());
@@ -2080,19 +2417,70 @@ mod tests {
     }
 
     #[test]
-    fn poll_and_ingest_reads_github_and_gitlab_tokens_from_the_environment() {
-        // The tokens are read once per cycle and passed to the
-        // registry: a present token reads the forge live, an absent
-        // or blank one reads it unconfigured. The test reads the
-        // ambient environment instead of setting it — process env
-        // vars are shared across tests, so no test here sets them —
-        // and expects the outcome the ambient tokens imply.
-        let github_token = std::env::var("GITHUB_TOKEN")
-            .ok()
-            .filter(|token| !token.trim().is_empty());
-        let gitlab_token = std::env::var("GITLAB_TOKEN")
-            .ok()
-            .filter(|token| !token.trim().is_empty());
+    fn poll_and_ingest_with_tokens_polls_configured_forges() {
+        // The tokens are passed in explicitly, so the covered path
+        // never depends on ambient environment: with tokens, both
+        // forges poll live off the fake and their items ingest.
+        let (config, http) = token_poll_fixture();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-tokens-live-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(true);
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            Some("tok-github".to_string()),
+            Some("tok-gitlab".to_string()),
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 2);
+        assert_eq!(summary.skipped_not_configured, 0);
+        assert_eq!(summary.items, 2);
+        assert_eq!(summary.upserted, 2);
+        assert_eq!(summary.marked_terminal, 0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn poll_and_ingest_with_tokens_skips_unconfigured_forges() {
+        // Without tokens both forges read unconfigured and poll
+        // nothing.
+        let (config, http) = token_poll_fixture();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-tokens-inert-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(true);
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 0);
+        assert_eq!(summary.skipped_not_configured, 2);
+        assert_eq!(summary.items, 0);
+        assert_eq!(summary.upserted, 0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    fn token_poll_fixture() -> (Config, FakeHttpClient) {
         let config = load_config_text(
             "forges:\n  - github\n  - gitlab\ngithub_repos:\n  - geckonia/freshcrab\n",
         )
@@ -2101,7 +2489,7 @@ mod tests {
             .with("https://api.github.com/user", r#"{"login": "octocat"}"#)
             .with(
                 "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
-                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": []}]"#,
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
             )
             .with(
                 "https://gitlab.com/api/v4/user",
@@ -2111,22 +2499,7 @@ mod tests {
                 "https://gitlab.com/api/v4/merge_requests?state=opened&scope=all&per_page=100",
                 r#"[{"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!7"}}]"#,
             );
-        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-        let path = format!(
-            "{}/freshcrab-test-poll-tokens-{}.json",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
-        let mut queue = Queue::open(&path).unwrap();
-        let dry_run = DryRun::new(true);
-        let summary = poll_and_ingest(&geectl_http, &http, &config, &mut queue, &dry_run).unwrap();
-        let polled = usize::from(github_token.is_some()) + usize::from(gitlab_token.is_some());
-        let items = usize::from(github_token.is_some()) + usize::from(gitlab_token.is_some());
-        assert_eq!(summary.polled_forges, polled);
-        assert_eq!(summary.skipped_not_configured, 2 - polled);
-        assert_eq!(summary.items, items);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{path}.lock"));
+        (config, http)
     }
 
     #[test]

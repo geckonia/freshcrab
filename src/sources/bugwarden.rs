@@ -29,8 +29,9 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    bugzilla_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
-    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+    bugzilla_handle, map_keyed_error, parse_failure_description, ForgeDescription, ForgeKind,
+    ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
+    MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 
@@ -180,16 +181,19 @@ impl<'a> BugwardenSource<'a> {
             url.push_str(&percent_encode(key));
         }
         let body = self.http.get(&url).map_err(|e| match e {
-            HttpError::AuthRejected(_) => {
-                SourceError::Down("bugzilla rejected the API key".to_string())
-            }
             HttpError::NotFound(_) => {
                 SourceError::Down("bugzilla search endpoint not found".to_string())
             }
-            HttpError::Other(_) if self.api_key.is_some() => {
-                SourceError::Down("bugzilla request failed".to_string())
-            }
-            HttpError::Other(msg) => SourceError::Down(msg),
+            HttpError::Other(msg) if self.api_key.is_none() => SourceError::Down(msg),
+            error => map_keyed_error(
+                error,
+                // Bugzilla carries no distinct rate-limit string:
+                // a rate-limit rejection reads the generic failure
+                // string, as before.
+                "bugzilla request failed",
+                "bugzilla rejected the API key",
+                "bugzilla request failed",
+            ),
         })?;
         let response: BugzillaSearchResponse = serde_json::from_str(&body).map_err(|e| {
             // A malformed response bails with a wrong-response error

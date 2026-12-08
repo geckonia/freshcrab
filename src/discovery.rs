@@ -1047,7 +1047,7 @@ fn classify_gitea(
 /// per-row detail read is needed: the shared detail budget is
 /// spent only on membership re-verification, cached per team per
 /// cycle by the source.
-pub fn classify_github(
+pub(crate) fn classify_github(
     source: &GitHubSource,
     user: &str,
     row: &ReviewRow,
@@ -1130,7 +1130,7 @@ pub fn classify_github(
 /// re-verification exists here. No bucket A or B, for the same
 /// reason as GitHub. The list item already carries the asks, so
 /// this classifier spends no detail budget.
-pub fn classify_gitlab(
+pub(crate) fn classify_gitlab(
     user: &str,
     row: &ReviewRow,
     packages: Option<&BTreeSet<String>>,

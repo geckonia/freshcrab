@@ -35,6 +35,7 @@ pub mod gitlab;
 pub mod jira;
 pub mod registry;
 
+use crate::http::HttpError;
 use std::fmt;
 use std::str::FromStr;
 
@@ -263,6 +264,46 @@ pub(crate) fn parse_failure_description(e: &serde_json::Error, response: &str) -
     } else {
         format!("unreadable {response}")
     }
+}
+
+/// True when a keyed failure is a rate-limit rejection: the HTTP
+/// layer reports the status in the message (`http status: 429`),
+/// on the fake and on the real client alike.
+pub(crate) fn is_rate_limited(error: &HttpError) -> bool {
+    match error {
+        HttpError::Other(message) => message.contains("http status: 429"),
+        _ => false,
+    }
+}
+
+/// Map a keyed-call failure to a source error with fixed strings:
+/// the error text may echo the request URL, and the token travels
+/// in the header, so no failure carries either. The three strings
+/// are the forge's own: the rate-limit string, the auth-rejection
+/// string, and the generic failure string. A forge with no
+/// distinct rate-limit string passes its generic string for both.
+pub(crate) fn map_keyed_error(
+    error: HttpError,
+    rate_limited: &str,
+    rejected: &str,
+    failed: &str,
+) -> SourceError {
+    if is_rate_limited(&error) {
+        return SourceError::Down(rate_limited.to_string());
+    }
+    match error {
+        HttpError::AuthRejected(_) => SourceError::Down(rejected.to_string()),
+        _ => SourceError::Down(failed.to_string()),
+    }
+}
+
+/// The token for `var` from the environment: empty, blank, or
+/// unset reads as no token. The sources re-filter the same way,
+/// so a blank token reads unconfigured at every layer.
+pub(crate) fn env_token(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .filter(|token| !token.trim().is_empty())
 }
 
 /// The scope one poll covers, as the daemon core passes it. The
