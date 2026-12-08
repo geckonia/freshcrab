@@ -1387,7 +1387,8 @@ pub struct Queue {
 /// One unreadable wait cleared by `clear_unreadable_waits`.
 pub struct ClearedWait {
     /// Where the wait lived: `queue entry`, or the review record's
-    /// reference (`obs:<id>` or `gitea:<owner>/<repo>#<number>`).
+    /// instance and reference (`<instance> obs:<id>` or
+    /// `<instance> gitea:<owner>/<repo>#<number>`).
     pub location: String,
     /// Which wait field was cleared: `retry_after`,
     /// `cooldown_until`, or `submitter_retry_after`.
@@ -2164,13 +2165,13 @@ impl Queue {
             outcome.known = true;
             if unreadable_wait(record.cooldown_until.as_deref()) {
                 outcome.cleared.push(ClearedWait {
-                    location: record.reference.clone(),
+                    location: format!("{} {}", record.instance, record.reference),
                     field: "cooldown_until",
                 });
             }
             if unreadable_wait(record.submitter_retry_after.as_deref()) {
                 outcome.cleared.push(ClearedWait {
-                    location: record.reference.clone(),
+                    location: format!("{} {}", record.instance, record.reference),
                     field: "submitter_retry_after",
                 });
             }
@@ -3715,6 +3716,22 @@ mod tests {
         let outcome = q.clear_unreadable_waits("foo", &dry());
         assert!(outcome.known);
         assert_eq!(outcome.cleared.len(), 3);
+        // A review record's location names its instance as well as
+        // its reference, like the unreadable-wait warning: records
+        // are keyed by (instance, reference), so the reference
+        // alone does not identify the record.
+        assert_eq!(
+            outcome
+                .cleared
+                .iter()
+                .map(|w| w.location.as_str())
+                .collect::<Vec<_>>(),
+            ["queue entry", "default obs:42", "default obs:42"]
+        );
+        assert_eq!(
+            outcome.cleared.iter().map(|w| w.field).collect::<Vec<_>>(),
+            ["retry_after", "cooldown_until", "submitter_retry_after"]
+        );
         assert!(q
             .find("foo")
             .unwrap()

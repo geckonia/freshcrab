@@ -358,7 +358,7 @@ fn main() -> ExitCode {
     // it runs before the kill switch like --review-decide: a paused
     // pipeline must not block healing a stuck entry. Only unreadable
     // waits are cleared — a live wait is never shortened. Dry-run
-    // by default: pass --live to write.
+    // by default: pass --live before clear-backoff to write.
     if let Some(package) = &clear_backoff_package {
         match Queue::open(&queue_path) {
             Ok(mut store) => {
