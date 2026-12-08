@@ -8,8 +8,10 @@ submissions), a hotfix queue, and cleanups (hygiene sweeps). A
 central observer controls token budget and cost, forge assignment,
 and item locking. Sources span OBS, Gitea, GitHub, GitLab, bugwarden bugs, and
 Jira; targets span Factory updates and Leap maintenance.
-Forge access goes through geectl's library for the forges it covers
-— freshcrab implements no forge logic of its own.
+Forge access goes through geectl's library for the forges it covers;
+GitHub, GitLab, and Bugzilla plug in directly as `ForgeSource`
+implementations over the shared HTTP client, and freshcrab
+implements no forge logic of its own for a geectl-covered forge.
 
 This document describes the target state — the system as designed,
 not the current implementation.
@@ -108,10 +110,16 @@ flowchart TD
 ### Reviewer queue
 
 - Triages submissions: OBS submit requests and Gitea pull requests,
-  read and acted on through geectl's unified pull-request surface.
-  A ruleset auto-comments or rejects the clear cases,
-  mid-confidence items sit in a maintained queue, and the rest go to
-  a human for review or decision. Detail: `docs/review-queue.md`.
+  read and acted on through geectl's unified pull-request surface,
+  plus GitHub pull requests and GitLab merge requests, read through
+  the direct sources. A ruleset auto-comments or rejects the clear
+  cases, mid-confidence items sit in a maintained queue, and the
+  rest go to a human for review or decision. GitHub and GitLab
+  records are discovery-only: they carry no binding and the acting
+  stages refuse them, so they are visible in the queue but never
+  acted on. Their legs still count toward discovery completeness:
+  an unknown or truncated GitHub or GitLab leg makes the run
+  incomplete. Detail: `docs/review-queue.md`.
 - State: one record per ref in the queue store, with the same shape
   and conventions as the updater entries.
 - An updater-filed SR enters the reviewer queue by re-discovery,
@@ -313,7 +321,9 @@ flowchart TD
   queue — not the union of the per-queue state files. An item is
   identified by its handle, not by who filed it; one record per ref,
   keyed by instance (`obs:<instance>:<id>` /
-  `gitea:<instance>:<owner>/<repo>#<number>`). The record persists
+  `gitea:<instance>:<owner>/<repo>#<number>` /
+  `github:<instance>:<owner>/<repo>#<number>` /
+  `gitlab:<instance>:<project-id>!<iid>`). The record persists
   the instance identity with its binding, credential reference,
   authority, and history. The credential reference names the
   credential source (instance plus environment variable or mounted
@@ -325,18 +335,25 @@ flowchart TD
   forge — there might be a reason it exists in two places (an OBS
   submission copied to an internal SUSE instance for security
   patching). Discovery runs across ALL configured instances — every
-  OBS and every Gitea instance in the config, not just the default.
+  OBS and every Gitea instance in the config, not just the default —
+  and one GitHub host and one GitLab host: a single instance per
+  forge, one token each.
   Bugs are a source of queue items too: the daemon polls bugwarden
   (Bugzilla) for bugs into the queue, like a forge; bugwarden pushes
   nothing. A bugwarden item is a queue item like any other: one entry
   per package behind in the queue store, with the same states
   (pending / in_progress / done / blocked / escalated) and the same
-  locking; its forge is bugwarden, discovered by polling. Each forge
-  instance configures assignee email(s); the poll selects items
-  assigned to those emails (Bugzilla `assigned_to`, Jira/GitHub/GitLab
-  assignee). Every matching item enters the queue for overview and
-  triage; the planner decides what gets worked. Assignee-only:
-  unassigned items do not enter.
+  locking; its forge is bugwarden, discovered by polling. Bugwarden
+  configures assignee email(s); the bugwarden poll selects
+  bugs assigned to those emails (Bugzilla `assigned_to`). Every
+  matching item enters the queue for overview and triage; the
+  planner decides what gets worked. The GitHub poll lists every open
+  pull request in the configured repos and the GitLab poll every open
+  merge request on the instance; selection happens in the reviewer
+  discovery legs, which bucket an item asked of the acting user by
+  review request, or assigned to the acting user — review request or
+  assignee, never assignee alone. Unassigned and unasked items enter
+  the queue as records and stay out of the buckets.
   Jira is a queue source. Priorities are
   adjustable at runtime: a human can tell the daemon to prioritise
   CVEs, or cleanups, as they see fit, by config file or command,
@@ -380,7 +397,15 @@ flowchart TD
   failed forge leg reads UNKNOWN, a lost updater source degrades to
   the remaining sources with a WARNING and a coverage verdict, and a
   dispatch gate that cannot read its inputs fails closed. A cap on
-  listed rows is disclosed, never silent.
+  listed rows is disclosed, never silent. Reviewer discovery runs
+  four legs — OBS, Gitea, GitHub, GitLab — through one shared
+  driver, into buckets A/B (OBS), C (Gitea), `bucket_github`, and
+  `bucket_gitlab`; "nothing pending" requires every leg known and no
+  item unreadable. The legs share one row cap (ten rows per queued
+  package name, at least fifty) and one detail budget (eight reads
+  per kept row); the GitHub and GitLab classifiers spend it only on
+  team-membership re-verification, since the polled list already
+  carries the review asks.
 
 ### Piece map
 
@@ -405,26 +430,40 @@ flowchart TD
 ## Forge access rule
 
 Forge interaction for the forges geectl covers goes through geectl's
-library. freshcrab implements no forge logic of its own: it has no
-forge client, no request/response handling, no endpoint construction,
-no forge URL building. The Factory reads (`src/factory.rs`: the spec
-via `cat`, the package list via `list_packages`), the devel lookup,
-the open-SR check, and SR filing all run through geectl. The reviewer
-queue's reads and acts run through geectl's unified pull-request
-surface.
+library. For a geectl-covered forge freshcrab implements no forge
+logic of its own: no forge client, no request/response handling, no
+endpoint construction, no forge URL building. The Factory reads
+(`src/factory.rs`: the spec via `cat`, the package list via
+`list_packages`), the devel lookup, the open-SR check, and SR filing
+all run through geectl. The reviewer queue's OBS and Gitea reads and
+acts run through geectl's unified pull-request surface.
 
 Any new forge need for a geectl-covered forge goes to geectl first
 and freshcrab picks it up from a geectl release; local implementation
-stays out. GitHub and GitLab are separate forges: they plug in
-directly, not through geectl — freshcrab still implements no forge
-logic of its own. Reviewers enforce this: a
-freshcrab PR adding forge logic for a geectl-covered forge is refused.
+stays out. GitHub, GitLab, and Bugzilla are separate forges: they
+plug in directly, not through geectl, as `ForgeSource`
+implementations (`src/sources/github.rs`, `src/sources/gitlab.rs`,
+`src/sources/bugwarden.rs`) over the shared HTTP client
+(`src/http.rs`, sync direct REST, no client crate), with the bearer
+token read from the environment (`GITHUB_TOKEN`, `GITLAB_TOKEN`).
+The direct sources read only: they poll open submissions into the
+queue and carry the identity and team-membership reads the
+discovery legs need. They add no geectl leaf and no OBS behaviour.
+Reviewers enforce this: a freshcrab PR adding forge logic for a
+geectl-covered forge is refused.
 
 ## Pluggability
 
 Forges and queues are pluggable: a lab adds a forge — via geectl or
 as a separate forge — or a queue, without changing the planner or the
-observer. GitHub and GitLab are separate, not reached through geectl.
+observer. GitHub and GitLab are separate, not reached through geectl:
+each is one `ForgeSource` on the trait (`src/sources/mod.rs`), built
+fresh each poll cycle by the registry (`src/sources/registry.rs`),
+so a newly configured forge is picked up on the next cycle with no
+restart. A forge listed with no client for its instance registers
+inert, so the poll report names the gap instead of silently
+skipping it; two entries resolving to the same host register one
+source.
 
 ## Transport rule
 
@@ -717,16 +756,19 @@ every submission).
 ## Secrets
 
 Credentials live outside the repo. OBS credentials (oscrc) and the
-GitHub token are injected via environment variables / mounted secrets
-(GitHub Actions secrets in CI, a mounted file in the container). The
-Factory and devel-project reads use the OBS public API and need no
+GitHub and GitLab tokens are injected via environment variables /
+mounted secrets (GitHub Actions secrets in CI, a mounted file in the
+container). The Factory and devel-project reads use the OBS public API and need no
 credentials; the open-submit-request dedup check uses the OBS search
 API, which has no public equivalent — without credentials it fails and
 the package is skipped (fail-closed) instead of being queued on an
 unchecked dedup. The credentials are read from the `OSC_USERNAME` /
 `OSC_PASSWORD` environment variables; the search uses them (HTTP Basic
 auth) when present, and filing a submit request requires them (the OBS
-API accepts HTTP Basic auth with oscrc credentials). The values are
+API accepts HTTP Basic auth with oscrc credentials). The GitHub and
+GitLab tokens come from `GITHUB_TOKEN` and `GITLAB_TOKEN`; empty or
+unset reads the forge unconfigured, and the tokens are never stored
+in the queue and never appear in an error. The values are
 never logged.
 
 ## Deployment
@@ -754,6 +796,10 @@ src/
   config.rs            load + validate config.yaml (noyalib + strict subset validation)
   version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
+  sources/             ForgeSource trait + registry (one boxed source per
+                       configured forge, rebuilt each poll cycle):
+                       github.rs + gitlab.rs (direct REST over the
+                       shared HTTP client), bugwarden.rs, jira.rs (inert)
   dry_run.rs           global dry-run mode + the single guard every
                        mutation consults (CLI > env > config)
   collectors/          Repology, Anitya, PyPI, Distrowatch, upstream check

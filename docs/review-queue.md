@@ -2,16 +2,21 @@
 
 The reviewer queue triages submissions: OBS submit requests and Gitea pull
 requests, read and acted on through geectl's unified pull-request
-surface. A ruleset auto-comments or rejects the clear cases,
+surface, plus GitHub pull requests and GitLab merge requests, read
+through the direct sources. A ruleset auto-comments or rejects the clear cases,
 mid-confidence items sit in a maintained queue, and the rest go to a
-human for review or decision. This is the reviewer queue's design; the
+human for review or decision. GitHub and GitLab records are
+discovery-only: the queue reads and classifies them but never acts on
+them. This is the reviewer queue's design; the
 system overview is in `docs/architecture.md`.
 
 ## Scope
 
-- The queue covers every submission the geectl pull-request surface
-  exposes: OBS submit requests and Gitea pull requests, on the
-  configured instances.
+- The queue covers every submission the configured forges expose:
+  OBS submit requests and Gitea pull requests through geectl's
+  pull-request surface, GitHub pull requests and GitLab merge
+  requests through the direct sources, on the configured instances
+  (one GitHub host and one GitLab host).
 - It covers freshcrab's own filings and incoming submissions to
   watched packages. The two are the same queue: a submission is
   identified by its handle, not by who filed it.
@@ -38,6 +43,12 @@ system overview is in `docs/architecture.md`.
   client, no request/response handling, no endpoint construction. A
   new need goes to geectl first and arrives via a geectl release and a
   pin bump.
+- GitHub and GitLab access rule: reads go through the direct
+  `ForgeSource` implementations over the shared HTTP client; there
+  is no act surface for either forge, so no comment, request-changes,
+  accept, decline, or merge ever runs on them. Their records are
+  visible in the queue but not actionable: they carry
+  no binding, and the acting stages refuse binding-less records.
 
 ## Authority
 
@@ -74,6 +85,16 @@ call the matrix does not allow. It is not a convention.
 OBS comment and request-changes are auto only once the action count
 is known; until geectl exposes it, every OBS request escalates whole
 (see Discovery).
+
+GitHub and GitLab have no column in the matrix: no act surface
+exists for either forge, so every action on their records is
+human-only and runs on the forge itself, never through the queue.
+The queue never comments, requests changes, accepts, declines, or
+merges a GitHub pull request or a GitLab merge request; the act
+surface is follow-up work. Until it lands, their records are visible
+in the queue but not actionable: the gate skips binding-less records,
+and an unknown or truncated GitHub or GitLab leg makes the run
+incomplete instead of reporting nothing pending.
 
 ## Safety
 
@@ -125,11 +146,21 @@ is known; until geectl exposes it, every OBS request escalates whole
 
 ## Discovery
 
-- Discovery is a pull-request search on both arms when no backend
-  filter is given (OBS first, then Gitea), scoped to the watch scope:
-  submissions whose target is a watched package (all of Factory
-  except `exclusions`, per `config.yaml`) and submissions freshcrab
-  filed (matched by the `sr_id` recorded on the queue entry).
+- Discovery is a pull-request search on the OBS and Gitea arms when
+  no backend filter is given (OBS first, then Gitea), plus the
+  GitHub and GitLab legs, scoped to the watch scope: submissions
+  whose target is a watched package (all of Factory except
+  `exclusions`, per `config.yaml`) and submissions freshcrab filed
+  (matched by the `sr_id` recorded on the queue entry). The GitHub
+  and GitLab legs poll their direct sources once per run and
+  classify the polled rows: open, asked of the acting user by exact
+  login — a team ask re-verified per row through team membership on
+  GitHub — or assigned to the acting user. GitLab spells the open
+  state `opened`; GitLab merge request reviewers are users, so no
+  team re-verification exists there. The legs share the row cap and
+  the detail budget with the OBS/Gitea legs, and a leg with no
+  identity, a failed listing, or a truncated poll reads UNKNOWN or
+  Truncated, never a complete list.
 - Discovery runs across ALL configured instances: every OBS instance
   and every Gitea instance in the config, not just the default. If
   more instances are defined, they are all scanned. A submission on
@@ -144,7 +175,9 @@ is known; until geectl exposes it, every OBS request escalates whole
   Each run re-checks every open queue record against the server.
 - One record per `PullRequestRef`, keyed by instance
   (`obs:<instance>:<id>` /
-  `gitea:<instance>:<owner>/<repo>#<number>`). Re-discovery of a
+  `gitea:<instance>:<owner>/<repo>#<number>` /
+  `github:<instance>:<owner>/<repo>#<number>` /
+  `gitlab:<instance>:<project-id>!<iid>`). Re-discovery of a
   known ref updates the record in place, never duplicates it. The
   record persists the instance identity with its binding, credential
   reference, authority, and history; an item never migrates between
@@ -152,6 +185,16 @@ is known; until geectl exposes it, every OBS request escalates whole
   and never carries secret material. A ref that leaves
   the server (deleted, superseded) is marked terminal from the server
   state, never deleted locally.
+- The GitHub record reference is `github:<owner>/<repo>#<number>`;
+  the GitLab reference is `gitlab:<project-path>!<iid>`, keyed on
+  the project path, while the handle keys on the numeric project id
+  (stable across a rename). A GitLab merge request with no derivable
+  project path maps to no record.
+- The GitHub and GitLab polls list open items only. A pull request
+  or merge request that closes or merges stops appearing in the
+  poll, and its record keeps its last status: no refresh arm
+  re-reads it. The discovery buckets are recomputed from the polled
+  rows each run, so a closed item leaves the buckets on the next run.
 - A multi-action OBS request reads only its first action's endpoints
   (geectl `PullRequest::from_obs`): a request whose first action
   targets an excluded or maintenance package but a later action
@@ -569,9 +612,10 @@ Each capability needs the geectl surface it uses to be in a geectl
 release, with the freshcrab geectl pin bumped. Each capability's
 implementing PR requires plusky's review before landing.
 
-1. Review-record state file and discovery: search both arms, scoped,
-   dedup, one record per ref — report-only. Needs the geectl
-   pull-request read surface. Stage 1.
+1. Review-record state file and discovery: search the OBS and Gitea
+   arms, scoped, dedup, one record per ref — report-only. Needs the
+   geectl pull-request read surface. The GitHub and GitLab legs poll
+   the direct sources the same way, with no geectl surface. Stage 1.
 2. Signal readers: build status, review state, diff scope, author,
    package risk — report-only. Needs the geectl pull-request read
    surface; build status is already in geectl. Stage 1.
