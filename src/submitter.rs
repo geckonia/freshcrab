@@ -241,6 +241,15 @@ fn run_direct_filings(
         // waits an hour before the submitter touches it again. An
         // unreadable backoff waits too (see `still_waiting`).
         if crate::queue::still_waiting(filing.retry_after.as_deref(), now_unix()) {
+            // An unreadable backoff waits like a live one
+            // (fail-closed) — but say so loudly: the filing waits
+            // forever on this value until an operator clears it.
+            if crate::queue::unreadable_wait(filing.retry_after.as_deref()) {
+                eprintln!(
+                    "warning: retry backoff unreadable for {package}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {package}",
+                    filing.retry_after.as_deref().unwrap_or_default()
+                );
+            }
             report.direct_skipped += 1;
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
@@ -996,6 +1005,35 @@ fn current_fingerprint(record: &ReviewRecord) -> String {
     }
 }
 
+/// True when the record's waits let its forward be evaluated now:
+/// no wait, or a parseable wait already past. A self-filed record
+/// cools down for a day before its forward is evaluated again, and a
+/// deferred record waits out its retry — and an unreadable wait holds
+/// the forward back (see `still_waiting`). The unreadable case warns
+/// loudly, naming the record, the field, and the value — and the
+/// remedy where the record names a package to clear; a record with
+/// no package binding has no clear-backoff invocation, and the
+/// warning says so. The forward stays stuck until an operator clears
+/// the corrupt wait.
+fn forward_waits_ready(record: &ReviewRecord, now: u64) -> bool {
+    let mut ready = true;
+    for (field, value) in [
+        ("cooldown_until", record.cooldown_until.as_deref()),
+        (
+            "submitter_retry_after",
+            record.submitter_retry_after.as_deref(),
+        ),
+    ] {
+        if crate::queue::unreadable_wait(value) {
+            crate::review_queue::warn_unreadable_wait(record, field, value);
+            ready = false;
+        }
+    }
+    ready
+        && !crate::queue::still_waiting(record.cooldown_until.as_deref(), now)
+        && !crate::queue::still_waiting(record.submitter_retry_after.as_deref(), now)
+}
+
 /// The forward candidates for one filing instance: the own-change
 /// review records on the instance whose forward the submitter
 /// evaluates this cycle — open, triaged or actioned, out of
@@ -1009,19 +1047,9 @@ fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCan
         .filter(|record| {
             record.instance == instance
                 && record.backend == "obs"
-                && matches!(
-                    record.status.as_str(),
-                    "open" | "triaged" | "actioned"
-                )
+                && matches!(record.status.as_str(), "open" | "triaged" | "actioned")
                 && record.verdict_role == "own-change"
-                // A self-filed record cools down for a day before
-                // its forward is evaluated again. An unreadable
-                // cooldown waits (see `still_waiting`).
-                && !crate::queue::still_waiting(record.cooldown_until.as_deref(), now)
-                // A deferred record waits out its retry: a failed
-                // read or filing is re-evaluated only after the
-                // hour is up. An unreadable retry waits too.
-                && !crate::queue::still_waiting(record.submitter_retry_after.as_deref(), now)
+                && forward_waits_ready(record, now)
         })
         .filter_map(|record| {
             let binding = record.binding.as_ref()?;

@@ -61,6 +61,14 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(clear-backoff)
+_arguments "${_arguments_options[@]}" : \
+'--package=[the package whose unreadable waits to clear]:pkg:_default' \
+'*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_freshcrab__subcmd__help_commands" \
@@ -85,6 +93,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(clear-backoff)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -104,9 +116,15 @@ _freshcrab_commands() {
 'hygiene:run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce' \
 'daemon:run the daemon loop\: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent' \
 'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows' \
+'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default, pass --live to write' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__clear-backoff_commands] )) ||
+_freshcrab__subcmd__clear-backoff_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab clear-backoff commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__daemon_commands] )) ||
 _freshcrab__subcmd__daemon_commands() {
@@ -119,9 +137,15 @@ _freshcrab__subcmd__help_commands() {
 'hygiene:run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce' \
 'daemon:run the daemon loop\: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent' \
 'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows' \
+'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default, pass --live to write' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab help commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__help__subcmd__clear-backoff_commands] )) ||
+_freshcrab__subcmd__help__subcmd__clear-backoff_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help clear-backoff commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__help__subcmd__daemon_commands] )) ||
 _freshcrab__subcmd__help__subcmd__daemon_commands() {
