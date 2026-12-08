@@ -112,6 +112,11 @@ pub struct SubmitterReport {
     pub forwards_filed: usize,
     pub forwards_planned: usize,
     pub forwards_skipped: usize,
+    /// Forward candidates stopped by the daily SR cap (see
+    /// `ForwardOutcome::CapStopped`): counted apart from the hour
+    /// deferrals in `forwards_skipped`, so cap exhaustion is
+    /// visible in the counts.
+    pub forwards_cap_stopped: usize,
     /// Per-entry outcomes, for the pipeline report: the dispatcher
     /// records every handed-off entry as `pending-filing`, so
     /// without these the stdout JSON would keep reporting filed
@@ -956,10 +961,14 @@ enum ForwardOutcome {
     /// the request: the record was escalated, with the reason.
     /// Counts as skipped for the filed tally — nothing was filed.
     Escalated(String),
-    /// Skipped, with the reason: the cap is reached (no retry is
-    /// set — the next cycle retries once the cap resets), or the
-    /// read or filing failed and the candidate waits out its retry.
+    /// Skipped, with the reason: the read or filing failed and the
+    /// candidate waits out its retry.
     Skipped(String),
+    /// The daily SR cap is reached: no retry is set — the next
+    /// cycle retries once the cap resets. A separate variant from
+    /// `Skipped`, so cap exhaustion reads apart from hour
+    /// deferrals in the counts instead of hiding inside them.
+    CapStopped(String),
     /// Authentication failed: stop the forward evaluations.
     AuthFailed,
 }
@@ -1225,6 +1234,16 @@ fn run_forward_evaluations(
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
                     outcome: "skipped".to_string(),
+                    reason,
+                    sr_id: None,
+                    forward: true,
+                });
+            }
+            ForwardOutcome::CapStopped(reason) => {
+                report.forwards_cap_stopped += 1;
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: candidate.package.clone(),
+                    outcome: "cap-stopped".to_string(),
                     reason,
                     sr_id: None,
                     forward: true,
@@ -1828,7 +1847,9 @@ fn file_forward(
     // The daily SR cap bounds the run: forwards stop when the cap
     // is reached.
     if queue.srs_filed_today() as u32 >= config.daily_sr_cap {
-        return Ok(ForwardOutcome::Skipped("daily SR cap reached".to_string()));
+        return Ok(ForwardOutcome::CapStopped(
+            "daily SR cap reached".to_string(),
+        ));
     }
     let payload = match build_forward_payload(gateway, candidate, original) {
         Ok(payload) => payload,
@@ -1991,7 +2012,9 @@ fn build_forward_payload(
     // failed listing defers (retryable); a moved tree escalates
     // (the binding is stale for this revision, and a human or a
     // new review decides).
-    let current = match gateway.source_files(&candidate.devel_project, &candidate.package) {
+    let current = match crate::obs_gateway::retry_transient(|| {
+        gateway.source_files(&candidate.devel_project, &candidate.package)
+    }) {
         Ok(files) => files,
         Err(err) => {
             if is_auth_error(&err) {
@@ -2003,11 +2026,9 @@ fn build_forward_payload(
             )));
         }
     };
-    let pinned = match gateway.source_files_at_rev(
-        &candidate.devel_project,
-        &candidate.package,
-        &rev,
-    ) {
+    let pinned = match crate::obs_gateway::retry_transient(|| {
+        gateway.source_files_at_rev(&candidate.devel_project, &candidate.package, &rev)
+    }) {
         Ok(files) => files,
         Err(err) => {
             if is_auth_error(&err) {
@@ -2035,12 +2056,19 @@ fn build_forward_payload(
             candidate.package
         )));
     }
-    let changes = match gateway.source_file(
-        &candidate.devel_project,
-        &candidate.package,
-        &format!("{}.changes", candidate.package),
-        Some(rev),
-    ) {
+    // The devel `.changes` read retries transient failures inline,
+    // like the two listings above it: a flaky read must not defer
+    // the forward a full hour on the `Retryable` backoff.
+    // The retry closure runs up to three times, so the revision
+    // is cloned per attempt instead of moved into it.
+    let changes = match crate::obs_gateway::retry_transient(|| {
+        gateway.source_file(
+            &candidate.devel_project,
+            &candidate.package,
+            &format!("{}.changes", candidate.package),
+            Some(rev.clone()),
+        )
+    }) {
         Ok(changes) => changes,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Err(ForwardBuildError::Fatal(format!(
@@ -2137,6 +2165,34 @@ pub fn latest_changes_entry(changes: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The semantic body of a `.changes` entry: the lines after the
+/// separator and the date/author header, trimmed. The header
+/// carries no content about the change itself — the date is
+/// stamped when the entry is written — so the body is what an
+/// entry-match compares.
+fn changes_entry_body(entry: &str) -> &str {
+    let mut parts = entry.splitn(3, '\n');
+    match parts.next() {
+        Some(first) if first.starts_with("---") => {
+            // Skip the date/author header line: the body is the
+            // remainder, trimmed.
+            let _ = parts.next();
+            parts.next().unwrap_or("").trim()
+        }
+        _ => entry.trim(),
+    }
+}
+
+/// True when two `.changes` entries carry the same change: their
+/// semantic bodies match, ignoring the date and author header.
+/// The plan entry is dated at plan-build time with second
+/// precision while the executor generates the branch entry, so
+/// an exact match can never hold for a generated entry — the
+/// bodies are the comparable content.
+pub fn changes_entries_match(plan: &str, branch: &str) -> bool {
+    changes_entry_body(plan) == changes_entry_body(branch)
 }
 
 /// The CVE ids named in a `.changes` entry, in order, deduplicated.
@@ -2954,6 +3010,28 @@ mod tests {
         assert!(entry.contains("Update to 2.0"), "{entry}");
         assert!(!entry.contains("Update to 1.9"), "{entry}");
         assert!(latest_changes_entry("no entries here").is_none());
+    }
+
+    #[test]
+    fn changes_entries_match_ignores_date_and_author() {
+        // The plan entry is dated at plan-build time and the
+        // executor generates the branch entry, so the same change
+        // carries different dates and authors: the bodies match.
+        let plan = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n";
+        let branch = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.0\n";
+        assert!(changes_entries_match(plan, branch));
+        // A different body is a different change, whatever the
+        // header says.
+        let other = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.1\n";
+        assert!(!changes_entries_match(plan, other));
+        // Trailing whitespace and a trailing blank line do not
+        // change the body.
+        let padded = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.0  \n\n";
+        assert!(changes_entries_match(plan, padded));
+        // Without a separator there is no header to ignore: the
+        // whole text compares.
+        assert!(changes_entries_match("- Update to 2.0", "- Update to 2.0"));
+        assert!(!changes_entries_match("- Update to 2.0", "- Update to 2.1"));
     }
 
     #[test]
@@ -3973,7 +4051,16 @@ mod tests {
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 2);
         assert_eq!(report.forwards_filed, 1);
-        assert_eq!(report.forwards_skipped, 1);
+        assert_eq!(report.forwards_skipped, 0);
+        assert_eq!(report.forwards_cap_stopped, 1);
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.outcome == "cap-stopped")
+                .count(),
+            1
+        );
         assert_eq!(
             queue
                 .decisions()
@@ -3991,6 +4078,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn forward_changes_read_retries_a_transient_failure() {
+        // The devel `.changes` read retries transient failures
+        // inline, like the two listings above it: one flaky read
+        // must not defer the forward a full hour.
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.source_file = Ok(
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.source_file_failures = std::cell::RefCell::new(1);
+        let candidate = ForwardCandidate {
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: Some("1".to_string()),
+            fingerprint: String::new(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        };
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        assert!(
+            build_forward_payload(&gateway, &candidate, &original).is_ok(),
+            "payload builds after one flaky changes read"
+        );
+        // The injected failure was consumed: the read ran twice.
+        assert_eq!(*gateway.source_file_failures.borrow(), 0);
     }
 
     #[test]

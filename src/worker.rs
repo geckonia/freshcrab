@@ -1236,15 +1236,20 @@ impl<'a> Worker<'a> {
             }
         };
         // The branch entry check: the branch tree's latest `.changes`
-        // entry must match the plan's entry — the filing files the
+        // entry must carry the plan's change — the filing files the
         // branch tree, so a plan the executor never wrote proves
-        // nothing about it.
+        // nothing about it. The comparison is semantic (see
+        // `crate::submitter::changes_entries_match`): the date and
+        // author header are ignored, so a generated entry matches
+        // the plan entry it was generated from.
         let branch_entry_matches = local_snapshot.as_ref().is_some_and(|snapshot| {
             snapshot
                 .files
                 .get(&format!("{}.changes", plan.package))
                 .and_then(|changes| crate::submitter::latest_changes_entry(changes))
-                .is_some_and(|entry| entry.trim() == plan.changes_entry.trim())
+                .is_some_and(|entry| {
+                    crate::submitter::changes_entries_match(&plan.changes_entry, &entry)
+                })
         });
         let outcomes = Self::completed_gate_outcomes(steps, changelog, branch_entry_matches);
         let run = evaluate_gate(outcomes);

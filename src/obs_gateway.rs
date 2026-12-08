@@ -24,6 +24,46 @@ use geectl::obs::{
 use geectl::pull_request::{MaintenanceTarget, PullRequestClient, Submitted};
 use std::collections::BTreeMap;
 
+/// True when a forge error is transient (a 5xx, a timeout, or a
+/// network failure): worth one more attempt after a beat, unlike
+/// a refusal or a missing object, which retries fail the same way.
+pub(crate) fn is_transient_error(error: &GeectlError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
+    )
+}
+
+/// Retry a forge read while it fails transiently, up to three
+/// attempts with a short backoff between them: a 429 (mapped to
+/// ServerError by geectl) retried at once only deepens the rate
+/// limit, and a flaky 500 needs a beat to recover. A
+/// non-transient failure returns at once, and the last error is
+/// the failure — the caller surfaces it, so a retried read never
+/// hides its diagnostic.
+///
+/// This stacks on geectl's own GET retry (pinned geectl 0.3.4
+/// retries each GET up to 3 times, 1s/2s/4s backoff): one logical
+/// read can cost up to 12 HTTP attempts, and the outer 100/200 ms
+/// backoff is small next to the inner one. Bounded and fail-safe,
+/// so the layering stands — it is documented here, not hidden.
+pub(crate) fn retry_transient<T>(
+    mut read: impl FnMut() -> Result<T, GeectlError>,
+) -> Result<T, GeectlError> {
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient_error(&err) => last_error = Some(err),
+            Err(err) => return Err(err),
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+        }
+    }
+    Err(last_error.expect("three attempts leave an error"))
+}
+
 /// The forge operations the worker needs, as typed methods. The filing
 /// methods take freshcrab's [`DryRun`]: in dry-run they record the
 /// would-do plan (via geectl's own dry-run guard) and file nothing;
@@ -608,6 +648,11 @@ pub struct FakeObsGateway {
     pub open_requests_for_package: Result<Vec<String>, GeectlError>,
     pub search_requests: Result<Vec<Request>, GeectlError>,
     pub source_file: Result<String, GeectlError>,
+    /// Leading transient failures to inject on `source_file`
+    /// reads: each read consumes one and fails with a transient
+    /// error before the canned answer, so a test can pin an
+    /// inline retry around a flaky read.
+    pub source_file_failures: std::cell::RefCell<usize>,
     /// File contents by (project, package, file), checked before
     /// `source_file`: tests that need distinct branch vs target
     /// content pin it here instead of the single canned file.
@@ -702,6 +747,7 @@ impl FakeObsGateway {
             open_requests_for_package: Ok(Vec::new()),
             search_requests: Ok(Vec::new()),
             source_file: Err(GeectlError::new(ErrorKind::NotFound, "no file canned")),
+            source_file_failures: std::cell::RefCell::new(0),
             source_file_by_key: BTreeMap::new(),
             gitea_branch_files: Ok(BTreeMap::new()),
             gitea_file: Err(GeectlError::new(
@@ -895,6 +941,13 @@ impl ObsGateway for FakeObsGateway {
         file: &str,
         _rev: Option<RevisionSpec>,
     ) -> Result<String, GeectlError> {
+        {
+            let mut failures = self.source_file_failures.borrow_mut();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(GeectlError::new(ErrorKind::ServerError, "flaky read"));
+            }
+        }
         if let Some(text) = self.source_file_by_key.get(&(
             project.to_string(),
             package.to_string(),
@@ -1076,6 +1129,83 @@ mod tests {
     use crate::http::FakeHttpClient;
     use geectl::gitea::PrCreateOptions;
     use geectl::obs::{MaintenanceIncidentPayload, ObsClient};
+
+    #[test]
+    fn transient_error_classification() {
+        // Server errors, timeouts, and network errors are
+        // transient; auth failures, not-found, and invalid input
+        // are not — retrying those only burns rate limit.
+        assert!(is_transient_error(&GeectlError::new(
+            ErrorKind::ServerError,
+            "x"
+        )));
+        assert!(is_transient_error(&GeectlError::new(
+            ErrorKind::Timeout,
+            "x"
+        )));
+        assert!(is_transient_error(&GeectlError::new(
+            ErrorKind::NetworkError,
+            "x"
+        )));
+        assert!(!is_transient_error(&GeectlError::new(
+            ErrorKind::AuthFailed,
+            "x"
+        )));
+        assert!(!is_transient_error(&GeectlError::new(
+            ErrorKind::NotFound,
+            "x"
+        )));
+        assert!(!is_transient_error(&GeectlError::new(
+            ErrorKind::InvalidInput,
+            "x"
+        )));
+    }
+
+    #[test]
+    fn retry_transient_succeeds_after_a_transient_failure() {
+        // One transient failure, then success: the read is
+        // attempted twice and the value returns.
+        let attempts = std::sync::Mutex::new(0);
+        let value = retry_transient(|| {
+            let mut attempts = attempts.lock().unwrap();
+            *attempts += 1;
+            if *attempts == 1 {
+                Err(GeectlError::new(ErrorKind::ServerError, "flaky"))
+            } else {
+                Ok(42)
+            }
+        })
+        .expect("retry succeeds");
+        assert_eq!(value, 42);
+        assert_eq!(*attempts.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn retry_transient_returns_a_non_transient_failure_at_once() {
+        // A refusal is not retried: one attempt, the same error.
+        let attempts = std::sync::Mutex::new(0);
+        let err = retry_transient::<()>(|| {
+            *attempts.lock().unwrap() += 1;
+            Err(GeectlError::new(ErrorKind::InvalidInput, "refused"))
+        })
+        .expect_err("refusal returns");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(*attempts.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn retry_transient_gives_up_after_three_transient_failures() {
+        // Three transient failures exhaust the retries: the last
+        // error returns, after exactly three attempts.
+        let attempts = std::sync::Mutex::new(0);
+        let err = retry_transient::<()>(|| {
+            *attempts.lock().unwrap() += 1;
+            Err(GeectlError::new(ErrorKind::NetworkError, "down"))
+        })
+        .expect_err("exhausted retries return");
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert_eq!(*attempts.lock().unwrap(), 3);
+    }
 
     /// The gateway merges geectl's dry-run filing lines into
     /// freshcrab's plan: filing in dry-run returns None and the
