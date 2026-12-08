@@ -1444,6 +1444,7 @@ mod tests {
             kind: ItemKind::Submission,
             status: "open".to_string(),
             target: "devel:foo/foo".to_string(),
+            assignees: Vec::new(),
         }
     }
 
@@ -1594,6 +1595,7 @@ mod tests {
                 kind: ItemKind::Bug,
                 status: "CONFIRMED".to_string(),
                 target: "product/component".to_string(),
+                assignees: Vec::new(),
             },
             submission(obs_handle("unknown.example", 999), ForgeKind::Obs),
         ];
@@ -1650,6 +1652,7 @@ mod tests {
             kind: ItemKind::Submission,
             status: "open".to_string(),
             target: "devel:foo/foo".to_string(),
+            assignees: Vec::new(),
         }];
         let report =
             ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
@@ -1791,6 +1794,7 @@ mod tests {
             kind: ItemKind::Submission,
             status: "open".to_string(),
             target: "devel:gcc/gcc".to_string(),
+            assignees: Vec::new(),
         };
         let items = vec![
             submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs),

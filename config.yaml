@@ -64,6 +64,12 @@ home_project: ""
 # bugzilla_assignees:
 #   - someone@example.com
 
+# The GitHub repos the GitHub source polls (`owner/repo`
+# spellings). Empty (the default) leaves the source unconfigured:
+# a GitHub entry with no repos polls nothing.
+# github_repos:
+#   - geckonia/freshcrab
+
 # The review-queue stages (steps 5-7 of issue #21). Each stage is
 # off by default and starts only on an explicit go-ahead, in order:
 # comment-only first, then request-changes, then trivial-fix

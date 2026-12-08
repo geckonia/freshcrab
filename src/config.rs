@@ -67,6 +67,7 @@ const KNOWN_KEYS: &[&str] = &[
     "forges",
     "bugzilla_search",
     "bugzilla_assignees",
+    "github_repos",
     "cleanup_interval_hours",
     "cleanup_usage_items_threshold",
     "cleanup_usage_bytes_threshold",
@@ -286,6 +287,10 @@ pub struct Config {
     /// list (the default) leaves the source unconfigured with
     /// the search, so a search without assignees polls nothing.
     pub bugzilla_assignees: Vec<String>,
+    /// The GitHub repos the GitHub source polls (`owner/repo`
+    /// spellings). Empty (the default) leaves the GitHub source
+    /// unconfigured: a GitHub entry with no repos polls nothing.
+    pub github_repos: Vec<String>,
     /// The cleanup timer interval in hours (`src/cleanup.rs`): the
     /// planner runs a cleanup when this long has passed since the
     /// last run. 168 (the default) runs it weekly; 0 disables the
@@ -326,6 +331,7 @@ impl Default for Config {
             forges: Vec::new(),
             bugzilla_search: String::new(),
             bugzilla_assignees: Vec::new(),
+            github_repos: Vec::new(),
             cleanup_interval_hours: 168,
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
@@ -611,6 +617,7 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
                 | "hygiene_projects"
                 | "forges"
                 | "bugzilla_assignees"
+                | "github_repos"
                 | "priority_overrides"
                 | "observer"
                 | "planner"
@@ -927,6 +934,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         forges: validate_forges(require_list(map, "forges")?)?,
         bugzilla_search: require_string(map, "bugzilla_search")?,
         bugzilla_assignees: validate_bugzilla_assignees(require_list(map, "bugzilla_assignees")?)?,
+        github_repos: validate_github_repos(require_list(map, "github_repos")?)?,
         cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0, u32::MAX as i64)?
             as u32,
         cleanup_usage_items_threshold: require_int(
@@ -1504,6 +1512,38 @@ fn validate_bugzilla_assignees(assignees: Vec<String>) -> Result<Vec<String>, Co
     Ok(entries)
 }
 
+/// Validate the `github_repos` value at config load: every entry
+/// is an `owner/repo` spelling the GitHub source polls. An entry
+/// that is not `owner/repo` can never match a pull request target,
+/// so it fails here, not as a poll that silently selects nothing.
+/// Entries are trimmed, and duplicates are dropped, first-seen
+/// wins (like `forges`).
+fn validate_github_repos(repos: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    let mut entries = Vec::new();
+    for repo in &repos {
+        let trimmed = repo.trim();
+        let valid = match trimmed.split_once('/') {
+            Some((owner, name)) => {
+                !owner.is_empty()
+                    && !name.is_empty()
+                    && !name.contains('/')
+                    && !trimmed.contains(char::is_whitespace)
+            }
+            None => false,
+        };
+        if !valid {
+            return Err(ConfigError(format!(
+                "invalid github_repos entry {repo:?}: expected owner/repo"
+            )));
+        }
+        let entry = trimmed.to_string();
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
 /// Validate the `forges` value at config load: every entry must
 /// name a forge the source registry knows (`src/sources/`):
 /// `obs`, `gitea`, `bugwarden`, `github`, `gitlab`, `jira`, with
@@ -1898,6 +1938,30 @@ mod tests {
         assert!(load_config_text("bugzilla_assignees:\n  - 'a@@b'\n").is_err());
         assert!(load_config_text("bugzilla_assignees:\n  - '   '\n").is_err());
         assert!(load_config_text("bugzilla_assignees:\n  - alice\n").is_err());
+    }
+
+    #[test]
+    fn github_repos_validated() {
+        // A padded entry is stored trimmed, and a duplicate is
+        // dropped, first-seen wins: a doubled repo never
+        // double-polls.
+        let cfg = load_config_text(
+            "github_repos:\n  - geckonia/freshcrab\n  - ' geckonia/geectl '\n  - geckonia/freshcrab\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.github_repos,
+            vec![
+                "geckonia/freshcrab".to_string(),
+                "geckonia/geectl".to_string()
+            ]
+        );
+        assert!(load_config_text("github_repos:\n  - just-a-name\n").is_err());
+        assert!(load_config_text("github_repos:\n  - owner/\n").is_err());
+        assert!(load_config_text("github_repos:\n  - /repo\n").is_err());
+        assert!(load_config_text("github_repos:\n  - a/b/c\n").is_err());
+        assert!(load_config_text("github_repos:\n  - 'a b/c'\n").is_err());
+        assert!(load_config_text("github_repos: geckonia/freshcrab\n").is_err());
     }
 
     #[test]
