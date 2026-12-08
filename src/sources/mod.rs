@@ -342,7 +342,9 @@ impl PollScope {
 pub struct PollPage {
     /// The items found (at most the scope's limit).
     pub items: Vec<SourceItem>,
-    /// True when more items matched than the limit asked for.
+    /// True when the list is not complete: more items matched
+    /// than the limit asked for, or a listed item cannot be
+    /// keyed, so the poll cannot enumerate identities completely.
     pub truncated: bool,
 }
 

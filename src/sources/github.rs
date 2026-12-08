@@ -93,6 +93,7 @@ pub(crate) fn normalize_host(host: &str) -> String {
         .unwrap_or(host);
     let host = host.trim_end_matches('/');
     let host = host.strip_suffix("/api/v3").unwrap_or(host);
+    let host = host.trim_end_matches('/');
     match host {
         "" | "github" | "github.com" => "github.com".to_string(),
         other => other.to_string(),
@@ -533,6 +534,8 @@ mod tests {
         assert_eq!(normalize_host("github.com"), "github.com");
         assert_eq!(normalize_host("github.com/"), "github.com");
         assert_eq!(normalize_host("github.com/api/v3"), "github.com");
+        assert_eq!(normalize_host("github.com//api/v3"), "github.com");
+        assert_eq!(normalize_host("github.com//api/v3//"), "github.com");
         assert_eq!(normalize_host("https://github.com"), "github.com");
         assert_eq!(normalize_host("https://github.com/"), "github.com");
         assert_eq!(normalize_host("http://github.com"), "github.com");
@@ -543,6 +546,10 @@ mod tests {
         );
         assert_eq!(
             normalize_host("https://ghe.example.com/api/v3/"),
+            "ghe.example.com"
+        );
+        assert_eq!(
+            normalize_host("https://ghe.example.com//api/v3"),
             "ghe.example.com"
         );
         assert_eq!(normalize_host("  ghe.example.com  "), "ghe.example.com");
@@ -566,6 +573,24 @@ mod tests {
             Some(TOKEN.to_string()),
         );
         assert_eq!(enterprise.api_base(), "https://ghe.example.com/api/v3");
+        // A doubled slash before the API suffix reduces to the same
+        // host and the same base, never a doubled-slash URL.
+        let doubled = GitHubSource::new(
+            &http,
+            "https://ghe.example.com//api/v3",
+            &repos(),
+            Some(TOKEN.to_string()),
+        );
+        assert_eq!(doubled.api_base(), "https://ghe.example.com/api/v3");
+        assert_eq!(doubled.describe().instance, "ghe.example.com");
+        let cloud = GitHubSource::new(
+            &http,
+            "github.com//api/v3",
+            &repos(),
+            Some(TOKEN.to_string()),
+        );
+        assert_eq!(cloud.api_base(), "https://api.github.com");
+        assert_eq!(cloud.describe().instance, "github.com");
     }
     #[test]
     fn identity_read_once_per_cycle() {

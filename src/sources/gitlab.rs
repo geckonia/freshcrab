@@ -99,6 +99,7 @@ pub(crate) fn normalize_host(host: &str) -> String {
         .unwrap_or(host);
     let host = host.trim_end_matches('/');
     let host = host.strip_suffix("/api/v4").unwrap_or(host);
+    let host = host.trim_end_matches('/');
     match host {
         "" | "gitlab" | "gitlab.com" => "gitlab.com".to_string(),
         other => other.to_string(),
@@ -244,7 +245,10 @@ impl ForgeSource for GitLabSource<'_> {
         // The poll asks for one more than the limit per page and
         // reports truncated when more in-scope items arrive than
         // the limit takes, so a count of exactly the limit is a
-        // complete list, never a silent truncation. Pages are
+        // complete list, never a silent truncation. A row with no
+        // derivable project path reports truncated too: the row
+        // cannot be keyed, so the poll cannot enumerate identities
+        // completely. Pages are
         // fetched until the limit's worth of in-scope items is
         // found or the list is exhausted: the scope filter runs
         // client-side on the project path before the truncation,
@@ -272,6 +276,15 @@ impl ForgeSource for GitLabSource<'_> {
             let exhausted = mrs.len() < page_size as usize;
             for mr in mrs {
                 let target = project_path(&mr);
+                // A row with no derivable project path cannot be
+                // keyed, so the poll cannot enumerate identities
+                // completely: it reports truncated, before the
+                // scope filter drops the row, so a named scope
+                // that cannot admit an empty target still blocks
+                // the sweep.
+                if target.is_empty() {
+                    truncated = true;
+                }
                 if !scope.admits(&target) {
                     continue;
                 }
@@ -682,7 +695,9 @@ mod tests {
         // A row without a derivable project path carries an empty
         // target and still enters the queue under the broad scope;
         // a named scope drops it, since no project can be proven
-        // in scope.
+        // in scope. Either way the poll reports truncated: the row
+        // cannot be keyed, so the poll cannot enumerate identities
+        // completely, and the sweep never runs on it.
         let body = r#"[
             {"iid": 7, "project_id": 42, "title": "no references", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []},
             {"iid": 8, "project_id": 42, "title": "mismatched references", "state": "opened", "author": {"username": "dave"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!99"}}
@@ -692,7 +707,7 @@ mod tests {
             .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
         let source = new_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
-        assert!(!page.truncated);
+        assert!(page.truncated);
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].target, "");
         assert_eq!(page.items[0].handle, "gitlab:gitlab.example.com:42!7");
@@ -702,6 +717,7 @@ mod tests {
             limit: None,
         };
         let page = source.poll(&scope).unwrap();
+        assert!(page.truncated);
         assert!(page.items.is_empty());
     }
 
@@ -726,5 +742,53 @@ mod tests {
         let source = GitLabSource::new(&http, "", Some(TOKEN.to_string()));
         assert_eq!(source.describe().instance, "gitlab.com");
         assert_eq!(source.describe().label, "gitlab (gitlab.com)");
+    }
+
+    #[test]
+    fn normalize_host_trims_and_strips_scheme_and_slash() {
+        assert_eq!(normalize_host(""), "gitlab.com");
+        assert_eq!(normalize_host("gitlab"), "gitlab.com");
+        assert_eq!(normalize_host("gitlab.com"), "gitlab.com");
+        assert_eq!(normalize_host("gitlab.com/"), "gitlab.com");
+        assert_eq!(normalize_host("gitlab.com/api/v4"), "gitlab.com");
+        assert_eq!(normalize_host("gitlab.com//api/v4"), "gitlab.com");
+        assert_eq!(
+            normalize_host("https://gitlab.example.com"),
+            "gitlab.example.com"
+        );
+        assert_eq!(
+            normalize_host("https://gitlab.example.com/api/v4"),
+            "gitlab.example.com"
+        );
+        assert_eq!(
+            normalize_host("https://gitlab.example.com/api/v4/"),
+            "gitlab.example.com"
+        );
+        assert_eq!(
+            normalize_host("https://gitlab.example.com//api/v4"),
+            "gitlab.example.com"
+        );
+        assert_eq!(
+            normalize_host("gitlab.example.com//api/v4//"),
+            "gitlab.example.com"
+        );
+        assert_eq!(
+            normalize_host("  gitlab.example.com  "),
+            "gitlab.example.com"
+        );
+        // A host that is not the default never silently resolves
+        // to it: it stays verbatim and fails loudly downstream.
+        assert_eq!(normalize_host("not-a-host"), "not-a-host");
+    }
+
+    #[test]
+    fn respelled_host_builds_the_same_base_url() {
+        // `gitlab.example.com//api/v4` is the same host as the bare
+        // name, and builds the plain base, never a doubled-slash URL.
+        let http = FakeHttpClient::new();
+        let source =
+            GitLabSource::new(&http, "gitlab.example.com//api/v4", Some(TOKEN.to_string()));
+        assert_eq!(source.api_base(), "https://gitlab.example.com/api/v4");
+        assert_eq!(source.describe().instance, "gitlab.example.com");
     }
 }
