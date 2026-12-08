@@ -9,7 +9,11 @@
 //!   proves the filing's tree — a GREEN build and a PASS review for
 //!   HEAD's exact tree, checked again against a fresh branch listing
 //!   so a branch change after the worker recorded the filing drops
-//!   it instead of filing a tree nobody gated. The daily SR cap
+//!   it instead of filing a tree nobody gated — and while the
+//!   stranded and landed gate legs still pass, re-checked live
+//!   before filing: a forward that is DUE now, or a devel already
+//!   at the entry's upstream version, drops the filing instead of
+//!   filing over it. The daily SR cap
 //!   bounds the run; a filed SR is marked and saved immediately so
 //!   a crash after filing cannot lose the id and file the same change
 //!   twice next cycle.
@@ -154,7 +158,15 @@ pub fn run_submitter(
     dry_run: &DryRun,
 ) -> Result<SubmitterReport, GeectlError> {
     let mut report = SubmitterReport::default();
-    run_direct_filings(queue, gateway, config, dry_run, &mut report)?;
+    run_direct_filings(
+        queue,
+        gateway,
+        config,
+        acting_login,
+        filing_instance,
+        dry_run,
+        &mut report,
+    )?;
     run_forward_evaluations(
         queue,
         gateway,
@@ -174,9 +186,9 @@ enum FileOutcome {
     Filed(String),
     /// Dry-run: the filing was planned, nothing was filed.
     Planned,
-    /// The gate stamp moved: drop the filing, keep the entry
+    /// A re-checked leg failed: drop the filing, keep the entry
     /// pending — the worker rebuilds the filing next cycle.
-    Stale,
+    Stale(String),
     /// The server already holds the request: drop the filing and
     /// escalate for a human (the open request may be another
     /// maintainer's, or a crash-recovery duplicate).
@@ -195,6 +207,8 @@ fn run_direct_filings(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
     config: &Config,
+    acting_login: Option<&str>,
+    filing_instance: Option<&str>,
     dry_run: &DryRun,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
@@ -245,7 +259,15 @@ fn run_direct_filings(
             report.direct_skipped += 1;
             continue;
         };
-        match file_pending_filing(queue, gateway, &entry, &filing, dry_run) {
+        match file_pending_filing(
+            queue,
+            gateway,
+            &entry,
+            &filing,
+            acting_login,
+            filing_instance,
+            dry_run,
+        ) {
             FileOutcome::Filed(id) => {
                 report.direct_filed += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
@@ -290,16 +312,14 @@ fn run_direct_filings(
                     forward: false,
                 });
             }
-            FileOutcome::Stale => {
+            FileOutcome::Stale(reason) => {
                 queue.clear_pending_filing(&package);
-                eprintln!(
-                    "submitter: dropping the filing for {package}: the gate stamp no longer proves its tree"
-                );
+                eprintln!("submitter: dropping the filing for {package}: {reason}");
                 report.direct_skipped += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
                     outcome: "skipped".to_string(),
-                    reason: "the gate stamp no longer proves its tree".to_string(),
+                    reason,
                     sr_id: None,
                     forward: false,
                 });
@@ -418,6 +438,8 @@ fn file_pending_filing(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
+    acting_login: Option<&str>,
+    filing_instance: Option<&str>,
     dry_run: &DryRun,
 ) -> FileOutcome {
     // The shape check comes first: a malformed filing is Fatal
@@ -433,7 +455,9 @@ fn file_pending_filing(
     // filing's tree.
     match stamp_proves_tree(gateway, entry, filing) {
         Ok(true) => {}
-        Ok(false) => return FileOutcome::Stale,
+        Ok(false) => {
+            return FileOutcome::Stale("the gate stamp no longer proves its tree".to_string());
+        }
         Err(err) => {
             if is_auth_error(&err) {
                 return FileOutcome::AuthFailed { forge: "OBS" };
@@ -441,6 +465,30 @@ fn file_pending_filing(
             return FileOutcome::Retryable {
                 reason: format!(
                     "cannot re-read the branch tree for {}: {err}",
+                    entry.package
+                ),
+            };
+        }
+    }
+    // The stranded/landed re-check: the dispatch gate judged these
+    // legs before the worker recorded this filing, and the stranded
+    // leg reads the recorded forward verdict — DUE verdicts are
+    // recorded only by the forward evaluation, after the direct
+    // filings in the same run. A forward that first becomes DUE in
+    // this run cannot stop dispatch, so the submitter re-checks
+    // both legs live before filing: a DUE forward, or a devel
+    // already at the entry's upstream version, drops the filing
+    // like a moved tree.
+    match stranded_or_landed(queue, gateway, entry, acting_login, filing_instance) {
+        Ok(None) => {}
+        Ok(Some(reason)) => return FileOutcome::Stale(reason),
+        Err(err) => {
+            if is_auth_error(&err) {
+                return FileOutcome::AuthFailed { forge: "OBS" };
+            }
+            return FileOutcome::Retryable {
+                reason: format!(
+                    "cannot re-check the stranded/landed legs for {}: {err}",
                     entry.package
                 ),
             };
@@ -713,10 +761,12 @@ fn file_maintenance_gitea(
     // instead of Planned.
     if dry_run.live() {
         if !record_pool_stamp_from_gate(queue, entry, base, dry_run) {
-            return FileOutcome::Stale;
+            return FileOutcome::Stale(format!(
+                "the pool stamp no longer proves the maintenance PR on {base}"
+            ));
         }
         let Some(input) = pool_gate_input(queue, entry, base, false) else {
-            return FileOutcome::Stale;
+            return FileOutcome::Stale(format!("no pool gate input on {base}"));
         };
         match pool_route(&input) {
             PoolRoute::Open | PoolRoute::Update => {}
@@ -724,23 +774,19 @@ fn file_maintenance_gitea(
                 build_green,
                 review_pass,
             } => {
-                eprintln!(
-                    "submitter: dropping the maintenance PR for {} on {base}: pool gate not met (build_green={build_green}, review_pass={review_pass})",
-                    entry.package
-                );
-                return FileOutcome::Stale;
+                return FileOutcome::Stale(format!(
+                    "pool gate not met on {base} (build_green={build_green}, review_pass={review_pass})"
+                ));
             }
             PoolRoute::Refused { reasons } => {
-                eprintln!(
-                    "submitter: dropping the maintenance PR for {} on {base}: pool gate refused ({})",
-                    entry.package,
+                return FileOutcome::Stale(format!(
+                    "pool gate refused on {base} ({})",
                     reasons
                         .iter()
                         .map(crate::gates::PoolRefusal::as_str)
                         .collect::<Vec<_>>()
                         .join(", ")
-                );
-                return FileOutcome::Stale;
+                ));
             }
         }
     }
@@ -900,30 +946,14 @@ fn current_fingerprint(record: &ReviewRecord) -> String {
     }
 }
 
-fn run_forward_evaluations(
-    queue: &mut Queue,
-    gateway: &dyn ObsGateway,
-    config: &Config,
-    acting_login: Option<&str>,
-    filing_instance: Option<&str>,
-    dry_run: &DryRun,
-    report: &mut SubmitterReport,
-) -> Result<(), GeectlError> {
-    let Some(instance) = filing_instance else {
-        // No filing instance configured: the submitter cannot know
-        // which records are its own to file, so no forward is
-        // evaluated this cycle.
-        return Ok(());
-    };
-    let Some(acting_login) = acting_login.filter(|login| !login.trim().is_empty()) else {
-        // No acting login: a proof can never bind and the gate
-        // cannot judge maintainership, so no forward is evaluated.
-        return Ok(());
-    };
-    // Collect the candidates first: evaluation mutates the queue,
-    // so the iteration cannot borrow it.
-    let now = now_unix();
-    let candidates: Vec<ForwardCandidate> = queue
+/// The forward candidates for one filing instance: the own-change
+/// review records on the instance whose forward the submitter
+/// evaluates this cycle — open, triaged or actioned, out of
+/// cooldown and out of retry. Shared by the forward evaluation
+/// and the direct filings' stranded re-check: both judge the same
+/// candidates from the same live state.
+fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCandidate> {
+    queue
         .reviews()
         .iter()
         .filter(|record| {
@@ -967,7 +997,143 @@ fn run_forward_evaluations(
                 head: record.approval_head.clone(),
             })
         })
+        .collect()
+}
+
+/// The live forward decision for one candidate, from fresh OBS
+/// reads, plus the record's original request for filing: `Ok(Some)`
+/// when the state decides, `Ok(None)` when it is genuinely
+/// undecidable, `Err` when a read failed. Shared by the forward
+/// evaluation and the direct filings' stranded re-check: both judge
+/// the same live state, and neither stamps a verdict over a failed
+/// read.
+fn decide_forward_live(
+    gateway: &dyn ObsGateway,
+    candidate: &ForwardCandidate,
+    acting_login: &str,
+) -> Result<Option<(ForwardDecision, Request)>, GeectlError> {
+    let Some(read) = build_forward_input(gateway, candidate, acting_login)? else {
+        return Ok(None);
+    };
+    let proof = ForwardProof {
+        approver: candidate.approver.clone(),
+        review_id: candidate.review_id.clone(),
+        snapshot: candidate.snapshot.clone(),
+        head: candidate.head.clone(),
+    };
+    let decision = evaluate_forward(
+        &read.input,
+        &proof,
+        &candidate.fingerprint,
+        &candidate.binding_head.clone().unwrap_or_default(),
+        acting_login,
+    );
+    Ok(Some((decision, read.original)))
+}
+
+/// The stranded/landed re-check for a pending direct filing:
+/// `Ok(Some(reason))` when the filing must not be filed this
+/// cycle, `Ok(None)` when both legs pass, `Err` when a leg cannot
+/// be read. The landed leg reads the devel version live: devel
+/// already at the entry's upstream version means the update
+/// already landed. The stranded leg re-evaluates the forward
+/// candidates for the entry's package live: a DUE forward strands
+/// the direct filing for the forward to file instead. Candidates
+/// match by the entry's package or its devel package, like the
+/// gate's target match — a renamed devel package strands under
+/// its own name. Without a filing instance or an acting login no
+/// forward is evaluated, so the stranded leg abstains and only
+/// the landed leg judges.
+fn stranded_or_landed(
+    queue: &Queue,
+    gateway: &dyn ObsGateway,
+    entry: &QueueEntry,
+    acting_login: Option<&str>,
+    filing_instance: Option<&str>,
+) -> Result<Option<String>, GeectlError> {
+    // Landed: devel already at the entry's upstream version. A
+    // 404 is a fact (the package is not in devel yet), never an
+    // error — like the gate's landed leg.
+    match gateway.devel_version(&entry.package) {
+        Ok(version) => {
+            if version.as_deref() == Some(entry.upstream_version.as_str()) {
+                return Ok(Some(format!(
+                    "devel is already at {} for {}",
+                    entry.upstream_version, entry.package
+                )));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let Some(instance) = filing_instance else {
+        return Ok(None);
+    };
+    let Some(acting_login) = acting_login.filter(|login| !login.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let now = now_unix();
+    let candidates = forward_candidates(queue, instance, now);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    // The entry's devel package: a renamed devel package strands
+    // under its own name. The lookup always runs when candidates
+    // exist, so a renamed-devel forward is judged alongside a
+    // Factory-name candidate — the gate matches either name.
+    let mut matching: Vec<&ForwardCandidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.package == entry.package)
         .collect();
+    let devel_package = match gateway.devel_project(FACTORY_PROJECT, &entry.package) {
+        Ok(Some((_, package))) => Some(package),
+        Ok(None) => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(devel_package) = devel_package.filter(|package| package != &entry.package) {
+        matching.extend(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.package == devel_package),
+        );
+    }
+    for candidate in matching {
+        // Undecidable this cycle: the forward evaluation records
+        // UNKNOWN for it and re-evaluates next cycle; the direct
+        // filing is not held on a state nobody can judge.
+        if let Some((decision, _)) = decide_forward_live(gateway, candidate, acting_login)? {
+            if decision.verdict == ForwardVerdict::Due {
+                return Ok(Some(format!("a forward for {} is due", entry.package)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn run_forward_evaluations(
+    queue: &mut Queue,
+    gateway: &dyn ObsGateway,
+    config: &Config,
+    acting_login: Option<&str>,
+    filing_instance: Option<&str>,
+    dry_run: &DryRun,
+    report: &mut SubmitterReport,
+) -> Result<(), GeectlError> {
+    let Some(instance) = filing_instance else {
+        // No filing instance configured: the submitter cannot know
+        // which records are its own to file, so no forward is
+        // evaluated this cycle.
+        return Ok(());
+    };
+    let Some(acting_login) = acting_login.filter(|login| !login.trim().is_empty()) else {
+        // No acting login: a proof can never bind and the gate
+        // cannot judge maintainership, so no forward is evaluated.
+        return Ok(());
+    };
+    // Collect the candidates first: evaluation mutates the queue,
+    // so the iteration cannot borrow it.
+    let now = now_unix();
+    let candidates = forward_candidates(queue, instance, now);
     for candidate in candidates {
         report.forwards_evaluated += 1;
         match evaluate_forward_for_record(
@@ -1040,8 +1206,11 @@ fn evaluate_forward_for_record(
     acting_login: &str,
     dry_run: &DryRun,
 ) -> Result<ForwardOutcome, GeectlError> {
-    let read = match build_forward_input(gateway, candidate, acting_login) {
-        Ok(Some(read)) => read,
+    // The live decision: the same fresh evaluation the direct
+    // filings' stranded re-check judges, so both halves read the
+    // same state in the same run.
+    let (decision, original) = match decide_forward_live(gateway, candidate, acting_login) {
+        Ok(Some((decision, original))) => (decision, original),
         Ok(None) => {
             // Undecidable: record UNKNOWN so the review queue shows
             // the state could not be judged this cycle, and
@@ -1070,28 +1239,13 @@ fn evaluate_forward_for_record(
             return Ok(ForwardOutcome::Skipped);
         }
     };
-    let proof = ForwardProof {
-        approver: candidate.approver.clone(),
-        review_id: candidate.review_id.clone(),
-        snapshot: candidate.snapshot.clone(),
-        head: candidate.head.clone(),
-    };
-    let decision = evaluate_forward(
-        &read.input,
-        &proof,
-        &candidate.fingerprint,
-        &candidate.binding_head.clone().unwrap_or_default(),
-        acting_login,
-    );
     {
         let mut reviews = ReviewQueue::new(queue);
         reviews.record_forward_verdict(&candidate.instance, &candidate.reference, &decision);
         save_reviews(&mut reviews, dry_run)?;
     }
     let outcome = match decision.filing {
-        ForwardFiling::File => {
-            file_forward(queue, gateway, config, candidate, &read.original, dry_run)?
-        }
+        ForwardFiling::File => file_forward(queue, gateway, config, candidate, &original, dry_run)?,
         ForwardFiling::Ask => {
             let (reason, question) = match decision.verdict {
                 ForwardVerdict::ForeignDeclined => (
@@ -3646,5 +3800,445 @@ mod tests {
             .expect("record");
         assert_eq!(record.forward_verdict.as_deref(), Some("IN-FACTORY"));
         assert!(!record.self_filed);
+    }
+
+    #[test]
+    fn direct_blocked_when_forward_becomes_due_in_the_same_run() {
+        // The stranded-forward gate reads the recorded verdict, and
+        // DUE verdicts are recorded only by the forward evaluation
+        // after the direct filings — so without the submitter's
+        // stranded re-check, the direct filing for foo would file
+        // in this run and the forward only after it.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "pending");
+        let outcome = report
+            .outcomes
+            .iter()
+            .find(|outcome| !outcome.forward)
+            .expect("direct outcome");
+        assert_eq!(outcome.outcome, "skipped");
+        assert!(
+            outcome.reason.contains("forward"),
+            "the skip names the forward: {}",
+            outcome.reason
+        );
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert!(record.self_filed);
+    }
+
+    #[test]
+    fn direct_blocked_when_forward_becomes_due_under_renamed_devel_package() {
+        // The devel package is renamed (bar for Factory foo): the
+        // gate matches the record by the devel package name, so the
+        // submitter's stranded re-check does too.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        {
+            use crate::review_queue::{ReviewBinding, ReviewRecord};
+            let mut record = ReviewRecord::new(
+                "obs:1001",
+                "default",
+                "obs",
+                "Update bar to 2.0",
+                "alice",
+                Some(ReviewBinding {
+                    source_repository: "home:alice:branches:devel:languages:python/bar".to_string(),
+                    source_commit: Some("1".to_string()),
+                    target_repository: "devel:languages:python/bar".to_string(),
+                    target_commit: None,
+                }),
+            );
+            record.verdict_role = "own-change".to_string();
+            queue.reviews_mut().push(record);
+        }
+        let mut gateway = forward_gateway();
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "bar".to_string(),
+        )));
+        gateway.owners = Ok(vec![Owner {
+            root_project: "devel:languages:python".to_string(),
+            project: "devel:languages:python".to_string(),
+            package: Some("bar".to_string()),
+            persons: vec![NamedRole {
+                name: "alice".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+            groups: Vec::new(),
+        }]);
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "bar".to_string(),
+                "bar.spec".to_string(),
+            ),
+            "Name: bar\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+                "bar.spec".to_string(),
+            ),
+            "Name: bar\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+                "bar.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn direct_blocked_when_renamed_devel_forward_is_due_beside_factory_name_candidate() {
+        // The devel package is renamed (bar for Factory foo) and a
+        // Factory-name candidate coexists: the renamed forward is
+        // DUE while the Factory-name candidate is IN-FACTORY, so
+        // the stranded re-check must judge both and block the
+        // direct filing on the renamed one.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.reviews_mut().push(forward_record());
+        {
+            use crate::review_queue::{ReviewBinding, ReviewRecord};
+            let mut record = ReviewRecord::new(
+                "obs:1002",
+                "default",
+                "obs",
+                "Update bar to 2.0",
+                "alice",
+                Some(ReviewBinding {
+                    source_repository: "home:alice:branches:devel:languages:python/bar".to_string(),
+                    source_commit: Some("1".to_string()),
+                    target_repository: "devel:languages:python/bar".to_string(),
+                    target_commit: None,
+                }),
+            );
+            record.verdict_role = "own-change".to_string();
+            queue.reviews_mut().push(record);
+        }
+        let mut gateway = forward_gateway();
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "bar".to_string(),
+        )));
+        gateway.owners = Ok(vec![
+            Owner {
+                root_project: "devel:languages:python".to_string(),
+                project: "devel:languages:python".to_string(),
+                package: Some("foo".to_string()),
+                persons: vec![NamedRole {
+                    name: "alice".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }],
+                groups: Vec::new(),
+            },
+            Owner {
+                root_project: "devel:languages:python".to_string(),
+                project: "devel:languages:python".to_string(),
+                package: Some("bar".to_string()),
+                persons: vec![NamedRole {
+                    name: "alice".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }],
+                groups: Vec::new(),
+            },
+        ]);
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "bar".to_string(),
+                "bar.spec".to_string(),
+            ),
+            "Name: bar\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+                "bar.spec".to_string(),
+            ),
+            "Name: bar\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+                "bar.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.forwards_evaluated, 2);
+        assert_eq!(report.forwards_filed, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "pending");
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1002")
+            .expect("record");
+        assert!(record.self_filed);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("IN-FACTORY"));
+    }
+
+    #[test]
+    fn direct_blocked_when_devel_already_at_upstream() {
+        // Devel already holds the entry's upstream version: the
+        // update already landed, so the direct filing drops instead
+        // of filing over it. The landed leg needs no forward
+        // evaluation, so it judges with no acting login or filing
+        // instance either.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        gateway.devel_version = Ok(Some("2.0".to_string()));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "pending");
+        let outcome = &report.outcomes[0];
+        assert_eq!(outcome.outcome, "skipped");
+        assert!(
+            outcome.reason.contains("devel"),
+            "the skip names devel: {}",
+            outcome.reason
+        );
+    }
+
+    #[test]
+    fn direct_files_when_forward_is_not_due() {
+        // Factory already holds 2.0, the devel version: the forward
+        // is IN-FACTORY, not DUE, so the stranded leg passes and
+        // the direct filing files.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.forwards_filed, 0);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("IN-FACTORY"));
+    }
+
+    #[test]
+    fn direct_defers_when_forward_state_cannot_be_read() {
+        // The forward state cannot be read: the direct filing
+        // defers for an hour instead of filing over a forward
+        // nobody can judge, and the forward evaluation defers the
+        // candidate the same way.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.show_request = Err(GeectlError::new(ErrorKind::InternalError, "boom"));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.forwards_skipped, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        let filing = entry.pending_filing.as_ref().expect("filing kept");
+        assert!(filing.retry_after.is_some());
+        assert_eq!(entry.status, "pending");
     }
 }
