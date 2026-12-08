@@ -615,7 +615,10 @@ impl<'a> Worker<'a> {
             }
         }
         // 3. Dedup re-check: an open SR may already target the package.
-        match self.gateway.has_open_sr(&entry.package) {
+        // The check names the devel package: the SR targets the devel
+        // project under the devel name, so the Factory name misses an
+        // open SR for a renamed target.
+        match self.gateway.has_open_sr(&devel_package) {
             Ok(true) => {
                 return WorkerOutcome::Skipped {
                     reason: "open submit request already targets it".to_string(),
@@ -2368,6 +2371,26 @@ mod tests {
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Skipped { .. }
         ));
+    }
+
+    #[test]
+    fn run_open_sr_check_names_renamed_devel_package() {
+        // The open-SR pre-check names the devel package: the SR
+        // targets the devel project under the devel name, so the
+        // Factory name misses an open SR for a renamed target.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_foo("1.9", true);
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo-renamed".to_string(),
+        )));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        assert!(matches!(
+            worker.run(&entry("foo"), &mut test_queue()),
+            WorkerOutcome::Skipped { .. }
+        ));
+        assert_eq!(gateway.has_open_sr_calls(), vec!["foo-renamed".to_string()]);
     }
 
     #[test]

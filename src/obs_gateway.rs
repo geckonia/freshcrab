@@ -636,6 +636,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
 #[cfg(test)]
 pub struct FakeObsGateway {
     pub devel_project: Result<Option<(String, String)>, GeectlError>,
+    /// Devel project by Factory package, checked before
+    /// `devel_project`: tests that need the devel name to follow
+    /// the queried package pin it here instead of the single
+    /// canned answer.
+    pub devel_project_by_key: BTreeMap<String, (String, String)>,
     pub devel_version: Result<Option<String>, GeectlError>,
     pub has_open_sr: Result<bool, GeectlError>,
     pub owners: Result<Vec<Owner>, GeectlError>,
@@ -735,6 +740,7 @@ impl FakeObsGateway {
     pub fn new() -> Self {
         FakeObsGateway {
             devel_project: Ok(None),
+            devel_project_by_key: BTreeMap::new(),
             devel_version: Ok(None),
             has_open_sr: Ok(false),
             owners: Ok(Vec::new()),
@@ -860,8 +866,11 @@ impl ObsGateway for FakeObsGateway {
     fn devel_project(
         &self,
         _project: &str,
-        _package: &str,
+        package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
+        if let Some(pair) = self.devel_project_by_key.get(package) {
+            return Ok(Some(pair.clone()));
+        }
         self.devel_project.clone()
     }
 

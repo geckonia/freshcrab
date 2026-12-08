@@ -2812,6 +2812,14 @@ mod tests {
         // report state that landed.
         let client = seed_retry(&mut queue);
         let mut gateway = gateway_for("foo", "1.9", false);
+        // The open-SR check names the devel package, so the fake
+        // must return bar's own devel name for bar: the canned
+        // answer names foo for every package, which would route
+        // bar's check at foo and never trip the rejection.
+        gateway.devel_project_by_key.insert(
+            "bar".to_string(),
+            ("devel:languages:python".to_string(), "bar".to_string()),
+        );
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway.auth_reject_for = Some("bar".to_string());

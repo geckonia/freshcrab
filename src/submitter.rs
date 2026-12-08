@@ -633,8 +633,15 @@ fn file_submit(
 ) -> FileOutcome {
     // The pre-check: never file a submit when an open SR for the
     // package already exists — the create would fail as a duplicate,
-    // and the open SR may be another maintainer's.
-    match gateway.has_open_sr(&entry.package) {
+    // and the open SR may be another maintainer's. The check names
+    // the devel package recorded in the filing: the SR targets the
+    // renamed package, so the Factory name misses it.
+    let package = filing
+        .source_packages
+        .first()
+        .map(String::as_str)
+        .unwrap_or(entry.package.as_str());
+    match gateway.has_open_sr(package) {
         Ok(true) => {
             return FileOutcome::Duplicate {
                 reason: format!("submit request already open for {}", entry.package),
@@ -2458,6 +2465,33 @@ mod tests {
             "submit request already open for foo"
         );
         assert!(!report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn file_submit_open_sr_check_names_renamed_devel_package() {
+        // The pre-check names the devel package recorded in the
+        // filing: the SR targets the renamed package, so the
+        // Factory name misses it.
+        let dry = live();
+        let mut gateway = FakeObsGateway::new();
+        gateway.has_open_sr = Ok(true);
+        let filing = submit_filing_for("foo-renamed", "tree".to_string());
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        assert!(
+            matches!(
+                file_submit(&gateway, &entry, &filing, &dry),
+                FileOutcome::Duplicate { .. }
+            ),
+            "expected Duplicate"
+        );
+        assert_eq!(gateway.has_open_sr_calls(), vec!["foo-renamed".to_string()]);
     }
 
     fn stuck_handoff() -> HandoffRecord {
