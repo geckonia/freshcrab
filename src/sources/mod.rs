@@ -28,6 +28,7 @@
 //! (`src/queue.rs`, which owns all record fields) later.
 
 pub mod bugwarden;
+pub mod github;
 pub mod jira;
 pub mod registry;
 
@@ -177,6 +178,10 @@ pub struct SourceItem {
     /// Where the change goes to: `project/package` on OBS,
     /// `owner/repo` on Gitea, `product/component` on Bugzilla.
     pub target: String,
+    /// The logins assigned to the item, when the poll carries them
+    /// (GitHub `assignees`); empty when the poll does not carry
+    /// assignees. The assignee bucket selects on these logins.
+    pub assignees: Vec<String>,
 }
 
 /// A poll failure. A down forge is a skip (the registry records it
@@ -216,6 +221,36 @@ impl fmt::Display for SourceError {
 }
 
 impl std::error::Error for SourceError {}
+
+/// How many items one poll returns at most. The poll is a discovery
+/// sweep, not a full dump; it asks for one more than the limit and
+/// reports truncated when the extra arrives, so a count of exactly
+/// the limit is a complete list, never a silent truncation.
+pub(crate) const POLL_LIMIT: u32 = 100;
+
+/// The most pages one poll fetches. A narrow scope over a huge
+/// result set must not turn one poll into an unbounded sweep:
+/// hitting the cap reports truncated, so the next cycle re-polls
+/// instead of the poll claiming a complete list it never saw.
+pub(crate) const MAX_POLL_PAGES: u32 = 10;
+
+/// A fixed description of a JSON parse failure in `response`,
+/// classified by kind: syntax, data (a mistyped or missing value),
+/// or a truncated response. The serde error's own text is never
+/// used: a data error quotes the offending value, which is the
+/// forge's own text and must not land in the outcome or the
+/// daemon's report.
+pub(crate) fn parse_failure_description(e: &serde_json::Error, response: &str) -> String {
+    if e.is_syntax() {
+        format!("invalid JSON syntax in {response}")
+    } else if e.is_data() {
+        format!("unexpected value in {response}")
+    } else if e.is_eof() {
+        format!("truncated {response}")
+    } else {
+        format!("unreadable {response}")
+    }
+}
 
 /// The scope one poll covers, as the daemon core passes it. The
 /// core decides the scope (from the config's watch list) and the
@@ -356,6 +391,11 @@ pub fn gitea_handle(instance: &str, owner: &str, repo: &str, number: u64) -> Str
     format!("gitea:{instance}:{owner}/{repo}#{number}")
 }
 
+/// The queue handle for a GitHub pull request on `instance`.
+pub fn github_handle(instance: &str, owner: &str, repo: &str, number: u64) -> String {
+    format!("github:{instance}:{owner}/{repo}#{number}")
+}
+
 /// The queue handle for a Bugzilla bug on `instance`.
 pub fn bugzilla_handle(instance: &str, id: u64) -> String {
     format!("bugzilla:{instance}:{id}")
@@ -417,6 +457,10 @@ mod tests {
         assert_eq!(
             gitea_handle("src.opensuse.org", "openSUSE", "geectl", 42),
             "gitea:src.opensuse.org:openSUSE/geectl#42"
+        );
+        assert_eq!(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            "github:github.com:geckonia/freshcrab#12"
         );
         assert_eq!(
             bugzilla_handle("bugzilla.opensuse.org", 1285892),

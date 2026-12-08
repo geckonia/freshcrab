@@ -29,25 +29,13 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    bugzilla_handle, ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope,
-    SourceError, SourceHealth, SourceItem,
+    bugzilla_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
+    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 
 /// The Bugzilla REST base. Only this host is ever read.
 const BUGZILLA_BASE: &str = "https://bugzilla.opensuse.org";
-
-/// How many bugs one poll returns at most. The poll is a discovery
-/// sweep, not a full dump; it asks for one more than the limit and
-/// reports truncated when the extra arrives, so a count of exactly
-/// the limit is a complete list, never a silent truncation.
-const POLL_LIMIT: u32 = 100;
-
-/// The most pages one poll fetches. A narrow scope over a huge
-/// result set must not turn one poll into an unbounded sweep:
-/// hitting the cap reports truncated, so the next cycle re-polls
-/// instead of the poll claiming a complete list it never saw.
-const MAX_POLL_PAGES: u32 = 10;
 
 /// The open Bugzilla statuses a poll covers. A quicksearch defaults
 /// to open bugs, so the statuses are named explicitly to keep the
@@ -141,23 +129,6 @@ pub struct BugwardenSource<'a> {
     api_key: Option<String>,
 }
 
-/// A fixed description of a JSON parse failure, classified by
-/// kind: syntax, data (a mistyped or missing value), or a truncated
-/// response. The serde error's own text is never used: a data error
-/// quotes the offending value, which is the forge's own text and
-/// must not land in the outcome or the daemon's report.
-fn parse_failure_description(e: &serde_json::Error) -> String {
-    if e.is_syntax() {
-        "invalid JSON syntax in bugzilla search response".to_string()
-    } else if e.is_data() {
-        "unexpected value in bugzilla search response".to_string()
-    } else if e.is_eof() {
-        "truncated bugzilla search response".to_string()
-    } else {
-        "unreadable bugzilla search response".to_string()
-    }
-}
-
 impl<'a> BugwardenSource<'a> {
     /// A bugwarden source polling `search` (the configured
     /// `bugzilla_search` quicksearch text) for bugs assigned to
@@ -229,7 +200,7 @@ impl<'a> BugwardenSource<'a> {
             // WrongResponse contract forbids it. The kind is kept
             // (syntax vs data vs truncated) so the failure stays
             // diagnosable without quoting anything the forge sent.
-            SourceError::WrongResponse(parse_failure_description(&e))
+            SourceError::WrongResponse(parse_failure_description(&e, "bugzilla search response"))
         })?;
         Ok(response.bugs)
     }
@@ -332,6 +303,7 @@ impl ForgeSource for BugwardenSource<'_> {
                     kind: ItemKind::Bug,
                     status: bug.status,
                     target,
+                    assignees: Vec::new(),
                 });
             }
             if items.len() > limit as usize {
