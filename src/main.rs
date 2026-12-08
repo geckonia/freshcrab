@@ -442,6 +442,12 @@ fn main() -> ExitCode {
     ) {
         Ok(report) => {
             println!("{}", report.stdout_json);
+            if report.save_failed {
+                eprintln!(
+                    "pipeline: a reviewer-discovery or delta-watch save failed; the in-memory queue holds a mutation the file lacks"
+                );
+                return ExitCode::from(1);
+            }
             ExitCode::from(0)
         }
         Err(e) => {

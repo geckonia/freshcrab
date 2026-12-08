@@ -148,6 +148,12 @@ pub struct DispatchReport {
     pub cap_stopped: usize,
     /// Entries escalated to a human.
     pub escalated: usize,
+    /// A reviewer-discovery or delta-watch queue save failed
+    /// mid-run: the in-memory queue holds a mutation the file
+    /// lacks. The dispatcher itself never fails a save, so it
+    /// stays false here — the pipeline sets it before the report
+    /// prints.
+    pub save_failed: bool,
     /// Daily SR cap remaining after this run.
     pub cap_remaining: u32,
     pub outcomes: Vec<DispatchEntryOutcome>,
@@ -399,6 +405,7 @@ impl<'a> Dispatcher<'a> {
             skipped: 0,
             cap_stopped: 0,
             escalated: 0,
+            save_failed: false,
             cap_remaining: remaining_cap,
             outcomes: Vec::new(),
         };
