@@ -265,9 +265,13 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// record absent from a complete, untruncated poll left the
 /// server (closed or merged) or the poll-level watch (its repo
 /// left the configured repos, or the poll-level packages
-/// narrowed). The delivered set holds every polled item, before
-/// the ingest-side filters, so a listed-but-skipped item still
-/// counts as delivered and its record stays open. `complete_polls`
+/// narrowed). The delivered set holds every polled item the
+/// ingest can key, before the ingest-side filters, so a
+/// listed-but-skipped item still counts as delivered and its
+/// record stays open. A GitLab row with no derivable project
+/// path has no key, so its poll reports truncated and the forge
+/// never enters `complete_polls`: the sweep never runs on a poll
+/// that could not enumerate identities completely. `complete_polls`
 /// names the (forge, instance alias) pairs that polled
 /// completely; a truncated, down, or unconfigured forge is never
 /// in it, so an absent record is never marked terminal on an
@@ -359,10 +363,13 @@ pub fn ingest_poll_items(
     // The terminal sweep: a GitHub or GitLab record a complete
     // poll did not list left the server or the poll-level watch.
     // The delivered set keys on (instance, reference), the record
-    // key, and holds every polled item, including ones the
-    // ingest-side filters skipped, so a GitLab rename retires the
-    // old-path record while the new-path one upserts above, and a
-    // listed-but-excluded item never retires its record.
+    // key, and holds every polled item the ingest can key,
+    // including ones the ingest-side filters skipped, so a GitLab
+    // rename retires the old-path record while the new-path one
+    // upserts above, and a listed-but-excluded item never retires
+    // its record. A GitLab row with no derivable project path has
+    // no key; its poll reports truncated, so the forge is absent
+    // from `complete_polls` and the sweep skips it.
     let missing: Vec<(String, String)> = review
         .entries()
         .iter()
@@ -440,9 +447,8 @@ pub struct PollSummary {
     pub skipped_bugs: usize,
     /// Items skipped for an unmappable handle or label.
     pub skipped_unknown: usize,
-    /// Forges whose poll truncated at the scope's limit: a
-    /// truncated poll is a prefix, never a complete list, and the
-    /// next cycle re-polls.
+    /// Forges whose poll truncated: a truncated poll is a prefix,
+    /// never a complete list, and the next cycle re-polls.
     pub truncated_forges: usize,
     /// Items skipped because their target repository is outside
     /// the watch scope.
@@ -2620,6 +2626,84 @@ mod tests {
         assert_eq!(summary.items, 2);
         assert_eq!(summary.upserted, 2);
         assert_eq!(summary.marked_terminal, 0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn poll_and_ingest_keeps_gitlab_record_open_when_a_row_has_no_path() {
+        // A GitLab row that lost its references carries no
+        // derivable project path, so the ingest cannot key it:
+        // its poll reports truncated, the forge never enters the
+        // complete set, and the sweep never runs on it — the
+        // record the row belongs to stays open.
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-gitlab-no-path-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = live();
+        let (config, http) = token_poll_fixture();
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            Some("tok-github".to_string()),
+            Some("tok-gitlab".to_string()),
+        )
+        .unwrap();
+        assert_eq!(summary.upserted, 2);
+        // The second cycle lists the same merge request without
+        // its references: the row enters the poll with an empty
+        // target and no key.
+        let http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login": "octocat"}"#)
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            )
+            .with(
+                "https://gitlab.com/api/v4/user",
+                r#"{"username": "octocat"}"#,
+            )
+            .with(
+                "https://gitlab.com/api/v4/merge_requests?state=opened&scope=all&per_page=100",
+                r#"[{"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []}]"#,
+            );
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            Some("tok-github".to_string()),
+            Some("tok-gitlab".to_string()),
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 2);
+        assert_eq!(summary.items, 2);
+        assert_eq!(summary.truncated_forges, 1);
+        // The empty target names no package, so the ingest scope
+        // check skips the row before the key check: it counts as
+        // out of scope, not unknown. The truncation, not the skip
+        // bucket, is what blocks the sweep.
+        assert_eq!(summary.skipped_unknown, 0);
+        assert_eq!(summary.skipped_out_of_scope, 1);
+        assert_eq!(summary.upserted, 0);
+        assert_eq!(summary.updated, 1);
+        assert_eq!(summary.marked_terminal, 0);
+        let review = ReviewQueue::new(&mut queue);
+        assert_eq!(
+            review
+                .record("gitlab.com", "gitlab:group/project!7")
+                .unwrap()
+                .status,
+            "open"
+        );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
