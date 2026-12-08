@@ -2370,7 +2370,13 @@ impl Queue {
             )));
         }
         if let Some(handoff) = &self.entries[at].handoff {
-            if handoff.fingerprint != decision.fingerprint {
+            // The decision fingerprint is capped at
+            // `HANDOFF_TEXT_CAP` at construction, while the stored
+            // fingerprint is step + unknown with each side capped
+            // — up to twice the cap. Compare the capped stored
+            // fingerprint, so a decision still answers an unknown
+            // past 2000 chars.
+            if truncate_handoff_text(&handoff.fingerprint) != decision.fingerprint {
                 return Err(QueueError(format!(
                     "handoff decision fingerprint {:?} does not match the escalated unknown {:?}",
                     decision.fingerprint, handoff.fingerprint
@@ -5091,6 +5097,48 @@ mod tests {
                 .decision,
             "mechanical: retry the build"
         );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_matches_a_long_unknown() {
+        // An unknown past 2000 chars: the stored fingerprint is
+        // step + unknown with each side capped (over the cap), while
+        // the decision fingerprint is capped at construction — the
+        // decision must still match and unpark the entry.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let long_unknown = "q".repeat(2500);
+        let record = HandoffRecord::new(
+            HandoffKind::Llm,
+            "build",
+            HandoffProgress::default(),
+            vec!["ran the OBS build".to_string()],
+            &long_unknown,
+            "build log line 42",
+            1,
+            "dispatcher",
+            Some(3000),
+        );
+        assert!(record.fingerprint.chars().count() > HANDOFF_TEXT_CAP);
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(
+                &fingerprint,
+                "mechanical: retry the build",
+                "tom",
+                None,
+                None,
+            ),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "pending");
         drop(q);
         let _ = fs::remove_file(&path);
     }
