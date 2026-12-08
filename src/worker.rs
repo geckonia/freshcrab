@@ -1039,6 +1039,20 @@ impl<'a> Worker<'a> {
                 }
             }
         };
+        // Rpmspec and Prep are the sandbox-bound checks: no local run
+        // exists on this host, so the Unknown reason names the missing
+        // sandbox as well as the missing attestation.
+        let sandbox_pass_or_unknown = |attested: bool, steps_named: &str| {
+            if attested {
+                CheckOutcome::Pass
+            } else {
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "no sandbox on this host: no {steps_named} attested by the executor"
+                    ),
+                }
+            }
+        };
         // The `.changes` proof: the branch, bump and
         // adversarial-audit steps attested, and the branch entry
         // matching the plan's entry. An unattested step and a
@@ -1073,14 +1087,14 @@ impl<'a> Worker<'a> {
             ),
             (
                 GateCheck::Rpmspec,
-                pass_or_unknown(
+                sandbox_pass_or_unknown(
                     steps.spec_cleaner && steps.obs_build,
                     "spec-cleaner parse and OBS build",
                 ),
             ),
             (
                 GateCheck::Prep,
-                pass_or_unknown(steps.obs_build, "OBS build step"),
+                sandbox_pass_or_unknown(steps.obs_build, "OBS build step"),
             ),
             (
                 GateCheck::SpecCleaner,

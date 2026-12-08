@@ -8,6 +8,13 @@
 #      zypper from the openSUSE repos. Nothing is built from source in the
 #      runtime stage.
 #
+#      The runtime stage ships no sandbox tooling on purpose: no
+#      `bubblewrap`, no `rpm-build`. A container refuses the mounts a
+#      bwrap sandbox needs (`/proc` and `/dev/pts`), so a bwrap binary
+#      could not start here; the daemon never executes package code
+#      locally in any case, and `rpmspec` and `%prep` are proven by the
+#      OBS build. Adding the packages would ship dead tooling.
+#
 # The opensuse-packaging-skill docs come from outside the distro packages
 # and outside this repo; they are fetched at build time from the tagged
 # release of openSUSE/openSUSE-packaging-skill (see the skill stage) and
