@@ -88,6 +88,7 @@ use crate::notify::{strip_newlines, NotifyEvent};
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
     now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, Queue, QueueEntry, QueueError,
+    UpdateKind,
 };
 use crate::target::MaintenanceRoute;
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
@@ -267,12 +268,15 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// Stamp the tokens remainder onto the handoff record, note the
-    /// package for the outage detector, and route the record by kind
-    /// and remaining budget (see `route_handoff`).
+    /// package for the outage detector when the record is failure
+    /// evidence, and route the record by kind and remaining budget
+    /// (see `route_handoff`).
     /// The `Stuck` arm and the `Escalated`-with-handoff arm route a
     /// record the same way; the one helper keeps the two arms from
-    /// drifting.
-    // One argument per routing input; the two call sites pass the
+    /// drifting. A router-created record is a task, not failure
+    /// evidence: the Hotfix arm passes `outage_evidence` false, so
+    /// ordinary fix work never declares a backend outage.
+    // One argument per routing input; the three call sites pass the
     // same context, and a bundle would obscure the call sites.
     #[allow(clippy::too_many_arguments)]
     fn stamp_and_route_handoff(
@@ -282,6 +286,7 @@ impl<'a> Dispatcher<'a> {
         package: &str,
         reason: &str,
         handoff: HandoffRecord,
+        outage_evidence: bool,
         outage_packages: &mut std::collections::HashSet<String>,
         report: &mut DispatchReport,
     ) -> Result<(), QueueError> {
@@ -289,7 +294,7 @@ impl<'a> Dispatcher<'a> {
             .as_ref()
             .and_then(|obs| obs.remaining_daily_tokens());
         let handoff = handoff.with_tokens_remaining(tokens);
-        if handoff.kind == HandoffKind::Llm {
+        if outage_evidence && handoff.kind == HandoffKind::Llm {
             outage_packages.insert(package.to_string());
             queue.note_llm_outage_package(package);
         }
@@ -592,6 +597,94 @@ impl<'a> Dispatcher<'a> {
             // recorded, and rotation moves on.
             let prev_cursor = queue.scan_cursor().map(str::to_string);
             queue.set_scan_cursor(Some(entry.package.clone()));
+            // Fix-work entries (gap 1, leaf 4): a Hotfix entry is
+            // LLM work, not a version bump — the deterministic
+            // worker never runs it. The entry carries the handoff
+            // Fix-work entries (gap 1, leaf 4): a Hotfix entry is
+            // LLM work, not a version bump — the deterministic
+            // worker never runs it. The entry carries the handoff
+            // record the fix-work router attached; rebuild it
+            // through `from_entry` so the attempt advances once
+            // per routing, then route it (the re-spawn while the
+            // per-fingerprint budget allows, else the escalation
+            // with the record) and take the next entry. A Hotfix
+            // entry without a record is malformed — the fix work
+            // has no instruction to route — so it records a
+            // skipped outcome and never reaches the worker. While
+            // an LLM-backend outage is declared the fix work
+            // waits: routing would present new LLM work to a down
+            // backend, so it skips and stays pending with its
+            // record for the next run.
+            // The arm sets no outage flag: it is not a probe, so
+            // it neither clears nor keeps a declared outage.
+            if entry.kind == UpdateKind::Hotfix {
+                if outage_active {
+                    report.skipped += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        outcome: "skipped".to_string(),
+                        reason: "LLM backend outage declared; fix work waits".to_string(),
+                        sr_id: None,
+                        forward: false,
+                    });
+                    self.record_outcome(
+                        queue,
+                        report.outcomes.last().expect("outcome just pushed"),
+                    )?;
+                    continue;
+                }
+                match &entry.handoff {
+                    Some(record) => {
+                        let reason = record.unknown.clone();
+                        // Rebuild the record through `from_entry`:
+                        // the worker path advances the attempt on
+                        // each re-spawn through it, and the Hotfix
+                        // arm bypasses the worker by design — so
+                        // without the rebuild the record would
+                        // route at attempt 1 forever and the
+                        // escalate-on-spent-cap arm would never
+                        // fire. The rebuild re-derives the writer
+                        // from the lock, which a Hotfix entry never
+                        // holds, so the daemon provenance the router
+                        // set is restored after it.
+                        let mut record = HandoffRecord::from_entry(
+                            entry,
+                            record.kind,
+                            &record.step,
+                            record.tried.clone(),
+                            &record.unknown,
+                            &record.evidence,
+                            record.progress.branch_project.as_deref(),
+                        );
+                        record.worker = "daemon".to_string();
+                        self.stamp_and_route_handoff(
+                            queue,
+                            &observer,
+                            &entry.package,
+                            &reason,
+                            record,
+                            false,
+                            &mut outage_packages,
+                            &mut report,
+                        )?;
+                    }
+                    None => {
+                        report.skipped += 1;
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: entry.package.clone(),
+                            outcome: "skipped".to_string(),
+                            reason: "hotfix entry without a handoff record: the fix work has no instruction to route".to_string(),
+                            sr_id: None,
+                            forward: false,
+                        });
+                        self.record_outcome(
+                            queue,
+                            report.outcomes.last().expect("outcome just pushed"),
+                        )?;
+                    }
+                }
+                continue;
+            }
             // A filing in retry backoff waits: the submitter set
             // the backoff after a transient refusal, so re-running
             // the worker now would rebuild the filing and overwrite
@@ -1161,6 +1254,7 @@ impl<'a> Dispatcher<'a> {
                             &entry.package,
                             &reason,
                             handoff,
+                            true,
                             &mut outage_packages,
                             &mut report,
                         )?;
@@ -1178,6 +1272,7 @@ impl<'a> Dispatcher<'a> {
                                     &entry.package,
                                     &reason,
                                     handoff,
+                                    true,
                                     &mut outage_packages,
                                     &mut report,
                                 )?;
@@ -2048,8 +2143,278 @@ mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
+    /// A worker that records every package it runs, and skips
+    /// each one: the fix-work arm test's witness that the worker
+    /// never sees a Hotfix entry.
+    struct RecordingWorker {
+        called: Mutex<Vec<String>>,
+    }
+
+    impl WorkerRunner for RecordingWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            self.called.lock().unwrap().push(entry.package.clone());
+            WorkerOutcome::Skipped {
+                reason: "test stub: no work".to_string(),
+            }
+        }
+    }
+
+    /// A Hotfix entry as the fix-work router builds it: the record
+    /// starts un-attempted (attempt 0), named by the daemon — the
+    /// first dispatch rebuilds it to attempt 1 through `from_entry`.
+    fn fix_work_entry(package: &str) -> QueueEntry {
+        let mut entry = self::entry(package, UpdateKind::Hotfix);
+        entry.handoff = Some(HandoffRecord::new(
+            HandoffKind::Llm,
+            "fix",
+            HandoffProgress::from_entry(&entry),
+            Vec::new(),
+            "fix the graded finding on obs:42",
+            "verdict FIXABLE by ocr (contributor)",
+            0,
+            "daemon",
+            None,
+        ));
+        entry
+    }
+
     #[test]
-    fn dispatch_respects_concurrency() {
+    fn dispatch_routes_fix_work_first_and_never_runs_the_worker_on_it() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        // Routine first, fix work second — the dispatcher must
+        // still take the fix work first, and the worker must
+        // never see it.
+        queue
+            .add(
+                entry("routine-pkg", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(fix_work_entry("hotfix-pkg"), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = RecordingWorker {
+            called: Mutex::new(Vec::new()),
+        };
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.skipped, 1);
+        // Fix work first.
+        assert_eq!(report.outcomes[0].package, "hotfix-pkg");
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert_eq!(report.outcomes[1].package, "routine-pkg");
+        assert_eq!(report.outcomes[1].outcome, "skipped");
+        // The worker ran only for the Routine entry.
+        assert_eq!(*worker.called.lock().unwrap(), vec!["routine-pkg"]);
+        // The fix-work entry stays pending with its record, for
+        // the next dispatch to route again.
+        let entry = queue.find("hotfix-pkg").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff.is_some());
+        assert_eq!(entry.handoff.as_ref().unwrap().step, "fix");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_hotfix_entry_escalates_when_the_attempt_budget_is_spent() {
+        // A Hotfix entry parks at attempt 1, then routes again at
+        // attempt 2: past the one-re-spawn budget, so the second
+        // routing escalates with the record instead of parking
+        // forever. Unresolvable fix work must escalate, never park
+        // in a loop.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(fix_work_entry("hotfix-pkg"), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = RecordingWorker {
+            called: Mutex::new(Vec::new()),
+        };
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        assert!(worker.called.lock().unwrap().is_empty());
+        let entry = queue.find("hotfix-pkg").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.handoff.as_ref().unwrap().attempt, 1);
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        // The re-parked record routes again: the attempt advances
+        // past the budget, so this run escalates.
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = RecordingWorker {
+            called: Mutex::new(Vec::new()),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes[0].package, "hotfix-pkg");
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(worker.called.lock().unwrap().is_empty());
+        let entry = queue.find("hotfix-pkg").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.handoff.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_skips_a_hotfix_entry_without_a_handoff() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("hotfix-pkg", UpdateKind::Hotfix),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .add(
+                entry("routine-pkg", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = RecordingWorker {
+            called: Mutex::new(Vec::new()),
+        };
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.outcomes[0].package, "hotfix-pkg");
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(report.outcomes[0]
+            .reason
+            .contains("without a handoff record"));
+        assert_eq!(*worker.called.lock().unwrap(), vec!["routine-pkg"]);
+        let entry = queue.find("hotfix-pkg").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_skips_fix_work_while_an_outage_is_declared() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(fix_work_entry("hotfix-pkg"), DedupChecks::none(), &live)
+            .unwrap();
+        queue.declare_llm_outage(now_iso(), 1, &live);
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = RecordingWorker {
+            called: Mutex::new(Vec::new()),
+        };
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes[0].package, "hotfix-pkg");
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(report.outcomes[0].reason.contains("outage"));
+        assert!(worker.called.lock().unwrap().is_empty());
+        // The fix work stays pending with its record, and the
+        // outage stays declared: the skip is not a probe.
+        let entry = queue.find("hotfix-pkg").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff.is_some());
+        assert!(queue.llm_backend_outage().is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_hotfix_routing_never_declares_an_outage() {
+        // Three Hotfix entries routing in one run are three
+        // ordinary fix-work tasks, not backend failures: the
+        // router created their records, so they carry no failure
+        // evidence and must never trip the outage detector. All
+        // three park with their records, and no outage declares.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for package in ["a", "b", "c"] {
+            queue
+                .add(fix_work_entry(package), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        let worker = RecordingWorker {
+            called: Mutex::new(Vec::new()),
+        };
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 3);
+        assert!(worker.called.lock().unwrap().is_empty());
+        assert!(queue.llm_backend_outage().is_none());
+        assert!(queue.llm_outage_packages().is_empty());
+        let posted = client.posted();
+        assert_eq!(
+            posted
+                .iter()
+                .filter(|(_, body)| body.contains("LLM backend outage"))
+                .count(),
+            0,
+            "posted was: {posted:?}"
+        );
+        for package in ["a", "b", "c"] {
+            let found = queue.find(package).unwrap();
+            assert_eq!(found.status, "pending");
+            assert!(found.handoff.is_some());
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]    fn dispatch_respects_concurrency() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);

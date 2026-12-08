@@ -257,7 +257,11 @@ use crate::config::{Config, Priority};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardDecision;
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
-use crate::queue::{now_unix, unreadable_wait, ItemLock, Queue, QueueEntry, ReclaimReport};
+use crate::queue::{
+    now_unix, unreadable_wait, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
+    Queue, QueueEntry, ReclaimReport, UpdateKind,
+};
+use crate::target::Target;
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
@@ -6583,6 +6587,203 @@ pub fn record_pending_verdicts(
     Ok(report)
 }
 
+/// The fix-work route report: how many FIXABLE records were
+/// routed as Hotfix fix work this run.
+#[derive(Debug, Default)]
+pub struct FixWorkRouteReport {
+    /// FIXABLE records whose fix work was enqueued as a Hotfix
+    /// update entry (or would be, in dry-run).
+    pub routed: usize,
+    /// FIXABLE records skipped because an entry for the package
+    /// is already pending, in progress, or escalated.
+    pub already_routed: usize,
+    /// FIXABLE records with no fix work to route: terminal
+    /// records (the submission is gone, so there is nothing to
+    /// fix) and records with no readable package.
+    pub deferred: usize,
+    /// FIXABLE records the queue refused to enqueue (an
+    /// in-flight race between the pre-check and the add).
+    pub skipped: usize,
+}
+
+/// The fix-work router (gap 1, leaf 4): route the fix for a
+/// FIXABLE record as a Hotfix update entry, so the dispatcher
+/// takes it before Routine work in the same run. It runs after
+/// the verdict stage, so the records it routes on are current,
+/// and before the hotfix-arrival notifications. The fix work is
+/// dispatched through the LLM handoff: the entry carries an
+/// `Llm` handoff record naming the fix (step `fix`, the
+/// submission as the unknown), and the dispatcher routes it
+/// (re-spawn while the per-fingerprint budget allows, else
+/// escalate with the record) — the deterministic worker never
+/// runs it. The record starts un-attempted (attempt 0): each
+/// dispatch rebuilds it through `from_entry`, so the attempt
+/// advances once per routing and the escalate arm stays
+/// reachable. Priority is scheduling only: the Hotfix entry still
+/// goes through the review queue and needs its independent
+/// human accept bound to the exact reviewed revision; the
+/// router authorizes nothing.
+///
+/// Membership is the live verdict: a FIXABLE verdict with the
+/// hotfix flag, on a non-terminal record. A record whose update
+/// entry is already pending, in progress, or escalated is
+/// skipped: refreshing it into a Hotfix entry would destroy
+/// the update in flight, so the fix waits for the next cycle.
+/// A record with no readable package defers: without a package
+/// there is nothing to enqueue. The finding text itself is not
+/// on the record (the staged grade's finding is cleared when
+/// the verdict is recorded), so the handoff names the
+/// submission and the stamp key that pins the reviewed content;
+/// the worker re-reads both.
+pub fn route_hotfix_fix_work(
+    queue: &mut Queue,
+    dry_run: &DryRun,
+) -> Result<FixWorkRouteReport, ReviewQueueError> {
+    struct Candidate {
+        reference: String,
+        package: String,
+        grader: String,
+        role: String,
+        stamp_key: Option<String>,
+    }
+    let mut report = FixWorkRouteReport::default();
+    // The candidates are owned before the queue is mutated: the
+    // review view borrows the store, so the route loop cannot
+    // read it while enqueueing.
+    let candidates: Vec<Candidate> = queue
+        .reviews()
+        .iter()
+        .filter(|record| record.verdict.as_deref() == Some("FIXABLE") && record.hotfix)
+        .filter_map(|record| {
+            // A terminal record's submission is gone from the
+            // server: the verdict and the flag are still recorded,
+            // but there is nothing to fix.
+            if record.status == "terminal" {
+                report.deferred += 1;
+                return None;
+            }
+            let package = record
+                .signal_snapshot
+                .as_ref()
+                .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
+                .map(|snapshot| snapshot.package.package)
+                .filter(|package| !package.is_empty());
+            let Some(package) = package else {
+                report.deferred += 1;
+                return None;
+            };
+            Some(Candidate {
+                reference: record.reference.clone(),
+                package,
+                grader: record.verdict_grader.clone(),
+                role: record.verdict_role.clone(),
+                stamp_key: record.stamp_key.clone(),
+            })
+        })
+        .collect();
+    for candidate in &candidates {
+        // A pending or in-progress entry for the package
+        // already carries the fix work, or an update that must
+        // finish first: never refresh it into a Hotfix entry —
+        // the refresh would destroy the update in flight. The
+        // fix waits for the next cycle. An escalated entry that
+        // is not a Hotfix entry is skipped the same way: the
+        // bump it carries must finish first. An escalated
+        // Hotfix entry is dead fix work — no handoff decision
+        // unparks it — so a new grade refreshes it into the
+        // new fix work below instead of waiting on an entry
+        // that never moves.
+        if let Some(existing) = queue.find(&candidate.package) {
+            if existing.status == "pending"
+                || existing.status == "in_progress"
+                || (existing.status == "escalated" && existing.kind != UpdateKind::Hotfix)
+            {
+                report.already_routed += 1;
+                continue;
+            }
+        }
+        let unknown = format!("fix the graded finding on {}", candidate.reference);
+        let evidence = match &candidate.stamp_key {
+            Some(key) => format!(
+                "verdict FIXABLE by {} ({}); stamp key {}",
+                candidate.grader, candidate.role, key
+            ),
+            None => format!(
+                "verdict FIXABLE by {} ({})",
+                candidate.grader, candidate.role
+            ),
+        };
+        let mut entry = QueueEntry::new(
+            &candidate.package,
+            "",
+            "",
+            &candidate.reference,
+            &Target::default(),
+            UpdateKind::Hotfix,
+        );
+        // The record starts un-attempted: no routing has faced
+        // this unknown yet, so the first dispatch rebuilds it to
+        // attempt 1 through `from_entry` (see the Hotfix arm in
+        // the dispatcher). A record that started at 1 would route
+        // at 1 forever — the arm bypasses the worker rebuild — and
+        // the escalate-on-spent-cap arm would never fire. The
+        // record names its creator: the daemon routes the fix
+        // work, and no worker lock exists to name.
+        let handoff = HandoffRecord::new(
+            HandoffKind::Llm,
+            "fix",
+            HandoffProgress::from_entry(&entry),
+            Vec::new(),
+            &unknown,
+            &evidence,
+            0,
+            "daemon",
+            None,
+        );
+        entry.handoff = Some(handoff);
+        match queue.add(entry, DedupChecks::none(), dry_run) {
+            Ok(Some(_)) => {
+                eprintln!(
+                    "review queue: routed fix work for {} ({}) as a Hotfix entry",
+                    candidate.package, candidate.reference
+                );
+                report.routed += 1;
+            }
+            Ok(None) => {
+                if dry_run.enabled() {
+                    // Dry-run refused the enqueue: the fix work
+                    // would route, nothing was written.
+                    eprintln!(
+                        "review queue: would route fix work for {} ({}) as a Hotfix entry",
+                        candidate.package, candidate.reference
+                    );
+                    report.routed += 1;
+                } else {
+                    // An in-flight race between the pre-check and
+                    // the add: the fix waits for the next cycle.
+                    report.skipped += 1;
+                }
+            }
+            Err(e) => return Err(ReviewQueueError(e.to_string())),
+        }
+    }
+    if report.routed > 0 || report.already_routed > 0 || report.deferred > 0 || report.skipped > 0 {
+        eprintln!(
+            "review queue: fix-work routing: {} routed, {} already routed, {} deferred, {} skipped",
+            report.routed, report.already_routed, report.deferred, report.skipped
+        );
+    }
+    // The router saves its own mutations, like the watcher and
+    // the verdict stage: without it the entries would live only
+    // in memory until the dispatcher's end-of-batch save — and
+    // in report-only mode there is no dispatcher, so they would
+    // be lost and re-routed next run.
+    if report.routed > 0 {
+        queue.save(dry_run).map_err(|e| ReviewQueueError(e.0))?;
+    }
+    Ok(report)
+}
+
 /// One human-tier item in the run report (step 4): the ref, the
 /// tier, the signal snapshot, the ruleset version, and the exact
 /// question for the human.
@@ -11766,6 +11967,341 @@ mod tests {
         assert_eq!(record.verdict_grader, "ocr");
         assert!(record.hold);
         assert!(record.hotfix);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    fn fixable_record(reference: &str, package: &str) -> ReviewRecord {
+        let mut record = review_record(reference);
+        record.verdict = Some("FIXABLE".to_string());
+        record.verdict_role = "contributor".to_string();
+        record.verdict_grader = "ocr".to_string();
+        record.stamp_key = Some("a".repeat(64));
+        record.hold = true;
+        record.hotfix = true;
+        let mut snapshot = SignalSnapshot::unknown(Vec::new());
+        snapshot.package.package = package.to_string();
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        record
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_routes_a_fixable_record_as_a_hotfix_entry() {
+        let path = tmp_path("fix-work-routes-fixable");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        // A Routine entry already pending: the Hotfix fix work
+        // must jump ahead of it in dispatch order.
+        store
+            .add(
+                QueueEntry::new(
+                    "bar",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 1);
+        assert_eq!(report.already_routed, 0);
+        assert_eq!(report.deferred, 0);
+        assert_eq!(report.skipped, 0);
+        let entry = store.find("foo").unwrap();
+        assert_eq!(entry.kind, UpdateKind::Hotfix);
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.source, "obs:42");
+        let handoff = entry.handoff.as_ref().unwrap();
+        assert_eq!(handoff.kind, HandoffKind::Llm);
+        assert_eq!(handoff.step, "fix");
+        assert_eq!(handoff.worker, "daemon");
+        assert_eq!(handoff.unknown, "fix the graded finding on obs:42");
+        assert_eq!(handoff.fingerprint, "fix:fix the graded finding on obs:42");
+        // The record starts un-attempted: the first routing is
+        // attempt 1, so the attempt budget counts routings.
+        assert_eq!(handoff.attempt, 0);
+        // The Hotfix entry jumps ahead of the Routine one, and
+        // stays ahead when the scan cursor already passed it
+        // (the rotation pins urgent entries).
+        let pending = store.pending();
+        assert_eq!(pending[0].package, "foo");
+        assert_eq!(pending[1].package, "bar");
+        store.set_scan_cursor(Some("foo".to_string()));
+        let config = Config::default();
+        let rotated = store.pending_prioritized_rotated(&config, 0);
+        assert_eq!(rotated[0].package, "foo");
+        assert_eq!(rotated[1].package, "bar");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_skips_non_fixable_and_terminal_records() {
+        let path = tmp_path("fix-work-skips-non-fixable");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut pass = fixable_record("obs:1", "pass-pkg");
+        pass.verdict = Some("PASS".to_string());
+        pass.hotfix = false;
+        pass.hold = false;
+        store.reviews_mut().push(pass);
+        let mut block = fixable_record("obs:2", "block-pkg");
+        block.verdict = Some("BLOCK".to_string());
+        block.hotfix = false;
+        block.hold = false;
+        store.reviews_mut().push(block);
+        let mut terminal = fixable_record("obs:3", "term-pkg");
+        terminal.status = "terminal".to_string();
+        store.reviews_mut().push(terminal);
+        let mut no_snapshot = fixable_record("obs:4", "nosnap-pkg");
+        no_snapshot.signal_snapshot = None;
+        store.reviews_mut().push(no_snapshot);
+        store.reviews_mut().push(fixable_record("obs:5", ""));
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 0);
+        assert_eq!(report.deferred, 3);
+        assert_eq!(report.skipped, 0);
+        for package in ["pass-pkg", "block-pkg", "term-pkg", "nosnap-pkg"] {
+            assert!(store.find(package).is_none(), "{package}");
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_skips_a_package_with_an_entry_in_flight() {
+        let path = tmp_path("fix-work-skips-in-flight");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        for package in ["foo", "esc"] {
+            store
+                .add(
+                    QueueEntry::new(
+                        package,
+                        "1.9",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        store.escalate("esc", "test escalation", &live).unwrap();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        store.reviews_mut().push(fixable_record("obs:43", "esc"));
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 2);
+        assert_eq!(report.deferred, 0);
+        assert_eq!(report.skipped, 0);
+        // Neither entry was refreshed into a Hotfix entry.
+        assert_eq!(store.find("foo").unwrap().kind, UpdateKind::Routine);
+        assert!(store.find("foo").unwrap().handoff.is_none());
+        assert_eq!(store.find("esc").unwrap().kind, UpdateKind::Routine);
+        assert_eq!(store.find("esc").unwrap().status, "escalated");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_refreshes_a_done_entry_with_the_handoff() {
+        let path = tmp_path("fix-work-refreshes-done");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        store.set_status("foo", "done", &live).unwrap();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 1);
+        let entry = store.find("foo").unwrap();
+        assert_eq!(entry.kind, UpdateKind::Hotfix);
+        assert_eq!(entry.status, "pending");
+        let handoff = entry.handoff.as_ref().unwrap();
+        assert_eq!(handoff.kind, HandoffKind::Llm);
+        assert_eq!(handoff.step, "fix");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_reroutes_an_escalated_hotfix_entry_on_new_content() {
+        // An escalated Hotfix entry is dead fix work: no handoff
+        // decision unparks it, so a new grade under a new stamp
+        // key refreshes it into the new fix work instead of
+        // dropping the grade while the entry stands.
+        let path = tmp_path("fix-work-reroutes-escalated-hotfix");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::default(),
+            UpdateKind::Hotfix,
+        );
+        entry.handoff = Some(HandoffRecord::new(
+            HandoffKind::Llm,
+            "fix",
+            HandoffProgress::from_entry(&entry),
+            Vec::new(),
+            "fix the graded finding on obs:42",
+            &format!(
+                "verdict FIXABLE by ocr (contributor); stamp key {}",
+                "b".repeat(64)
+            ),
+            0,
+            "daemon",
+            None,
+        ));
+        store.add(entry, DedupChecks::none(), &live).unwrap();
+        let old = HandoffRecord::new(
+            HandoffKind::Llm,
+            "fix",
+            HandoffProgress::default(),
+            Vec::new(),
+            "fix the graded finding on obs:42",
+            &format!(
+                "verdict FIXABLE by ocr (contributor); stamp key {}",
+                "b".repeat(64)
+            ),
+            2,
+            "daemon",
+            None,
+        );
+        store
+            .escalate_with_handoff("foo", "fix work needs judgment", Some(old), &live)
+            .unwrap();
+        let mut record = fixable_record("obs:42", "foo");
+        record.fix_work_routed_key = Some("b".repeat(64));
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 1);
+        assert_eq!(report.already_routed, 0);
+        let entry = store.find("foo").unwrap();
+        assert_eq!(entry.kind, UpdateKind::Hotfix);
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.escalation_reason, None);
+        assert_eq!(entry.escalated_at, None);
+        let handoff = entry.handoff.as_ref().unwrap();
+        assert_eq!(handoff.attempt, 0);
+        assert!(handoff.evidence.contains(&"a".repeat(64)));
+        assert!(!handoff.evidence.contains(&"b".repeat(64)));
+        let record = store
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:42")
+            .unwrap();
+        assert_eq!(record.fix_work_routed_key, Some("a".repeat(64)));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_skips_a_pending_hotfix_entry() {
+        // A pending Hotfix entry still carries live fix work: a
+        // new grade waits for it to route instead of refreshing
+        // it away.
+        let path = tmp_path("fix-work-skips-pending-hotfix");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::default(),
+            UpdateKind::Hotfix,
+        );
+        entry.handoff = Some(HandoffRecord::new(
+            HandoffKind::Llm,
+            "fix",
+            HandoffProgress::from_entry(&entry),
+            Vec::new(),
+            "fix the graded finding on obs:42",
+            &format!(
+                "verdict FIXABLE by ocr (contributor); stamp key {}",
+                "b".repeat(64)
+            ),
+            0,
+            "daemon",
+            None,
+        ));
+        store.add(entry, DedupChecks::none(), &live).unwrap();
+        let mut record = fixable_record("obs:42", "foo");
+        record.fix_work_routed_key = Some("b".repeat(64));
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 1);
+        let entry = store.find("foo").unwrap();
+        assert_eq!(entry.kind, UpdateKind::Hotfix);
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.handoff.as_ref().unwrap().attempt, 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_dry_run_routes_nothing() {
+        let path = tmp_path("fix-work-dry-run");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let report = route_hotfix_fix_work(&mut store, &dry).unwrap();
+        assert_eq!(report.routed, 1);
+        assert!(store.find("foo").is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
