@@ -537,7 +537,6 @@ impl<'a> Worker<'a> {
         branch_project: Option<&str>,
     ) -> WorkerOutcome {
         match map_failure_to_outcome(e, what, forge) {
-            WorkerOutcome::AuthRejected { .. } => map_failure_to_outcome(e, what, forge),
             WorkerOutcome::Escalated { reason, .. } => WorkerOutcome::Escalated {
                 handoff: Some(HandoffRecord::from_entry(
                     entry,
@@ -550,6 +549,9 @@ impl<'a> Worker<'a> {
                 )),
                 reason,
             },
+            // Anything else the mapper returns (an auth failure)
+            // passes through unchanged: the mapped outcome is
+            // computed once, and every arm is reachable.
             other => other,
         }
     }
@@ -3048,6 +3050,56 @@ mod tests {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Gitea);
                 assert!(reason.contains("GEECTL_GITEA_TOKEN"), "{reason}");
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn escalate_failure_maps_once_and_attaches_the_handoff() {
+        // The failure maps to its outcome once: a non-auth
+        // failure escalates with the handoff record for the
+        // step attached, and an auth failure stays run-level
+        // (`AuthRejected`, no record) — the batch stops instead
+        // of escalating one package.
+        let dry = DryRun::new(false);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = entry("foo");
+        let err = GeectlError::new(ErrorKind::NetworkError, "transport error");
+        match worker.escalate_failure(
+            &entry,
+            &err,
+            "open-SR check failed for foo",
+            AuthForge::Obs,
+            "dedup",
+            None,
+        ) {
+            WorkerOutcome::Escalated { reason, handoff } => {
+                assert!(reason.contains("open-SR check failed for foo"), "{reason}");
+                let record = handoff.expect("escalation carries a handoff record");
+                assert_eq!(record.step, "dedup");
+                assert_eq!(record.kind, HandoffKind::Llm);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        let auth_err = GeectlError::new(
+            ErrorKind::AuthFailed,
+            "set GEECTL_OBS_USERNAME and GEECTL_OBS_PASSWORD",
+        );
+        match worker.escalate_failure(
+            &entry,
+            &auth_err,
+            "open-SR check failed for foo",
+            AuthForge::Obs,
+            "dedup",
+            None,
+        ) {
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                assert_eq!(forge, AuthForge::Obs);
+                assert!(reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }

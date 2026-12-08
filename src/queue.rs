@@ -491,8 +491,8 @@ impl HandoffRecord {
     /// `unknown`: progress refs from the entry, the branch project
     /// from the plan when one resolved, and the attempt number for
     /// this unknown — one past the stored record's attempt when the
-    /// fingerprint matches (the same unknown again), else the first
-    /// attempt. The worker identity is the entry's lock holder when
+    /// fingerprint matches (the same unknown again), saturating at
+    /// the u32 ceiling, else the first attempt. The worker identity is the entry's lock holder when
     /// the entry is locked, else `worker`. The time remainder is the
     /// stored record's remainder decayed by the time since its
     /// `at`, else the remainder of the item's reclaim window from
@@ -509,7 +509,7 @@ impl HandoffRecord {
     ) -> Self {
         let fingerprint = Self::fingerprint_for(step, unknown);
         let attempt = match &entry.handoff {
-            Some(record) if record.fingerprint == fingerprint => record.attempt + 1,
+            Some(record) if record.fingerprint == fingerprint => record.attempt.saturating_add(1),
             _ => 1,
         };
         let mut progress = HandoffProgress::from_entry(entry);
@@ -1235,7 +1235,7 @@ where
 
 /// A declared LLM-backend outage (the stop-gap): the backend was
 /// seen failing across distinct packages, so LLM dispatch is
-/// paused until a probe run completes without routing a handoff.
+/// paused until a probe run completes cleanly.
 /// Persisted in the queue store, so the pause and the single
 /// outage notification survive a daemon restart: a re-declaration
 /// (and a second notification) needs a new detection after a clear,
@@ -5477,6 +5477,41 @@ mod tests {
             None,
         );
         assert_eq!(other.attempt, 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_record_attempt_saturates_at_the_u32_ceiling() {
+        // A stored record at u32::MAX for the same unknown: the
+        // next attempt saturates instead of overflowing — a
+        // debug panic, a release wrap to zero.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let entry = q.find("foo").unwrap().clone();
+        let mut stored = entry.clone();
+        let mut record = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        record.attempt = u32::MAX;
+        stored.handoff = Some(record);
+        let second = HandoffRecord::from_entry(
+            &stored,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        assert_eq!(second.attempt, u32::MAX);
         drop(q);
         let _ = fs::remove_file(&path);
     }

@@ -553,7 +553,9 @@ impl<'a> Dispatcher<'a> {
         // notification names the outage (see the trip check at the
         // loop bottom). While an outage is declared (durable flag,
         // read at run start), the run probes with one item only; a
-        // probe that completes without routing a handoff clears it.
+        // probe that completes cleanly clears it — an Escalated
+        // outcome, with or without a handoff record, keeps it
+        // declared.
         let mut outage_packages: std::collections::HashSet<String> =
             queue.llm_outage_packages().clone();
         let mut outage_active = queue.llm_backend_outage().is_some();
@@ -1055,10 +1057,12 @@ impl<'a> Dispatcher<'a> {
                 .cloned()
                 .unwrap_or_else(|| entry.clone());
             report.dispatched += 1;
-            // Whether this entry routed a handoff record: the
-            // outage stop-gap reads it below (a probe clears the
-            // outage only by completing without one).
-            let mut routed_handoff = false;
+            // Whether this entry's outcome keeps a declared
+            // outage declared: a routed handoff record, or an
+            // escalation without one. The outage stop-gap reads
+            // it below (a probe clears the outage only by
+            // completing cleanly).
+            let mut keeps_outage = false;
             // No pre-mark: the entry stays `pending` while the worker
             // runs (see the module docs — a crash mid-run leaves it
             // pending, so the next run retries it).
@@ -1149,7 +1153,7 @@ impl<'a> Dispatcher<'a> {
                         // by kind and remaining budget (the LLM-side
                         // takeover, or the human escalation when the
                         // attempts or allocation are spent).
-                        routed_handoff = true;
+                        keeps_outage = true;
                         let reason = handoff.unknown.clone();
                         self.stamp_and_route_handoff(
                             queue,
@@ -1167,7 +1171,7 @@ impl<'a> Dispatcher<'a> {
                                 // The stop carries a handoff record:
                                 // route it like a stuck one, by kind
                                 // and remaining budget.
-                                routed_handoff = true;
+                                keeps_outage = true;
                                 self.stamp_and_route_handoff(
                                     queue,
                                     &observer,
@@ -1179,6 +1183,10 @@ impl<'a> Dispatcher<'a> {
                                 )?;
                             }
                             None => {
+                                // No handoff record, but still an
+                                // escalation, not a clean completion:
+                                // the probe keeps the outage declared.
+                                keeps_outage = true;
                                 queue.escalate(&entry.package, &reason, self.dry_run)?;
                                 report.escalated += 1;
                                 report.outcomes.push(DispatchEntryOutcome {
@@ -1308,9 +1316,9 @@ impl<'a> Dispatcher<'a> {
             // not a status — a recorded outcome needs no lock.
             queue.unlock_entry(&entry.package, self.dry_run)?;
             // LLM-backend outage stop-gap: the probe clears the
-            // outage only by completing without routing a handoff —
-            // a routed handoff (any kind) keeps it declared, and
-            // the parked items keep their records. Distinct
+            // outage only by completing cleanly — a routed handoff
+            // (any kind) or an escalation without one keeps it
+            // declared, and the parked items keep their records. Distinct
             // LLM-kind handoffs across distinct packages declare it:
             // the shared backend is down, not the items — so LLM
             // dispatch pauses and one outage escalation names the
@@ -1318,7 +1326,7 @@ impl<'a> Dispatcher<'a> {
             // is not a per-item escalation and never re-escalates
             // on return: the next dispatch re-drives it with its
             // record through the normal loop.
-            if outage_active && !routed_handoff {
+            if outage_active && !keeps_outage {
                 // Declaring notifies; clearing must too, or the
                 // operator is told the backend is down and never
                 // told it is back.
@@ -1329,9 +1337,7 @@ impl<'a> Dispatcher<'a> {
                     .notifier()
                     .notify(&NotifyEvent::llm_backend_back(&cleared_at));
                 if self.dry_run.live() {
-                    eprintln!(
-                        "LLM backend back: probe completed without a handoff; resuming LLM dispatch"
-                    );
+                    eprintln!("LLM backend back: probe completed cleanly; resuming LLM dispatch");
                 }
             } else if !outage_active && outage_packages.len() >= self.config.llm_outage_packages {
                 let declared_at = now_iso();
@@ -5990,6 +5996,66 @@ mod tests {
                 .iter()
                 .all(|(_, body)| !body.contains("LLM backend outage")),
             "a failing probe re-notifies nothing"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A worker that escalates with no handoff record: the stop
+    /// the dispatcher handles without routing a record.
+    struct EscalatedWithoutHandoffWorker;
+
+    impl WorkerRunner for EscalatedWithoutHandoffWorker {
+        fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            WorkerOutcome::Escalated {
+                reason: "devel version check failed for foo: transport error".to_string(),
+                handoff: None,
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_probe_escalated_without_handoff_keeps_declared_outage() {
+        // The probe escalates without a handoff record: it did
+        // not complete cleanly, so the outage stays declared and
+        // no recovery notification fires — an escalation keeps
+        // it declared with or without a record.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.declare_llm_outage(now_iso(), 3, &live);
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let client = Arc::new(FakeHttpClient::new().with_post("https://discord.example/hook", ""));
+        queue.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        ));
+        let worker = EscalatedWithoutHandoffWorker;
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.escalated, 1);
+        assert!(queue.llm_backend_outage().is_some());
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert!(
+            client
+                .posted()
+                .iter()
+                .all(|(_, body)| !body.contains("LLM backend back")),
+            "an escalated probe notifies no recovery: {:?}",
+            client.posted()
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

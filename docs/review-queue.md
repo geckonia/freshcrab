@@ -495,8 +495,7 @@ reviewers decline.
   A mechanical unknown for the LLM re-spawns the worker with the
   record instead of escalating (one re-spawn per unknown by default);
   an LLM-backend outage pauses LLM dispatch with one outage
-  escalation, and a probe run that completes without routing a
-  handoff resumes it.
+  escalation, and a probe run that completes cleanly resumes it.
 
 ## Notifications
 

@@ -509,7 +509,7 @@ processes or machines
    version arrives. When the LLM backend itself is down — LLM handoffs across
    distinct packages, accumulated across runs — LLM dispatch pauses,
    parked items keep their records, and one outage escalation names
-   the outage; a probe run that completes without routing a handoff
+   the outage; a probe run that completes cleanly
    resumes dispatch.
 3. **Dispatcher** (`src/dispatcher.rs`). Picks pending entries
    (security first, respecting the concurrency limit and the daily SR
