@@ -78,15 +78,22 @@ forge and run no timed or threshold cleanup.
 # The forges the daemon polls each cycle. An entry may carry the
 # instance label after a colon — `obs:api.opensuse.org` — and the
 # queue handle keys on it (`obs:api.opensuse.org:<id>`); a bare
-# entry keys on the forge name. Only `obs` and `gitea` take an
-# instance. A label never contains a colon, so an instance whose
-# URL carries a port is addressed by its geectl alias, or by a
-# bare entry. Empty (the default) polls no forge; a newly listed
-# forge is picked up on the next poll cycle, no restart.
+# entry keys on the forge name. `obs`, `gitea`, `github`, and
+# `gitlab` take an instance; the GitHub label is the host
+# (`github.com` by default, an Enterprise host otherwise) and the
+# GitLab label is the host (`gitlab.com` by default). One GitHub
+# host and one GitLab host per deployment: a single instance per
+# forge, one token each. A label never contains a colon, so an
+# instance whose URL carries a port is addressed by its geectl
+# alias, or by a bare entry. Empty (the default) polls no forge; a
+# newly listed forge is picked up on the next poll cycle, no
+# restart.
 forges:
   - obs:api.opensuse.org
   - gitea:src.opensuse.org
   - bugwarden
+  - github
+  - gitlab
 
 # The Bugzilla search the bugwarden source polls (quicksearch text,
 # e.g. a product/component query). Empty (the default) leaves the
@@ -101,6 +108,14 @@ bugzilla_search: product:openSUSE Tumbleweed
 # polls nothing.
 bugzilla_assignees:
   - someone@example.com
+
+# The GitHub repos the GitHub source polls (`owner/repo`
+# spellings). Required for the GitHub source: a GitHub entry with
+# no repos polls nothing. Each entry is validated at load; an
+# entry that is not `owner/repo` fails the config. GitLab needs no
+# list: it polls the instance-wide open merge request list.
+github_repos:
+  - geckonia/freshcrab
 
 # The cleanup timer interval in hours. 168 (the default) runs it
 # weekly; 0 disables the timer; the threshold trigger still works.
@@ -122,7 +137,55 @@ planner:
 
 The Bugzilla API key is not a config key: it comes from
 `BUGZILLA_API_KEY` in the environment or a mounted secret, and
-public reads work without one.
+public reads work without one. The GitHub and GitLab tokens are
+the same: `GITHUB_TOKEN` and `GITLAB_TOKEN` in the environment or
+a mounted secret, read once per cycle. Empty or unset reads the
+forge unconfigured: the poll report names the gap and nothing is
+polled. The tokens are never logged, never stored in the queue,
+and never appear in an error.
+
+## GitHub and GitLab discovery
+
+The daemon polls GitHub and GitLab directly over the shared HTTP
+client — no client crate, no geectl leaf — once per poll cycle
+(`planner.poll_interval_seconds`, 600 seconds by default). The
+handles are `github:<instance>:<owner>/<repo>#<number>` and
+`gitlab:<instance>:<project-id>!<iid>`; the record references are
+`github:<owner>/<repo>#<number>` and
+`gitlab:<project-path>!<iid>`.
+
+The GitHub source reads the acting identity once per cycle
+(`GET /user`) and one open pull request list per configured repo
+(`GET /repos/{owner}/{repo}/pulls?state=open`). The GitLab source
+reads the acting identity once per cycle and the instance-wide open
+merge request list (`GET /merge_requests?state=opened&scope=all`);
+`scope=all` is required because the default scope is the acting
+user's own merge requests. The lists carry author, assignees, and
+review asks, so the discovery legs need no per-row detail read; a
+GitHub team ask is re-verified per row through the membership read
+(`GET /orgs/{org}/teams/{team}/memberships/{username}`), cached
+per team per cycle. The search APIs are not used.
+
+Each list page asks for at most 100 rows (`per_page` is capped at
+100: both forges cap it there and silently serve 100 for a larger
+value). A page that arrives full continues onto the next page; the
+poll is capped at 10 pages shared across the repos, and hitting the
+page cap — or more in-scope items arriving than the limit takes —
+reports truncated, never a complete list. A 404 on one
+GitHub repo skips that repo with a warning and the poll continues;
+a rejected token fails the poll for that forge and the other forges
+still poll. A 429 reads Down with a fixed string and the poll
+retries next cycle; pacing relies on the cycle cadence and the page
+cap, not on remaining-quota reads. A malformed response reads
+`WrongResponse` with a fixed description, never forge text.
+
+GitHub and GitLab records are discovery-only: the poll ingests
+them as review records (open stays open, and a polled item with
+another status is terminal; re-discovery updates the record in
+place), but they
+carry no binding and the acting stages refuse them, so they are
+visible in the queue but never acted on. The act surface is
+follow-up work.
 
 ## Run the daemon
 
@@ -385,7 +448,7 @@ tags only.
 ## Credentials
 
 Secrets stay outside the image. OBS credentials (oscrc) and the GitHub
-token are injected at run time:
+and GitLab tokens are injected at run time:
 
 - **In the container:** mount a file or pass environment variables,
   e.g. `podman run --rm -v "$HOME/.config/osc:/root/.config/osc:ro"
@@ -411,6 +474,13 @@ podman run --rm -e OSC_USERNAME=scarabeus_iv -e OSC_PASSWORD=... \
 Logging excludes the values. Without them the dedup check fails
 closed as above, and any live filing attempt fails loudly instead of
 filing anonymously.
+
+The GitHub and GitLab tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN`) are
+passed the same way (`-e GITHUB_TOKEN=...`). Without a token the
+forge registers inert and polls nothing; without the repo list the
+GitHub source does the same. A rejected token fails the poll for
+that forge with a fixed "token rejected" string and the other
+forges still poll.
 
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
