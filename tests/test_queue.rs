@@ -80,6 +80,7 @@ fn add_and_deduplicate() {
             ),
             DedupChecks {
                 devel_version: Some(&devel),
+                devel_package: None,
                 has_open_sr: None,
             },
             &live_run
@@ -100,6 +101,7 @@ fn add_and_deduplicate() {
             ),
             DedupChecks {
                 devel_version: None,
+                devel_package: None,
                 has_open_sr: Some(&has_sr),
             },
             &live_run
@@ -121,6 +123,7 @@ fn add_and_deduplicate() {
             ),
             DedupChecks {
                 devel_version: Some(&devel_behind),
+                devel_package: None,
                 has_open_sr: Some(&no_sr),
             },
             &live_run
