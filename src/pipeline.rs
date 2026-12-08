@@ -402,6 +402,21 @@ pub fn run_pipeline_once(
                 }
             })
         };
+        // The devel-package lookup names the renamed target for the
+        // open-SR check: the submit request targets the devel
+        // project under the devel name, so the Factory name misses
+        // an open SR for a renamed target. A failed lookup falls
+        // back to the Factory name (fail-open, like the
+        // devel-version check above): the check still runs, just
+        // under the old name.
+        let devel_package = |pkg: &str| match obs.devel_project(FACTORY_PROJECT, pkg) {
+            Ok(Some((_, package))) => Some(package),
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("warning: devel package lookup failed for {pkg}: {e}");
+                None
+            }
+        };
         if let Err(e) = queue.add(
             QueueEntry::new(
                 package,
@@ -413,6 +428,7 @@ pub fn run_pipeline_once(
             ),
             DedupChecks {
                 devel_version: Some(&devel_version),
+                devel_package: Some(&devel_package),
                 has_open_sr: Some(&has_open_sr),
             },
             dry_run,

@@ -1106,6 +1106,11 @@ pub fn now_unix() -> u64 {
 /// Maps a package to the devel project's version of it (or None when the
 /// devel project is unknown). Used by `Queue::add` for deduplication.
 pub type DevelVersionCheck<'a> = dyn Fn(&str) -> Option<String> + 'a;
+/// Maps a package to the devel project's name for it (or None when
+/// the devel project is unknown). Used by `Queue::add` for
+/// deduplication: the open-SR check names the devel package, since
+/// the submit request targets the devel project under the devel name.
+pub type DevelPackageCheck<'a> = dyn Fn(&str) -> Option<String> + 'a;
 /// Reports whether an open submit request targets a package. Used by
 /// `Queue::add` for deduplication. Returns an error when the check
 /// itself fails: a non-auth failure (e.g. a transport error) is
@@ -1116,10 +1121,11 @@ pub type DevelVersionCheck<'a> = dyn Fn(&str) -> Option<String> + 'a;
 /// fails loudly instead of silently skipping every candidate.
 pub type OpenSrCheck<'a> = dyn Fn(&str) -> Result<bool, GeectlError> + 'a;
 
-/// The dedup checkers for `Queue::add`. Both are optional; a missing
+/// The dedup checkers for `Queue::add`. All are optional; a missing
 /// checker skips that check.
 pub struct DedupChecks<'a> {
     pub devel_version: Option<&'a DevelVersionCheck<'a>>,
+    pub devel_package: Option<&'a DevelPackageCheck<'a>>,
     pub has_open_sr: Option<&'a OpenSrCheck<'a>>,
 }
 
@@ -1128,6 +1134,7 @@ impl<'a> DedupChecks<'a> {
     pub fn none() -> Self {
         DedupChecks {
             devel_version: None,
+            devel_package: None,
             has_open_sr: None,
         }
     }
@@ -1708,10 +1715,13 @@ impl Queue {
     /// Add an update, unless a deduplication check says to skip it.
     ///
     /// `dedup` carries the checkers: `devel_version` maps a package to
-    /// the devel project's version (or None); `has_open_sr` reports
-    /// whether an open submit request targets the package. Either may be
-    /// None (that check is skipped). Returns the entry, or None when the
-    /// package was skipped.
+    /// the devel project's version (or None); `devel_package` maps a
+    /// package to the devel project's name for it (or None) — the
+    /// open-SR check queries that name when present, since the submit
+    /// request targets the devel project under the devel name;
+    /// `has_open_sr` reports whether an open submit request targets the
+    /// package. Any may be None (that check is skipped). Returns the
+    /// entry, or None when the package was skipped.
     ///
     /// When the open-SR check itself errors with anything but an auth
     /// failure, the package is skipped (fail-closed) rather than
@@ -1779,7 +1789,16 @@ impl Queue {
             }
         }
         if let Some(check) = dedup.has_open_sr {
-            match check(&entry.package) {
+            // The check names the devel package: the submit request
+            // targets the devel project under the devel name, so the
+            // Factory name misses an open SR for a renamed target.
+            // Without a devel lookup the Factory name is queried, as
+            // before.
+            let sr_package = dedup
+                .devel_package
+                .and_then(|lookup| lookup(&entry.package))
+                .unwrap_or_else(|| entry.package.clone());
+            match check(&sr_package) {
                 Ok(true) => {
                     dry_run.note(&format!(
                         "would-skip {}: open submit request already targets it",
@@ -3133,6 +3152,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: Some(&devel),
+                    devel_package: None,
                     has_open_sr: None
                 },
                 &live()
@@ -3152,6 +3172,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: Some(&devel_newer),
+                    devel_package: None,
                     has_open_sr: None,
                 },
                 &live(),
@@ -3178,6 +3199,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: Some(&devel),
+                    devel_package: None,
                     has_open_sr: None
                 },
                 &live()
@@ -3204,6 +3226,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: Some(&devel),
+                    devel_package: None,
                     has_open_sr: None
                 },
                 &live()
@@ -3230,12 +3253,85 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: None,
+                    devel_package: None,
                     has_open_sr: Some(&has_sr)
                 },
                 &live()
             )
             .unwrap()
             .is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_sr_check_names_renamed_devel_package() {
+        // The open-SR check names the devel package: the submit
+        // request targets the devel project under the devel name, so
+        // the Factory name misses an open SR for a renamed target.
+        // The open SR exists only under the devel name: a check
+        // under the Factory name would return false and queue the
+        // entry.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let devel_package = |pkg: &str| {
+            if pkg == "foo" {
+                Some("foo-renamed".to_string())
+            } else {
+                None
+            }
+        };
+        let has_sr = |pkg: &str| Ok(pkg == "foo-renamed");
+        assert!(q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks {
+                    devel_version: None,
+                    devel_package: Some(&devel_package),
+                    has_open_sr: Some(&has_sr),
+                },
+                &live()
+            )
+            .unwrap()
+            .is_none());
+        assert!(q.entries().is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_sr_check_falls_back_to_factory_name_without_devel_name() {
+        // Without a devel name the Factory name is queried, as
+        // before: the lookup returning None keeps the old behaviour.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let devel_package = |_pkg: &str| None;
+        let has_sr = |pkg: &str| Ok(pkg == "foo");
+        assert!(q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks {
+                    devel_version: None,
+                    devel_package: Some(&devel_package),
+                    has_open_sr: Some(&has_sr),
+                },
+                &live()
+            )
+            .unwrap()
+            .is_none());
+        assert!(q.entries().is_empty());
         let _ = fs::remove_file(&path);
     }
 
@@ -3256,6 +3352,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: None,
+                    devel_package: None,
                     has_open_sr: Some(&has_sr)
                 },
                 &live()
@@ -4020,6 +4117,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: Some(&devel),
+                    devel_package: None,
                     has_open_sr: None,
                 },
                 &dry_run
@@ -4044,6 +4142,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: None,
+                    devel_package: None,
                     has_open_sr: Some(&has_sr),
                 },
                 &dry_run
@@ -4333,6 +4432,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: None,
+                    devel_package: None,
                     has_open_sr: Some(&has_sr)
                 },
                 &live()
@@ -4368,6 +4468,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: None,
+                    devel_package: None,
                     has_open_sr: Some(&has_sr),
                 },
                 &live(),
@@ -5796,6 +5897,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: Some(&devel),
+                    devel_package: None,
                     has_open_sr: Some(&has_open_sr),
                 },
                 &live(),
@@ -5853,6 +5955,7 @@ mod tests {
                 ),
                 DedupChecks {
                     devel_version: Some(&devel),
+                    devel_package: None,
                     has_open_sr: Some(&has_open_sr),
                 },
                 &live(),
