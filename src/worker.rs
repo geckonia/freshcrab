@@ -96,6 +96,10 @@ pub struct UpdatePlan {
     /// Leap plan: a maintenance incident has no devel project and no
     /// SR.
     pub devel_project: Option<String>,
+    /// The devel package the SR targets (Factory only): the package
+    /// name in the devel project, which can differ from the entry
+    /// package after a rename. None for a Leap plan.
+    pub devel_package: Option<String>,
     /// The OBS home project the branch lives in. None when it could not
     /// be resolved (no `home_project` in config, no OBS credentials):
     /// the plan is still built and logged, but no SR payload can be
@@ -631,7 +635,12 @@ impl<'a> Worker<'a> {
         let branch_project = self.resolve_branch_project();
         // 5. Build the plan (validates the CVE changelog rule for
         // security entries).
-        let plan = match self.build_plan(entry, Some(&devel_project), branch_project.clone()) {
+        let plan = match self.build_plan(
+            entry,
+            Some(&devel_project),
+            Some(&devel_package),
+            branch_project.clone(),
+        ) {
             Ok(plan) => plan,
             Err(e) => {
                 return self.escalate(entry, "plan", e.0, branch_project.as_deref());
@@ -860,7 +869,7 @@ impl<'a> Worker<'a> {
         let branch_project = instance.map(|i| i.target_project.clone());
         // 3. Build the plan (validates the CVE changelog rule for
         // security entries). A Leap plan has no devel project.
-        let plan = match self.build_plan(entry, None, branch_project.clone()) {
+        let plan = match self.build_plan(entry, None, None, branch_project.clone()) {
             Ok(plan) => plan,
             Err(e) => {
                 return self.escalate(entry, "plan", e.0, branch_project.as_deref());
@@ -1319,8 +1328,45 @@ impl<'a> Worker<'a> {
         // payload's dotted source package
         // (`foo.openSUSE_Leap_15.6_Update`), not the entry package.
         // The files inside keep the base package's names after
-        // branching, so the changelog read uses the entry package
-        // as the file stem.
+        // branching, so the maintenance arm's changelog read uses
+        // the entry package as the file stem; the Factory arm's
+        // uses the devel package instead (see below).
+        //
+        // The branch package and the local file stem: the OBS
+        // maintenance arm branches the dotted source package, but
+        // its files keep the base package's names, so the stem
+        // stays the entry package there. The Factory arm branches
+        // the devel package itself: a renamed devel package's
+        // branch carries the devel name, not the Factory name, so
+        // addressing it by the entry name 404s the local read into
+        // Unknown instead of the real baseline. Both the gate-tree
+        // read inside the match and the branch-entry check after
+        // it need the stem, so it is computed here.
+        let (branch_package, local_stem): (&str, &str) = match maintenance_target {
+            Some(MaintenanceTarget::Obs(payload)) => (
+                payload
+                    .source_packages()
+                    .first()
+                    .map(String::as_str)
+                    .ok_or_else(|| {
+                        GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!(
+                                "cannot record the gate run for {}: maintenance payload names no source package",
+                                plan.package
+                            ),
+                        )
+                    })?,
+                plan.package.as_str(),
+            ),
+            _ => {
+                let devel = plan
+                    .devel_package
+                    .as_deref()
+                    .unwrap_or(plan.package.as_str());
+                (devel, devel)
+            }
+        };
         let (files, changelog, local_snapshot) = match maintenance_target {
             Some(MaintenanceTarget::Gitea { repo, options, .. }) => {
                 let Some((login, branch)) = options.head.split_once(':') else {
@@ -1355,21 +1401,6 @@ impl<'a> Worker<'a> {
                         ),
                     )
                 })?;
-                let branch_package = match maintenance_target {
-                    Some(MaintenanceTarget::Obs(payload)) => payload
-                        .source_packages()
-                        .first()
-                        .ok_or_else(|| {
-                            GeectlError::new(
-                                ErrorKind::InternalError,
-                                format!(
-                                    "cannot record the gate run for {}: maintenance payload names no source package",
-                                    plan.package
-                                ),
-                            )
-                        })?,
-                    _ => plan.package.as_str(),
-                };
                 let files = self
                     .gateway
                     .source_files(branch_project, branch_package)
@@ -1379,8 +1410,13 @@ impl<'a> Worker<'a> {
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
-                let (changelog, local_snapshot) =
-                    self.changelog_outcome(plan, branch_project, branch_package, changelog_target)?;
+                let (changelog, local_snapshot) = self.changelog_outcome(
+                    plan,
+                    branch_project,
+                    branch_package,
+                    local_stem,
+                    changelog_target,
+                )?;
                 (files, changelog, local_snapshot)
             }
         };
@@ -1394,7 +1430,7 @@ impl<'a> Worker<'a> {
         let branch_entry_matches = local_snapshot.as_ref().is_some_and(|snapshot| {
             snapshot
                 .files
-                .get(&format!("{}.changes", plan.package))
+                .get(&format!("{local_stem}.changes"))
                 .and_then(|changes| crate::submitter::latest_changes_entry(changes))
                 .is_some_and(|entry| {
                     crate::submitter::changes_entries_match(&plan.changes_entry, &entry)
@@ -1523,20 +1559,20 @@ impl<'a> Worker<'a> {
         plan: &UpdatePlan,
         branch_project: &str,
         branch_package: &str,
+        file_stem: &str,
         target: Option<(&str, &str)>,
     ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
-        let local =
-            match self.read_changelog_snapshot(branch_project, branch_package, &plan.package)? {
-                Some(snapshot) => snapshot,
-                None => {
-                    return Ok((
-                        CheckOutcome::Unknown {
-                            reason: format!("no .changes file on the branch for {}", plan.package),
-                        },
-                        None,
-                    ));
-                }
-            };
+        let local = match self.read_changelog_snapshot(branch_project, branch_package, file_stem)? {
+            Some(snapshot) => snapshot,
+            None => {
+                return Ok((
+                    CheckOutcome::Unknown {
+                        reason: format!("no .changes file on the branch for {}", plan.package),
+                    },
+                    None,
+                ));
+            }
+        };
         let target_snapshot = match target {
             None => None,
             Some((project, package)) => self.read_changelog_snapshot(project, package, package)?,
@@ -1650,6 +1686,7 @@ impl<'a> Worker<'a> {
         &self,
         entry: &QueueEntry,
         devel_project: Option<&str>,
+        devel_package: Option<&str>,
         branch_project: Option<String>,
     ) -> Result<UpdatePlan, WorkerError> {
         let cves: Vec<CveId> = entry
@@ -1709,6 +1746,7 @@ impl<'a> Worker<'a> {
             upstream_version: entry.upstream_version.clone(),
             source: entry.source.clone(),
             devel_project: devel_project.map(str::to_string),
+            devel_package: devel_package.map(str::to_string),
             branch_project,
             kind: entry.kind,
             target: entry.target.clone(),
@@ -1750,11 +1788,18 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
         .iter()
         .map(|c| geectl::obs::CveId::parse(c.as_str()))
         .collect::<Result<Vec<_>, _>>()?;
+    // The SR files the devel package under its own name: a renamed
+    // devel package's branch and devel entry both carry the devel
+    // name, not the Factory name.
+    let devel_package = plan
+        .devel_package
+        .as_deref()
+        .unwrap_or(plan.package.as_str());
     SrPayload::new(
         &source_project,
-        &plan.package,
+        devel_package,
         &devel_project,
-        &plan.package,
+        devel_package,
         &plan.description,
         &plan.changes_entry,
         &cves,
@@ -1820,7 +1865,10 @@ fn filing_for_submit(
     PendingFiling {
         kind: "submit".to_string(),
         source_project: branch_project.to_string(),
-        source_packages: vec![plan.package.clone()],
+        source_packages: vec![plan
+            .devel_package
+            .clone()
+            .unwrap_or_else(|| plan.package.clone())],
         target_project: devel_project.to_string(),
         target_releaseproject: None,
         description: plan.description.clone(),
@@ -2177,6 +2225,7 @@ mod tests {
             .build_plan(
                 &leap_16_entry("foo"),
                 None,
+                None,
                 Some("home:scarabeus_iv".to_string()),
             )
             .unwrap();
@@ -2215,6 +2264,7 @@ mod tests {
             .build_plan(
                 &entry("foo"),
                 Some("devel:languages:python"),
+                None,
                 Some("home:scarabeus_iv".to_string()),
             )
             .unwrap();
@@ -2243,6 +2293,7 @@ mod tests {
             .build_plan(
                 &e,
                 Some("devel:languages:python"),
+                None,
                 Some("home:scarabeus_iv".to_string()),
             )
             .unwrap();
@@ -2263,6 +2314,7 @@ mod tests {
             .build_plan(
                 &e,
                 Some("devel:languages:python"),
+                None,
                 Some("home:scarabeus_iv".to_string()),
             )
             .unwrap_err();
@@ -2897,6 +2949,138 @@ mod tests {
     }
 
     #[test]
+    fn run_renamed_devel_reads_branch_by_devel_name() {
+        // A renamed devel package (Factory `foo`, devel
+        // `foo-renamed`): the gate reads the branch snapshot under
+        // the devel name too, so the changelog check resolves
+        // against the real baseline. Without the fix the branch
+        // read 404s under the Factory name and the changelog check
+        // reads Unknown instead. The run still escalates: the
+        // branch entry does not match the plan entry, so the
+        // changes-guard and changes-entry checks stay unproven —
+        // but the changelog check itself is proven.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo-renamed".to_string(),
+        )));
+        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.spec".to_string(),
+            ),
+            "Name:           foo-renamed\nVersion:        2.0\nRelease:        0\nSummary:        foo-renamed test package\nLicense:        MIT\nSource0:        foo-renamed-2.0.tar.gz\n\n%description\nfoo-renamed test package.\n\n%changelog\n"
+                .to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.changes".to_string(),
+            ),
+            changelog_branch_changes(None),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.spec".to_string(),
+            ),
+            "Name:           foo-renamed\nVersion:        1.9\nRelease:        0\nSummary:        foo-renamed test package\nLicense:        MIT\nSource0:        foo-renamed-1.9.tar.gz\n\n%description\nfoo-renamed test package.\n\n%changelog\n"
+                .to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("changes-guard"),
+                    "escalation names the unproven changes-guard check: {reason}"
+                );
+                assert!(
+                    !reason.contains("changelog-validate"),
+                    "the changelog check is proven, so it is not named: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn payload_from_plan_renamed_devel_names_devel_package() {
+        // A renamed devel package (Factory `foo`, devel
+        // `foo-renamed`): the SR files the devel package under its
+        // own name on both ends — the branch source and the devel
+        // target — not the Factory name.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                Some("foo-renamed"),
+                Some("home:scarabeus_iv".to_string()),
+            )
+            .unwrap();
+        let payload = payload_from_plan(&plan).expect("payload builds");
+        assert_eq!(payload.source_package(), "foo-renamed");
+        assert_eq!(payload.target_package(), "foo-renamed");
+        assert_eq!(payload.target_project(), "devel:languages:python");
+    }
+
+    #[test]
+    fn filing_for_submit_renamed_devel_names_devel_package() {
+        // The pending filing hands the submitter the branch package
+        // under the devel name: the branch holds the renamed
+        // package, so naming the Factory name would file from a
+        // package that is not there.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                Some("foo-renamed"),
+                Some("home:scarabeus_iv".to_string()),
+            )
+            .unwrap();
+        let filing = filing_for_submit(
+            &plan,
+            "home:scarabeus_iv",
+            "devel:languages:python",
+            "tree".to_string(),
+        );
+        assert_eq!(filing.source_packages, vec!["foo-renamed".to_string()]);
+        assert_eq!(filing.target_project, "devel:languages:python");
+    }
+
+    #[test]
     fn run_escalates_when_devel_version_recheck_fails() {
         // Dispatch-time dedup re-check: the devel project resolves,
         // but the devel-version check fails — the worker escalates
@@ -3060,7 +3244,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "", &dry);
         let plan = worker
-            .build_plan(&entry("foo"), Some("devel:languages:python"), None)
+            .build_plan(&entry("foo"), Some("devel:languages:python"), None, None)
             .unwrap();
         let err = payload_from_plan(&plan).unwrap_err();
         assert!(
@@ -3207,6 +3391,7 @@ mod tests {
         let plan = worker
             .build_plan(
                 &leap_entry("foo"),
+                None,
                 None,
                 Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string()),
             )
@@ -3659,6 +3844,7 @@ mod tests {
             .build_plan(
                 &e,
                 None,
+                None,
                 Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string()),
             )
             .unwrap();
@@ -3745,6 +3931,7 @@ mod tests {
         let plan = worker
             .build_plan(
                 &e,
+                None,
                 None,
                 Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string()),
             )
