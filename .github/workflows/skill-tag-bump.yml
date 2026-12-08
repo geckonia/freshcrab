@@ -21,7 +21,7 @@ on:
     - cron: '0 7 * * MON'
   workflow_dispatch:
 
-# GITHUB_TOKEN is read-only here: every write (push, PR open/edit)
+# GITHUB_TOKEN is read-only here: every write (push, PR open)
 # authenticates with the PAT.
 permissions:
   contents: read
