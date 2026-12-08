@@ -1157,6 +1157,10 @@ pub fn run_pipeline_once(
         submitter_report.direct_skipped + submitter_report.forwards_skipped,
         submitter_report.forwards_cap_stopped
     );
+    // The one-shot path prints this report and fails the run
+    // on a save failure: the flag rides the stdout JSON so a
+    // failed discovery or delta-watch save is visible, not silent.
+    report.save_failed = save_failed;
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("cannot serialize dispatch report: {e}"))?;
     Ok(PipelineReport {
@@ -3700,6 +3704,80 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
+
+    #[test]
+    fn delta_watch_end_of_run_save_failure_is_reported_and_the_mutation_survives_a_rescue_save() {
+        // The end-of-run save pins the same way as the baseline
+        // establishment: a failed save is reported, the mutation
+        // stays in memory, and the healed run's rescue save lands
+        // it for the next cycle. Break the save by turning the
+        // queue path into a directory, as the daemon rescue tests
+        // do.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        // Establish the baseline first, so the watch takes the
+        // diff path to the end-of-run save instead of the
+        // establishment save.
+        let mut prs = BTreeMap::new();
+        prs.insert("api::gitea:devel/foo#1".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs,
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        queue.save(&dry_run).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let identities = InstanceIdentities::new();
+        let instance_obs = std::collections::HashMap::new();
+        let save_failed = run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert!(save_failed, "failed end-of-run save is reported");
+        // No records this run: the stored entry resolves away,
+        // so the in-memory baseline drops it — the mutation the
+        // file lacks.
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(
+            !baseline.prs.contains_key("api::gitea:devel/foo#1"),
+            "resolved entry drops from the in-memory baseline after the failed save"
+        );
+        // The path heals: the next run saves cleanly and the
+        // reload keeps the mutation — the rescue save the flag
+        // forces lands it instead of dropping it.
+        std::fs::remove_dir(&path).unwrap();
+        let save_failed_after_heal = run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert!(
+            !save_failed_after_heal,
+            "healed-path end-of-run save succeeds"
+        );
+        queue.load().unwrap();
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(
+            !baseline.prs.contains_key("api::gitea:devel/foo#1"),
+            "rescue save lands the resolved baseline for the next cycle"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
 }
 
 #[cfg(test)]
@@ -4530,6 +4608,7 @@ mod gate_tests {
             skipped: 1,
             cap_stopped: 0,
             escalated: 0,
+            save_failed: false,
             cap_remaining: 10,
             outcomes: vec![
                 crate::dispatcher::DispatchEntryOutcome {
@@ -4623,6 +4702,26 @@ mod gate_tests {
     }
 
     #[test]
+    fn dispatch_report_stdout_json_carries_a_failed_save() {
+        // A failed discovery or delta-watch save rides the
+        // stdout JSON: the one-shot path fails the run on it, so
+        // the flag must be in the printed report.
+        let report = crate::dispatcher::DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: true,
+            cap_remaining: 0,
+            outcomes: Vec::new(),
+        };
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert!(json.contains("\"save_failed\":true"), "{json}");
+    }
+
+    #[test]
     fn fold_submitter_report_counts_a_backoff_skip_once() {
         // The dispatcher skips a backoff entry pre-worker and the
         // submitter skips its pending filing again: one event, one
@@ -4634,6 +4733,7 @@ mod gate_tests {
             skipped: 1,
             cap_stopped: 0,
             escalated: 0,
+            save_failed: false,
             cap_remaining: 10,
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
@@ -4679,6 +4779,7 @@ mod gate_tests {
             skipped: 1,
             cap_stopped: 0,
             escalated: 0,
+            save_failed: false,
             cap_remaining: 0,
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
