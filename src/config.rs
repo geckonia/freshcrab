@@ -372,7 +372,9 @@ impl Config {
 
     /// True when a qualified target repository is in the review
     /// queue's watch scope: `project/package` on OBS,
-    /// `owner/repo` on Gitea. The match is on the whole
+    /// `owner/repo` on Gitea and GitHub, and the project full path
+    /// on GitLab (`group/project`, nested groups included). The
+    /// package is the last segment. The match is on the whole
     /// repository, never on the bare package name: a watched
     /// `foo` must not admit `attacker/foo` or `home:alice/foo`.
     /// A `packages` entry matches only when it names the full
@@ -380,16 +382,18 @@ impl Config {
     /// watches everything except the exclusions, which are still
     /// matched on the bare package name.
     pub fn watched_repository(&self, repository: &str) -> bool {
-        // A repository names a package only when it is exactly
-        // `project/package` (OBS) or `owner/repo` (Gitea): a
-        // leading slash names no project, and a second slash
-        // names no package.
-        let Some((project, package)) = repository.split_once('/') else {
-            return false;
-        };
-        if project.is_empty() || package.is_empty() || package.contains('/') {
+        // A repository names a package when it carries at least
+        // one slash and no empty segment: `project/package`
+        // (OBS), `owner/repo` (Gitea, GitHub), or a GitLab
+        // project path (`group[/subgroup]/project`). A leading
+        // or trailing slash names no project or package, and an
+        // empty segment names none either.
+        if repository.starts_with('/') || repository.ends_with('/') || repository.contains("//") {
             return false;
         }
+        let Some((_, package)) = repository.rsplit_once('/') else {
+            return false;
+        };
         if self.exclusions.iter().any(|e| e == package) {
             return false;
         }
@@ -1824,10 +1828,16 @@ mod tests {
         assert!(!cfg.watched_repository("devel:gcc/gcc"));
         // A project-only target names no package.
         assert!(!cfg.watched_repository("openSUSE:Factory"));
-        // A leading slash names no project, and a second slash
+        // A leading slash names no project, and an empty segment
         // names no package.
         assert!(!cfg.watched_repository("/foo"));
-        assert!(!cfg.watched_repository("a/b/c"));
+        assert!(!cfg.watched_repository("a/b/"));
+        assert!(!cfg.watched_repository("a//b"));
+        // A GitLab nested-group path names its project: the
+        // package is the last segment, so the exclusions still
+        // match on it.
+        assert!(cfg.watched_repository("group/subgroup/project"));
+        assert!(!cfg.watched_repository("group/subgroup/gcc"));
 
         // A non-empty watch list matches qualified repositories
         // only: the same basename in another project is out.
@@ -1835,6 +1845,8 @@ mod tests {
         assert!(cfg.watched_repository("devel:foo/foo"));
         assert!(!cfg.watched_repository("home:alice/foo"));
         assert!(!cfg.watched_repository("devel:bar/bar"));
+        // A nested-group path matches only on its full path.
+        assert!(!cfg.watched_repository("group/subgroup/project"));
         // A bare entry matches no repository.
         let cfg = load_config_text("packages:\n  - foo\n").unwrap();
         assert!(!cfg.watched_repository("devel:foo/foo"));

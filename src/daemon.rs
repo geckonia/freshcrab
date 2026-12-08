@@ -1804,6 +1804,38 @@ mod tests {
     }
 
     #[test]
+    fn ingest_keeps_nested_group_gitlab_merge_request() {
+        // A merge request in a nested GitLab group
+        // (`group/subgroup/project`) is in scope: the watch
+        // predicate matches the project full path, so the item
+        // upserts instead of skipping as out of scope.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut gitlab = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        gitlab.target = "group/subgroup/project".to_string();
+        gitlab.status = "opened".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[gitlab],
+            &labels(),
+            &Config::default(),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.skipped_out_of_scope, 0);
+        let stored = review
+            .record("default", "gitlab:group/subgroup/project!7")
+            .unwrap();
+        assert_eq!(stored.backend, "gitlab");
+        assert_eq!(stored.status, "open");
+    }
+
+    #[test]
     fn ingest_marks_closed_github_and_gitlab_terminal() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut queue = tmp_queue(dir.path());
