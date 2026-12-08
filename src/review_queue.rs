@@ -2778,13 +2778,16 @@ impl<'a> ReviewQueue<'a> {
                 existing.stamp_key = Some(key.to_string());
                 existing.hold = verdict == "FIXABLE";
                 // Hotfix membership follows the live verdict
-                // exactly, like `hold`: a FIXABLE verdict is the
-                // reviewer finding a concentrated nit (trivial:
-                // changelog wording/format only), and the record
-                // is the hotfix queue's record — processed first
-                // and bypassing the cooldown so the nit is
-                // quick-fixed and forwarded as priority. A
-                // superseding PASS/BLOCK ends the membership.
+                // exactly, like `hold`: a FIXABLE verdict is an
+                // OCR/review-graded low or nit confined to the
+                // item under review, with no behaviour change
+                // beyond the finding; anything touching secrets,
+                // auth, or the secrecy rule is never a hotfix.
+                // The record is the hotfix queue's record —
+                // processed first and bypassing the cooldown so
+                // the finding is quick-fixed and forwarded as
+                // priority. A superseding PASS/BLOCK ends the
+                // membership.
                 let was_hotfix = existing.hotfix;
                 existing.hotfix = verdict == "FIXABLE";
                 // Leaving hotfix membership past the cooldown
@@ -11157,6 +11160,49 @@ mod tests {
         assert!(queue
             .record_verdict("default", "obs:42", "contributor", "MAYBE", &"a".repeat(64))
             .is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_fixable_accepts_non_changelog_graded_low() {
+        let path = tmp_path("verdict-fixable-scope");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        // The finding under review is a code nit, not changelog
+        // wording: the diff touches the spec and adds a patch, so
+        // it is not trivial-only.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.diff = parse_diff(PATCH_DIFF);
+        assert!(!snapshot.diff.trivial_only);
+        assert!(queue.set_signal_snapshot(
+            "default",
+            "obs:42",
+            serde_json::to_value(snapshot).unwrap(),
+        ));
+        // A contributor FIXABLE for that graded low is accepted:
+        // the scope is any OCR/review-graded low or nit, not
+        // changelog-wording-only.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert!(record.hold);
+        assert!(record.hotfix);
+        assert_eq!(record.hotfix_arrivals, 1);
+        let snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        assert!(!snapshot.diff.trivial_only);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
