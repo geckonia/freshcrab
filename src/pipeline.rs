@@ -749,10 +749,10 @@ pub fn run_pipeline_once(
     // classification, so the records it records on are current,
     // and before the hotfix-arrival notifications, so a newly
     // recorded FIXABLE notifies in the same run. A ruleset that
-    // fails to load refuses the run, like classification: the
-    // failure is logged loudly and the grades stay staged. A
-    // failure is logged loudly and the run continues, like the
-    // other review stages.
+    // fails to load fails the stage, like classification: the
+    // error is returned, the caller logs it loudly, the grades
+    // stay staged, and the run continues, like the other review
+    // stages.
     match record_pending_verdicts(&mut *queue, dry_run, review_ruleset_path) {
         Ok(report) => {
             if report.pending > 0 {

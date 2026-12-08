@@ -362,6 +362,73 @@ impl<'a> Dispatcher<'a> {
         Ok(())
     }
 
+    /// Run the loop-bottom LLM-outage check for one evaluated entry.
+    /// A clean probe clears a declared outage; a routed handoff or
+    /// an escalation without one keeps it declared; enough distinct
+    /// LLM packages declare one. Returns true when the loop must
+    /// stop: a declaration trips it at once, so there is no later
+    /// read of the flag to update. The Hotfix arm runs this check
+    /// too, with `keeps_outage` always true: a Hotfix skip is not a
+    /// probe, so it never clears a declared outage — but a Hotfix
+    /// routing adds no evidence (router-created records are tasks,
+    /// not failures), so the trip here can only fire on genuine
+    /// evidence seeded from the store, never on fix work. A
+    /// declared outage cannot clear while only Hotfix entries are
+    /// pending: clearing needs a probe, and a Hotfix entry cannot
+    /// probe without dispatching LLM work to a down backend.
+    ///
+    /// LLM-backend outage stop-gap: the probe clears the outage
+    /// only by completing cleanly — a routed handoff (any kind)
+    /// or an escalation without one keeps it declared, and the
+    /// parked items keep their records. Distinct LLM-kind handoffs
+    /// across distinct packages declare it: the shared backend is
+    /// down, not the items — so LLM dispatch pauses and one outage
+    /// escalation names the outage, never one per item. A
+    /// parked-by-outage item is not a per-item escalation and never
+    /// re-escalates on return: the next dispatch re-drives it with
+    /// its record through the normal loop.
+    fn outage_check(
+        &self,
+        queue: &mut Queue,
+        outage_active: &mut bool,
+        keeps_outage: bool,
+        outage_packages: &std::collections::HashSet<String>,
+    ) -> Result<bool, QueueError> {
+        if *outage_active && !keeps_outage {
+            // Declaring notifies; clearing must too, or the
+            // operator is told the backend is down and never
+            // told it is back.
+            let cleared_at = now_iso();
+            queue.clear_llm_outage(self.dry_run);
+            *outage_active = false;
+            queue
+                .notifier()
+                .notify(&NotifyEvent::llm_backend_back(&cleared_at));
+            if self.dry_run.live() {
+                eprintln!("LLM backend back: probe completed cleanly; resuming LLM dispatch");
+            }
+            Ok(false)
+        } else if !*outage_active && outage_packages.len() >= self.config.llm_outage_packages {
+            let declared_at = now_iso();
+            queue.declare_llm_outage(declared_at.clone(), outage_packages.len(), self.dry_run);
+            queue.notifier().notify(&NotifyEvent::llm_backend_outage(
+                &declared_at,
+                outage_packages.len(),
+            ));
+            if self.dry_run.live() {
+                eprintln!(
+                    "LLM backend outage: {} distinct packages; pausing LLM dispatch",
+                    outage_packages.len()
+                );
+            }
+            // The trip breaks the loop at once, so there is no
+            // later read of the flag to update.
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Record one outcome in the decision ledger and save the queue
     /// immediately (issue #40, component 7): the ledger is the
     /// record of what the dispatcher decided, so it is written per
@@ -600,9 +667,6 @@ impl<'a> Dispatcher<'a> {
             // Fix-work entries (gap 1, leaf 4): a Hotfix entry is
             // LLM work, not a version bump — the deterministic
             // worker never runs it. The entry carries the handoff
-            // Fix-work entries (gap 1, leaf 4): a Hotfix entry is
-            // LLM work, not a version bump — the deterministic
-            // worker never runs it. The entry carries the handoff
             // record the fix-work router attached; rebuild it
             // through `from_entry` so the attempt advances once
             // per routing, then route it (the re-spawn while the
@@ -614,9 +678,12 @@ impl<'a> Dispatcher<'a> {
             // an LLM-backend outage is declared the fix work
             // waits: routing would present new LLM work to a down
             // backend, so it skips and stays pending with its
-            // record for the next run.
-            // The arm sets no outage flag: it is not a probe, so
-            // it neither clears nor keeps a declared outage.
+            // record for the next run. The arm runs the outage
+            // check below (see `outage_check`): it never clears a
+            // declared outage — the skip is not a probe, and a
+            // routed handoff keeps one — and a Hotfix routing
+            // adds no outage evidence, so the trip there can only
+            // fire on genuine evidence seeded from the store.
             if entry.kind == UpdateKind::Hotfix {
                 if outage_active {
                     report.skipped += 1;
@@ -682,6 +749,18 @@ impl<'a> Dispatcher<'a> {
                             report.outcomes.last().expect("outcome just pushed"),
                         )?;
                     }
+                }
+                // The arm runs the loop-bottom outage check: a
+                // routed handoff keeps a declared outage, and the
+                // skip is not a probe, so neither clears one. The
+                // routing added no outage evidence, so the trip
+                // can only fire on genuine evidence seeded from
+                // the store. A declared outage cannot clear while
+                // only Hotfix entries are pending: clearing needs
+                // a probe, and a Hotfix entry cannot probe without
+                // dispatching LLM work to a down backend.
+                if self.outage_check(queue, &mut outage_active, true, &outage_packages)? {
+                    break;
                 }
                 continue;
             }
@@ -1410,45 +1489,9 @@ impl<'a> Dispatcher<'a> {
             // lock is the assignment marker while the worker runs,
             // not a status — a recorded outcome needs no lock.
             queue.unlock_entry(&entry.package, self.dry_run)?;
-            // LLM-backend outage stop-gap: the probe clears the
-            // outage only by completing cleanly — a routed handoff
-            // (any kind) or an escalation without one keeps it
-            // declared, and the parked items keep their records. Distinct
-            // LLM-kind handoffs across distinct packages declare it:
-            // the shared backend is down, not the items — so LLM
-            // dispatch pauses and one outage escalation names the
-            // outage, never one per item. A parked-by-outage item
-            // is not a per-item escalation and never re-escalates
-            // on return: the next dispatch re-drives it with its
-            // record through the normal loop.
-            if outage_active && !keeps_outage {
-                // Declaring notifies; clearing must too, or the
-                // operator is told the backend is down and never
-                // told it is back.
-                let cleared_at = now_iso();
-                queue.clear_llm_outage(self.dry_run);
-                outage_active = false;
-                queue
-                    .notifier()
-                    .notify(&NotifyEvent::llm_backend_back(&cleared_at));
-                if self.dry_run.live() {
-                    eprintln!("LLM backend back: probe completed cleanly; resuming LLM dispatch");
-                }
-            } else if !outage_active && outage_packages.len() >= self.config.llm_outage_packages {
-                let declared_at = now_iso();
-                queue.declare_llm_outage(declared_at.clone(), outage_packages.len(), self.dry_run);
-                queue.notifier().notify(&NotifyEvent::llm_backend_outage(
-                    &declared_at,
-                    outage_packages.len(),
-                ));
-                if self.dry_run.live() {
-                    eprintln!(
-                        "LLM backend outage: {} distinct packages; pausing LLM dispatch",
-                        outage_packages.len()
-                    );
-                }
-                // The trip breaks the loop at once, so there is no
-                // later read of the flag to update.
+            // LLM-backend outage stop-gap (see `outage_check`): the
+            // probe clears the outage only by completing cleanly.
+            if self.outage_check(queue, &mut outage_active, keeps_outage, &outage_packages)? {
                 break;
             }
         }
@@ -2414,7 +2457,8 @@ mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
-    #[test]    fn dispatch_respects_concurrency() {
+    #[test]
+    fn dispatch_respects_concurrency() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);

@@ -156,6 +156,23 @@ flowchart TD
   or direct-commit rules — a self-authored submission still
   requires an independent human approval bound to the exact reviewed
   revision.
+- The verdict reaches the record through the daemon reviewer stage:
+  the stage records each staged grade through `record_graded_verdict`
+  with the stamp key the grader derived from fresh forge reads.
+  `freshcrab record-verdict` stages a grade from the command line;
+  it is dry-run by default and writes only with `--live`.
+- The verdict records its grader. A FIXABLE graded by the
+  submission's author is refused: the refusal records no verdict,
+  no hold, and no hotfix membership, and leaves any earlier verdict
+  in place. A borderline FIXABLE grade escalates to a human for the
+  grade instead of recording. A FIXABLE grade that touches secrets,
+  auth, or the secrecy rule is refused.
+- A FIXABLE record's fix work is queued as an `UpdateKind::Hotfix`
+  entry and dispatched through the LLM handoff, ahead of routine
+  work and behind security work. The handoff names the submission
+  and the stamp key that pins the reviewed content; the graded
+  finding text is not carried, so the worker re-derives which
+  finding was graded by re-reviewing the pinned content.
 - The dispatch gate decides whether a package takes a new worker:
   in-flight STOP beats INCOMING beats landed-STOP beats FORWARD
   beats PROCEED. A gate that cannot read its inputs fails closed
