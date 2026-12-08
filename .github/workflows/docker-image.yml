@@ -15,11 +15,15 @@ on:
       - Dockerfile
       - Cargo.toml
       - Cargo.lock
+      - 'src/**'
+      - 'config.yaml'
   pull_request:
     paths:
       - Dockerfile
       - Cargo.toml
       - Cargo.lock
+      - 'src/**'
+      - 'config.yaml'
 
 permissions:
   contents: read
