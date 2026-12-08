@@ -1513,6 +1513,24 @@ impl<'a> ReviewQueue<'a> {
         }
     }
 
+    /// Clear the pending action intent on the given record, in
+    /// this view and in the store behind it. `save` copies the
+    /// view's records into the store before writing, so a failed
+    /// save leaves the intent in the store's memory: without
+    /// this a later stage's successful save would persist an
+    /// intent for a write that never happened (see
+    /// `follow_up_trivial_on`).
+    fn clear_action_intent(&mut self, instance: &str, reference: &str) {
+        if let Some(i) = self.position(instance, reference) {
+            self.records[i].pending_action_intent = None;
+        }
+        for record in self.store.reviews_mut() {
+            if record.instance == instance && record.reference == reference {
+                record.pending_action_intent = None;
+            }
+        }
+    }
+
     /// Return the record for (`instance`, `reference`), or None.
     pub fn find(&self, instance: &str, reference: &str) -> Option<&ReviewRecord> {
         self.position(instance, reference)
@@ -9491,6 +9509,12 @@ pub fn follow_up_trivial_on(
                 "warning: cannot persist the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
                 record.reference
             );
+            // The intent was recorded in memory and copied into
+            // the store by the failed save: clear it in both, or
+            // a later save would persist an intent for a write
+            // that never happened, parking the record for
+            // escalation instead of letting the next run retry it.
+            queue.clear_action_intent(instance_alias, &record.reference);
             queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.skipped_other += 1;
             continue;
@@ -17913,6 +17937,100 @@ mod tests {
         assert!(record.approval_approver.is_none());
         assert!(record.grace_until.is_some());
         queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_failed_intent_save_clears_intent() {
+        // A follow-up whose intent save fails must not leave the
+        // intent in memory: the write never happened, so a later
+        // save must not persist an intent for it — the next run
+        // retries the follow-up instead of escalating a parked
+        // record.
+        //
+        // The fixture binding carries literal "srcmd5" /
+        // "targetmd5" revisions, which are not revision
+        // specifiers: the follow-up would fail validation before
+        // ever recording an intent. The record's binding and the
+        // served PR's binding both carry parseable revisions
+        // here, and the grace is re-seeded under the new binding,
+        // or the follow-up skips the record for a moved
+        // fingerprint or a binding move.
+        let path = tmp_path("follow-up-failed-intent-save");
+        let live_run = live();
+        let source_rev = "0123456789abcdef0123456789abcdef";
+        let target_rev = "fedcba9876543210fedcba9876543210";
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            let binding = {
+                let record = queue.record_mut("default", "obs:123").unwrap();
+                let binding = record.binding.as_mut().unwrap();
+                binding.source_commit = Some(source_rev.to_string());
+                binding.target_commit = Some(target_rev.to_string());
+                record.binding.clone()
+            };
+            let fingerprint =
+                content_fingerprint(&shipped_ruleset().version, &trivial_snapshot(), &binding);
+            assert!(queue.set_grace(
+                "default",
+                "obs:123",
+                FOLLOW_UP_GRACE_UNTIL,
+                "package",
+                &fingerprint,
+                FOLLOW_UP_GRACE_STARTED
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let mut shown = obs_pr_with_reviews(vec![review_opinion_at(
+            "user alice",
+            OpinionState::Approved,
+            FOLLOW_UP_APPROVED_AT,
+        )]);
+        shown.source.commit = Some(source_rev.to_string());
+        shown.target.commit = Some(target_rev.to_string());
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(shown))
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // Force the intent save to fail: the queue path becomes a
+        // directory, so the atomic rename fails.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.followed_up, 0);
+        // The intent is cleared in the view: the write never
+        // happened, so nothing marks this record as acted on.
+        assert!(queue.action_intent("default", "obs:123").is_none());
+        // The intent is cleared in the store, not only in the
+        // follow-up's view: the failed save copied it there first.
+        fs::remove_dir(&path).unwrap();
+        queue.save(&live_run).unwrap();
+        drop(queue);
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        assert!(queue.action_intent("default", "obs:123").is_none());
+        drop(queue);
+        drop(store);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
