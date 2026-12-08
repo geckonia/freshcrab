@@ -93,6 +93,15 @@ fn map_keyed_error(error: HttpError) -> SourceError {
     }
 }
 
+/// The host for a forges-entry instance label: the `github.com`
+/// default, or the Enterprise host the entry names.
+pub(crate) fn normalize_host(host: &str) -> String {
+    match host {
+        "" | "github" | "github.com" => "github.com".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// The GitHub source: polls GitHub for open pull requests into the
 /// queue.
 pub struct GitHubSource<'a> {
@@ -122,13 +131,9 @@ impl<'a> GitHubSource<'a> {
         repos: &[String],
         token: Option<String>,
     ) -> Self {
-        let host = match host {
-            "" | "github" | "github.com" => "github.com".to_string(),
-            other => other.to_string(),
-        };
         GitHubSource {
             http,
-            host,
+            host: normalize_host(host),
             repos: repos.to_vec(),
             token: token.filter(|token| !token.trim().is_empty()),
             identity: RefCell::new(None),

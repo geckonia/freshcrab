@@ -115,7 +115,7 @@ fn map_keyed_error(error: HttpError) -> SourceError {
 /// `gitlab.com` default, or a full base URL
 /// (`https://<host>/api/v4`), reduced to the host so the instance
 /// key stays one spelling.
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     let host = host.trim();
     let host = host
         .strip_prefix("https://")

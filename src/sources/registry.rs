@@ -33,6 +33,8 @@
 use crate::config::Config;
 use crate::http::HttpClient;
 use crate::sources::bugwarden::BugwardenSource;
+use crate::sources::github::GitHubSource;
+use crate::sources::gitlab::GitLabSource;
 use crate::sources::jira::JiraSource;
 use crate::sources::{
     gitea_handle, obs_handle, ForgeDescription, ForgeKind, ForgeSource, InertSource, ItemKind,
@@ -447,10 +449,15 @@ impl<'a> SourceRegistry<'a> {
 /// `obs` / `gitea` are the unified pull-request clients the core
 /// built, one per configured instance, keyed by the instance label
 /// the config entry carries (`obs:api.opensuse.org`); `http` is the
-/// shared HTTP client the bugwarden source reads Bugzilla through;
+/// shared HTTP client the bugwarden source reads Bugzilla through
+/// and the GitHub/GitLab sources read their forges through;
 /// `bugzilla_api_key` is the Bugzilla API key when one is configured
 /// (None for public reads), read by the caller from the environment
-/// or a mounted secret. The instance labels come from the config,
+/// or a mounted secret; `github_token` / `gitlab_token` are the
+/// GitHub/GitLab tokens the same way (None reads the forge
+/// unconfigured). The GitHub arm also reads the config's
+/// `github_repos` list: a GitHub entry with no repos polls nothing.
+/// The instance labels come from the config,
 /// not from geectl (geectl exposes no OBS base-URL accessor): the
 /// queue handle keys on them, so a second instance is a second
 /// entry with its own client. A forge listed with no client for its
@@ -459,13 +466,16 @@ impl<'a> SourceRegistry<'a> {
 /// client register one source: the dedupe key is (forge kind,
 /// resolved client), so a bare `obs` and `obs:api.opensuse.org`
 /// poll the default instance once, while two genuinely distinct
-/// instances still poll separately.
+/// instances still poll separately; the GitHub/GitLab arms dedupe
+/// the same way on (forge kind, resolved host).
 pub fn build_registry<'a>(
     config: &Config,
     obs: &[(&str, &'a PullRequestClient<'a>)],
     gitea: &[(&str, &'a PullRequestClient<'a>)],
     http: &'a dyn HttpClient,
     bugzilla_api_key: Option<String>,
+    github_token: Option<String>,
+    gitlab_token: Option<String>,
 ) -> SourceRegistry<'a> {
     let mut sources: Vec<Box<dyn ForgeSource + 'a>> = Vec::new();
     // The clients already resolved: (forge kind, client identity).
@@ -473,6 +483,10 @@ pub fn build_registry<'a>(
     // resolve to the same client, so the second registration would
     // poll that instance twice.
     let mut seen: HashSet<(ForgeKind, *const PullRequestClient<'a>)> = HashSet::new();
+    // The hosts the direct sources already resolved: two entries
+    // naming one host under different labels poll it once, the
+    // same as the client dedupe above.
+    let mut seen_hosts: HashSet<(ForgeKind, String)> = HashSet::new();
     for entry in &config.forges {
         let Ok(kind) = entry.forge.parse::<ForgeKind>() else {
             // The config parser rejects unknown forge names at load,
@@ -515,16 +529,25 @@ pub fn build_registry<'a>(
                     bugzilla_api_key.clone(),
                 )));
             }
-            ForgeKind::GitHub => sources.push(Box::new(InertSource::with_instance(
-                ForgeKind::GitHub,
-                &entry.instance,
-                "no GitHub client yet",
-            ))),
-            ForgeKind::GitLab => sources.push(Box::new(InertSource::with_instance(
-                ForgeKind::GitLab,
-                &entry.instance,
-                "no GitLab client yet",
-            ))),
+            ForgeKind::GitHub => register_direct_source(
+                &mut sources,
+                &mut seen_hosts,
+                Box::new(GitHubSource::new(
+                    http,
+                    &entry.instance,
+                    &config.github_repos,
+                    github_token.clone(),
+                )),
+            ),
+            ForgeKind::GitLab => register_direct_source(
+                &mut sources,
+                &mut seen_hosts,
+                Box::new(GitLabSource::new(
+                    http,
+                    &entry.instance,
+                    gitlab_token.clone(),
+                )),
+            ),
             ForgeKind::Jira => sources.push(Box::new(JiraSource::with_instance(&entry.instance))),
         }
     }
@@ -543,6 +566,35 @@ fn client_for<'a>(
         .map(|(_, client)| *client)
 }
 
+/// Register a source polled directly over the shared HTTP client,
+/// or an inert stand-in naming the gap when it is not configured:
+/// a token the environment does not carry, or (GitHub) a repo list
+/// the config does not carry. The stand-in reports the source's
+/// own reason, so the poll report names the gap instead of
+/// silently skipping the forge. Two entries resolving to the same
+/// host register one source: a bare `github` and `github:github.com`
+/// poll the default host once.
+fn register_direct_source<'a>(
+    sources: &mut Vec<Box<dyn ForgeSource + 'a>>,
+    seen_hosts: &mut HashSet<(ForgeKind, String)>,
+    source: Box<dyn ForgeSource + 'a>,
+) {
+    let host = source.describe().instance.clone();
+    if !seen_hosts.insert((source.kind(), host.clone())) {
+        return;
+    }
+    match source.health() {
+        SourceHealth::NotConfigured { reason } => {
+            sources.push(Box::new(InertSource::with_instance(
+                source.kind(),
+                &host,
+                reason,
+            )));
+        }
+        _ => sources.push(source),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,7 +611,7 @@ mod tests {
             "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101&assigned_to=a%40example.com",
             r#"{"bugs": [{"id": 1, "summary": "a bug", "status": "CONFIRMED", "creator": "a", "assigned_to": "a@example.com", "product": "p", "component": "c"}]}"#,
         );
-        let registry = build_registry(&config, &[], &[], &http, None);
+        let registry = build_registry(&config, &[], &[], &http, None, None, None);
         assert_eq!(
             registry.forges(),
             vec![
@@ -592,7 +644,7 @@ mod tests {
     fn registry_without_clients_registers_obs_and_gitea_inert() {
         let config = load_config_text("forges:\n  - obs\n  - gitea\n").unwrap();
         let http = FakeHttpClient::new();
-        let registry = build_registry(&config, &[], &[], &http, None);
+        let registry = build_registry(&config, &[], &[], &http, None, None, None);
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
         assert_eq!(report.outcomes.len(), 2);
@@ -613,7 +665,7 @@ mod tests {
             500,
             "internal error",
         );
-        let registry = build_registry(&config, &[], &[], &http, None);
+        let registry = build_registry(&config, &[], &[], &http, None, None, None);
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
         assert!(matches!(
@@ -639,7 +691,7 @@ mod tests {
             "https://bugzilla.opensuse.org/rest/bug?quicksearch=foo&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101&assigned_to=a%40example.com",
             "{not json",
         );
-        let registry = build_registry(&config, &[], &[], &http, None);
+        let registry = build_registry(&config, &[], &[], &http, None, None, None);
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
         assert_eq!(report.outcomes.len(), 4);
@@ -660,7 +712,7 @@ mod tests {
     fn empty_forge_list_polls_nothing() {
         let config = load_config_text("").unwrap();
         let http = FakeHttpClient::new();
-        let registry = build_registry(&config, &[], &[], &http, None);
+        let registry = build_registry(&config, &[], &[], &http, None, None, None);
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
         assert!(report.outcomes.is_empty());
@@ -856,7 +908,7 @@ mod tests {
         // registry no longer hardcodes "obs" as the label.
         let config = load_config_text("forges:\n  - obs:api.opensuse.org\n").unwrap();
         let http = FakeHttpClient::new();
-        let registry = build_registry(&config, &[], &[], &http, None);
+        let registry = build_registry(&config, &[], &[], &http, None, None, None);
         let report = registry.poll_all(&PollScope::default());
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].instance, "api.opensuse.org");
@@ -879,6 +931,8 @@ mod tests {
             &[("obs", &client), ("api.opensuse.org", &client)],
             &[],
             &http,
+            None,
+            None,
             None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Obs]);
@@ -906,11 +960,230 @@ mod tests {
             &[],
             &http,
             None,
+            None,
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Obs, ForgeKind::Obs]);
         let report = registry.poll_all(&PollScope::default());
         assert_eq!(report.outcomes.len(), 2);
         assert_eq!(report.outcomes[0].instance, "api.opensuse.org");
         assert_eq!(report.outcomes[1].instance, "staging.opensuse.org");
+    }
+
+    #[test]
+    fn github_configured_with_token_and_repos_polls() {
+        let config =
+            load_config_text("forges:\n  - github\ngithub_repos:\n  - geckonia/freshcrab\n")
+                .unwrap();
+        let http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login": "octocat"}"#)
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": []}]"#,
+            );
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            Some("tok-secret".to_string()),
+            None,
+        );
+        assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(
+            report.items[0].handle,
+            "github:github.com:geckonia/freshcrab#12"
+        );
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].instance, "github.com");
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::Polled {
+                count: 1,
+                truncated: false
+            }
+        ));
+    }
+
+    #[test]
+    fn github_without_token_registers_inert_naming_the_gap() {
+        let config =
+            load_config_text("forges:\n  - github\ngithub_repos:\n  - geckonia/freshcrab\n")
+                .unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(&config, &[], &[], &http, None, None, None);
+        assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
+        let report = registry.poll_all(&PollScope::default());
+        assert!(report.items.is_empty());
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].instance, "github.com");
+        assert!(matches!(
+            &report.outcomes[0].outcome,
+            PollOutcome::SkippedNotConfigured { reason }
+                if reason == "no GITHUB_TOKEN configured"
+        ));
+    }
+
+    #[test]
+    fn github_with_blank_token_is_not_configured() {
+        // A whitespace-only token is no token: the source filters
+        // it, so the registry still registers inert.
+        let config =
+            load_config_text("forges:\n  - github\ngithub_repos:\n  - geckonia/freshcrab\n")
+                .unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            Some("   ".to_string()),
+            None,
+        );
+        let report = registry.poll_all(&PollScope::default());
+        assert!(report.items.is_empty());
+        assert!(matches!(
+            &report.outcomes[0].outcome,
+            PollOutcome::SkippedNotConfigured { reason }
+                if reason == "no GITHUB_TOKEN configured"
+        ));
+    }
+
+    #[test]
+    fn github_without_repos_registers_inert() {
+        let config = load_config_text("forges:\n  - github\n").unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            Some("tok-secret".to_string()),
+            None,
+        );
+        let report = registry.poll_all(&PollScope::default());
+        assert!(report.items.is_empty());
+        assert!(matches!(
+            &report.outcomes[0].outcome,
+            PollOutcome::SkippedNotConfigured { reason }
+                if reason == "no github_repos configured"
+        ));
+    }
+
+    #[test]
+    fn gitlab_configured_with_token_polls() {
+        let config = load_config_text("forges:\n  - gitlab\n").unwrap();
+        let http = FakeHttpClient::new()
+            .with("https://gitlab.com/api/v4/user", r#"{"username": "octocat"}"#)
+            .with(
+                "https://gitlab.com/api/v4/merge_requests?state=opened&scope=all&per_page=100",
+                r#"[{"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!7"}}]"#,
+            );
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            None,
+            Some("tok-secret".to_string()),
+        );
+        assert_eq!(registry.forges(), vec![ForgeKind::GitLab]);
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].handle, "gitlab:gitlab.com:42!7");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].instance, "gitlab.com");
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::Polled {
+                count: 1,
+                truncated: false
+            }
+        ));
+    }
+
+    #[test]
+    fn gitlab_without_token_registers_inert_naming_the_gap() {
+        let config = load_config_text("forges:\n  - gitlab\n").unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(&config, &[], &[], &http, None, None, None);
+        assert_eq!(registry.forges(), vec![ForgeKind::GitLab]);
+        let report = registry.poll_all(&PollScope::default());
+        assert!(report.items.is_empty());
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].instance, "gitlab.com");
+        assert!(matches!(
+            &report.outcomes[0].outcome,
+            PollOutcome::SkippedNotConfigured { reason }
+                if reason == "no GITLAB_TOKEN configured"
+        ));
+    }
+
+    #[test]
+    fn gitlab_instance_label_is_the_host_polled() {
+        let config = load_config_text("forges:\n  - gitlab:gitlab.example.com\n").unwrap();
+        let http = FakeHttpClient::new()
+            .with(
+                "https://gitlab.example.com/api/v4/user",
+                r#"{"username": "octocat"}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/merge_requests?state=opened&scope=all&per_page=100",
+                "[]",
+            );
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            None,
+            Some("tok-secret".to_string()),
+        );
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].instance, "gitlab.example.com");
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::Polled {
+                count: 0,
+                truncated: false
+            }
+        ));
+    }
+
+    #[test]
+    fn same_github_host_under_two_labels_registers_one_source() {
+        // A bare `github` and `github:github.com` resolve to the
+        // same host: the registry polls it once, not once per label.
+        let config = load_config_text(
+            "forges:\n  - github\n  - github:github.com\ngithub_repos:\n  - geckonia/freshcrab\n",
+        )
+        .unwrap();
+        let http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login": "octocat"}"#)
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                "[]",
+            );
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            Some("tok-secret".to_string()),
+            None,
+        );
+        assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].instance, "github.com");
     }
 }

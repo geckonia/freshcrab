@@ -414,16 +414,21 @@ fn fold_poll_outcomes(outcomes: &[ForgePoll]) -> OutcomeCounts {
 /// outlive the poll. Each client is registered under its URL host;
 /// the label-to-alias map also carries the geectl alias and (for
 /// the default instance) the forge name, so a bare `obs` / `gitea`
-/// label resolves to the default instance. An instance with no
+/// label resolves to the default instance. GitHub and GitLab carry
+/// no geectl instance: their labels are the hosts the registry
+/// polls, and the alias is the label itself. An instance with no
 /// usable credentials on either backend is not polled, and is
 /// named, never silently dropped. A wrong forge response is a
 /// per-forge outcome, named in the report and logged loudly, and
 /// the other forges still poll; a down or unconfigured forge is a
 /// skip and the other forges still poll. The Bugzilla key comes from
-/// `BUGZILLA_API_KEY` (empty or unset means public reads).
+/// `BUGZILLA_API_KEY` (empty or unset means public reads); the
+/// GitHub and GitLab tokens come from `GITHUB_TOKEN` and
+/// `GITLAB_TOKEN` the same way (empty or unset reads the forge
+/// unconfigured).
 pub fn poll_and_ingest(
     geectl_http: &UreqClient,
-    http: &crate::http::UreqClient,
+    http: &dyn crate::http::HttpClient,
     config: &Config,
     queue: &mut Queue,
     dry_run: &DryRun,
@@ -485,6 +490,16 @@ pub fn poll_and_ingest(
                 .or_insert_with(|| instance.alias.clone());
         }
     }
+    // GitHub and GitLab carry no geectl instance: the label is the
+    // host the registry polls, and the alias is the label itself.
+    for entry in &config.forges {
+        let label = match entry.forge.as_str() {
+            "github" => crate::sources::github::normalize_host(&entry.instance),
+            "gitlab" => crate::sources::gitlab::normalize_host(&entry.instance),
+            _ => continue,
+        };
+        label_to_alias.entry(label.clone()).or_insert(label);
+    }
     let obs_clients: Vec<PullRequestClient> = obs_backends
         .iter()
         .map(|obs| PullRequestClient::new(Some(obs), None))
@@ -504,7 +519,21 @@ pub fn poll_and_ingest(
     let bugzilla_api_key = std::env::var("BUGZILLA_API_KEY")
         .ok()
         .filter(|key| !key.is_empty());
-    let registry = build_registry(config, &obs_pairs, &gitea_pairs, http, bugzilla_api_key);
+    let github_token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    let gitlab_token = std::env::var("GITLAB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    let registry = build_registry(
+        config,
+        &obs_pairs,
+        &gitea_pairs,
+        http,
+        bugzilla_api_key,
+        github_token,
+        gitlab_token,
+    );
     let report = registry.poll_all(&watch_scope(config));
     let counts = fold_poll_outcomes(&report.outcomes);
     for outcome in &report.outcomes {
@@ -1828,6 +1857,56 @@ mod tests {
         // The broad default names no repositories.
         let scope = watch_scope(&Config::default());
         assert!(scope.repositories.is_empty());
+    }
+
+    #[test]
+    fn poll_and_ingest_reads_github_and_gitlab_tokens_from_the_environment() {
+        // The tokens are read once per cycle and passed to the
+        // registry: a present token reads the forge live, an absent
+        // or blank one reads it unconfigured. The test reads the
+        // ambient environment instead of setting it — process env
+        // vars are shared across tests, so no test here sets them —
+        // and expects the outcome the ambient tokens imply.
+        let github_token = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|token| !token.trim().is_empty());
+        let gitlab_token = std::env::var("GITLAB_TOKEN")
+            .ok()
+            .filter(|token| !token.trim().is_empty());
+        let config = load_config_text(
+            "forges:\n  - github\n  - gitlab\ngithub_repos:\n  - geckonia/freshcrab\n",
+        )
+        .unwrap();
+        let http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login": "octocat"}"#)
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": []}]"#,
+            )
+            .with(
+                "https://gitlab.com/api/v4/user",
+                r#"{"username": "octocat"}"#,
+            )
+            .with(
+                "https://gitlab.com/api/v4/merge_requests?state=opened&scope=all&per_page=100",
+                r#"[{"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!7"}}]"#,
+            );
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-tokens-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(true);
+        let summary = poll_and_ingest(&geectl_http, &http, &config, &mut queue, &dry_run).unwrap();
+        let polled = usize::from(github_token.is_some()) + usize::from(gitlab_token.is_some());
+        let items = usize::from(github_token.is_some()) + usize::from(gitlab_token.is_some());
+        assert_eq!(summary.polled_forges, polled);
+        assert_eq!(summary.skipped_not_configured, 2 - polled);
+        assert_eq!(summary.items, items);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
