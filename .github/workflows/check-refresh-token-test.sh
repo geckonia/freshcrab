@@ -22,6 +22,15 @@
 # for the same value. A hand-built payload would mangle it instead:
 # an unescaped quote or backslash yields invalid JSON, which the
 # API rejects with a 400.
+#
+# Every auth-bearing case also asserts the token value never
+# appears in the probe's stdout or stderr: the probe prints
+# diagnostics, never the token, and a regression echoing it --
+# into a curl error, or into the unexpected-response body dump --
+# would leak the PAT into the workflow log. The stub records only
+# a fixed marker for the Authorization header, never the value,
+# so the only copy of the token in the suite is the TEST_TOKEN
+# literal below.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +39,11 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
 failures=0
+
+# The token value the probe runs with in every auth-bearing case.
+# run_case and check_payload grep the probe's captured stdout and
+# stderr for this value after every run.
+TEST_TOKEN="dummy"
 
 # Stub curl: answers from $STUB_SCENARIO, one call per line:
 # CODE|headers|body, with \n inside headers for line breaks.
@@ -106,12 +120,23 @@ run_case() {
   : > "${TMP}/sleeps"
   : > "${TMP}/calls"
   STUB_SCENARIO="${scenario}" STUB_COUNTER="${TMP}/counter" STUB_SLEEPS="${TMP}/sleeps" STUB_CALLS="${TMP}/calls" \
-    GH_TOKEN="dummy" REPOSITORY="owner/repo" DEFAULT_BRANCH="main" \
+    GH_TOKEN="${TEST_TOKEN}" REPOSITORY="owner/repo" DEFAULT_BRANCH="main" \
     bash "${PROBE}" >"${TMP}/stdout" 2>"${TMP}/stderr" || exit_code="$?"
   local sleeps calls
   sleeps="$(cat "${TMP}/sleeps")"
   calls="$(cat "${TMP}/calls")"
-  if [ "${exit_code}" != "${expected_exit}" ]; then
+  # The token value must never appear in the probe's stdout or
+  # stderr: a leak is reported as a leak even when the exit code
+  # is also wrong, so this check runs before the other assertions.
+  # These branches never print the captured output: dumping it
+  # would print the token value into the log.
+  if grep -Fq -- "${TEST_TOKEN}" "${TMP}/stdout"; then
+    echo "FAIL: ${name}: stdout contains the token value" >&2
+    failures=1
+  elif grep -Fq -- "${TEST_TOKEN}" "${TMP}/stderr"; then
+    echo "FAIL: ${name}: stderr contains the token value" >&2
+    failures=1
+  elif [ "${exit_code}" != "${expected_exit}" ]; then
     echo "FAIL: ${name}: exit ${exit_code}, want ${expected_exit}" >&2
     sed 's/^/  stderr: /' "${TMP}/stderr" >&2
     failures=1
@@ -154,10 +179,25 @@ check_payload() {
 EOF
   # The probe exits non-zero on any failure: guard the run so a
   # failing probe fails just this case instead of aborting the suite.
-  if ! STUB_SCENARIO="${TMP}/payload.scenario" STUB_COUNTER="${TMP}/counter" STUB_SLEEPS="${TMP}/sleeps" STUB_CALLS="${TMP}/calls" \
+  # The token check runs first, before the guard prints probe.err:
+  # a leaking probe must fail as a leak, and the guard's dump must
+  # never print the token value into the log.
+  local probe_exit=0
+  STUB_SCENARIO="${TMP}/payload.scenario" STUB_COUNTER="${TMP}/counter" STUB_SLEEPS="${TMP}/sleeps" STUB_CALLS="${TMP}/calls" \
     STUB_CAPTURE="${capture}" STUB_AUTH="${auth_capture}" \
-    GH_TOKEN="dummy" REPOSITORY=owner/repo DEFAULT_BRANCH="${branch}" \
-    bash "${PROBE}" >"${TMP}/probe.out" 2>"${TMP}/probe.err"; then
+    GH_TOKEN="${TEST_TOKEN}" REPOSITORY=owner/repo DEFAULT_BRANCH="${branch}" \
+    bash "${PROBE}" >"${TMP}/probe.out" 2>"${TMP}/probe.err" || probe_exit="$?"
+  if grep -Fq -- "${TEST_TOKEN}" "${TMP}/probe.out"; then
+    echo "FAIL: ${name}: probe stdout contains the token value" >&2
+    failures=1
+    return
+  fi
+  if grep -Fq -- "${TEST_TOKEN}" "${TMP}/probe.err"; then
+    echo "FAIL: ${name}: probe stderr contains the token value" >&2
+    failures=1
+    return
+  fi
+  if [ "${probe_exit}" -ne 0 ]; then
     echo "FAIL: ${name}: probe exited non-zero" >&2
     cat "${TMP}/probe.err" >&2 || true
     failures=1
