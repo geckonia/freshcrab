@@ -188,12 +188,19 @@ pub struct IngestReport {
 }
 
 /// Map a polled submission to its review-record key: the instance
-/// alias and the reference (`obs:<id>` or
-/// `gitea:<owner>/<repo>#<number>`). The handle is built by
-/// `obs_handle` / `gitea_handle` in [`crate::sources`]; this is
-/// the inverse parse. `label_to_alias` maps the handle's label —
-/// the URL host, the geectl alias, or the forge name for the
-/// default instance — to the alias the record is keyed by.
+/// alias and the reference (`obs:<id>`,
+/// `gitea:<owner>/<repo>#<number>`,
+/// `github:<owner>/<repo>#<number>`, or
+/// `gitlab:<project-path>!<iid>`). The handle is built by
+/// `obs_handle` / `gitea_handle` / `github_handle` /
+/// `gitlab_handle` in [`crate::sources`]; this is the inverse
+/// parse. `label_to_alias` maps the handle's label — the URL host,
+/// the geectl alias, or the forge name for the default instance —
+/// to the alias the record is keyed by. The GitLab reference keys
+/// on the project path (`item.target`) while the handle keys on
+/// the numeric project id: a merge request with no derivable path
+/// maps to no key, since path-less requests would collide on one
+/// reference.
 fn ingest_key(
     item: &SourceItem,
     label_to_alias: &HashMap<String, String>,
@@ -211,8 +218,32 @@ fn ingest_key(
             let alias = label_to_alias.get(label)?;
             Some((alias.clone(), format!("gitea:{repo_ref}")))
         }
+        ForgeKind::GitHub => {
+            let rest = item.handle.strip_prefix("github:")?;
+            let (label, repo_ref) = rest.rsplit_once(':')?;
+            let alias = label_to_alias.get(label)?;
+            Some((alias.clone(), format!("github:{repo_ref}")))
+        }
+        ForgeKind::GitLab => {
+            let rest = item.handle.strip_prefix("gitlab:")?;
+            let (label, project_ref) = rest.rsplit_once(':')?;
+            let alias = label_to_alias.get(label)?;
+            let (_, iid) = project_ref.split_once('!')?;
+            if item.target.is_empty() {
+                return None;
+            }
+            Some((alias.clone(), format!("gitlab:{}!{iid}", item.target)))
+        }
         _ => None,
     }
+}
+
+/// True when a polled item's status names an open submission:
+/// `open` on OBS, Gitea, and GitHub, `opened` on GitLab. The
+/// record vocabulary has one open spelling; the GitLab source
+/// carries the forge-native spelling.
+fn item_is_open(item: &SourceItem) -> bool {
+    item.status == "open" || item.status == "opened"
 }
 
 /// Ingest one poll's items into the review queue: each submission
@@ -221,8 +252,8 @@ fn ingest_key(
 /// `discover()` fills it in — the acting stages refuse
 /// binding-less records, so an ingested record is never acted on
 /// before the pipeline has seen the server state. The record's
-/// status follows the item: `open` stays open, anything else
-/// (`merged`, …) is terminal — `discover()` re-opens a record
+/// status follows the item: `open` (`opened` on GitLab) stays open,
+/// anything else (`merged`, …) is terminal — `discover()` re-opens a record
 /// the server still shows open, and the upsert re-opens a
 /// terminal record the same way, so either order converges. An
 /// existing record keeps its binding (and with it its
@@ -283,7 +314,7 @@ pub fn ingest_poll_items(
             &item.author,
             binding,
         );
-        if item.status != "open" {
+        if !item_is_open(item) {
             record.status = "terminal".to_string();
         }
         if review.upsert(record) {
@@ -1440,7 +1471,7 @@ mod tests {
 
     use crate::queue::{now_iso, DecisionRecord, DedupChecks, QueueEntry, UpdateKind};
     use crate::review_queue::ReviewBinding;
-    use crate::sources::{gitea_handle, obs_handle};
+    use crate::sources::{gitea_handle, github_handle, gitlab_handle, obs_handle};
     use crate::target::Target;
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -1460,6 +1491,8 @@ mod tests {
             ("src.opensuse.org".to_string(), "default".to_string()),
             ("obs".to_string(), "default".to_string()),
             ("gitea".to_string(), "default".to_string()),
+            ("github.com".to_string(), "default".to_string()),
+            ("gitlab.example.com".to_string(), "default".to_string()),
         ])
     }
 
@@ -1720,6 +1753,161 @@ mod tests {
         ingest_poll_items(&mut review, &[open], &labels(), &Config::default(), &live()).unwrap();
         let stored = review.record("default", "obs:1400001").unwrap();
         assert_eq!(stored.status, "open");
+    }
+
+    #[test]
+    fn ingest_upserts_github_and_gitlab_items_by_handle() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        let mut gitlab = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        gitlab.target = "group/project".to_string();
+        // The GitLab source carries the forge-native open spelling.
+        gitlab.status = "opened".to_string();
+        let items = vec![github.clone(), gitlab.clone()];
+        let report =
+            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        assert_eq!(report.upserted, 2);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.skipped_unknown, 0);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.backend, "github");
+        assert_eq!(stored.status, "open");
+        assert!(stored.binding.is_none());
+        let stored = review.record("default", "gitlab:group/project!7").unwrap();
+        assert_eq!(stored.backend, "gitlab");
+        assert_eq!(stored.status, "open");
+        assert!(stored.binding.is_none());
+        // A second ingest of the same items refreshes in place,
+        // never duplicates: the title change lands on the same
+        // records.
+        github.title = "new title".to_string();
+        let items = vec![github, gitlab];
+        let report =
+            ingest_poll_items(&mut review, &items, &labels(), &Config::default(), &live()).unwrap();
+        assert_eq!(report.upserted, 0);
+        assert_eq!(report.updated, 2);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.title, "new title");
+    }
+
+    #[test]
+    fn ingest_marks_closed_github_and_gitlab_terminal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.status = "closed".to_string();
+        let mut gitlab = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        gitlab.target = "group/project".to_string();
+        gitlab.status = "merged".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github.clone(), gitlab.clone()],
+            &labels(),
+            &Config::default(),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 2);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        assert_eq!(
+            review
+                .record("default", "gitlab:group/project!7")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        // Re-discovery of the same requests still open re-opens
+        // the records in place.
+        github.status = "open".to_string();
+        gitlab.status = "opened".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github, gitlab],
+            &labels(),
+            &Config::default(),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 0);
+        assert_eq!(report.updated, 2);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "open"
+        );
+        assert_eq!(
+            review
+                .record("default", "gitlab:group/project!7")
+                .unwrap()
+                .status,
+            "open"
+        );
+    }
+
+    #[test]
+    fn ingest_key_maps_github_and_gitlab_handles() {
+        let labels = labels();
+        let github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        assert_eq!(
+            ingest_key(&github, &labels),
+            Some((
+                "default".to_string(),
+                "github:geckonia/freshcrab#12".to_string()
+            ))
+        );
+        // The GitLab reference keys on the project path while the
+        // handle keys on the numeric project id.
+        let mut gitlab = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        gitlab.target = "group/project".to_string();
+        assert_eq!(
+            ingest_key(&gitlab, &labels),
+            Some(("default".to_string(), "gitlab:group/project!7".to_string()))
+        );
+        // No path maps to no key: path-less requests would collide
+        // on one reference.
+        gitlab.target = String::new();
+        assert_eq!(ingest_key(&gitlab, &labels), None);
+        // An unknown label maps to no key.
+        let unknown = submission(
+            github_handle("unknown.example", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        assert_eq!(ingest_key(&unknown, &labels), None);
     }
 
     #[test]
