@@ -2165,13 +2165,13 @@ impl Queue {
             outcome.known = true;
             if unreadable_wait(record.cooldown_until.as_deref()) {
                 outcome.cleared.push(ClearedWait {
-                    location: format!("{} {}", record.instance, record.reference),
+                    location: record.location(),
                     field: "cooldown_until",
                 });
             }
             if unreadable_wait(record.submitter_retry_after.as_deref()) {
                 outcome.cleared.push(ClearedWait {
-                    location: format!("{} {}", record.instance, record.reference),
+                    location: record.location(),
                     field: "submitter_retry_after",
                 });
             }

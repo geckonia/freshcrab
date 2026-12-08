@@ -729,6 +729,16 @@ impl ReviewRecord {
             updated_at: now,
         }
     }
+
+    /// The record's location in human-readable form: `<instance>
+    /// <reference>` (`default obs:42`). The instance is part of
+    /// the record key, so the reference alone does not identify
+    /// the record; every human-facing rendering of a record uses
+    /// this form. The `::`-separated baseline key is a different
+    /// format for machine matching, not this one.
+    pub(crate) fn location(&self) -> String {
+        format!("{} {}", self.instance, self.reference)
+    }
 }
 
 /// The canonical JSON for a stamp key: sorted keys, compact
@@ -3447,15 +3457,13 @@ pub(crate) fn warn_unreadable_wait(record: &ReviewRecord, field: &str, value: Op
         .and_then(|binding| target_package(&binding.target_repository));
     match package {
         Some(package) => eprintln!(
-            "warning: {field} unreadable for {} {}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {package}",
-            record.instance,
-            record.reference,
+            "warning: {field} unreadable for {}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {package}",
+            record.location(),
             value.unwrap_or_default()
         ),
         None => eprintln!(
-            "warning: {field} unreadable for {} {}: {:?}; waiting (fail-closed); this record names no package, so clear-backoff cannot address it",
-            record.instance,
-            record.reference,
+            "warning: {field} unreadable for {}: {:?}; waiting (fail-closed); this record names no package, so clear-backoff cannot address it",
+            record.location(),
             value.unwrap_or_default()
         ),
     }
