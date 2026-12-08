@@ -366,7 +366,10 @@ fn run_direct_filings(
                 queue
                     .escalate(&package, &reason, dry_run)
                     .map_err(|err| store_error(&format!("cannot escalate {package}: {err}")))?;
-                report.direct_skipped += 1;
+                // An escalation is not a skip: the outcome row reads
+                // "escalated", so counting it in `direct_skipped`
+                // would leave the folded `skipped` total with no
+                // matching row.
                 report.escalated += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
@@ -1076,8 +1079,9 @@ fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCan
 /// when the state decides, `Ok(None)` when it is genuinely
 /// undecidable, `Err` when a read failed. Shared by the forward
 /// evaluation and the direct filings' stranded re-check: both judge
-/// the same live state, and neither stamps a verdict over a failed
-/// read.
+/// the same live state, and neither stamps a verdict over an
+/// undecidable state or a failed read — the caller defers the
+/// candidate and the recorded verdict stands.
 fn decide_forward_live(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
@@ -1169,9 +1173,9 @@ fn stranded_or_landed(
         );
     }
     for candidate in matching {
-        // Undecidable this cycle: the forward evaluation records
-        // UNKNOWN for it and re-evaluates next cycle; the direct
-        // filing is not held on a state nobody can judge.
+        // Undecidable this cycle: the forward evaluation defers
+        // it and re-evaluates next cycle; the direct filing is not
+        // held on a state nobody can judge.
         if let Some((decision, _)) = decide_forward_live(gateway, candidate, acting_login)? {
             if decision.verdict == ForwardVerdict::Due {
                 return Ok(Some(format!("a forward for {} is due", entry.package)));
@@ -1247,7 +1251,10 @@ fn run_forward_evaluations(
                 });
             }
             ForwardOutcome::Escalated(reason) => {
-                report.forwards_skipped += 1;
+                // An escalation is not a skip: the outcome row reads
+                // "escalated", so counting it in `forwards_skipped`
+                // would leave the folded `skipped` total with no
+                // matching row.
                 report.escalated += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
@@ -1302,11 +1309,17 @@ fn evaluate_forward_for_record(
     let (decision, original) = match decide_forward_live(gateway, candidate, acting_login) {
         Ok(Some((decision, original))) => (decision, original),
         Ok(None) => {
-            // Undecidable: record UNKNOWN so the review queue shows
-            // the state could not be judged this cycle, and
-            // re-evaluate next cycle.
-            record_unknown(queue, candidate, dry_run)?;
-            return Ok(ForwardOutcome::Done);
+            // Undecidable is not a verdict: leave the recorded
+            // verdict untouched and defer the candidate for an hour,
+            // like a failed read — stamping UNKNOWN over a standing
+            // DUE would clear the pipeline gate's stranded-forward
+            // signal for a state nobody judged.
+            let reason = format!(
+                "the forward state for {} could not be judged this cycle",
+                candidate.package
+            );
+            set_submitter_retry(queue, candidate, &reason, dry_run)?;
+            return Ok(ForwardOutcome::Skipped(reason));
         }
         Err(err) => {
             // A failed read is not a verdict: leave the recorded
@@ -1392,24 +1405,6 @@ fn evaluate_forward_for_record(
     Ok(outcome)
 }
 
-/// Record UNKNOWN for a candidate whose forward state is
-/// undecidable this cycle: the state could not be judged, not
-/// decided. A failed read never lands here (see
-/// `evaluate_forward_for_record`).
-fn record_unknown(
-    queue: &mut Queue,
-    candidate: &ForwardCandidate,
-    dry_run: &DryRun,
-) -> Result<(), GeectlError> {
-    let decision = ForwardDecision {
-        verdict: ForwardVerdict::Unknown,
-        filing: ForwardFiling::Nothing,
-    };
-    let mut reviews = ReviewQueue::new(queue);
-    reviews.record_forward_verdict(&candidate.instance, &candidate.reference, &decision);
-    save_reviews(&mut reviews, dry_run)
-}
-
 /// The forward input, built fresh from live OBS reads, plus the
 /// record's original request (its description files the forward).
 struct ForwardRead {
@@ -1420,8 +1415,9 @@ struct ForwardRead {
 /// The forward input, built fresh from live OBS reads:
 /// `Ok(Some)` when the reads succeeded, `Ok(None)` when the state
 /// is genuinely undecidable (a malformed reference, an unparsable
-/// scmsync URL, a missing spec), and `Err` when a read failed —
-/// the caller defers the candidate on `Err` instead of stamping
+/// scmsync URL, over-limit open requests, a truncated declined
+/// page), and `Err` when a read failed — the caller defers the
+/// candidate on `Ok(None)` like on `Err` instead of stamping
 /// UNKNOWN over its recorded verdict.
 fn build_forward_input(
     gateway: &dyn ObsGateway,
@@ -1603,7 +1599,8 @@ fn build_forward_input_with_role(
     let open_ids =
         gateway.open_requests_for_package(&candidate.devel_project, &candidate.package)?;
     if open_ids.len() > 50 {
-        // Too many open requests to judge: fail closed.
+        // Too many open requests to judge: undecidable — the
+        // caller defers the candidate instead of stamping UNKNOWN.
         return Ok(None);
     }
     let mut open_own = false;
@@ -1624,7 +1621,8 @@ fn build_forward_input_with_role(
     // decline-fixed detection needs the declined revision, which
     // no geectl leaf exposes), a declined foreign one is
     // FOREIGN-DECLINED either way (both ask). A truncated page
-    // fails the state closed.
+    // leaves the state undecidable: the caller defers the
+    // candidate instead of stamping UNKNOWN.
     let (declined, declined_truncated) = search_requests(
         gateway,
         &candidate.devel_project,
@@ -2433,6 +2431,35 @@ mod tests {
         assert!(entry.pending_filing.is_none());
     }
 
+    #[test]
+    fn direct_duplicate_escalates_without_counting_a_skip() {
+        // An open SR already targets the package: the filing
+        // escalates instead of filing a duplicate — and the
+        // escalation is not a skip, so the skipped total stays 0
+        // and the one outcome row reads "escalated".
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(true);
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert_eq!(
+            report.outcomes[0].reason,
+            "submit request already open for foo"
+        );
+        assert!(!report.outcomes[0].forward);
+    }
+
     fn stuck_handoff() -> HandoffRecord {
         HandoffRecord::new(
             HandoffKind::Llm,
@@ -2670,7 +2697,9 @@ mod tests {
         let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
-        assert_eq!(report.direct_skipped, 1);
+        // An escalation is not a skip.
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.escalated, 1);
         let entry = queue
             .entries()
             .iter()
@@ -2742,7 +2771,9 @@ mod tests {
         let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
-        assert_eq!(report.direct_skipped, 1);
+        // An escalation is not a skip.
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.escalated, 1);
         let entry = queue
             .entries()
             .iter()
@@ -2780,7 +2811,9 @@ mod tests {
         let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
-        assert_eq!(report.direct_skipped, 1);
+        // An escalation is not a skip.
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.escalated, 1);
         let entry = queue
             .entries()
             .iter()
@@ -2838,7 +2871,9 @@ mod tests {
         let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
-        assert_eq!(report.direct_skipped, 1);
+        // An escalation is not a skip.
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.escalated, 1);
         let entry = queue
             .entries()
             .iter()
@@ -2988,7 +3023,8 @@ mod tests {
         let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 1);
-        assert_eq!(report.direct_skipped, 1);
+        // The escalated bar filing is not a skip.
+        assert_eq!(report.direct_skipped, 0);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes.len(), 2);
         let foo = report
@@ -4068,6 +4104,13 @@ mod tests {
         );
         assert_eq!(record.submitter_retry_after, None);
         assert!(!record.self_filed);
+        // The escalation is not a skip: the skipped total stays 0
+        // and the one outcome row reads "escalated".
+        assert_eq!(report.forwards_skipped, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(report.outcomes[0].forward);
     }
 
     #[test]
@@ -4194,6 +4237,73 @@ mod tests {
         queue.reviews_mut().push(record);
         let mut gateway = forward_gateway();
         gateway.show_request = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.forwards_skipped, 1);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+        let until = record
+            .submitter_retry_after
+            .as_deref()
+            .and_then(|until| until.parse::<u64>().ok())
+            .expect("retry set");
+        assert!(until > now_unix());
+        // The retry is honored: the next cycle skips the candidate
+        // until the hour is up.
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 0);
+    }
+
+    #[test]
+    fn forward_undecidable_state_keeps_due_verdict_and_defers() {
+        // An undecidable read is not a verdict either: over-limit
+        // open requests leave the recorded DUE standing, defer the
+        // candidate for an hour, and skip it instead of stamping
+        // UNKNOWN over it — like a failed read.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.open_requests_for_package = Ok((0..51).map(|id| id.to_string()).collect());
         let report = run_submitter(
             &mut queue,
             &gateway,

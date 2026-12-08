@@ -122,11 +122,14 @@ fn fold_submitter_report(
         };
         if outcome.forward {
             report.outcomes.push(mapped);
-        } else if let Some(existing) = report
-            .outcomes
-            .iter_mut()
-            .find(|existing| existing.package == outcome.package)
-        {
+        } else if let Some(existing) = report.outcomes.iter_mut().find(|existing| {
+            // A direct outcome replaces the dispatcher's row for the
+            // package, never a forward row: a forward is a review
+            // record, not a queue entry, so it is appended above —
+            // matching it here would drop the forward row and its
+            // marker, whatever order the submitter listed them in.
+            !existing.forward && existing.package == outcome.package
+        }) {
             // The same event recorded by both stages (a retry
             // backoff the dispatcher skips pre-worker and the
             // submitter skips again over its pending filing, or a
@@ -5547,6 +5550,73 @@ mod gate_tests {
         let json = serde_json::to_string(&report).expect("serialize");
         assert!(json.contains("\"cap_stopped\":2"), "{json}");
         assert!(json.contains("\"skipped\":1"), "{json}");
+    }
+
+    #[test]
+    fn fold_submitter_report_keeps_a_forward_row_beside_a_direct_row() {
+        // A package with both a direct filing and a forward filing,
+        // the forward listed first: the direct outcome must replace
+        // the dispatcher's row for the package (none here — the
+        // pending filing survived from an earlier run), never the
+        // forward row, or the forward marker is dropped with it.
+        // The fold upholds "forward appended, never replacing"
+        // whatever order the submitter listed the outcomes in.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            cap_remaining: 10,
+            outcomes: Vec::new(),
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 1,
+            direct_planned: 0,
+            direct_skipped: 0,
+            forwards_evaluated: 1,
+            forwards_filed: 1,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            forwards_cap_stopped: 0,
+            outcomes: vec![
+                crate::submitter::SubmitterEntryOutcome {
+                    package: "foo".to_string(),
+                    outcome: "filed".to_string(),
+                    reason: "1400002".to_string(),
+                    sr_id: Some("1400002".to_string()),
+                    forward: true,
+                },
+                crate::submitter::SubmitterEntryOutcome {
+                    package: "foo".to_string(),
+                    outcome: "filed".to_string(),
+                    reason: "1400001".to_string(),
+                    sr_id: Some("1400001".to_string()),
+                    forward: false,
+                },
+            ],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 7);
+        assert_eq!(report.filed, 2);
+        assert_eq!(report.outcomes.len(), 2);
+        let direct = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "foo" && !outcome.forward)
+            .expect("direct row");
+        assert_eq!(direct.outcome, "filed");
+        assert_eq!(direct.sr_id.as_deref(), Some("1400001"));
+        let forward = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "foo" && outcome.forward)
+            .expect("forward row keeps its marker through the fold");
+        assert_eq!(forward.outcome, "filed");
+        assert_eq!(forward.sr_id.as_deref(), Some("1400002"));
     }
 
     /// An OBS client over canned reads for package `foo`: devel
