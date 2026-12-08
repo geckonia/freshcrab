@@ -2,7 +2,7 @@
 # Tests for lockfile-crates.awk, the crate-list parser the
 # lockfile-refresh workflow feeds from the Cargo.lock diff.
 # Run: bash .github/workflows/lockfile-crates-test.sh
-# (also run from the `rust` job in .github/workflows/ci.yml).
+# (also run first in the `test` job in .github/workflows/test.yml).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,14 +13,20 @@ trap 'rm -rf "${TMP}"' EXIT
 failures=0
 check() {
   local name="$1" input="$2" expected="$3"
-  local actual
+  local expected_file="${TMP}/expected.out" actual_file="${TMP}/actual.out"
+  # Compare via files, not strings: command substitution strips
+  # trailing newlines, so a stray blank line in the parser output
+  # would compare equal and hide.
+  if [ -n "${expected}" ]; then printf '%s\n' "${expected}" > "${expected_file}"; else : > "${expected_file}"; fi
   # Guard the awk run: with `set -e` an awk failure (missing file,
   # syntax error) would abort the whole suite instead of failing
   # just this fixture.
-  actual="$(awk -f "${AWK_FILE}" "${input}" 2>/dev/null)" || actual="AWK_FAILED"
-  if [ "${actual}" != "${expected}" ]; then
+  if ! awk -f "${AWK_FILE}" "${input}" > "${actual_file}" 2>/dev/null; then
+    printf '%s\n' "AWK_FAILED" > "${actual_file}"
+  fi
+  if ! diff "${expected_file}" "${actual_file}" >/dev/null; then
     echo "FAIL: ${name}" >&2
-    diff <(printf '%s\n' "${expected}") <(printf '%s\n' "${actual}") >&2 || true
+    diff "${expected_file}" "${actual_file}" >&2 || true
     failures=1
   else
     echo "ok: ${name}"
@@ -144,6 +150,22 @@ diff --git a/Cargo.lock b/Cargo.lock
  checksum = "abc"
 EOF
 check "no package change" "${TMP}/empty.diff" ""
+
+# Only a checksum changes inside a package block: the crate list
+# is unchanged, so the parser emits nothing.
+cat > "${TMP}/checksum.diff" <<'EOF'
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -500,7 +500,7 @@
+ [[package]]
+ name = "foo"
+ version = "1.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "aaa"
++checksum = "bbb"
+EOF
+check "checksum-only change" "${TMP}/checksum.diff" ""
 
 if [ "${failures}" -ne 0 ]; then
   echo "lockfile-crates tests failed" >&2
