@@ -205,6 +205,8 @@ fn summary_to_item(
         status: summary.status.as_str().to_string(),
         target: summary.target.repository.clone(),
         assignees: Vec::new(),
+        asked_reviewers: Vec::new(),
+        asked_teams: Vec::new(),
     })
 }
 

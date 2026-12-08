@@ -1,0 +1,738 @@
+//! The GitLab source: open merge requests on the instance,
+//! polled into the queue.
+//!
+//! GitLab is not geectl-covered, so this source reads it directly
+//! over the shared HTTP client, following the bugwarden pattern
+//! (`src/sources/bugwarden.rs`): a plain GET on the REST API, the
+//! limit-plus-one probe, a shared page budget, and a client-side
+//! scope filter as the authoritative backstop. No client crate.
+//! The poll reads only; it files nothing.
+//!
+//! The poll reads the acting identity once per cycle (`GET /user`)
+//! and the global open merge request list
+//! (`GET /merge_requests?state=opened&scope=all`), with the list
+//! carrying author, assignees, and reviewers, so the discovery
+//! classifier needs no per-row detail read. GitLab merge request
+//! reviewers are users; there is no team review-request on this
+//! forge. The identity keys on the numeric project id, stable
+//! across a rename; the target is the project full path, empty
+//! when underivable.
+
+use crate::http::{HttpClient, HttpError};
+use crate::sources::{
+    gitlab_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
+    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+};
+use serde::Deserialize;
+use std::cell::RefCell;
+
+/// The most merge requests one list page asks for. GitLab caps
+/// `per_page` at 100 and silently serves 100 for a larger value,
+/// so asking for more would read a full page as the last one: the
+/// page size stays at the cap, and the probe continues onto the
+/// next page whenever a page arrives full.
+const GITLAB_MAX_PER_PAGE: u32 = 100;
+
+/// The acting user: the `username` from `GET /user`. Required: a
+/// response without it is malformed.
+#[derive(Debug, Clone, Deserialize)]
+struct GitLabUser {
+    username: String,
+}
+
+/// The `references` block on a merge request row: `full` carries
+/// the project full path with the `!iid` suffix
+/// (`group/project!7`).
+#[derive(Debug, Clone, Deserialize)]
+struct GitLabReferences {
+    #[serde(default)]
+    full: String,
+}
+
+/// One merge request from the global list answer. Unknown fields
+/// are ignored; the answer shape is GitLab's, not freshcrab's.
+/// `author`, `project_id`, and `iid` are required: a row without
+/// one of them is malformed, never an item with a default. The
+/// `references` block is not required: a row without it carries
+/// an empty target.
+#[derive(Debug, Clone, Deserialize)]
+struct GitLabMergeRequest {
+    iid: u64,
+    project_id: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    author: GitLabUser,
+    #[serde(default)]
+    assignees: Vec<GitLabUser>,
+    #[serde(default)]
+    reviewers: Vec<GitLabUser>,
+    #[serde(default)]
+    references: Option<GitLabReferences>,
+}
+
+/// The project full path for a merge request row: the
+/// `references.full` value without its trailing `!iid` suffix.
+/// Empty when the row carries no references, no full value, or a
+/// full value without the suffix.
+fn project_path(mr: &GitLabMergeRequest) -> String {
+    let Some(references) = &mr.references else {
+        return String::new();
+    };
+    let suffix = format!("!{}", mr.iid);
+    references
+        .full
+        .strip_suffix(&suffix)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// True when a keyed failure is a rate-limit rejection: the HTTP
+/// layer reports the status in the message (`http status: 429`),
+/// on the fake and on the real client alike.
+fn is_rate_limited(error: &HttpError) -> bool {
+    match error {
+        HttpError::Other(message) => message.contains("http status: 429"),
+        _ => false,
+    }
+}
+
+/// Map a keyed-call failure to a source error with a fixed string:
+/// the error text may echo the request URL, and the token travels
+/// in the header, so no failure carries either.
+fn map_keyed_error(error: HttpError) -> SourceError {
+    if is_rate_limited(&error) {
+        return SourceError::Down("gitlab rate limit reached".to_string());
+    }
+    match error {
+        HttpError::AuthRejected(_) => SourceError::Down("gitlab token rejected".to_string()),
+        _ => SourceError::Down("gitlab request failed".to_string()),
+    }
+}
+
+/// The host for a forges-entry instance label: a bare host, the
+/// `gitlab.com` default, or a full base URL
+/// (`https://<host>/api/v4`), reduced to the host so the instance
+/// key stays one spelling.
+fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+        .unwrap_or(host);
+    let host = host.trim_end_matches('/');
+    let host = host.strip_suffix("/api/v4").unwrap_or(host);
+    match host {
+        "" | "gitlab" | "gitlab.com" => "gitlab.com".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The GitLab source: polls GitLab for open merge requests into
+/// the queue.
+pub struct GitLabSource<'a> {
+    http: &'a dyn HttpClient,
+    host: String,
+    token: Option<String>,
+    /// The acting username from `GET /user`, read once per cycle
+    /// and kept for the discovery legs.
+    identity: RefCell<Option<String>>,
+}
+
+impl<'a> GitLabSource<'a> {
+    /// A GitLab source polling `host` (a bare host, or a full base
+    /// URL; `gitlab.com` by default). `token` is the
+    /// `GITLAB_TOKEN` the caller read from the environment; empty
+    /// or unset reads NotConfigured.
+    pub fn new(http: &'a dyn HttpClient, host: &str, token: Option<String>) -> Self {
+        GitLabSource {
+            http,
+            host: normalize_host(host),
+            token: token.filter(|token| !token.trim().is_empty()),
+            identity: RefCell::new(None),
+        }
+    }
+
+    /// The REST base for this host: `https://<host>/api/v4`.
+    fn api_base(&self) -> String {
+        format!("https://{}/api/v4", self.host)
+    }
+
+    /// True when the source is configured to poll: a token. A
+    /// GitLab entry polls the instance-wide list, so no repo list
+    /// gates it.
+    pub fn is_configured(&self) -> bool {
+        self.token.is_some()
+    }
+
+    /// The acting username from `GET /user`, once read.
+    pub fn identity_username(&self) -> Option<String> {
+        self.identity.borrow().clone()
+    }
+
+    /// The acting identity: `GET /user` once, cached. A 404 here
+    /// reads Down (the token is wrong).
+    fn fetch_identity(&self, token: &str) -> Result<String, SourceError> {
+        if let Some(username) = self.identity.borrow().clone() {
+            return Ok(username);
+        }
+        let url = format!("{}/user", self.api_base());
+        let body = self
+            .http
+            .get_bearer(&url, token)
+            .map_err(|error| match error {
+                HttpError::NotFound(_) => SourceError::Down("gitlab token rejected".to_string()),
+                error => map_keyed_error(error),
+            })?;
+        let user: GitLabUser = serde_json::from_str(&body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(&error, "gitlab user response"))
+        })?;
+        self.identity.borrow_mut().replace(user.username.clone());
+        Ok(user.username)
+    }
+
+    /// One page of the global open merge request list. Page 1
+    /// omits the `page` parameter, so a single-page poll requests
+    /// exactly the URL the list builds. The default scope is the
+    /// acting user's own merge requests, so `scope=all` is
+    /// required.
+    fn fetch_mrs(
+        &self,
+        token: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<GitLabMergeRequest>, SourceError> {
+        let mut url = format!(
+            "{}/merge_requests?state=opened&scope=all&per_page={page_size}",
+            self.api_base()
+        );
+        if page > 1 {
+            url.push_str(&format!("&page={page}"));
+        }
+        let body = self.http.get_bearer(&url, token).map_err(map_keyed_error)?;
+        let mrs: Vec<GitLabMergeRequest> = serde_json::from_str(&body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(
+                &error,
+                "gitlab merge requests response",
+            ))
+        })?;
+        Ok(mrs)
+    }
+}
+
+impl ForgeSource for GitLabSource<'_> {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::GitLab
+    }
+
+    fn describe(&self) -> ForgeDescription {
+        ForgeDescription {
+            kind: ForgeKind::GitLab,
+            instance: self.host.clone(),
+            label: format!("gitlab ({})", self.host),
+        }
+    }
+
+    fn health(&self) -> SourceHealth {
+        if self.token.is_none() {
+            SourceHealth::NotConfigured {
+                reason: "no GITLAB_TOKEN configured".to_string(),
+            }
+        } else {
+            SourceHealth::Up
+        }
+    }
+
+    fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        let Some(token) = self.token.as_deref() else {
+            return Err(SourceError::NotConfigured(
+                "no GITLAB_TOKEN configured".to_string(),
+            ));
+        };
+        // The identity read opens the cycle: a rejected token
+        // fails the poll here, before the list is read.
+        let _identity = self.fetch_identity(token)?;
+        // The poll asks for one more than the limit per page and
+        // reports truncated when more in-scope items arrive than
+        // the limit takes, so a count of exactly the limit is a
+        // complete list, never a silent truncation. Pages are
+        // fetched until the limit's worth of in-scope items is
+        // found or the list is exhausted: the scope filter runs
+        // client-side on the project path before the truncation,
+        // so in-scope items past the first window are found
+        // instead of hidden by it. The sweep is capped at
+        // MAX_POLL_PAGES pages: a busy instance must not turn one
+        // poll into an unbounded sweep, and hitting the cap
+        // reports truncated (more may exist).
+        let limit = scope
+            .limit
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
+            .unwrap_or(POLL_LIMIT);
+        let page_size = limit.saturating_add(1).min(GITLAB_MAX_PER_PAGE);
+        let mut items: Vec<SourceItem> = Vec::new();
+        let mut truncated = false;
+        let mut pages: u32 = 0;
+        let mut page: u32 = 1;
+        loop {
+            if pages >= MAX_POLL_PAGES {
+                truncated = true;
+                break;
+            }
+            let mrs = self.fetch_mrs(token, page, page_size)?;
+            pages += 1;
+            let exhausted = mrs.len() < page_size as usize;
+            for mr in mrs {
+                let target = project_path(&mr);
+                if !scope.admits(&target) {
+                    continue;
+                }
+                items.push(SourceItem {
+                    handle: gitlab_handle(&self.host, mr.project_id, mr.iid),
+                    forge: ForgeKind::GitLab,
+                    instance: self.host.clone(),
+                    title: mr.title,
+                    author: mr.author.username,
+                    kind: ItemKind::Submission,
+                    status: if mr.state.is_empty() {
+                        "opened".to_string()
+                    } else {
+                        mr.state
+                    },
+                    target,
+                    assignees: mr
+                        .assignees
+                        .into_iter()
+                        .map(|assignee| assignee.username)
+                        .collect(),
+                    asked_reviewers: mr
+                        .reviewers
+                        .into_iter()
+                        .map(|reviewer| reviewer.username)
+                        .collect(),
+                    asked_teams: Vec::new(),
+                });
+            }
+            if items.len() > limit as usize {
+                truncated = true;
+                break;
+            }
+            if exhausted {
+                break;
+            }
+            page = page.saturating_add(1);
+        }
+        items.truncate(limit as usize);
+        Ok(PollPage { items, truncated })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::FakeHttpClient;
+
+    const TOKEN: &str = "tok-secret";
+    const HOST: &str = "gitlab.example.com";
+
+    fn user_json() -> &'static str {
+        r#"{"username": "octocat"}"#
+    }
+
+    fn api_base() -> String {
+        format!("https://{HOST}/api/v4")
+    }
+
+    fn user_url() -> String {
+        format!("{}/user", api_base())
+    }
+
+    fn mrs_url(page_size: u32) -> String {
+        format!(
+            "{}/merge_requests?state=opened&scope=all&per_page={page_size}",
+            api_base()
+        )
+    }
+
+    fn mrs_url_page(page_size: u32, page: u32) -> String {
+        format!("{}&page={page}", mrs_url(page_size))
+    }
+
+    fn mrs_json() -> &'static str {
+        r#"[
+            {"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "alice"}, "assignees": [{"username": "octocat"}, {"username": "bob"}], "reviewers": [{"username": "carol"}], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}},
+            {"iid": 8, "project_id": 42, "title": "another", "state": "opened", "author": {"username": "dave"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!8"}}
+        ]"#
+    }
+
+    fn new_source<'a>(http: &'a FakeHttpClient) -> GitLabSource<'a> {
+        GitLabSource::new(http, HOST, Some(TOKEN.to_string()))
+    }
+
+    fn many_mrs_json(count: u64, project_path: &str) -> String {
+        let mrs: Vec<String> = (1..=count)
+            .map(|iid| {
+                format!(
+                    r#"{{"iid": {iid}, "project_id": 42, "title": "mr {iid}", "state": "opened", "author": {{"username": "author{iid}"}}, "assignees": [], "reviewers": [], "references": {{"short": "!{iid}", "relative": "!{iid}", "full": "{project_path}!{iid}"}}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", mrs.join(","))
+    }
+
+    #[test]
+    fn poll_maps_merge_requests_to_items() {
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), mrs_json());
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        let item = &page.items[0];
+        assert_eq!(item.handle, "gitlab:gitlab.example.com:42!7");
+        assert_eq!(item.forge, ForgeKind::GitLab);
+        assert_eq!(item.instance, "gitlab.example.com");
+        assert_eq!(item.kind, ItemKind::Submission);
+        assert_eq!(item.title, "fix the thing");
+        assert_eq!(item.author, "alice");
+        assert_eq!(item.status, "opened");
+        assert_eq!(item.target, "group/project");
+        assert_eq!(item.assignees, vec!["octocat", "bob"]);
+        assert_eq!(item.asked_reviewers, vec!["carol"]);
+        assert!(item.asked_teams.is_empty());
+        assert!(page.items[1].assignees.is_empty());
+        assert!(page.items[1].asked_reviewers.is_empty());
+        assert_eq!(page.items[1].handle, "gitlab:gitlab.example.com:42!8");
+        // The identity read ran, and the reads went over the bearer
+        // path: no plain GET was made.
+        assert_eq!(source.identity_username().as_deref(), Some("octocat"));
+        assert!(http.gets().is_empty());
+        assert!(http.bearer_gets().contains(&user_url()));
+    }
+
+    #[test]
+    fn identity_read_once_per_cycle() {
+        // The identity is cached on the source: a second poll on
+        // the same source re-reads the list, not the identity.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), mrs_json());
+        let source = new_source(&http);
+        source.poll(&PollScope::default()).unwrap();
+        source.poll(&PollScope::default()).unwrap();
+        assert_eq!(
+            http.bearer_gets()
+                .iter()
+                .filter(|url| url.as_str() == user_url())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn no_token_is_not_configured() {
+        let http = FakeHttpClient::new();
+        let no_token = GitLabSource::new(&http, HOST, None);
+        assert!(!no_token.is_configured());
+        assert!(matches!(
+            no_token.health(),
+            SourceHealth::NotConfigured { .. }
+        ));
+        assert!(matches!(
+            no_token.poll(&PollScope::default()),
+            Err(SourceError::NotConfigured(_))
+        ));
+        let empty_token = GitLabSource::new(&http, HOST, Some("   ".to_string()));
+        assert!(!empty_token.is_configured());
+        assert!(matches!(
+            empty_token.poll(&PollScope::default()),
+            Err(SourceError::NotConfigured(_))
+        ));
+        // An unconfigured source makes no request at all.
+        assert!(http.bearer_gets().is_empty());
+    }
+
+    #[test]
+    fn auth_rejection_with_fixed_string() {
+        // A rejected token fails the poll with a fixed string: the
+        // error carries neither the token nor the request URL.
+        let http = FakeHttpClient::new().with_status(&user_url(), 401, "unauthorized");
+        let source = new_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::Down(_)));
+        let text = err.to_string();
+        assert_eq!(text, "source down: gitlab token rejected");
+        assert!(!text.contains(TOKEN));
+        assert!(!text.contains("gitlab.example.com"));
+        // The same rejection on the list reads the same way.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with_status(&mrs_url(GITLAB_MAX_PER_PAGE), 403, "forbidden");
+        let source = new_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(err.to_string(), "source down: gitlab token rejected");
+        assert!(!err.to_string().contains(TOKEN));
+    }
+
+    #[test]
+    fn identity_404_reads_down() {
+        // A 404 on the identity read is a wrong token, not a
+        // skipped list: the whole poll fails.
+        let http = FakeHttpClient::new().with_status(&user_url(), 404, "not found");
+        let source = new_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(err.to_string(), "source down: gitlab token rejected");
+    }
+
+    #[test]
+    fn rate_limit_reads_down_with_fixed_string() {
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with_status(&mrs_url(GITLAB_MAX_PER_PAGE), 429, "too many requests");
+        let source = new_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::Down(_)));
+        let text = err.to_string();
+        assert_eq!(text, "source down: gitlab rate limit reached");
+        assert!(!text.contains(TOKEN));
+        assert!(!text.contains("gitlab.example.com"));
+    }
+
+    #[test]
+    fn malformed_response_is_wrong_response() {
+        // The list answer is an array: a body opening with `[`
+        // then failing is a syntax error, not a mistyped value.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), "[not json");
+        let source = new_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::WrongResponse(_)));
+        // The error carries only a fixed description of the parse
+        // failure, never the body.
+        assert!(err.to_string().contains("invalid JSON syntax"));
+        assert!(!err.to_string().contains("[not json"));
+    }
+
+    #[test]
+    fn malformed_response_data_error_carries_no_forge_text() {
+        // A serde data error quotes the offending value, so the
+        // error carries only a fixed description of the failure:
+        // neither the mistyped value nor any other field lands in
+        // the diagnostic.
+        let body = r#"[{"iid": "not-a-number", "project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": []}]"#;
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
+        let source = new_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::WrongResponse(_)));
+        assert!(!err.to_string().contains("not-a-number"));
+        assert!(err.to_string().contains("unexpected value"));
+    }
+
+    #[test]
+    fn malformed_identity_is_wrong_response() {
+        let http = FakeHttpClient::new().with(&user_url(), "{not json");
+        let source = new_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::WrongResponse(_)));
+        assert!(err.to_string().contains("invalid JSON syntax"));
+    }
+
+    #[test]
+    fn missing_merge_request_field_is_wrong_response() {
+        // A list row without its author, project id, or iid is
+        // malformed, never an item with a default: the fields are
+        // required, so a shape change fails loudly instead of
+        // polling a wrong handle.
+        for body in [
+            r#"[{"iid": 7, "project_id": 42, "title": "t", "state": "opened", "assignees": []}]"#,
+            r#"[{"iid": 7, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": []}]"#,
+            r#"[{"project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": []}]"#,
+        ] {
+            let http = FakeHttpClient::new()
+                .with(&user_url(), user_json())
+                .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
+            let source = new_source(&http);
+            let err = source.poll(&PollScope::default()).unwrap_err();
+            assert!(matches!(err, SourceError::WrongResponse(_)));
+            assert!(err.to_string().contains("unexpected value"));
+        }
+    }
+
+    #[test]
+    fn poll_reports_truncation_at_the_limit() {
+        // One more merge request than the limit: truncated, and
+        // only the limit's worth of items come back.
+        let scope = PollScope {
+            repositories: Vec::new(),
+            limit: Some(1),
+        };
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(2), mrs_json());
+        let source = new_source(&http);
+        let page = source.poll(&scope).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 1);
+        // Exactly the limit: complete, never truncated.
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &mrs_url(2),
+            r#"[{"iid": 7, "project_id": 42, "title": "only", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}}]"#,
+        );
+        let source = new_source(&http);
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 1);
+    }
+
+    #[test]
+    fn poll_continues_past_a_full_page() {
+        // The page size stays at GitLab's 100 cap, so a full page
+        // is not the last one: the poll fetches the next page, and
+        // only a short page proves the list exhausted.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &mrs_url(GITLAB_MAX_PER_PAGE),
+                &many_mrs_json(GITLAB_MAX_PER_PAGE as u64, "group/project"),
+            )
+            .with(
+                &mrs_url_page(GITLAB_MAX_PER_PAGE, 2),
+                &many_mrs_json(1, "group/project"),
+            );
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), POLL_LIMIT as usize);
+        // A full first page and an empty second page is complete:
+        // exactly the limit's worth, no more.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &mrs_url(GITLAB_MAX_PER_PAGE),
+                &many_mrs_json(GITLAB_MAX_PER_PAGE as u64, "group/project"),
+            )
+            .with(&mrs_url_page(GITLAB_MAX_PER_PAGE, 2), "[]");
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), POLL_LIMIT as usize);
+    }
+
+    #[test]
+    fn poll_caps_the_page_sweep() {
+        // A narrow scope over a busy instance stops after
+        // MAX_POLL_PAGES pages and reports truncated instead of
+        // sweeping the whole list in one poll: every page arrives
+        // full, every row falls outside the scope, and no item is
+        // collected.
+        let scope = PollScope {
+            repositories: vec!["group/project".to_string()],
+            limit: None,
+        };
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json());
+        for page in 1..=MAX_POLL_PAGES {
+            let url = if page == 1 {
+                mrs_url(GITLAB_MAX_PER_PAGE)
+            } else {
+                mrs_url_page(GITLAB_MAX_PER_PAGE, page)
+            };
+            http = http.with(
+                &url,
+                &many_mrs_json(GITLAB_MAX_PER_PAGE as u64, "other/project"),
+            );
+        }
+        let source = new_source(&http);
+        let page = source.poll(&scope).unwrap();
+        assert!(page.truncated);
+        assert!(page.items.is_empty());
+        assert_eq!(
+            http.bearer_gets()
+                .iter()
+                .filter(|url| url.contains("merge_requests"))
+                .count(),
+            MAX_POLL_PAGES as usize
+        );
+    }
+
+    #[test]
+    fn poll_applies_the_scope_as_backstop() {
+        // The scope filter runs client-side on the project path:
+        // only the admitted project's merge requests enter the
+        // queue.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), mrs_json());
+        let source = new_source(&http);
+        let scope = PollScope {
+            repositories: vec!["group/other".to_string()],
+            limit: None,
+        };
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert!(page.items.is_empty());
+        // A scope naming the listed project admits its rows.
+        let scope = PollScope {
+            repositories: vec!["group/project".to_string()],
+            limit: None,
+        };
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "gitlab:gitlab.example.com:42!7");
+    }
+
+    #[test]
+    fn empty_target_kept_under_broad_scope() {
+        // A row without a derivable project path carries an empty
+        // target and still enters the queue under the broad scope;
+        // a named scope drops it, since no project can be proven
+        // in scope.
+        let body = r#"[
+            {"iid": 7, "project_id": 42, "title": "no references", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []},
+            {"iid": 8, "project_id": 42, "title": "mismatched references", "state": "opened", "author": {"username": "dave"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!99"}}
+        ]"#;
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].target, "");
+        assert_eq!(page.items[0].handle, "gitlab:gitlab.example.com:42!7");
+        assert_eq!(page.items[1].target, "");
+        let scope = PollScope {
+            repositories: vec!["group/project".to_string()],
+            limit: None,
+        };
+        let page = source.poll(&scope).unwrap();
+        assert!(page.items.is_empty());
+    }
+
+    #[test]
+    fn host_forms_resolve_to_one_instance() {
+        // A full base URL and a bare host name the same instance:
+        // the handle and the request base match the bare host.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), mrs_json());
+        let source = GitLabSource::new(
+            &http,
+            "https://gitlab.example.com/api/v4",
+            Some(TOKEN.to_string()),
+        );
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "gitlab:gitlab.example.com:42!7");
+        assert_eq!(source.describe().instance, "gitlab.example.com");
+        assert_eq!(source.describe().label, "gitlab (gitlab.example.com)");
+        // An empty host reads the cloud default.
+        let source = GitLabSource::new(&http, "", Some(TOKEN.to_string()));
+        assert_eq!(source.describe().instance, "gitlab.com");
+        assert_eq!(source.describe().label, "gitlab (gitlab.com)");
+    }
+}
