@@ -1626,6 +1626,21 @@ impl Queue {
             .iter_mut()
             .find(|e| e.package == package)
             .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        // An active backoff survives a fresh handoff: the worker
+        // rebuilt the filing while the submitter's retry was still
+        // waiting, so recording the fresh filing must not clear the
+        // wait. A backoff the incoming filing already carries wins
+        // (the submitter recording its own retry).
+        let mut filing = filing;
+        if filing.retry_after.is_none() {
+            if let Some(existing) = &entry.pending_filing {
+                if let Some(until) = &existing.retry_after {
+                    if still_waiting(Some(until), now_unix()) {
+                        filing.retry_after = Some(until.clone());
+                    }
+                }
+            }
+        }
         entry.pending_filing = Some(filing);
         entry.lock = None;
         entry.updated_at = now_iso();
@@ -1634,8 +1649,13 @@ impl Queue {
 
     /// Drop the pending filing for `package` without filing it (the
     /// submitter refuses a filing whose gate stamp moved, or the
-    /// worker hands a fresh one over). The entry stays pending.
-    pub fn clear_pending_filing(&mut self, package: &str) -> bool {
+    /// worker hands a fresh one over). The entry stays pending. In
+    /// dry-run, logs the would-do and changes nothing, like every
+    /// other queue mutator.
+    pub fn clear_pending_filing(&mut self, package: &str, dry_run: &DryRun) -> bool {
+        if !dry_run.allow(&format!("clear pending filing for {package}")) {
+            return false;
+        }
         match self.entries.iter_mut().find(|e| e.package == package) {
             Some(entry) => {
                 let had = entry.pending_filing.is_some();
@@ -2221,6 +2241,19 @@ fn is_obs_sr_id(id: &str) -> bool {
 /// assuming it was filed on the queried day is the safe direction
 /// for a limit. A refreshed entry has its sr_id cleared, so a stale
 /// id cannot be miscounted.
+/// True when an epoch-seconds wait still holds: set and either
+/// unparsable or in the future. An unreadable timestamp waits
+/// (fail-closed): a corrupt value must not read as due, the way
+/// `cooldown_active` already treats an unreadable cooldown as
+/// still active. The submitter's retry backoff, cooldown and
+/// forward-retry waits all read through this one helper.
+pub fn still_waiting(until: Option<&str>, now: u64) -> bool {
+    match until {
+        None => false,
+        Some(until) => until.parse::<u64>().map_or(true, |until| until > now),
+    }
+}
+
 fn filed_on_day(ts: &str, day: u64) -> bool {
     ts.parse::<u64>()
         .map(|t| day_of_epoch(t) == day)
@@ -2852,6 +2885,78 @@ mod tests {
         .unwrap();
         q.record_pending_filing(package, pending_filing(), &live())
             .unwrap();
+    }
+
+    #[test]
+    fn still_waiting_treats_unparsable_as_waiting() {
+        // Fail-closed like `filed_on_day`: an unreadable
+        // timestamp waits, it never reads as due.
+        let now = now_unix();
+        assert!(!still_waiting(None, now));
+        assert!(!still_waiting(Some(&(now - 60).to_string()), now));
+        assert!(still_waiting(Some(&(now + 60).to_string()), now));
+        assert!(still_waiting(Some("not-a-timestamp"), now));
+        assert!(still_waiting(Some(""), now));
+    }
+
+    #[test]
+    fn record_pending_filing_preserves_active_backoff() {
+        // A redispatch records the same filing with no backoff:
+        // an active backoff survives instead of being
+        // overwritten — the submitter set it after a transient
+        // refusal, and the dispatcher must not clear it by
+        // re-recording.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        let mut filing = pending_filing();
+        filing.retry_after = Some((now_unix() + 3600).to_string());
+        q.record_pending_filing("foo", filing, &live()).unwrap();
+        // Re-record with no backoff: the active one survives.
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        let found = q.find("foo").unwrap();
+        assert!(
+            found
+                .pending_filing
+                .as_ref()
+                .expect("filing")
+                .retry_after
+                .is_some(),
+            "the active backoff survives a re-record with no backoff"
+        );
+        // An expired backoff is replaced, not preserved.
+        let mut filing = pending_filing();
+        filing.retry_after = Some((now_unix() - 60).to_string());
+        q.record_pending_filing("foo", filing, &live()).unwrap();
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        let found = q.find("foo").unwrap();
+        assert!(
+            found
+                .pending_filing
+                .as_ref()
+                .expect("filing")
+                .retry_after
+                .is_none(),
+            "an expired backoff is replaced"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clear_pending_filing_respects_dry_run() {
+        // The dry-run guard: a dry run keeps the filing and
+        // reports nothing cleared; a live run clears it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        let dry = DryRun::new(true);
+        assert!(!q.clear_pending_filing("foo", &dry));
+        assert!(q.find("foo").unwrap().pending_filing.is_some());
+        assert!(q.clear_pending_filing("foo", &live()));
+        assert!(q.find("foo").unwrap().pending_filing.is_none());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

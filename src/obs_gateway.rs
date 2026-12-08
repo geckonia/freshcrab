@@ -633,6 +633,7 @@ pub struct FakeObsGateway {
     /// reviewed revision to differ from the current one pin it
     /// here instead of the single canned listing.
     pub source_files_by_rev: BTreeMap<(String, String, String), BTreeMap<String, String>>,
+    pub source_files_at_rev_err_by_key: BTreeMap<(String, String, String), GeectlError>,
     pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
     /// The canned `file_forward` answer, separate from
@@ -712,6 +713,7 @@ impl FakeObsGateway {
             source_files_by_key: BTreeMap::new(),
             source_files_err_by_key: BTreeMap::new(),
             source_files_by_rev: BTreeMap::new(),
+            source_files_at_rev_err_by_key: BTreeMap::new(),
             maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
             file_forward: Ok(None),
@@ -929,6 +931,13 @@ impl ObsGateway for FakeObsGateway {
         package: &str,
         rev: &RevisionSpec,
     ) -> Result<BTreeMap<String, String>, GeectlError> {
+        if let Some(err) = self.source_files_at_rev_err_by_key.get(&(
+            project.to_string(),
+            package.to_string(),
+            rev.to_string(),
+        )) {
+            return Err(err.clone());
+        }
         if let Some(listing) = self.source_files_by_rev.get(&(
             project.to_string(),
             package.to_string(),

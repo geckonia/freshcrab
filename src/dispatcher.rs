@@ -82,6 +82,7 @@ use crate::dry_run::DryRun;
 use crate::notify::strip_newlines;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{now_iso, now_unix, DecisionRecord, Queue, QueueEntry, QueueError};
+use crate::target::MaintenanceRoute;
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
 use crate::worker::{AuthForge, Worker, WorkerOutcome};
 use geectl::error::{ErrorKind, GeectlError};
@@ -123,6 +124,9 @@ pub struct DispatchEntryOutcome {
     pub reason: String,
     /// The OBS request id, when an SR was filed.
     pub sr_id: Option<String>,
+    /// True when the outcome files a forward (a review record),
+    /// not a direct filing for a queue entry.
+    pub forward: bool,
 }
 
 /// The report for one dispatch run. Serialized as JSON to stdout by the
@@ -378,9 +382,11 @@ impl<'a> Dispatcher<'a> {
         let filed_today = queue.srs_filed_today() as u32;
         // The cap counts the filings this run will hand over: each
         // ReadyToFile handoff below spends one (the submitter files
-        // it in the same pipeline run), so the mid-batch stop fires
-        // once the handed-off count reaches the remaining cap. A
-        // Gitea pull request spends nothing — it is not an SR.
+        // it in the same pipeline run). Once the cap is exhausted
+        // an entry that can only file an SR skips at the top of the
+        // loop with a skipped outcome, and the loop continues — a
+        // Gitea-bound entry behind it still evaluates, and the
+        // handoff needs no stop.
         let mut remaining_cap = self.config.daily_sr_cap.saturating_sub(filed_today);
         let mut report = DispatchReport {
             dispatched: 0,
@@ -403,16 +409,6 @@ impl<'a> Dispatcher<'a> {
                 // is recorded for an entry that was never attempted.
                 break;
             }
-            if remaining_cap == 0 {
-                // Cap reached: stop, do not process further entries.
-                // (The entry stays pending for the next run.) No outcome
-                // is recorded for an entry that was never attempted.
-                self.dry_run.note(&format!(
-                    "daily SR cap reached ({} filed today); stopping dispatch",
-                    filed_today
-                ));
-                break;
-            }
             // This entry is evaluated from here on: the gate, the
             // build judge, and the worker all run or record an
             // outcome for it. Advance the cursor to it now, so a
@@ -427,6 +423,74 @@ impl<'a> Dispatcher<'a> {
             // recorded, and rotation moves on.
             let prev_cursor = queue.scan_cursor().map(str::to_string);
             queue.set_scan_cursor(Some(entry.package.clone()));
+            // A filing in retry backoff waits: the submitter set
+            // the backoff after a transient refusal, so re-running
+            // the worker now would rebuild the filing and overwrite
+            // it (see `record_pending_filing`). An unreadable
+            // backoff waits too (see `still_waiting`). The entry
+            // spends no batch slot and the cursor moves on, like a
+            // gated entry.
+            if crate::queue::still_waiting(
+                entry
+                    .pending_filing
+                    .as_ref()
+                    .and_then(|filing| filing.retry_after.as_deref()),
+                now_unix(),
+            ) {
+                report.skipped += 1;
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: entry.package.clone(),
+                    outcome: "skipped".to_string(),
+                    reason: format!(
+                        "retry backoff until {}",
+                        entry
+                            .pending_filing
+                            .as_ref()
+                            .and_then(|filing| filing.retry_after.clone())
+                            .unwrap_or_default()
+                    ),
+                    sr_id: None,
+                    forward: false,
+                });
+                self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
+                continue;
+            }
+            // The cap is exhausted: an entry that can only file an
+            // SR skips with an outcome, and the loop continues —
+            // breaking here would starve every entry behind it,
+            // and restoring the cursor to retry it next run would
+            // re-run its full worker only to discard the filing
+            // again. Whether the entry is SR-bound is a pure
+            // function of its target, known before the worker runs:
+            // a Factory entry always files an SR, and a Leap entry
+            // files one exactly when its maintenance route is OBS
+            // (`Target::maintenance_route`, one helper shared with
+            // the worker's filing) — a Gitea-routed Leap entry hands
+            // over a pull request the cap does not count, and a
+            // NotMaintained one files nothing. The backoff skip
+            // above runs first, matching the submitter's order (see
+            // `run_direct_filings`): both stages record the same
+            // reason for one entry, so the fold counts it once. The
+            // entry spends no
+            // batch slot and the cursor moves on, like a gated
+            // entry.
+            let sr_bound = !entry.target.is_leap()
+                || matches!(
+                    entry.target.maintenance_route(),
+                    MaintenanceRoute::Obs { .. }
+                );
+            if remaining_cap == 0 && sr_bound {
+                report.skipped += 1;
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: entry.package.clone(),
+                    outcome: "skipped".to_string(),
+                    reason: "daily SR cap reached".to_string(),
+                    sr_id: None,
+                    forward: false,
+                });
+                self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
+                continue;
+            }
             // Dispatch gate (issue #40, component 5): the
             // preflight verdict for this package, before any budget
             // is reserved or lock taken — a gated entry spends
@@ -478,13 +542,14 @@ impl<'a> Dispatcher<'a> {
                     // running the worker, like the gated arm: the
                     // pending filing was recorded under a leg that
                     // just failed to read, and the submitter
-                    // re-checks only tree/open-SR/cap/backoff, never
-                    // the gate leg — so the filing must not reach
+                    // re-checks tree/open-SR/cap/backoff and the
+                    // stranded/landed legs, never the gate leg —
+                    // so the filing must not reach
                     // it. The worker rebuilds it next cycle if the
                     // gate reads then. The clear lands before the
                     // outcome save below, so it persists with the
                     // skipped outcome.
-                    queue.clear_pending_filing(&entry.package);
+                    queue.clear_pending_filing(&entry.package, self.dry_run);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -495,6 +560,7 @@ impl<'a> Dispatcher<'a> {
                             strip_newlines(&e.to_string())
                         ),
                         sr_id: None,
+                        forward: false,
                     });
                     self.record_outcome(
                         queue,
@@ -534,13 +600,14 @@ impl<'a> Dispatcher<'a> {
                     // rebuilds it next cycle if the gate passes then.
                     // The clear lands before the outcome save below,
                     // so it persists with the gated outcome.
-                    queue.clear_pending_filing(&entry.package);
+                    queue.clear_pending_filing(&entry.package, self.dry_run);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
                         outcome: "gated".to_string(),
                         reason,
                         sr_id: None,
+                        forward: false,
                     });
                     self.record_outcome(
                         queue,
@@ -626,7 +693,7 @@ impl<'a> Dispatcher<'a> {
                     // cycle if the build reads then. The clear lands
                     // before the outcome save below, so it persists
                     // with the skipped outcome.
-                    queue.clear_pending_filing(&entry.package);
+                    queue.clear_pending_filing(&entry.package, self.dry_run);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -637,6 +704,7 @@ impl<'a> Dispatcher<'a> {
                             strip_newlines(&e.to_string())
                         ),
                         sr_id: None,
+                        forward: false,
                     });
                     self.record_outcome(
                         queue,
@@ -702,19 +770,21 @@ impl<'a> Dispatcher<'a> {
                     );
                     // A waiting entry's pending filing was recorded
                     // before the build judge stopped it: the
-                    // submitter re-checks only tree/open-SR/cap/
-                    // backoff, never the build leg, so the filing
+                    // submitter re-checks tree/open-SR/cap/
+                    // backoff and the stranded/landed legs, never
+                    // the build leg, so the filing
                     // must not reach it — the worker rebuilds it
                     // next cycle if the build goes green then. The
                     // clear lands before the outcome save below, so
                     // it persists with the waiting outcome.
-                    queue.clear_pending_filing(&entry.package);
+                    queue.clear_pending_filing(&entry.package, self.dry_run);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
                         outcome: "waiting".to_string(),
                         reason: format!("{}: {reason}", verdict.as_str()),
                         sr_id: None,
+                        forward: false,
                     });
                     self.record_outcome(
                         queue,
@@ -786,13 +856,14 @@ impl<'a> Dispatcher<'a> {
                 // when its worker hands one over. The clear lands
                 // before the outcome save below, so it persists
                 // with the skipped outcome.
-                queue.clear_pending_filing(&entry.package);
+                queue.clear_pending_filing(&entry.package, self.dry_run);
                 report.skipped += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
                     outcome: "skipped".to_string(),
                     reason: e.to_string(),
                     sr_id: None,
+                    forward: false,
                 });
                 self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
                 continue;
@@ -823,6 +894,7 @@ impl<'a> Dispatcher<'a> {
                             outcome: "skipped".to_string(),
                             reason,
                             sr_id: None,
+                            forward: false,
                         });
                         self.record_outcome(
                             queue,
@@ -841,6 +913,7 @@ impl<'a> Dispatcher<'a> {
                             outcome: "escalated".to_string(),
                             reason: "no devel project for this package".to_string(),
                             sr_id: None,
+                            forward: false,
                         });
                         self.record_outcome(
                             queue,
@@ -855,6 +928,7 @@ impl<'a> Dispatcher<'a> {
                             outcome: "escalated".to_string(),
                             reason,
                             sr_id: None,
+                            forward: false,
                         });
                         self.record_outcome(
                             queue,
@@ -871,6 +945,7 @@ impl<'a> Dispatcher<'a> {
                             outcome: "planned".to_string(),
                             reason: "dry-run: plan logged, nothing filed".to_string(),
                             sr_id: None,
+                            forward: false,
                         });
                         self.record_outcome(
                             queue,
@@ -885,6 +960,7 @@ impl<'a> Dispatcher<'a> {
                             outcome: "escalated".to_string(),
                             reason,
                             sr_id: None,
+                            forward: false,
                         });
                         self.record_outcome(
                             queue,
@@ -926,10 +1002,11 @@ impl<'a> Dispatcher<'a> {
                         // after the worker returns cannot lose it.
                         // The handoff spends one of the remaining cap:
                         // the submitter files it in the same pipeline
-                        // run, so the mid-batch stop above fires once
-                        // the handed-off count reaches the cap. A
-                        // Gitea pull request is not an SR and spends
-                        // nothing.
+                        // run. A Gitea pull request is not an SR and
+                        // spends nothing. No stop fires here: an OBS
+                        // filing can only reach the handoff while the
+                        // cap has room — SR-bound entries skip at the
+                        // top of the loop once it is exhausted.
                         if filing.kind != "maintenance-gitea" {
                             remaining_cap = remaining_cap.saturating_sub(1);
                         }
@@ -944,6 +1021,7 @@ impl<'a> Dispatcher<'a> {
                             outcome: "pending-filing".to_string(),
                             reason,
                             sr_id: None,
+                            forward: false,
                         });
                         self.record_outcome(
                             queue,
@@ -1882,10 +1960,11 @@ mod tests {
     #[test]
     fn gated_entry_drops_its_pending_filing() {
         // A gated entry's pending filing was recorded under legs
-        // that just failed: the submitter re-checks only
-        // tree/open-SR/cap/backoff, never the stranded/landed/
-        // build legs, so the filing must not reach it — the worker
-        // rebuilds it next cycle if the gate passes then.
+        // that just failed: the submitter re-checks
+        // tree/open-SR/cap/backoff and the stranded/landed legs,
+        // never the build leg, so the filing must not reach it —
+        // the worker rebuilds it next cycle if the gate passes
+        // then.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -1903,10 +1982,12 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let dry = DryRun::new(true);
+        // Live mode: the filing drops only on a live run — in
+        // dry-run the guard keeps it (see
+        // `clear_pending_filing_respects_dry_run`).
         let gateway = gateway_for("foo", "1.9", false);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = FakeGateSource {
             input: GateInput {
@@ -1918,7 +1999,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "gated");
@@ -1953,10 +2034,12 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let dry = DryRun::new(true);
+        // Live mode: the filing drops only on a live run — in
+        // dry-run the guard keeps it (see
+        // `clear_pending_filing_respects_dry_run`).
         let gateway = gateway_for("foo", "1.9", false);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = FakeGateSource {
             input: proceed_input("foo"),
@@ -1965,7 +2048,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "waiting");
@@ -2000,10 +2083,12 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let dry = DryRun::new(true);
+        // Live mode: the filing drops only on a live run — in
+        // dry-run the guard keeps it (see
+        // `clear_pending_filing_respects_dry_run`).
         let gateway = gateway_for("foo", "1.9", false);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = FakeGateSource {
             input: proceed_input("foo"),
@@ -2012,7 +2097,7 @@ mod tests {
             fail_gate_for: Some("foo".to_string()),
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
@@ -2047,17 +2132,19 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let dry = DryRun::new(true);
+        // Live mode: the filing drops only on a live run — in
+        // dry-run the guard keeps it (see
+        // `clear_pending_filing_respects_dry_run`).
         let gateway = gateway_for("foo", "1.9", false);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = FailingBuildResultsGateSource {
             inner: allow_gate(),
             kind: ErrorKind::NetworkError,
             error: "transport error".to_string(),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
@@ -2560,6 +2647,211 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_cap_zero_gitea_entry_still_evaluates() {
+        // The cap is exhausted (0), but a Gitea-routed Leap entry
+        // still evaluates: it can hand over a pull request, which
+        // the cap does not count, and the route is known before
+        // the worker runs (`Target::maintenance_route`), so the
+        // loop-top skip passes it by. In dry-run the worker plans
+        // without filing — the point is that it ran at all: the
+        // old loop-top break left it unevaluated with no outcome.
+        // An OBS-routed Leap entry at cap 0 skips instead (see
+        // `dispatch_cap_zero_obs_entry_skips_but_gitea_entry_behind_it_evaluates`).
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut foo = leap_entry("foo");
+        foo.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        queue.add(foo, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 0);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "planned");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_cap_zero_obs_entry_skips_but_gitea_entry_behind_it_evaluates() {
+        // The blocker: at cap 0 an OBS-routed Leap entry used to
+        // run its full worker, discard the filing at the handoff,
+        // and break with the cursor restored — so every later run
+        // retried the same entry while a Gitea entry ordered
+        // behind it was never evaluated. Now the OBS entry skips
+        // at the loop top with an outcome row and the loop
+        // continues: the Gitea entry behind it still evaluates
+        // in the same run.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(leap_entry("foo"), DedupChecks::none(), &live)
+            .unwrap();
+        let mut bar = leap_entry("bar");
+        bar.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        queue.add(bar, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 0);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.outcomes.len(), 2);
+        let foo = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "foo")
+            .expect("foo outcome");
+        assert_eq!(foo.outcome, "skipped");
+        assert!(
+            foo.reason.contains("daily SR cap"),
+            "foo skip names the cap: {}",
+            foo.reason
+        );
+        let bar = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "bar")
+            .expect("bar outcome");
+        assert_eq!(bar.outcome, "planned");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_skips_backoff_entry_without_running_the_worker() {
+        // A pending filing in retry backoff waits: the dispatcher
+        // records a skip without running the gate or the worker —
+        // a live DryRunExecutor would escalate, so a skip proves
+        // the worker never ran, and the filing stays for the next
+        // run.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let mut filing = pending_filing("foo");
+        filing.retry_after = Some((now_unix() + 3600).to_string());
+        queue.record_pending_filing("foo", filing, &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("retry backoff"),
+            "skip names the backoff: {}",
+            report.outcomes[0].reason
+        );
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "pending");
+        assert!(found.pending_filing.is_some());
+        assert!(
+            found
+                .pending_filing
+                .as_ref()
+                .expect("filing")
+                .retry_after
+                .is_some(),
+            "the backoff survives the skip"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_backoff_beats_cap_at_cap_zero() {
+        // A backoff entry at cap 0 skips for the backoff, not the
+        // cap: the submitter checks the backoff first too, so both
+        // stages record the same reason and the fold counts the
+        // skip once — a cap reason here would leave the
+        // submitter's backoff row unmatched and count it twice.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let mut filing = pending_filing("foo");
+        filing.retry_after = Some((now_unix() + 3600).to_string());
+        queue.record_pending_filing("foo", filing, &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 0);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("retry backoff"),
+            "backoff wins over the cap: {}",
+            report.outcomes[0].reason
+        );
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "pending");
+        assert!(found.pending_filing.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn failed_build_results_read_records_a_stripped_skipped_reason() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -2943,6 +3235,7 @@ mod tests {
                     outcome: "escalated".to_string(),
                     reason: "no devel project".to_string(),
                     sr_id: None,
+                    forward: false,
                 },
             )
             .unwrap();
@@ -2996,6 +3289,7 @@ mod tests {
                     outcome: "escalated".to_string(),
                     reason: "no devel project".to_string(),
                     sr_id: None,
+                    forward: false,
                 },
             )
             .unwrap_err();
@@ -3984,7 +4278,17 @@ mod tests {
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.filed, 0);
-        assert_eq!(report.outcomes.len(), 0);
+        // The cap skip records an outcome now: the entry was
+        // evaluated (and refused) at the loop top, not left
+        // unevaluated by a break.
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("daily SR cap"),
+            "skip names the cap: {}",
+            report.outcomes[0].reason
+        );
         assert_eq!(report.cap_remaining, 0);
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
@@ -4026,7 +4330,16 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
-        assert_eq!(report.outcomes.len(), 0);
+        // The cap skip records an outcome now (see
+        // `dispatch_cap_zero_dispatches_nothing`).
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("daily SR cap"),
+            "skip names the cap: {}",
+            report.outcomes[0].reason
+        );
         assert_eq!(report.cap_remaining, 0);
         assert_eq!(queue.find("bar").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
