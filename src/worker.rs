@@ -57,7 +57,9 @@ use crate::gates::{
 };
 use crate::http::map_obs_credentials_error;
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
-use crate::queue::{now_unix, PendingFiling, Queue, QueueEntry, UpdateKind};
+use crate::queue::{
+    now_unix, HandoffKind, HandoffRecord, PendingFiling, Queue, QueueEntry, UpdateKind,
+};
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
 use geectl::auth::Credentials;
@@ -384,7 +386,10 @@ fn map_failure_to_outcome(e: &GeectlError, what: &str, forge: AuthForge) -> Work
     if mapped.kind() == ErrorKind::AuthFailed {
         WorkerOutcome::AuthRejected { reason, forge }
     } else {
-        WorkerOutcome::Escalated { reason }
+        WorkerOutcome::Escalated {
+            reason,
+            handoff: None,
+        }
     }
 }
 
@@ -412,10 +417,23 @@ pub enum WorkerOutcome {
         plan: UpdatePlan,
         payload: Option<FilingPayload>,
     },
+    /// The worker stopped mid-item and hands the handoff record
+    /// back: the dispatcher re-spawns the worker with the record as
+    /// context (the LLM-side takeover, while the per-fingerprint
+    /// attempts and the remaining allocation allow it) or escalates
+    /// with the record when they do not. The live executor is the
+    /// remaining work, so the current worker never returns this;
+    /// the variant is the seam the LLM worker reports through.
+    Stuck { handoff: HandoffRecord },
     /// The update could not be completed (a check failed, the plan was
     /// invalid, or live mode lacks its executor). Escalate with the
-    /// reason.
-    Escalated { reason: String },
+    /// reason and, when the stop carries a handoff record, the
+    /// record: the dispatcher routes it by kind (an `Llm` record is
+    /// the LLM-side takeover, a `Human` record the human escalation).
+    Escalated {
+        reason: String,
+        handoff: Option<HandoffRecord>,
+    },
     /// The forge API rejected the credentials (401/403) on a check or on
     /// filing. This is a run-level failure — bad or rotated
     /// credentials: the dispatcher stops the batch and fails the run
@@ -477,6 +495,65 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Escalate with the handoff record for the step that stopped:
+    /// a mechanical unknown for the LLM (kind `Llm`), the reason as
+    /// the question. The dispatcher routes the record by kind (the
+    /// LLM-side takeover while attempts and allocation allow it, the
+    /// human escalation when they do not).
+    fn escalate(
+        &self,
+        entry: &QueueEntry,
+        step: &str,
+        reason: String,
+        branch_project: Option<&str>,
+    ) -> WorkerOutcome {
+        WorkerOutcome::Escalated {
+            handoff: Some(HandoffRecord::from_entry(
+                entry,
+                HandoffKind::Llm,
+                step,
+                Vec::new(),
+                &reason,
+                "",
+                branch_project,
+            )),
+            reason,
+        }
+    }
+
+    /// Map a geectl failure to the outcome, attaching the handoff
+    /// record for the step that failed: a mechanical unknown for the
+    /// LLM (kind `Llm`), with the failing read as the evidence
+    /// pointer. An auth failure stays run-level (`AuthRejected`,
+    /// no record) — the batch stops instead of escalating one
+    /// package.
+    fn escalate_failure(
+        &self,
+        entry: &QueueEntry,
+        e: &GeectlError,
+        what: &str,
+        forge: AuthForge,
+        step: &str,
+        branch_project: Option<&str>,
+    ) -> WorkerOutcome {
+        match map_failure_to_outcome(e, what, forge) {
+            WorkerOutcome::AuthRejected { .. } => map_failure_to_outcome(e, what, forge),
+            WorkerOutcome::Escalated { reason, .. } => WorkerOutcome::Escalated {
+                handoff: Some(HandoffRecord::from_entry(
+                    entry,
+                    HandoffKind::Llm,
+                    step,
+                    Vec::new(),
+                    &reason,
+                    what,
+                    branch_project,
+                )),
+                reason,
+            },
+            other => other,
+        }
+    }
+
     /// Drive one queue entry through the pipeline. See the module docs
     /// for the steps and the dry-run / live boundary.
     pub fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
@@ -497,10 +574,13 @@ impl<'a> Worker<'a> {
             Ok(Some((project, package))) => (project, package),
             Ok(None) => return WorkerOutcome::NoDevelProject,
             Err(e) => {
-                return map_failure_to_outcome(
+                return self.escalate_failure(
+                    entry,
                     &e,
                     &format!("devel project lookup failed for {}", entry.package),
                     AuthForge::Obs,
+                    "devel",
+                    None,
                 );
             }
         };
@@ -518,10 +598,13 @@ impl<'a> Worker<'a> {
             }
             Ok(None) => {}
             Err(e) => {
-                return map_failure_to_outcome(
+                return self.escalate_failure(
+                    entry,
                     &e,
                     &format!("devel version check failed for {}", entry.package),
                     AuthForge::Obs,
+                    "dedup",
+                    None,
                 );
             }
         }
@@ -534,10 +617,13 @@ impl<'a> Worker<'a> {
             }
             Ok(false) => {}
             Err(e) => {
-                return map_failure_to_outcome(
+                return self.escalate_failure(
+                    entry,
                     &e,
                     &format!("open-SR check failed for {}", entry.package),
                     AuthForge::Obs,
+                    "dedup",
+                    None,
                 );
             }
         }
@@ -545,10 +631,10 @@ impl<'a> Worker<'a> {
         let branch_project = self.resolve_branch_project();
         // 5. Build the plan (validates the CVE changelog rule for
         // security entries).
-        let plan = match self.build_plan(entry, Some(&devel_project), branch_project) {
+        let plan = match self.build_plan(entry, Some(&devel_project), branch_project.clone()) {
             Ok(plan) => plan,
             Err(e) => {
-                return WorkerOutcome::Escalated { reason: e.0 };
+                return self.escalate(entry, "plan", e.0, branch_project.as_deref());
             }
         };
         // 6. Build the SR payload. When the branch project is
@@ -560,9 +646,12 @@ impl<'a> Worker<'a> {
             Ok(payload) => Some(payload),
             Err(e) => {
                 if self.dry_run.live() {
-                    return WorkerOutcome::Escalated {
-                        reason: e.to_string(),
-                    };
+                    return self.escalate(
+                        entry,
+                        "payload",
+                        e.to_string(),
+                        plan.branch_project.as_deref(),
+                    );
                 }
                 self.dry_run
                     .note(&format!("SR payload not built for {}: {e}", entry.package));
@@ -573,7 +662,7 @@ impl<'a> Worker<'a> {
         let execution = match self.executor.execute(&plan, self.gateway, self.dry_run) {
             Ok(execution) => execution,
             Err(reason) => {
-                return WorkerOutcome::Escalated { reason };
+                return self.escalate(entry, "execute", reason, plan.branch_project.as_deref());
             }
         };
         match execution {
@@ -599,14 +688,20 @@ impl<'a> Worker<'a> {
                 // unreachable); the filing carries the same parts
                 // and the submitter rebuilds the payload from them.
                 let Some(_payload) = payload else {
-                    return WorkerOutcome::Escalated {
-                        reason: "cannot file: no SR payload was built".to_string(),
-                    };
+                    return self.escalate(
+                        entry,
+                        "file",
+                        "cannot file: no SR payload was built".to_string(),
+                        plan.branch_project.as_deref(),
+                    );
                 };
                 let Some(branch_project) = plan.branch_project.clone() else {
-                    return WorkerOutcome::Escalated {
-                        reason: "cannot file: no branch project resolved".to_string(),
-                    };
+                    return self.escalate(
+                        entry,
+                        "file",
+                        "cannot file: no branch project resolved".to_string(),
+                        None,
+                    );
                 };
                 // The changelog target is the devel package
                 // under its own name: a renamed devel package's
@@ -622,10 +717,13 @@ impl<'a> Worker<'a> {
                 ) {
                     Ok(tree) => tree,
                     Err(e) => {
-                        return map_failure_to_outcome(
+                        return self.escalate_failure(
+                            entry,
                             &e,
                             &format!("gate run failed for {}", plan.package),
                             AuthForge::Obs,
+                            "gate",
+                            plan.branch_project.as_deref(),
                         );
                     }
                 };
@@ -713,10 +811,13 @@ impl<'a> Worker<'a> {
                 {
                     Ok(instances) => instances,
                     Err(e) => {
-                        return map_failure_to_outcome(
+                        return self.escalate_failure(
+                            entry,
                             &e,
                             &format!("maintained-instances lookup failed for {}", entry.package),
                             AuthForge::Obs,
+                            "listing",
+                            None,
                         );
                     }
                 };
@@ -759,10 +860,10 @@ impl<'a> Worker<'a> {
         let branch_project = instance.map(|i| i.target_project.clone());
         // 3. Build the plan (validates the CVE changelog rule for
         // security entries). A Leap plan has no devel project.
-        let plan = match self.build_plan(entry, None, branch_project) {
+        let plan = match self.build_plan(entry, None, branch_project.clone()) {
             Ok(plan) => plan,
             Err(e) => {
-                return WorkerOutcome::Escalated { reason: e.0 };
+                return self.escalate(entry, "plan", e.0, branch_project.as_deref());
             }
         };
         // 4. Build the maintenance target from the plan. Only the
@@ -780,9 +881,12 @@ impl<'a> Worker<'a> {
             Err(e) => {
                 if is_missing_gitea_arm(&e) {
                     if self.dry_run.live() {
-                        return WorkerOutcome::Escalated {
-                            reason: e.to_string(),
-                        };
+                        return self.escalate(
+                            entry,
+                            "target",
+                            e.to_string(),
+                            plan.branch_project.as_deref(),
+                        );
                     }
                     self.dry_run.note(&format!(
                         "maintenance target not built for {}: {e}",
@@ -801,7 +905,14 @@ impl<'a> Worker<'a> {
                     } else {
                         AuthForge::Gitea
                     };
-                    return map_failure_to_outcome(&e, "maintenance target build failed", forge);
+                    return self.escalate_failure(
+                        entry,
+                        &e,
+                        "maintenance target build failed",
+                        forge,
+                        "target",
+                        plan.branch_project.as_deref(),
+                    );
                 }
             }
         };
@@ -809,7 +920,7 @@ impl<'a> Worker<'a> {
         let execution = match self.executor.execute(&plan, self.gateway, self.dry_run) {
             Ok(execution) => execution,
             Err(reason) => {
-                return WorkerOutcome::Escalated { reason };
+                return self.escalate(entry, "execute", reason, plan.branch_project.as_deref());
             }
         };
         match execution {
@@ -831,9 +942,12 @@ impl<'a> Worker<'a> {
                 // live mode (see step 4), so this is unreachable
                 // there; fail closed rather than filing nothing.
                 let Some(target) = target else {
-                    return WorkerOutcome::Escalated {
-                        reason: format!("maintenance target not built for {}", entry.package),
-                    };
+                    return self.escalate(
+                        entry,
+                        "target",
+                        format!("maintenance target not built for {}", entry.package),
+                        plan.branch_project.as_deref(),
+                    );
                 };
                 // Record the gate run for the completed plan first:
                 // the pool gate below reads the stamp, and the
@@ -863,10 +977,13 @@ impl<'a> Worker<'a> {
                             MaintenanceTarget::Gitea { .. } => AuthForge::Gitea,
                             _ => AuthForge::Obs,
                         };
-                        return map_failure_to_outcome(
+                        return self.escalate_failure(
+                            entry,
                             &e,
                             &format!("gate run failed for {}", plan.package),
                             forge,
+                            "gate",
+                            plan.branch_project.as_deref(),
                         );
                     }
                 };
@@ -901,12 +1018,15 @@ impl<'a> Worker<'a> {
                         .find(|e| e.package == entry.package)
                         .cloned()
                     else {
-                        return WorkerOutcome::Escalated {
-                            reason: format!(
+                        return self.escalate(
+                            entry,
+                            "pool-gate",
+                            format!(
                                 "no queue entry for {}: cannot bind the pool stamp",
                                 entry.package
                             ),
-                        };
+                            plan.branch_project.as_deref(),
+                        );
                     };
                     if !crate::gates::record_pool_stamp_from_gate(
                         queue,
@@ -914,21 +1034,27 @@ impl<'a> Worker<'a> {
                         &base,
                         self.dry_run,
                     ) {
-                        return WorkerOutcome::Escalated {
-                            reason: format!(
+                        return self.escalate(
+                            entry,
+                            "pool-gate",
+                            format!(
                                 "no gate stamp for {}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
                                 entry.package
                             ),
-                        };
+                            plan.branch_project.as_deref(),
+                        );
                     }
                     let Some(input) = crate::gates::pool_gate_input(queue, &fresh, &base, false)
                     else {
-                        return WorkerOutcome::Escalated {
-                            reason: format!(
+                        return self.escalate(
+                            entry,
+                            "pool-gate",
+                            format!(
                                 "no pool stamp for {} on {base}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
                                 entry.package
                             ),
-                        };
+                            plan.branch_project.as_deref(),
+                        );
                     };
                     match crate::gates::pool_route(&input) {
                         // Update falls through to create: updating
@@ -945,16 +1071,21 @@ impl<'a> Worker<'a> {
                             build_green,
                             review_pass,
                         } => {
-                            return WorkerOutcome::Escalated {
-                                reason: format!(
+                            return self.escalate(
+                                entry,
+                                "pool-gate",
+                                format!(
                                     "pool gate not met for {} on {base}: build_green={build_green}, review_pass={review_pass}",
                                     entry.package
                                 ),
-                            };
+                                plan.branch_project.as_deref(),
+                            );
                         }
                         crate::gates::PoolRoute::Refused { reasons } => {
-                            return WorkerOutcome::Escalated {
-                                reason: format!(
+                            return self.escalate(
+                                entry,
+                                "pool-gate",
+                                format!(
                                     "pool gate refused for {} on {base}: {}",
                                     entry.package,
                                     reasons
@@ -963,7 +1094,8 @@ impl<'a> Worker<'a> {
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 ),
-                            };
+                                plan.branch_project.as_deref(),
+                            );
                         }
                     }
                 }
@@ -989,12 +1121,15 @@ impl<'a> Worker<'a> {
                         _,
                     ) => filing_for_maintenance_gitea(&plan, owner, repo, options, tree),
                     _ => {
-                        return WorkerOutcome::Escalated {
-                            reason: format!(
+                        return self.escalate(
+                            entry,
+                            "file",
+                            format!(
                                 "maintenance target without its instance for {}",
                                 entry.package
                             ),
-                        };
+                            plan.branch_project.as_deref(),
+                        );
                     }
                 };
                 WorkerOutcome::ReadyToFile { plan, filing }
@@ -2132,7 +2267,7 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("gate run failed"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
@@ -2516,7 +2651,7 @@ mod tests {
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
         match worker.run(&entry, &mut queue) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("not proven"),
                     "escalation names the unproven gate: {reason}"
@@ -2595,7 +2730,7 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("changelog-validate"),
                     "escalation names the unproven changelog check: {reason}"
@@ -2620,8 +2755,21 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated {
+                reason, handoff, ..
+            } => {
                 assert!(reason.contains("devel version check failed"));
+                // The escalation carries the handoff record for the
+                // LLM: kind, step, and fingerprint identify the
+                // unknown; no lock is held in this test, so no time
+                // remainder is measured.
+                let record = handoff.expect("escalation carries a handoff record");
+                assert_eq!(record.kind, HandoffKind::Llm);
+                assert_eq!(record.step, "dedup");
+                assert_eq!(record.fingerprint, format!("dedup:{reason}"),);
+                assert_eq!(record.attempt, 1);
+                assert_eq!(record.time_remaining_secs, None);
+                assert_eq!(record.tokens_remaining, None);
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
@@ -2637,7 +2785,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed"));
             }
             other => panic!("expected Escalated, got {other:?}"),
@@ -2670,7 +2818,7 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed"), "{reason}");
                 // The geectl no-credentials error names GEECTL_OBS_*;
                 // the worker reason must name freshcrab's OSC_*
@@ -2695,7 +2843,7 @@ mod tests {
             "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
         );
         match map_failure_to_outcome(&err, "open-SR check failed for foo", AuthForge::Obs) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed for foo"), "{reason}");
                 assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
                 assert!(!reason.contains("GEECTL_OBS"), "{reason}");
@@ -2703,7 +2851,7 @@ mod tests {
             other => panic!("expected Escalated, got {other:?}"),
         }
         match map_failure_to_outcome(&err, "SR filing failed", AuthForge::Obs) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("SR filing failed"), "{reason}");
                 assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
                 assert!(!reason.contains("GEECTL_OBS"), "{reason}");
@@ -3055,7 +3203,7 @@ mod tests {
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
         match worker.run(&entry, &mut queue) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("not proven"),
                     "escalation names the unproven gate: {reason}"
@@ -3172,7 +3320,7 @@ mod tests {
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
         match worker.run(&entry, &mut queue) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("not proven"),
                     "escalation names the unproven gate: {reason}"
@@ -3247,7 +3395,7 @@ mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("not proven"),
                     "escalation names the unproven gate: {reason}"
@@ -3470,7 +3618,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("maintenance target build failed"),
                     "{reason}"
@@ -3583,7 +3731,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("maintained-instances lookup failed for foo"),
                     "{reason}"
@@ -3607,7 +3755,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason } => {
+            WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("maintained-instances lookup failed for foo"),
                     "{reason}"

@@ -242,7 +242,10 @@ Durability: every run starts by resetting entries stranded in
 `in_progress` by a crashed earlier run back to `pending`, and a filed
 SR is saved to the queue file immediately (not only at the end of the
 batch). An escalated entry is parked with its reason and timestamp in
-`queue.json` — it stays parked until a newer upstream version arrives.
+`queue.json` — it stays parked until a newer upstream version arrives,
+unless a human decision unparks it first (`freshcrab decide` records
+the decision on the entry and returns it to `pending`, resuming from
+the unknown step with the handoff record attached).
 The daily SR cap counts SRs filed in the local queue file only;
 filings from another host fall outside the cap.
 

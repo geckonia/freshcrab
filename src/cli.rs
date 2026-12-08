@@ -113,6 +113,33 @@ pub enum Commands {
         #[arg(long, value_name = "pkg")]
         package: String,
     },
+
+    /// record a human decision on an escalated update-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step
+    Decide {
+        /// the package whose escalated entry the decision answers
+        #[arg(value_name = "package")]
+        package: String,
+
+        /// the fingerprint of the unknown the decision answers (step + question, as recorded on the entry)
+        #[arg(long, value_name = "fingerprint")]
+        fingerprint: String,
+
+        /// the decision itself: a value where the answer is one (approve / decline / a value), free text where it is not
+        #[arg(long, value_name = "decision")]
+        decision: String,
+
+        /// who decided
+        #[arg(long, value_name = "who")]
+        decided_by: String,
+
+        /// the server-side review-event id (review items: part of the approval-evidence triple with --snapshot-hash)
+        #[arg(long, value_name = "id")]
+        review_event_id: Option<String>,
+
+        /// the snapshot hash of the exact reviewed revision (review items: part of the approval-evidence triple with --review-event-id)
+        #[arg(long, value_name = "hash")]
+        snapshot_hash: Option<String>,
+    },
 }
 
 /// The shared clap `Command` definition, for the generator.
@@ -421,6 +448,67 @@ mod tests {
             }
             _ => panic!("expected the clear-backoff subcommand"),
         }
+    }
+
+    #[test]
+    fn help_lists_the_decide_subcommand() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("decide"), "{help}");
+    }
+
+    #[test]
+    fn decide_subcommand_args_parse() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "decide",
+            "foo",
+            "--fingerprint",
+            "build:why?",
+            "--decision",
+            "mechanical: retry",
+            "--decided-by",
+            "tom",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Decide {
+                package,
+                fingerprint,
+                decision,
+                decided_by,
+                review_event_id,
+                snapshot_hash,
+            }) => {
+                assert_eq!(package, "foo");
+                assert_eq!(fingerprint, "build:why?");
+                assert_eq!(decision, "mechanical: retry");
+                assert_eq!(decided_by, "tom");
+                assert_eq!(review_event_id, None);
+                assert_eq!(snapshot_hash, None);
+            }
+            _ => panic!("expected the decide subcommand"),
+        }
+    }
+
+    #[test]
+    fn decide_subcommand_requires_fingerprint_decision_and_decider() {
+        // Each of the three is required: a decision without its
+        // unknown, its answer, or its decider records nothing.
+        assert!(Cli::try_parse_from(["freshcrab", "decide", "foo"]).is_err());
+        assert!(
+            Cli::try_parse_from(["freshcrab", "decide", "foo", "--fingerprint", "build:why?"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "freshcrab",
+            "decide",
+            "foo",
+            "--fingerprint",
+            "build:why?",
+            "--decision",
+            "go"
+        ])
+        .is_err());
     }
 
     #[test]

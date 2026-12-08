@@ -433,6 +433,29 @@ impl NotifyEvent {
         }
     }
 
+    /// The blocked/escalated event for an LLM-backend outage: the
+    /// single escalation for the outage itself, not one per item.
+    /// The item names the backend outage, not the parked items;
+    /// the fingerprint is the declaration time, so one declaration
+    /// notifies once while a later declaration (a new episode
+    /// after a clear) notifies again.
+    pub fn llm_backend_outage(declared_at: &str, packages: usize) -> Self {
+        NotifyEvent::BlockedEscalated {
+            item: NotifyItem {
+                instance: "default".to_string(),
+                instance_url: String::new(),
+                reference: "llm-backend".to_string(),
+                title: "LLM backend outage: LLM dispatch paused".to_string(),
+                author: String::new(),
+                url: None,
+            },
+            reason: format!(
+                "LLM backend outage: {packages} distinct packages accumulated across runs; LLM dispatch paused, parked items keep their handoff records"
+            ),
+            fingerprint: Some(declared_at.to_string()),
+        }
+    }
+
     /// The hygiene-candidate item: the reference names the project
     /// and the package or repository, the title carries the reason,
     /// and the link is the package or project page on the default
@@ -1784,6 +1807,8 @@ mod tests {
             cves: Vec::new(),
             escalation_reason: Some("no devel project".to_string()),
             escalated_at: None,
+            handoff: None,
+            handoff_decision: None,
             gate_stamp: None,
             pending_filing: None,
             created_at: "0".to_string(),

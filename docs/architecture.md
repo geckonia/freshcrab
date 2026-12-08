@@ -495,7 +495,22 @@ processes or machines
    blocked / escalated). Before an entry is added, the deduplication
    checks run: skip when the devel project already has the new
    version, when an open submit request already targets the package,
-   or when a task for the package is already in progress.
+   or when a task for the package is already in progress. A worker
+   that stops mid-item hands a handoff record back on the entry
+   (target kind, step reached, progress refs, tried actions, the
+   unknown with its fingerprint, and the remaining time and token
+   allocation): a mechanical unknown for the LLM re-spawns the
+   worker with the record as context (one re-spawn per unknown by
+   default, refused when the remaining allocation cannot fit it),
+   an unknown the LLM cannot resolve escalates with the record
+   attached, and a recorded human decision (`freshcrab decide`)
+   unparks the entry to resume from the unknown step. An escalated
+   entry without a decision stays parked until a newer upstream
+   version arrives. When the LLM backend itself is down — LLM handoffs across
+   distinct packages, accumulated across runs — LLM dispatch pauses,
+   parked items keep their records, and one outage escalation names
+   the outage; a probe run that completes without routing a handoff
+   resumes dispatch.
 3. **Dispatcher** (`src/dispatcher.rs`). Picks pending entries
    (security first, respecting the concurrency limit and the daily SR
    cap) and drives one worker per package. Applies the outcome to the

@@ -96,6 +96,16 @@ mode is the only mode that branches, commits, builds, or files.
 
 When escalating, report: the package, the version, the exact blocker,
 and the evidence (build log line, rpmcrab finding, or diff hunk).
+The escalation is a handoff, not a dead end: the step reached, the
+durable artifacts (branch project, gate-stamp tree, pending filing),
+the actions already tried, and the exact unknown go on the queue
+entry as the handoff record, so the next worker resumes from the
+unknown instead of starting cold. A human decision comes back the
+same way: it is recorded on the entry (`freshcrab decide`), the entry
+returns to pending, and the worker resumes from the unknown step with
+the decision applied — a mechanical step that cannot resolve
+deterministically becomes an unknown for the LLM first, and only an
+unknown the LLM cannot resolve goes to a human.
 
 ## Leap (worker filing implemented; watcher still missing)
 

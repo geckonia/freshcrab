@@ -52,6 +52,7 @@ const KNOWN_KEYS: &[&str] = &[
     "targets",
     "concurrency",
     "daily_sr_cap",
+    "handoff_max_respawns",
     "kill_switch",
     "report_only",
     "dry_run",
@@ -211,6 +212,11 @@ pub struct Config {
     pub targets: Vec<Target>,
     pub concurrency: u32,
     pub daily_sr_cap: u32,
+    /// Re-spawns allowed per handoff fingerprint (a stuck worker
+    /// hitting the same unknown again): 1 by default, two attempts
+    /// per unknown, then the entry escalates with the record. A new
+    /// unknown after a decision gets its own budget.
+    pub handoff_max_respawns: u32,
     pub kill_switch: bool,
     /// Report-only mode: the watcher runs and the dispatcher does not.
     /// This gates ONLY the dispatcher — the watcher still enqueues, and
@@ -305,6 +311,7 @@ impl Default for Config {
             targets: vec![Target::Factory],
             concurrency: 3,
             daily_sr_cap: 10,
+            handoff_max_respawns: 1,
             kill_switch: false,
             report_only: true,
             dry_run: true,
@@ -845,6 +852,7 @@ fn require_int(
         None => Ok(match name {
             "concurrency" => 3,
             "daily_sr_cap" => 10,
+            "handoff_max_respawns" => 1,
             "cleanup_interval_hours" => 168,
             _ => 0,
         }),
@@ -904,6 +912,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         targets: require_targets(map)?,
         concurrency: require_int(map, "concurrency", 1, u32::MAX as i64)? as u32,
         daily_sr_cap: require_int(map, "daily_sr_cap", 0, u32::MAX as i64)? as u32,
+        handoff_max_respawns: require_int(map, "handoff_max_respawns", 0, u32::MAX as i64)? as u32,
         kill_switch: require_bool(map, "kill_switch", false)?,
         report_only: require_bool(map, "report_only", true)?,
         dry_run: require_bool(map, "dry_run", true)?,
@@ -1693,6 +1702,18 @@ mod tests {
         // At the bound is fine.
         let cfg = load_config_text("concurrency: 4294967295\n").unwrap();
         assert_eq!(cfg.concurrency, u32::MAX);
+    }
+
+    #[test]
+    fn handoff_max_respawns_defaults_to_one_respawn() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.handoff_max_respawns, 1);
+        let cfg = load_config_text("handoff_max_respawns: 0\n").unwrap();
+        assert_eq!(cfg.handoff_max_respawns, 0);
+        let cfg = load_config_text("handoff_max_respawns: 3\n").unwrap();
+        assert_eq!(cfg.handoff_max_respawns, 3);
+        assert!(load_config_text("handoff_max_respawns: -1\n").is_err());
+        assert!(load_config_text("handoff_max_respawns: 4294967296\n").is_err());
     }
 
     #[test]
