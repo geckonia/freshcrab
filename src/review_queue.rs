@@ -257,7 +257,7 @@ use crate::config::{Config, Priority};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardDecision;
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
-use crate::queue::{now_unix, ItemLock, Queue, QueueEntry, ReclaimReport};
+use crate::queue::{now_unix, unreadable_wait, ItemLock, Queue, QueueEntry, ReclaimReport};
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
@@ -3412,6 +3412,35 @@ pub struct DiscoveryReport {
     pub updated_records: usize,
     pub terminal_marked: usize,
     pub unresolved: usize,
+}
+
+/// Warn about an unreadable wait on a review record: names the
+/// record, the field, and the value, plus the clear-backoff remedy
+/// when the record is addressable by package (its binding names a
+/// target package). A record with no package binding — no binding
+/// at all, or a project-only target — names the record and field
+/// only: no clear-backoff invocation can address it, and the
+/// warning says so instead of promising a remedy that does not
+/// exist. The wait still holds (fail-closed); this only surfaces it.
+pub(crate) fn warn_unreadable_wait(record: &ReviewRecord, field: &str, value: Option<&str>) {
+    let package = record
+        .binding
+        .as_ref()
+        .and_then(|binding| target_package(&binding.target_repository));
+    match package {
+        Some(package) => eprintln!(
+            "warning: {field} unreadable for {} {}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {package}",
+            record.instance,
+            record.reference,
+            value.unwrap_or_default()
+        ),
+        None => eprintln!(
+            "warning: {field} unreadable for {} {}: {:?}; waiting (fail-closed); this record names no package, so clear-backoff cannot address it",
+            record.instance,
+            record.reference,
+            value.unwrap_or_default()
+        ),
+    }
 }
 
 /// The target package of a pull request, if the target names one:
@@ -7008,6 +7037,12 @@ pub fn comment_on(
         // bypassed it), and their skip/adopt accounting is
         // re-verification, not a new action.
         if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+            // An unreadable cooldown waits like a live one
+            // (fail-closed) — but say so loudly: the record waits
+            // forever on this value until an operator clears it.
+            if unreadable_wait(record.cooldown_until.as_deref()) {
+                warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
+            }
             report.skipped_other += 1;
             continue;
         }
@@ -7571,6 +7606,12 @@ pub fn request_changes_on(
         // bypassed it), and their skip/adopt accounting is
         // re-verification, not a new action.
         if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+            // An unreadable cooldown waits like a live one
+            // (fail-closed) — but say so loudly: the record waits
+            // forever on this value until an operator clears it.
+            if unreadable_wait(record.cooldown_until.as_deref()) {
+                warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
+            }
             report.skipped_other += 1;
             continue;
         }
@@ -8338,6 +8379,12 @@ pub fn accept_trivial_on(
         // bypassed it), and their skip/adopt accounting is
         // re-verification, not a new action.
         if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+            // An unreadable cooldown waits like a live one
+            // (fail-closed) — but say so loudly: the record waits
+            // forever on this value until an operator clears it.
+            if unreadable_wait(record.cooldown_until.as_deref()) {
+                warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
+            }
             report.skipped_other += 1;
             continue;
         }
@@ -8963,6 +9010,12 @@ pub fn follow_up_trivial_on(
         // bypassed it), and their skip accounting is
         // re-verification, not a new action.
         if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+            // An unreadable cooldown waits like a live one
+            // (fail-closed) — but say so loudly: the record waits
+            // forever on this value until an operator clears it.
+            if unreadable_wait(record.cooldown_until.as_deref()) {
+                warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
+            }
             report.skipped_other += 1;
             continue;
         }

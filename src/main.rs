@@ -126,6 +126,31 @@ fn main() -> ExitCode {
         }
         status_config = Some(*limit);
     }
+    // The clear-backoff subcommand is detected before the hygiene
+    // branch (which moves `cli.command`): it is an operator action
+    // on the queue store, like --review-decide below, so only its
+    // --package is kept here and the run happens after the dry-run
+    // mode resolves.
+    let mut clear_backoff_package: Option<String> = None;
+    if let Some(freshcrab::cli::Commands::ClearBackoff { package }) = &cli.command {
+        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
+            eprintln!("--packages has no effect on clear-backoff: name the package with --package");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-ruleset has no effect on clear-backoff: the command reads no ruleset"
+            );
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-decide has no effect on clear-backoff: the command records no decision"
+            );
+            return ExitCode::from(2);
+        }
+        clear_backoff_package = Some(package.clone());
+    }
     if let Some(freshcrab::cli::Commands::Hygiene {
         config,
         project,
@@ -277,6 +302,50 @@ fn main() -> ExitCode {
         }
     };
     dry_run.log_mode();
+
+    // Clear the unreadable waits for one package (clear-backoff):
+    // an operator action on local state, not a pipeline stage, so
+    // it runs before the kill switch like --review-decide: a paused
+    // pipeline must not block healing a stuck entry. Only unreadable
+    // waits are cleared — a live wait is never shortened. Dry-run
+    // by default: pass --live to write.
+    if let Some(package) = &clear_backoff_package {
+        match Queue::open(&queue_path) {
+            Ok(mut store) => {
+                let outcome = store.clear_unreadable_waits(package, &dry_run);
+                if !outcome.known {
+                    eprintln!("no queue entry or review record for {package}");
+                    return ExitCode::from(1);
+                }
+                if !outcome.cleared.is_empty() {
+                    if let Err(e) = store.save(&dry_run) {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "package": package,
+                        "dry_run": dry_run.enabled(),
+                        "cleared": outcome
+                            .cleared
+                            .iter()
+                            .map(|w| serde_json::json!({
+                                "location": w.location,
+                                "field": w.field,
+                            }))
+                            .collect::<Vec<_>>(),
+                    })
+                );
+                return ExitCode::from(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     // A human decision on a review item (--review-decide): record
     // it on the queue record and exit. This is an operator action

@@ -601,9 +601,9 @@ mod tests {
         let root = tmp.path().to_path_buf();
         run(root.clone()).unwrap();
         // The walk recurses into the automatic `help` subcommand, so
-        // its `hygiene`, `daemon`, `status` and `help` children get
-        // pages too: nine in all.
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 9);
+        // its `hygiene`, `daemon`, `status`, `clear-backoff` and `help`
+        // children get pages too: eleven in all.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 11);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
         let hygiene_page =
             fs::read_to_string(root.join("man").join("freshcrab-hygiene.1")).unwrap();
@@ -612,6 +612,9 @@ mod tests {
         assert!(daemon_page.contains("daemon"));
         let status_page = fs::read_to_string(root.join("man").join("freshcrab-status.1")).unwrap();
         assert!(status_page.contains("status"));
+        let clear_backoff_page =
+            fs::read_to_string(root.join("man").join("freshcrab-clear-backoff.1")).unwrap();
+        assert!(clear_backoff_page.contains("clear-backoff"));
         let help_page = fs::read_to_string(root.join("man").join("freshcrab-help.1")).unwrap();
         assert!(help_page.contains("freshcrab-help"));
         // The help page's SUBCOMMANDS references resolve: the nested
@@ -620,6 +623,10 @@ mod tests {
             ("freshcrab-help-hygiene.1", "freshcrab-help-hygiene"),
             ("freshcrab-help-daemon.1", "freshcrab-help-daemon"),
             ("freshcrab-help-status.1", "freshcrab-help-status"),
+            (
+                "freshcrab-help-clear-backoff.1",
+                "freshcrab-help-clear-backoff",
+            ),
             ("freshcrab-help-help.1", "freshcrab-help-help"),
         ] {
             let page = fs::read_to_string(root.join("man").join(name)).unwrap();
@@ -630,10 +637,12 @@ mod tests {
             "freshcrab-hygiene.1",
             "freshcrab-daemon.1",
             "freshcrab-status.1",
+            "freshcrab-clear-backoff.1",
             "freshcrab-help.1",
             "freshcrab-help-hygiene.1",
             "freshcrab-help-daemon.1",
             "freshcrab-help-status.1",
+            "freshcrab-help-clear-backoff.1",
             "freshcrab-help-help.1",
         ]
         .iter()
@@ -645,7 +654,7 @@ mod tests {
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 9);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 11);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
     }
 

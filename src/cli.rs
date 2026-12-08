@@ -105,6 +105,14 @@ pub enum Commands {
         #[arg(long, value_name = "n", default_value_t = 40)]
         limit: usize,
     },
+
+    /// clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default, pass --live to write
+    #[command(args_override_self = true)]
+    ClearBackoff {
+        /// the package whose unreadable waits to clear
+        #[arg(long, value_name = "pkg")]
+        package: String,
+    },
 }
 
 /// The shared clap `Command` definition, for the generator.
@@ -375,6 +383,44 @@ mod tests {
     fn help_lists_the_status_subcommand() {
         let help = Cli::command().render_long_help().to_string();
         assert!(help.contains("status"), "{help}");
+    }
+
+    #[test]
+    fn help_lists_the_clear_backoff_subcommand() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("clear-backoff"), "{help}");
+    }
+
+    #[test]
+    fn clear_backoff_subcommand_args_parse() {
+        let cli = Cli::try_parse_from(["freshcrab", "clear-backoff", "--package", "foo"]).unwrap();
+        match cli.command {
+            Some(Commands::ClearBackoff { package }) => {
+                assert_eq!(package, "foo");
+            }
+            _ => panic!("expected the clear-backoff subcommand"),
+        }
+    }
+
+    #[test]
+    fn clear_backoff_repeated_package_last_wins() {
+        // `args_override_self` on ClearBackoff, like Status: a
+        // repeated --package is last-wins, never a duplicate error.
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "clear-backoff",
+            "--package",
+            "foo",
+            "--package",
+            "bar",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::ClearBackoff { package }) => {
+                assert_eq!(package, "bar");
+            }
+            _ => panic!("expected the clear-backoff subcommand"),
+        }
     }
 
     #[test]

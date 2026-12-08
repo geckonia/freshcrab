@@ -46,6 +46,9 @@ run the daemon loop: poll the forges, ingest submissions as review records, and 
 freshcrab\-status(1)
 print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows
 .TP
+freshcrab\-clear\-backoff(1)
+clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry\-run by default, pass \-\-live to write
+.TP
 freshcrab\-help(1)
 Print this message or the help of the given subcommand(s)
 .SH VERSION

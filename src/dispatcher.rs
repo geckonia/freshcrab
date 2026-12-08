@@ -430,13 +430,22 @@ impl<'a> Dispatcher<'a> {
             // backoff waits too (see `still_waiting`). The entry
             // spends no batch slot and the cursor moves on, like a
             // gated entry.
-            if crate::queue::still_waiting(
-                entry
-                    .pending_filing
-                    .as_ref()
-                    .and_then(|filing| filing.retry_after.as_deref()),
-                now_unix(),
-            ) {
+            let retry_after = entry
+                .pending_filing
+                .as_ref()
+                .and_then(|filing| filing.retry_after.as_deref());
+            if crate::queue::still_waiting(retry_after, now_unix()) {
+                // An unreadable backoff waits like a live one
+                // (fail-closed) — but say so loudly: the entry waits
+                // forever on this value until an operator clears it.
+                if crate::queue::unreadable_wait(retry_after) {
+                    eprintln!(
+                        "warning: retry backoff unreadable for {}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {}",
+                        entry.package,
+                        retry_after.unwrap_or_default(),
+                        entry.package
+                    );
+                }
                 report.skipped += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),

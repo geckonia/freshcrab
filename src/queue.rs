@@ -1034,6 +1034,27 @@ pub struct Queue {
     notifier: Notifier,
 }
 
+/// One unreadable wait cleared by `clear_unreadable_waits`.
+pub struct ClearedWait {
+    /// Where the wait lived: `queue entry`, or the review record's
+    /// reference (`obs:<id>` or `gitea:<owner>/<repo>#<number>`).
+    pub location: String,
+    /// Which wait field was cleared: `retry_after`,
+    /// `cooldown_until`, or `submitter_retry_after`.
+    pub field: &'static str,
+}
+
+/// What `clear_unreadable_waits` found and did for a package.
+pub struct ClearWaitsOutcome {
+    /// True when the store holds a queue entry or a review record
+    /// for the package; false means the package is unknown and
+    /// nothing was cleared.
+    pub known: bool,
+    /// One entry per unreadable wait cleared (or that would be
+    /// cleared, in dry-run), in file order.
+    pub cleared: Vec<ClearedWait>,
+}
+
 impl Queue {
     /// Open the queue at `path`. A missing file is an empty queue.
     ///
@@ -1636,6 +1657,15 @@ impl Queue {
             if let Some(existing) = &entry.pending_filing {
                 if let Some(until) = &existing.retry_after {
                     if still_waiting(Some(until), now_unix()) {
+                        // A corrupt backoff is preserved like a live
+                        // one (fail-closed) — but say so loudly: the
+                        // entry waits forever on this value until an
+                        // operator clears it.
+                        if unreadable_wait(Some(until)) {
+                            eprintln!(
+                                "warning: preserving unreadable retry backoff for {package}: {until:?} (fail-closed); clear with freshcrab --live clear-backoff --package {package}"
+                            );
+                        }
                         filing.retry_after = Some(until.clone());
                     }
                 }
@@ -1665,6 +1695,96 @@ impl Queue {
             }
             None => false,
         }
+    }
+
+    /// Clear the unreadable waits for `package`: the queue entry's
+    /// retry backoff, and the cooldown and submitter retry of every
+    /// review record for the package. Only unreadable values are
+    /// cleared — a live (parseable) wait is never shortened, and a
+    /// missing value is left alone. The waits still hold until
+    /// cleared (see `still_waiting`): this is the operator-initiated
+    /// healing path for a corrupt backoff, never a silent auto-clear.
+    /// In dry-run, logs the would-do and changes nothing, like every
+    /// other queue mutator, and reports what would be cleared.
+    pub fn clear_unreadable_waits(&mut self, package: &str, dry_run: &DryRun) -> ClearWaitsOutcome {
+        let mut outcome = ClearWaitsOutcome {
+            known: false,
+            cleared: Vec::new(),
+        };
+        if let Some(entry) = self.entries.iter().find(|e| e.package == package) {
+            outcome.known = true;
+            if let Some(filing) = &entry.pending_filing {
+                if unreadable_wait(filing.retry_after.as_deref()) {
+                    outcome.cleared.push(ClearedWait {
+                        location: "queue entry".to_string(),
+                        field: "retry_after",
+                    });
+                }
+            }
+        }
+        for record in &self.reviews {
+            let Some(target) = record.binding.as_ref().and_then(|binding| {
+                crate::review_queue::target_package(&binding.target_repository)
+            }) else {
+                continue;
+            };
+            if target != package {
+                continue;
+            }
+            outcome.known = true;
+            if unreadable_wait(record.cooldown_until.as_deref()) {
+                outcome.cleared.push(ClearedWait {
+                    location: record.reference.clone(),
+                    field: "cooldown_until",
+                });
+            }
+            if unreadable_wait(record.submitter_retry_after.as_deref()) {
+                outcome.cleared.push(ClearedWait {
+                    location: record.reference.clone(),
+                    field: "submitter_retry_after",
+                });
+            }
+        }
+        if outcome.cleared.is_empty() {
+            return outcome;
+        }
+        if !dry_run.allow(&format!(
+            "clear {} unreadable wait(s) for {package}",
+            outcome.cleared.len()
+        )) {
+            return outcome;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.package == package) {
+            if let Some(filing) = &mut entry.pending_filing {
+                if unreadable_wait(filing.retry_after.as_deref()) {
+                    filing.retry_after = None;
+                    entry.updated_at = now_iso();
+                }
+            }
+        }
+        for record in self.reviews.iter_mut() {
+            let Some(target) = record.binding.as_ref().and_then(|binding| {
+                crate::review_queue::target_package(&binding.target_repository)
+            }) else {
+                continue;
+            };
+            if target != package {
+                continue;
+            }
+            let mut touched = false;
+            if unreadable_wait(record.cooldown_until.as_deref()) {
+                record.cooldown_until = None;
+                touched = true;
+            }
+            if unreadable_wait(record.submitter_retry_after.as_deref()) {
+                record.submitter_retry_after = None;
+                touched = true;
+            }
+            if touched {
+                record.updated_at = now_iso();
+            }
+        }
+        outcome
     }
 
     /// Escalate the entry for `package` to a human, persisting the
@@ -2252,6 +2372,17 @@ pub fn still_waiting(until: Option<&str>, now: u64) -> bool {
         None => false,
         Some(until) => until.parse::<u64>().map_or(true, |until| until > now),
     }
+}
+
+/// True when a wait timestamp is set but unreadable: the value is
+/// present and does not parse as epoch seconds. A live wait (a
+/// parseable future timestamp) is false, and no wait at all is
+/// false — only the corrupt case reads true. The companion of
+/// `still_waiting`: the wait still holds (fail-closed), but the
+/// caller can tell the hold is a corrupt value, not a live one,
+/// and warn loudly instead of waiting silently forever.
+pub fn unreadable_wait(until: Option<&str>) -> bool {
+    matches!(until, Some(until) if until.parse::<u64>().is_err())
 }
 
 fn filed_on_day(ts: &str, day: u64) -> bool {
@@ -2897,6 +3028,184 @@ mod tests {
         assert!(still_waiting(Some(&(now + 60).to_string()), now));
         assert!(still_waiting(Some("not-a-timestamp"), now));
         assert!(still_waiting(Some(""), now));
+    }
+
+    #[test]
+    fn unreadable_wait_only_reads_true_for_corrupt_values() {
+        // The companion of `still_waiting`: only the corrupt case
+        // reads true — a live wait and no wait at all are false.
+        let now = now_unix();
+        assert!(!unreadable_wait(None));
+        assert!(!unreadable_wait(Some(&(now - 60).to_string())));
+        assert!(!unreadable_wait(Some(&(now + 60).to_string())));
+        assert!(unreadable_wait(Some("not-a-timestamp")));
+        assert!(unreadable_wait(Some("")));
+    }
+
+    #[test]
+    fn record_pending_filing_preserving_unreadable_backoff_warns() {
+        // The visibility half, behaviour: re-recording a filing
+        // over a corrupt backoff preserves it (fail-closed) — the
+        // warning it emits is pinned on the bytes by
+        // `unreadable_backoff_warning_reaches_stderr` below.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        let mut filing = pending_filing();
+        filing.retry_after = Some("not-a-timestamp".to_string());
+        q.record_pending_filing("foo", filing, &live()).unwrap();
+        // A fresh filing without a backoff preserves the corrupt one.
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(
+            entry
+                .pending_filing
+                .as_ref()
+                .unwrap()
+                .retry_after
+                .as_deref(),
+            Some("not-a-timestamp")
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unreadable_backoff_warning_reaches_stderr() {
+        // The visibility half, pinned on the bytes: there is no
+        // in-process stderr capture in std, and the binary needs the
+        // network to reach the warning sites, so run the warning
+        // test above in a child process — the test binary itself —
+        // and assert its stderr carries the warning. The child runs
+        // exactly one test (substring filter, unique name) with
+        // output uncaptured, so the warning reaches its stderr.
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("record_pending_filing_preserving_unreadable_backoff_warns")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "warning test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("preserving unreadable retry backoff for foo"),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains("clear with freshcrab --live clear-backoff --package foo"),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
+    fn clear_unreadable_waits_clears_only_corrupt_values() {
+        // The healing path: a corrupt retry backoff, a corrupt
+        // cooldown and a corrupt submitter retry are cleared; a live
+        // (parseable future) cooldown is never shortened, another
+        // package's corrupt wait is untouched, and an unknown
+        // package reports unknown.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        let mut filing = pending_filing();
+        filing.retry_after = Some("not-a-timestamp".to_string());
+        q.record_pending_filing("foo", filing, &live()).unwrap();
+        let binding = |target: &str| {
+            Some(crate::review_queue::ReviewBinding {
+                source_repository: format!("home:alice:branches:{target}"),
+                source_commit: None,
+                target_repository: target.to_string(),
+                target_commit: None,
+            })
+        };
+        let mut corrupt = ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            binding("devel:languages:python/foo"),
+        );
+        corrupt.cooldown_until = Some("garbage".to_string());
+        corrupt.submitter_retry_after = Some("also-garbage".to_string());
+        let mut live_wait = ReviewRecord::new(
+            "obs:43",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            binding("devel:languages:python/foo"),
+        );
+        live_wait.cooldown_until = Some((now_unix() + 3600).to_string());
+        let mut other_package = ReviewRecord::new(
+            "obs:44",
+            "default",
+            "obs",
+            "bump bar",
+            "someone",
+            binding("devel:languages:python/bar"),
+        );
+        other_package.cooldown_until = Some("garbage".to_string());
+        q.reviews_mut().push(corrupt);
+        q.reviews_mut().push(live_wait);
+        q.reviews_mut().push(other_package);
+        // Dry-run first: reports what would be cleared, changes nothing.
+        let outcome = q.clear_unreadable_waits("foo", &dry());
+        assert!(outcome.known);
+        assert_eq!(outcome.cleared.len(), 3);
+        assert!(q
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .unwrap()
+            .retry_after
+            .is_some());
+        assert_eq!(q.reviews()[0].cooldown_until.as_deref(), Some("garbage"));
+        // Live: clears the corrupt waits, keeps the live one and the
+        // other package's corrupt wait.
+        let outcome = q.clear_unreadable_waits("foo", &live());
+        assert!(outcome.known);
+        assert_eq!(outcome.cleared.len(), 3);
+        assert!(q
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .unwrap()
+            .retry_after
+            .is_none());
+        assert!(q.reviews()[0].cooldown_until.is_none());
+        assert!(q.reviews()[0].submitter_retry_after.is_none());
+        assert!(q.reviews()[1].cooldown_until.is_some());
+        assert_eq!(q.reviews()[2].cooldown_until.as_deref(), Some("garbage"));
+        // A second clear finds nothing left to clear.
+        let outcome = q.clear_unreadable_waits("foo", &live());
+        assert!(outcome.known);
+        assert!(outcome.cleared.is_empty());
+        // An unknown package reports unknown and clears nothing.
+        let outcome = q.clear_unreadable_waits("nope", &live());
+        assert!(!outcome.known);
+        assert!(outcome.cleared.is_empty());
+        // The clear survives a save and reload.
+        q.save(&live()).unwrap();
+        drop(q);
+        let q2 = Queue::open(&path).unwrap();
+        assert!(q2
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .unwrap()
+            .retry_after
+            .is_none());
+        assert!(q2.reviews()[0].cooldown_until.is_none());
+        assert!(q2.reviews()[1].cooldown_until.is_some());
+        drop(q2);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]

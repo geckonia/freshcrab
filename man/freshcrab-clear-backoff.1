@@ -1,0 +1,19 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-clear-backoff 1  "freshcrab-clear-backoff 0.1.2" 
+.SH NAME
+freshcrab\-clear\-backoff \- clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry\-run by default, pass \-\-live to write
+.SH SYNOPSIS
+\fBfreshcrab clear\-backoff\fR [\fB\-\-packages\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-package\fR> 
+.SH DESCRIPTION
+clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry\-run by default, pass \-\-live to write
+.SH OPTIONS
+.TP
+\fB\-\-package\fR \fI<pkg>\fR
+the package whose unreadable waits to clear
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
