@@ -1435,6 +1435,23 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// The validate options for the daemon's changelog checks: the
+    /// submitter identity the daemon files under, so the
+    /// EntryAuthorMatchesSubmitter rule judges the branch entry's
+    /// author instead of skipping. The rule needs a resolved
+    /// identity to judge; without one it skips and the check reads
+    /// Note, never Pass. Releases stay unfetched: the
+    /// UpstreamReleases skip is whitelisted by version match in
+    /// `validate_changelog_snapshots`. The branch entry is the
+    /// plan's entry by the attestation in `changes_proof` — no
+    /// second attestation.
+    fn changelog_validate_options() -> ValidateOptions<'static> {
+        ValidateOptions {
+            expected_author: Some(CHANGELOG_AUTHOR),
+            ..Default::default()
+        }
+    }
+
     /// The changelog check for a completed plan: the real geectl
     /// validation over the branch snapshot against the filing
     /// target's snapshot, both read through the gateway (no
@@ -1469,7 +1486,7 @@ impl<'a> Worker<'a> {
             validate_changelog_snapshots(
                 &local,
                 None,
-                &ValidateOptions::default(),
+                &Self::changelog_validate_options(),
                 Self::planned_spec_version(plan),
             ),
             Some(local),
@@ -1528,7 +1545,7 @@ impl<'a> Worker<'a> {
             validate_changelog_snapshots(
                 &local,
                 target_snapshot.as_ref(),
-                &ValidateOptions::default(),
+                &Self::changelog_validate_options(),
                 Self::planned_spec_version(plan),
             ),
             Some(local),
@@ -2059,6 +2076,121 @@ mod tests {
         assert_eq!(format_changes_date(0), "Thu Jan 1 00:00:00 UTC 1970");
     }
 
+    /// The snapshot pair for the changelog-options tests: target
+    /// foo 1.0, local foo 1.1 with the patch mentioned, the local
+    /// newest entry authored by `author`.
+    fn changelog_snapshot_pair(author: &str) -> (PackageSnapshot, PackageSnapshot) {
+        let target_spec = "Name:           foo\nVersion:        1.0\nRelease:        0\nSummary:        Foo test package\nLicense:        MIT\nSource0:        foo-1.0.tar.gz\n\n%description\nFoo test package.\n\n%changelog\n";
+        let target_changes = "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n";
+        let local_spec = "Name:           foo\nVersion:        1.1\nRelease:        0\nSummary:        Foo test package\nLicense:        MIT\nSource0:        foo-1.1.tar.gz\nPatch0:         foo-crash.patch\n\n%description\nFoo test package.\n\n%changelog\n";
+        let local_changes = format!(
+            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - {author}\n\n- Update to 1.1.\n- Fix the crash when opening an empty file (foo-crash.patch).\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n"
+        );
+        let mut target_files = BTreeMap::new();
+        target_files.insert("foo.spec".to_string(), target_spec.to_string());
+        target_files.insert("foo.changes".to_string(), target_changes.to_string());
+        let mut local_files = BTreeMap::new();
+        local_files.insert("foo.spec".to_string(), local_spec.to_string());
+        local_files.insert("foo.changes".to_string(), local_changes);
+        local_files.insert(
+            "foo-crash.patch".to_string(),
+            "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-foo\n+bar\n".to_string(),
+        );
+        (
+            PackageSnapshot { files: local_files },
+            PackageSnapshot {
+                files: target_files,
+            },
+        )
+    }
+
+    #[test]
+    fn changelog_validate_options_threads_the_submitter_identity() {
+        let options = Worker::changelog_validate_options();
+        assert_eq!(options.expected_author, Some(CHANGELOG_AUTHOR));
+        assert!(options.releases.is_none());
+    }
+
+    #[test]
+    fn changelog_validate_options_let_a_clean_tree_pass() {
+        let (local, target) = changelog_snapshot_pair(CHANGELOG_AUTHOR);
+        assert_eq!(
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &Worker::changelog_validate_options(),
+                "1.1"
+            ),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn changelog_validate_options_fail_an_entry_under_another_author() {
+        let (local, target) = changelog_snapshot_pair("Someone Else <someone@example.com>");
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &Worker::changelog_validate_options(),
+            "1.1",
+        ) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("EntryAuthorMatchesSubmitter"),
+                    "fail names the author rule: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the mismatched author, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gitea_changelog_outcome_fails_an_entry_under_another_author() {
+        // The Gitea arm threads the submitter identity too: a fix
+        // branch entry under another author fails the changelog
+        // check, naming the author rule. The OBS-arm tests pin
+        // only the target-Some shape; this pins the target-None
+        // shape through `gitea_changelog_outcome`.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes_under_author("Someone Else <someone@example.com>"),
+        );
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &leap_16_entry("foo"),
+                None,
+                Some("home:scarabeus_iv".to_string()),
+            )
+            .unwrap();
+        match worker.gitea_changelog_outcome(&plan, "scarabeus_iv", "foo", "foo-leap-16.0") {
+            Ok((CheckOutcome::Fail { reason }, _)) => {
+                assert!(
+                    reason.contains("EntryAuthorMatchesSubmitter"),
+                    "fail names the author rule: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the mismatched author, got {other:?}"),
+        }
+    }
+
     #[test]
     fn format_changes_date_known_day() {
         assert_eq!(
@@ -2571,6 +2703,15 @@ mod tests {
             "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 2.0{cve_suffix}.\n{detail}\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
         )
     }
+    /// A `.changes` file with one new entry for 1.9 on top of the
+    /// target's entry, the new entry authored by `author`: the
+    /// branch snapshot the Gitea-arm changelog test reads. A Leap
+    /// backport is a Release bump, so the entry keeps version 1.9.
+    fn changelog_branch_changes_under_author(author: &str) -> String {
+        format!(
+            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - {author}\n\n- Update to 1.9.\n  * No user-visible changes.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
+        )
+    }
 
     /// The two-file tree the gate stamps read: both files present
     /// with real hashes.
@@ -2590,11 +2731,14 @@ mod tests {
     #[test]
     fn run_live_with_completed_executor_escalates_on_unproven_gate() {
         // A completed executor in live mode escalates: the
-        // changelog check reads Note (the worker calls with
-        // default options, so the identity rule always skips),
-        // so the gate run stays NOT-PROVEN and no filing is
-        // handed to the submitter — until the changelog identity
-        // and releases are threaded through the worker.
+        // changelog check passes (the worker threads the
+        // submitter identity, so the author rule judges; the
+        // UpstreamReleases skip is whitelisted by version
+        // match), but the branch entry carries the detail line
+        // the plan entry lacks, so the semantic match fails and
+        // changes-guard and changes-entry stay unproven. The
+        // gate run stays NOT-PROVEN and no filing is handed to
+        // the submitter.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -2657,8 +2801,16 @@ mod tests {
                     "escalation names the unproven gate: {reason}"
                 );
                 assert!(
-                    reason.contains("changelog-validate"),
-                    "escalation names the unproven changelog check: {reason}"
+                    reason.contains("changes-guard"),
+                    "escalation names the unproven changes-guard check: {reason}"
+                );
+                assert!(
+                    reason.contains("changes-entry"),
+                    "escalation names the unproven changes-entry check: {reason}"
+                );
+                assert!(
+                    !reason.contains("changelog-validate"),
+                    "the changelog check is proven, so it is not named: {reason}"
                 );
             }
             other => panic!("expected Escalated, got {other:?}"),
@@ -2669,14 +2821,14 @@ mod tests {
     fn run_renamed_devel_reads_target_by_devel_name() {
         // A renamed devel package (Factory `foo`, devel
         // `foo-renamed`): the changelog target reads under the
-        // devel name, so the target-relative rules run — the
-        // escalation names no target-less skip. Without the fix
-        // the target read 404s under the Factory name and the
-        // leaf skips every target-relative rule,
-        // `SubmissionCarriesEntry` among them. The run still
-        // escalates: the changelog check reads Note until the
-        // identity is threaded through (see
-        // `run_live_with_completed_executor_escalates_on_unproven_gate`).
+        // devel name, so the target resolves — no target-less
+        // skip. Without the fix the target read 404s under the
+        // Factory name and the leaf skips every target-relative
+        // rule, `SubmissionCarriesEntry` among them. The run
+        // still escalates: the target files carry the renamed
+        // stem, so the target-relative rules have no pair to
+        // judge and skip, and the branch entry does not match
+        // the plan entry.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
