@@ -607,6 +607,7 @@ fn main() -> ExitCode {
     queue.set_notifier(Notifier::from_env());
     match freshcrab::pipeline::run_pipeline_once(
         &geectl_http,
+        &http,
         &credentials,
         &obs,
         &factory,

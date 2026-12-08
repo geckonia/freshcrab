@@ -380,6 +380,7 @@ pub fn reviewer_discovery(
     row_limit: usize,
     max_detail_lookups: usize,
 ) -> ReviewerDiscovery {
+    let mut lookups = 0usize;
     reviewer_discovery_split(
         source,
         source,
@@ -388,6 +389,7 @@ pub fn reviewer_discovery(
         Some(user),
         row_limit,
         max_detail_lookups,
+        &mut lookups,
         None,
     )
 }
@@ -399,7 +401,9 @@ pub fn reviewer_discovery(
 /// would drop the OBS login's items and keep the Gitea login's own
 /// items as if they were someone else's. Each leg runs on its own
 /// source (an OBS-only or Gitea-only client); the detail-lookup
-/// budget is shared across both legs, like the single-user call.
+/// budget is shared across both legs — the caller owns the counter
+/// (`lookups`), so the pipeline shares one counter across all four
+/// legs, GitHub and GitLab included.
 ///
 /// A leg with no identity (`None`) reads UNKNOWN, never "nothing
 /// pending": without an identity its own items cannot be dropped,
@@ -419,7 +423,7 @@ pub fn reviewer_discovery(
 /// bounds which rows are fetched, not just which rows can bucket.
 /// `None` means unscoped: every open request is classified, and
 /// the budgets are the only bound.
-/// The scope filter is the eighth parameter: the legs need the
+/// The scope filter is the ninth parameter: the legs need the
 /// queued set alongside the budgets, and the codebase carries
 /// this allow for the same shape elsewhere (review_queue.rs).
 #[allow(clippy::too_many_arguments)]
@@ -431,13 +435,13 @@ pub fn reviewer_discovery_split(
     gitea_user: Option<&str>,
     row_limit: usize,
     max_detail_lookups: usize,
+    lookups: &mut usize,
     packages: Option<&BTreeSet<String>>,
 ) -> ReviewerDiscovery {
     let mut discovery = ReviewerDiscovery {
         user: obs_user.or(gitea_user).unwrap_or_default().to_string(),
         ..ReviewerDiscovery::default()
     };
-    let mut lookups = 0usize;
     discovery.obs_leg = discover_leg(
         || {
             obs_source
@@ -460,7 +464,7 @@ pub fn reviewer_discovery_split(
                 meta,
                 acting_user,
                 summary,
-                &mut lookups,
+                &mut *lookups,
                 max_detail_lookups,
                 packages,
                 leg_discovery,
@@ -488,7 +492,7 @@ pub fn reviewer_discovery_split(
                 gitea_source,
                 acting_user,
                 summary,
-                &mut lookups,
+                &mut *lookups,
                 max_detail_lookups,
                 packages,
                 leg_discovery,
@@ -2819,6 +2823,7 @@ mod tests {
             }],
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -2827,6 +2832,7 @@ mod tests {
             Some("carol"),
             0,
             10,
+            &mut lookups,
             Some(&packages),
         );
         assert!(discovery.is_complete());
@@ -2886,6 +2892,7 @@ mod tests {
             }],
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -2894,6 +2901,7 @@ mod tests {
             Some("carol"),
             2,
             10,
+            &mut lookups,
             Some(&packages),
         );
         // The out-of-scope bar row was dropped, so the leg reads
@@ -2960,6 +2968,7 @@ mod tests {
             }],
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -2968,6 +2977,7 @@ mod tests {
             Some("carol"),
             2,
             10,
+            &mut lookups,
             Some(&packages),
         );
         assert_eq!(discovery.obs_leg, LegOutcome::Truncated { shown: 3 });
@@ -3057,6 +3067,7 @@ mod tests {
             .details
             .insert("gitea:openSUSE/bar#3".to_string(), bar_detail);
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -3065,6 +3076,7 @@ mod tests {
             Some("dave"),
             2,
             10,
+            &mut lookups,
             Some(&packages),
         );
         // The out-of-scope bar row was dropped, so the leg reads
@@ -3152,6 +3164,7 @@ mod tests {
             .details
             .insert("gitea:openSUSE/bar#4".to_string(), bar_detail);
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -3160,6 +3173,7 @@ mod tests {
             Some("dave"),
             2,
             10,
+            &mut lookups,
             Some(&packages),
         );
         // The out-of-scope bar row was dropped, so the leg reads
@@ -3214,6 +3228,7 @@ mod tests {
             }],
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -3222,6 +3237,7 @@ mod tests {
             Some("carol"),
             2,
             10,
+            &mut lookups,
             Some(&packages),
         );
         // The bar row was dropped by the cap before its detail
@@ -3263,6 +3279,7 @@ mod tests {
             }],
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -3271,6 +3288,7 @@ mod tests {
             Some("carol"),
             0,
             10,
+            &mut lookups,
             Some(&packages),
         );
         assert!(discovery.is_complete());
@@ -3296,6 +3314,7 @@ mod tests {
         detail.target.repository = "devel:bar/bar".to_string();
         source.details.insert("obs:14".to_string(), detail);
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -3304,6 +3323,7 @@ mod tests {
             Some("carol"),
             0,
             10,
+            &mut lookups,
             Some(&packages),
         );
         assert!(discovery.is_complete());
@@ -3373,6 +3393,7 @@ mod tests {
         detail.target.repository = "devel:foo".to_string();
         source.details.insert("obs:11".to_string(), detail);
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -3381,6 +3402,7 @@ mod tests {
             Some("carol"),
             0,
             10,
+            &mut lookups,
             Some(&packages),
         );
         assert_eq!(discovery.unknown_items.len(), 1);
@@ -3403,6 +3425,7 @@ mod tests {
         detail.target.repository = "a/b/c".to_string();
         source.details.insert("obs:11".to_string(), detail);
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -3411,6 +3434,7 @@ mod tests {
             Some("carol"),
             0,
             10,
+            &mut lookups,
             Some(&packages),
         );
         assert_eq!(discovery.unknown_items.len(), 1);
@@ -3517,6 +3541,7 @@ mod tests {
                 realname: None,
             }],
         );
+        let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
             &source,
             &source,
@@ -3525,6 +3550,7 @@ mod tests {
             Some("dave"),
             0,
             10,
+            &mut lookups,
             None,
         );
         assert!(discovery.is_complete());

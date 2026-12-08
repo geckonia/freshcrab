@@ -1278,6 +1278,7 @@ fn cycle(
     };
     let (pipeline_failed, pipeline_save_failed) = match run_pipeline_once(
         geectl_http,
+        http,
         credentials,
         obs,
         factory,
