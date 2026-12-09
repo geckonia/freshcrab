@@ -6,8 +6,36 @@
 
 use std::process::{Command, Stdio};
 
+/// The empty home the spawned binary sees: one directory per test
+/// process, created on first use. It is left behind empty: the test
+/// process has no teardown hook, and the directory never holds
+/// anything (the child only reads config from it).
+fn empty_home() -> &'static std::path::Path {
+    static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("freshcrab-test-cli-home-{}.d", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+}
+
 fn freshcrab() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_freshcrab"))
+    // Hermetic spawn: the child inherits no environment and sees a
+    // deliberately empty HOME, so it can never read the machine's
+    // real geectl config file or credentials. Without this, the
+    // status tests run the live view against whatever instances
+    // the machine configures and search those forges over the
+    // network. HOME must be set, not merely cleared: geectl errors
+    // when neither HOME nor XDG_CONFIG_HOME locates a config
+    // directory, so an unset HOME fails the view instead of
+    // rendering "no scannable instances".
+    let home = empty_home();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_freshcrab"));
+    cmd.env_clear();
+    cmd.env("HOME", home);
+    cmd.env("XDG_CONFIG_HOME", home.join(".config"));
+    cmd
 }
 
 #[test]
@@ -460,8 +488,8 @@ fn status_ignores_missing_config() {
         "stderr was: {stderr}"
     );
     // Either header form: "N row(s)" untruncated, "N of M shown"
-    // at the row cap — or the explicit empty-view line on a
-    // machine with no scannable instance (the CI environment).
+    // at the row cap — or the explicit empty-view line: the spawn
+    // is hermetic, so no instance is ever scannable here.
     assert!(
         stdout.contains("row(s)")
             || stdout.contains("shown")
@@ -604,8 +632,8 @@ fn status_ignores_unimplemented_leap_target() {
         "stderr was: {stderr}"
     );
     // Either header form: "N row(s)" untruncated, "N of M shown"
-    // at the row cap — or the explicit empty-view line on a
-    // machine with no scannable instance (the CI environment).
+    // at the row cap — or the explicit empty-view line: the spawn
+    // is hermetic, so no instance is ever scannable here.
     assert!(
         stdout.contains("row(s)")
             || stdout.contains("shown")
