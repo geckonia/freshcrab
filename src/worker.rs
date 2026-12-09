@@ -70,6 +70,7 @@ use geectl::obs::{
     MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, SrPayload,
 };
 use geectl::pull_request::MaintenanceTarget;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -136,16 +137,18 @@ pub enum FilingPayload {
 }
 
 /// What the executor did with the plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Execution {
     /// Dry-run: the steps were logged as would-do; nothing was executed.
     Planned,
     /// Live: the update steps were performed and the SR may be filed.
-    /// The steps the executor attests it performed: the gate stamps
-    /// a check Pass only for an attested step, and reads every other
-    /// executor-bound check Unknown — a bare Completed with no
-    /// attested steps proves nothing, so the run stays NOT-PROVEN.
-    Completed(CompletedSteps),
+    /// The steps the executor attests it performed, and the OCR verdict
+    /// it reported for the exact final diff, if it ran the grader
+    /// (`None` when it did not): the gate stamps a check Pass only for
+    /// an attested step, and reads every other executor-bound check
+    /// Unknown — a bare Completed with no attested steps proves
+    /// nothing, so the run stays NOT-PROVEN.
+    Completed(CompletedSteps, Option<OcrVerdict>),
 }
 
 /// The update steps an executor attests it performed, for the gate
@@ -185,17 +188,104 @@ impl CompletedSteps {
     }
 }
 
+/// The independent OCR verdict on the exact final diff: the grader's
+/// verdict, bound to the gate-stamp tree key it judged. The executor
+/// reports it with its [`CompletedSteps`] through the executor return
+/// (see [`Execution::Completed`]); the worker carries it in
+/// [`WorkerOutcome::ReadyToFile`]. A GO verdict carries zero findings
+/// by construction (see [`OcrVerdict::go`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrVerdict {
+    /// GO / NO-GO.
+    pub verdict: OcrVerdictKind,
+    /// Graded lows and nits; empty on GO.
+    pub findings: Vec<OcrFinding>,
+    /// The gate-stamp tree key the verdict judged.
+    pub tree: String,
+    /// The grader identity (OCR run id / reviewer).
+    pub grader: String,
+    /// The model that graded, when the grader is a model.
+    pub model: Option<String>,
+    /// Timestamp of the verdict (RFC 3339).
+    pub at: String,
+}
+
+/// The OCR verdict: GO (file) or NO-GO (refuse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OcrVerdictKind {
+    Go,
+    NoGo,
+}
+
+/// One graded OCR finding: a low or a nit on the exact final diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrFinding {
+    /// The file the finding is on.
+    pub file: String,
+    /// The line the finding is on.
+    pub line: u32,
+    /// The evidence: the diff hunk or the claim it contradicts.
+    pub evidence: String,
+    /// The grade: a low or a nit.
+    pub grade: OcrGrade,
+}
+
+/// The grade of one OCR finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OcrGrade {
+    Low,
+    Nit,
+}
+
+impl OcrVerdict {
+    /// A GO verdict for `tree`: zero findings by construction.
+    pub fn go(tree: String, grader: String, model: Option<String>, at: String) -> Self {
+        Self {
+            verdict: OcrVerdictKind::Go,
+            findings: Vec::new(),
+            tree,
+            grader,
+            model,
+            at,
+        }
+    }
+
+    /// A NO-GO verdict for `tree` with the graded `findings`: the
+    /// findings are what blocks filing, so a NO-GO carries the ones
+    /// that do — an empty NO-GO gives the fix loop and the human
+    /// nothing to act on.
+    pub fn no_go(
+        tree: String,
+        grader: String,
+        model: Option<String>,
+        at: String,
+        findings: Vec<OcrFinding>,
+    ) -> Self {
+        Self {
+            verdict: OcrVerdictKind::NoGo,
+            findings,
+            tree,
+            grader,
+            model,
+            at,
+        }
+    }
+}
+
 /// Executes the update steps for a plan (branch, bump, spec-cleaner,
 /// OBS build, rpmcrab, adversarial audit). The SR is filed only after
 /// the executor reports [`Execution::Completed`], with the steps it
-/// performed (see [`CompletedSteps`]): the gate stamps a check Pass
-/// only for an attested step. A plan alone files nothing.
+/// performed and the OCR verdict it reported for the exact final diff,
+/// if it ran the grader (see [`CompletedSteps`], [`OcrVerdict`]): the
+/// gate stamps a check Pass only for an attested step. A plan alone
+/// files nothing.
 pub trait UpdateExecutor {
     /// Execute the update steps for `plan`. Returns [`Execution::Planned`]
     /// in dry-run (steps logged, nothing executed) or
     /// [`Execution::Completed`] with the steps it performed in live mode
-    /// when the update is really done. Err when the update cannot be
-    /// performed (with the reason).
+    /// when the update is really done, and the OCR verdict it reported
+    /// for the exact final diff, if it ran the grader. Err when the
+    /// update cannot be performed (with the reason).
     ///
     /// Branching is the first step, and it differs by target: a
     /// Factory plan branches from its devel project; a Leap plan
@@ -452,9 +542,14 @@ pub enum WorkerOutcome {
     /// gate stamp's tree. The worker never files inline; the
     /// dispatcher records the filing as pending and the submitter
     /// files it after re-checking the stamp for the exact tree.
+    /// `ocr_verdict` is the OCR verdict the executor reported for
+    /// the exact tree, if it ran the grader. Boxed: the verdict is a
+    /// heap record, and inline it makes this variant trip
+    /// `clippy::large_enum_variant`.
     ReadyToFile {
         plan: UpdatePlan,
         filing: PendingFiling,
+        ocr_verdict: Option<Box<OcrVerdict>>,
     },
 }
 
@@ -684,7 +779,7 @@ impl<'a> Worker<'a> {
                 plan,
                 payload: payload.map(FilingPayload::Submit),
             },
-            Execution::Completed(steps) => {
+            Execution::Completed(steps, ocr_verdict) => {
                 // Dry-run never records a gate run or hands a filing
                 // to the submitter: a completed executor in dry-run
                 // stays Planned, like the executor's own Planned.
@@ -742,7 +837,11 @@ impl<'a> Worker<'a> {
                     }
                 };
                 let filing = filing_for_submit(&plan, &branch_project, &devel_project, tree);
-                WorkerOutcome::ReadyToFile { plan, filing }
+                WorkerOutcome::ReadyToFile {
+                    plan,
+                    filing,
+                    ocr_verdict: ocr_verdict.map(Box::new),
+                }
             }
         }
     }
@@ -942,7 +1041,7 @@ impl<'a> Worker<'a> {
                 plan,
                 payload: target.map(FilingPayload::Maintenance),
             },
-            Execution::Completed(steps) => {
+            Execution::Completed(steps, ocr_verdict) => {
                 // Dry-run never records a gate run or hands a filing
                 // to the submitter: a completed executor in dry-run
                 // stays Planned, like the executor's own Planned.
@@ -1146,7 +1245,11 @@ impl<'a> Worker<'a> {
                         );
                     }
                 };
-                WorkerOutcome::ReadyToFile { plan, filing }
+                WorkerOutcome::ReadyToFile {
+                    plan,
+                    filing,
+                    ocr_verdict: ocr_verdict.map(Box::new),
+                }
             }
         }
     }
@@ -2438,7 +2541,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -2467,7 +2570,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -2713,7 +2816,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         // A completed executor in dry-run mode: the worker takes the
@@ -2780,6 +2883,20 @@ mod tests {
             "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 2.0{cve_suffix}.\n{detail}\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
         )
     }
+    /// A `.changes` file with one new entry for the Leap plan on top
+    /// of the target entry: the branch snapshot a Leap changelog
+    /// check reads. The entry body is the generated backport line
+    /// from the plan verbatim, so the branch-entry check matches; a
+    /// backport line names no version update, so the EntryNeedsDetail
+    /// rule does not fire on it the way it would on a bare
+    /// `Update to <version>` line. The entry is authored by the
+    /// submitter identity.
+    fn changelog_branch_changes_backport() -> String {
+        format!(
+            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - {CHANGELOG_AUTHOR}\n\n- Backport the upstream fix (Release bump, no version change).\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
+        )
+    }
+
     /// A `.changes` file with one new entry for 1.9 on top of the
     /// target's entry, the new entry authored by `author`: the
     /// branch snapshot the Gitea-arm changelog test reads. A Leap
@@ -2824,7 +2941,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -2914,7 +3031,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -2992,7 +3109,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -3167,7 +3284,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -3557,7 +3674,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -3630,6 +3747,110 @@ mod tests {
     }
 
     #[test]
+    fn run_maintenance_live_ready_to_file_carries_verdict() {
+        // A completed Leap executor in live mode hands a filing to
+        // the submitter once the gate is GREEN: the branch entry
+        // carries the plan backport line verbatim, the branch spec
+        // keeps the Leap version, so the changelog check passes and
+        // the branch-entry check matches. The verdict the executor
+        // reported rides the filing outcome, boxed, for the
+        // submitter to file with — the worker threads it, it does
+        // not drop it.
+        struct VerdictExecutor {
+            verdict: OcrVerdict,
+        }
+        impl UpdateExecutor for VerdictExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    Some(self.verdict.clone()),
+                ))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_foo();
+        gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no listing canned"));
+        gateway.source_files_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            gate_tree_files(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes_backport(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = VerdictExecutor {
+            verdict: test_verdict(),
+        };
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        // A plain Leap entry: the plan backport line is 62 chars, so
+        // it fits the .changes 67-char wrap the branch entry must
+        // satisfy verbatim.
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::ReadyToFile {
+                plan,
+                filing,
+                ocr_verdict,
+            } => {
+                assert_eq!(plan.package, "foo");
+                assert_eq!(filing.kind, "maintenance-obs");
+                let verdict = ocr_verdict.expect("verdict carried to the filing");
+                assert_eq!(*verdict, test_verdict());
+            }
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn run_maintenance_gitea_routes_16x_to_pool_pr() {
         // A Leap 16.0 entry routes to the Gitea arm: the target
         // names the pool repo, the codestream branch, and the fix
@@ -3694,7 +3915,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -3768,7 +3989,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -3799,7 +4020,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         let dry = DryRun::new(false);
@@ -4113,7 +4334,7 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             }
         }
         // A completed executor in dry-run mode: the worker takes the
@@ -4179,6 +4400,118 @@ mod tests {
                 assert!(!reason.contains("GEECTL_OBS"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+    fn test_verdict() -> OcrVerdict {
+        OcrVerdict::go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+    }
+
+    fn test_finding() -> OcrFinding {
+        OcrFinding {
+            file: "foo.spec".to_string(),
+            line: 12,
+            evidence: "- Update to 2.0.".to_string(),
+            grade: OcrGrade::Low,
+        }
+    }
+
+    #[test]
+    fn ocr_verdict_go_carries_no_findings() {
+        // A GO verdict carries zero findings by construction: the
+        // `go` constructor takes no findings, so a GO can never
+        // carry a low or a nit.
+        let verdict = test_verdict();
+        assert_eq!(verdict.verdict, OcrVerdictKind::Go);
+        assert!(verdict.findings.is_empty());
+    }
+
+    #[test]
+    fn ocr_verdict_no_go_carries_findings() {
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![test_finding()],
+        );
+        assert_eq!(verdict.verdict, OcrVerdictKind::NoGo);
+        assert_eq!(verdict.findings.len(), 1);
+        assert_eq!(verdict.findings[0].grade, OcrGrade::Low);
+        assert_eq!(verdict.findings[0].file, "foo.spec");
+    }
+
+    #[test]
+    fn ocr_verdict_serde_round_trip() {
+        // The verdict crosses the executor return; the shape must
+        // survive JSON.
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![test_finding()],
+        );
+        let text = serde_json::to_string(&verdict).expect("verdict serializes");
+        let back: OcrVerdict = serde_json::from_str(&text).expect("verdict deserializes");
+        assert_eq!(back, verdict);
+        let go = test_verdict();
+        let text = serde_json::to_string(&go).expect("go verdict serializes");
+        let back: OcrVerdict = serde_json::from_str(&text).expect("go verdict deserializes");
+        assert_eq!(back, go);
+    }
+
+    #[test]
+    fn executor_return_carries_verdict_with_completed_steps() {
+        // The Q9 shape: the executor reports the OCR verdict with
+        // its CompletedSteps through the executor return. A fake
+        // executor returning a GO verdict surfaces it intact.
+        struct VerdictExecutor {
+            verdict: OcrVerdict,
+        }
+        impl UpdateExecutor for VerdictExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    Some(self.verdict.clone()),
+                ))
+            }
+        }
+        let dry = DryRun::new(false);
+        let gateway = gateway_for_foo("1.9", false);
+        let plan = UpdatePlan {
+            package: "foo".to_string(),
+            factory_version: "1.9".to_string(),
+            upstream_version: "2.0".to_string(),
+            source: "repology".to_string(),
+            devel_project: Some("devel:languages:python".to_string()),
+            devel_package: Some("foo".to_string()),
+            branch_project: Some("home:scarabeus_iv".to_string()),
+            kind: UpdateKind::Routine,
+            target: Target::Factory,
+            changes_entry: "- Update to version 2.0.".to_string(),
+            description: "Update foo to 2.0.".to_string(),
+            cves: Vec::new(),
+            cve_regression_test: None,
+        };
+        let executor = VerdictExecutor {
+            verdict: test_verdict(),
+        };
+        match executor.execute(&plan, &gateway, &dry) {
+            Ok(Execution::Completed(steps, Some(verdict))) => {
+                assert_eq!(steps, CompletedSteps::all());
+                assert_eq!(verdict, test_verdict());
+            }
+            other => panic!("expected Completed with a verdict, got {other:?}"),
         }
     }
 }

@@ -1460,7 +1460,7 @@ impl<'a> Dispatcher<'a> {
                             ),
                         }));
                     }
-                    WorkerOutcome::ReadyToFile { plan, filing } => {
+                    WorkerOutcome::ReadyToFile { plan, filing, .. } => {
                         // The worker planned and gated the filing; the
                         // submitter queue files it (issues #42/#43).
                         // Record the pending filing now, so a crash
@@ -1981,7 +1981,7 @@ mod tests {
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
         ) -> Result<Execution, String> {
-            Ok(Execution::Completed(CompletedSteps::all()))
+            Ok(Execution::Completed(CompletedSteps::all(), None))
         }
     }
 
@@ -5868,7 +5868,7 @@ mod tests {
         ) -> Result<Execution, String> {
             if plan.package == "slow-a" {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                Ok(Execution::Completed(CompletedSteps::all()))
+                Ok(Execution::Completed(CompletedSteps::all(), None))
             } else {
                 panic!("simulated crash mid-batch for {}", plan.package);
             }
