@@ -47,6 +47,7 @@ use crate::review_queue::{
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
+use crate::sources::registry::DownSet;
 use crate::sources::{env_token, ForgeSource, PollScope};
 use crate::testing::Testing;
 use crate::watcher::{WatchCoverage, Watcher};
@@ -324,6 +325,7 @@ pub fn run_pipeline_once(
     dry_run: &DryRun,
     testing: &Testing,
     observer: Option<&mut Observer>,
+    down_set: DownSet,
 ) -> Result<PipelineReport, String> {
     let (entries, coverage) = match packages {
         Some(list) => {
@@ -1196,7 +1198,8 @@ pub fn run_pipeline_once(
         gate_instance_obs,
         filing_alias,
     );
-    let dispatcher = Dispatcher::new(&worker, config, dry_run, testing.enabled(), &gate_source);
+    let dispatcher = Dispatcher::new(&worker, config, dry_run, testing.enabled(), &gate_source)
+        .with_down_set(down_set);
     let mut report = dispatcher
         .dispatch(&mut *queue, observer)
         .map_err(|e| format!("error: dispatch failed: {e}"))?;

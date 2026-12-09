@@ -382,6 +382,69 @@ pub struct PollReport {
     pub outcomes: Vec<ForgePoll>,
 }
 
+/// The forges down this cycle: (forge, instance) pairs the poll
+/// recorded as down or malformed, so dispatch skips their items
+/// without a gate read. One set, one shape (gap 10, leaf 1): the
+/// poll produces it, `cycle()` carries it, the pipeline and
+/// dispatcher consume it. A forge that polled — or was
+/// unconfigured — is never in the set; a down forge's items wait
+/// until it returns, re-evaluated next cycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownSet {
+    /// (forge, instance) pairs, in registry order, deduped.
+    entries: Vec<(ForgeKind, String)>,
+}
+
+impl DownSet {
+    /// Build from one poll's per-forge outcomes: the down forges
+    /// and the malformed-response forges. A malformed answer is
+    /// unreadable the same way a down forge is, so its items wait
+    /// the same way.
+    pub fn from_outcomes(outcomes: &[ForgePoll]) -> Self {
+        let mut entries: Vec<(ForgeKind, String)> = Vec::new();
+        for outcome in outcomes {
+            if !matches!(
+                outcome.outcome,
+                PollOutcome::SkippedDown { .. } | PollOutcome::SkippedWrongResponse { .. }
+            ) {
+                continue;
+            }
+            if entries
+                .iter()
+                .any(|(forge, instance)| *forge == outcome.forge && *instance == outcome.instance)
+            {
+                continue;
+            }
+            entries.push((outcome.forge, outcome.instance.clone()));
+        }
+        DownSet { entries }
+    }
+
+    /// The down entry matching (forge, instance), if any: an exact
+    /// match first; an entry with no instance ("", every entry the
+    /// fix-work router did not stamp, including all Routine
+    /// entries) matches any down entry for the forge — the same
+    /// wildcard `QueueEntry::matches_work_item` already applies to
+    /// entry identity, so an unstamped entry never misses a down
+    /// forge for want of a label. An exact match wins over the
+    /// wildcard when both exist.
+    pub fn matching(&self, forge: ForgeKind, instance: &str) -> Option<(ForgeKind, String)> {
+        if let Some((forge, instance)) = self
+            .entries
+            .iter()
+            .find(|(f, i)| *f == forge && i == instance)
+        {
+            return Some((*forge, instance.clone()));
+        }
+        if instance.is_empty() {
+            if let Some((forge, instance)) = self.entries.iter().find(|(f, _)| *f == forge) {
+                return Some((*forge, instance.clone()));
+            }
+        }
+        None
+    }
+}
+
 /// The registry: one boxed source per configured forge, in config
 /// order. Rebuilt from the config each poll cycle (see
 /// [`build_registry`]).
@@ -676,6 +739,75 @@ mod tests {
             report.outcomes[1].outcome,
             PollOutcome::SkippedNotConfigured { .. }
         ));
+    }
+
+    #[test]
+    fn down_set_collects_down_and_wrong_response_only() {
+        // The down set is the skip list dispatch consults: down
+        // forges and malformed-response forges, in registry order;
+        // polled and unconfigured forges are never in it.
+        let outcomes = vec![
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "default".to_string(),
+                outcome: PollOutcome::Polled {
+                    count: 3,
+                    truncated: false,
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "other".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Gitea,
+                instance: "other".to_string(),
+                outcome: PollOutcome::SkippedNotConfigured {
+                    reason: "no client".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Bugwarden,
+                instance: "other".to_string(),
+                outcome: PollOutcome::SkippedWrongResponse {
+                    reason: "malformed".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "other".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down again".to_string(),
+                },
+            },
+        ];
+        let down = DownSet::from_outcomes(&outcomes);
+        // Deduped: the duplicate Obs/"other" outcome contributes
+        // one entry.
+        assert_eq!(down.entries.len(), 2);
+        // Exact matches, in registry order, deduped.
+        assert_eq!(
+            down.matching(ForgeKind::Obs, "other"),
+            Some((ForgeKind::Obs, "other".to_string()))
+        );
+        assert_eq!(
+            down.matching(ForgeKind::Bugwarden, "other"),
+            Some((ForgeKind::Bugwarden, "other".to_string()))
+        );
+        // Polled and unconfigured forges are never in the set.
+        assert_eq!(down.matching(ForgeKind::Obs, "default"), None);
+        assert_eq!(down.matching(ForgeKind::Gitea, "other"), None);
+        // An entry with no instance matches any down entry for
+        // the forge — the matches_work_item wildcard.
+        assert_eq!(
+            down.matching(ForgeKind::Obs, ""),
+            Some((ForgeKind::Obs, "other".to_string()))
+        );
+        assert_eq!(down.matching(ForgeKind::Gitea, ""), None);
+        assert_eq!(down.matching(ForgeKind::GitHub, ""), None);
     }
 
     #[test]

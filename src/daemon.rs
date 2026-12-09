@@ -48,7 +48,7 @@ use crate::queue::{now_unix, HygieneFirstSeen, Queue};
 use crate::review_queue::{
     enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
 };
-use crate::sources::registry::{build_registry, ForgePoll, PollOutcome};
+use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
 use crate::sources::{env_token, ForgeKind, ItemKind, PollScope, SourceItem};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
@@ -447,6 +447,10 @@ pub struct PollSummary {
     /// Forges skipped because they answered with a malformed
     /// response (their items wait; the other forges still polled).
     pub skipped_wrong_response: usize,
+    /// The (forge, instance) pairs down or malformed this cycle:
+    /// dispatch skips their entries without a gate read (gap 10,
+    /// leaf 1). Empty when every forge answered.
+    pub down: DownSet,
     /// Items ingested as new review records.
     pub upserted: usize,
     /// Items that refreshed an existing review record.
@@ -717,6 +721,7 @@ fn poll_and_ingest_with_tokens(
         skipped_not_configured: counts.skipped_not_configured,
         skipped_wrong_response: counts.skipped_wrong_response,
         truncated_forges: counts.truncated,
+        down: DownSet::from_outcomes(&report.outcomes),
         ..PollSummary::default()
     };
     let mut review = ReviewQueue::new(queue);
@@ -1398,7 +1403,7 @@ fn cycle(
     // inline and report their failure on the pipeline report),
     // so the failure is carried to the cycle-end save: the flush
     // shortcut below is only safe when nothing failed.
-    let poll_failed = match poll_and_ingest(geectl_http, http, config, queue, dry_run) {
+    let (poll_failed, down_set) = match poll_and_ingest(geectl_http, http, config, queue, dry_run) {
         Ok(summary) => {
             eprintln!(
                 "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} bugs pending #74, {} skipped, {} out of scope",
@@ -1413,11 +1418,11 @@ fn cycle(
                 summary.skipped_unknown,
                 summary.skipped_out_of_scope
             );
-            false
+            (false, summary.down)
         }
         Err(e) => {
             eprintln!("forge poll failed ({e}): continuing with the queue as-is");
-            true
+            (true, DownSet::default())
         }
     };
     let (pipeline_failed, pipeline_save_failed) = match run_pipeline_once(
@@ -1434,6 +1439,7 @@ fn cycle(
         dry_run,
         testing,
         Some(observer),
+        down_set,
     ) {
         Ok(report) => {
             eprintln!(
@@ -2860,6 +2866,21 @@ mod tests {
                 truncated: 1,
             }
         );
+        // The same outcomes build the down set (gap 10, leaf 1):
+        // the down OBS instance and the malformed Bugwarden
+        // instance, in registry order; the polled and
+        // unconfigured forges are never in it.
+        let down = DownSet::from_outcomes(&outcomes);
+        assert_eq!(
+            down.matching(ForgeKind::Obs, "other"),
+            Some((ForgeKind::Obs, "other".to_string()))
+        );
+        assert_eq!(
+            down.matching(ForgeKind::Bugwarden, "other"),
+            Some((ForgeKind::Bugwarden, "other".to_string()))
+        );
+        assert_eq!(down.matching(ForgeKind::Obs, "default"), None);
+        assert_eq!(down.matching(ForgeKind::Gitea, "other"), None);
     }
 
     #[test]

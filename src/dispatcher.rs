@@ -90,6 +90,8 @@ use crate::queue::{
     now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, Queue, QueueEntry, QueueError,
     UpdateKind,
 };
+use crate::sources::registry::DownSet;
+use crate::sources::ForgeKind;
 use crate::target::MaintenanceRoute;
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
 use crate::worker::{AuthForge, Worker, WorkerOutcome};
@@ -241,6 +243,11 @@ pub struct Dispatcher<'a> {
     /// snapshot — it never changes under a running dispatcher.
     testing: bool,
     gate_source: &'a dyn GateSource,
+    /// The forges down this cycle (gap 10, leaf 1): entries on a
+    /// down (forge, instance) skip before the gate read — no live
+    /// read, no save, recorded in the report only. Empty when the
+    /// poll saw every forge answer.
+    down_set: DownSet,
 }
 
 impl<'a> Dispatcher<'a> {
@@ -257,7 +264,17 @@ impl<'a> Dispatcher<'a> {
             dry_run,
             testing,
             gate_source,
+            down_set: DownSet::default(),
         }
+    }
+
+    /// Set the down-forges for this run (gap 10, leaf 1): the
+    /// poll's down set, threaded from `cycle()` through the
+    /// pipeline. The dispatcher is built fresh every pipeline
+    /// run, so the set is the snapshot for this run.
+    pub fn with_down_set(mut self, down_set: DownSet) -> Self {
+        self.down_set = down_set;
+        self
     }
 
     /// Best-effort flush for abort paths: save the queue first so
@@ -879,6 +896,33 @@ impl<'a> Dispatcher<'a> {
                     forward: false,
                 });
                 self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
+                continue;
+            }
+            // Down-forge skip (gap 10, leaf 1): the poll recorded
+            // this entry's (forge, instance) as down or malformed
+            // this cycle, so the entry skips without a gate read
+            // and without a per-entry save — the gate would fail
+            // its live read, and a save would persist a skip the
+            // next cycle re-evaluates anyway. The entry stays
+            // pending; the cursor already advanced, so rotation
+            // moves on. The skip is recorded in the report only —
+            // never as a persisted decision.
+            if let Some((forge, instance)) = self.down_set.matching(ForgeKind::Obs, &entry.instance)
+            {
+                let reason = format!(
+                    "skipped (forge down): {} on {} is down",
+                    forge.as_str(),
+                    strip_newlines(&instance)
+                );
+                eprintln!("dispatch: {} {}", strip_newlines(&entry.package), reason);
+                report.skipped += 1;
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: entry.package.clone(),
+                    outcome: "skipped".to_string(),
+                    reason,
+                    sr_id: None,
+                    forward: false,
+                });
                 continue;
             }
             // Dispatch gate (issue #40, component 5): the
@@ -1632,6 +1676,7 @@ mod tests {
     use crate::obs_gateway::{FakeObsGateway, ObsGateway};
     use crate::queue::HandoffProgress;
     use crate::queue::{DedupChecks, PendingFiling, QueueEntry, UpdateKind};
+    use crate::sources::registry::{ForgePoll, PollOutcome};
     use crate::target::Target;
     use crate::worker::{CompletedSteps, DryRunExecutor, Execution, UpdateExecutor, UpdatePlan};
     use geectl::error::{ErrorKind, GeectlError};
@@ -1706,6 +1751,29 @@ mod tests {
 
         fn build_results(&self, _package: &str) -> Result<(BuildResults, String), GeectlError> {
             Ok((self.results.clone(), self.results_package.clone()))
+        }
+    }
+
+    /// A gate source counting its gate reads, so a test can prove
+    /// an entry skipped before any read.
+    struct CountingGateSource {
+        inner: FakeGateSource,
+        gate_calls: Arc<Mutex<usize>>,
+    }
+
+    impl GateSource for CountingGateSource {
+        fn gate_input(
+            &self,
+            queue: &Queue,
+            package: &str,
+            entry: &QueueEntry,
+        ) -> Result<GateInput, GateError> {
+            *self.gate_calls.lock().unwrap() += 1;
+            self.inner.gate_input(queue, package, entry)
+        }
+
+        fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
+            self.inner.build_results(package)
         }
     }
 
@@ -2136,6 +2204,189 @@ mod tests {
         assert_eq!(report.escalated, 0);
         // Dry-run changed no queue state: the entry is still pending.
         assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_skips_down_forge_entry_without_gate_read_or_save() {
+        // A down forge's entries skip before the gate read (gap 10,
+        // leaf 1): no live read, no save, recorded in the report
+        // only. The entry stays pending for the next cycle.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(false);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Obs,
+            instance: "obs".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate).with_down_set(down);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0]
+                .reason
+                .starts_with("skipped (forge down)"),
+            "reason was: {}",
+            report.outcomes[0].reason
+        );
+        // Zero gate reads — and no decision recorded, so no
+        // per-entry save ran either.
+        assert_eq!(*gate_calls.lock().unwrap(), 0);
+        assert!(queue.decisions().is_empty());
+        // The entry stays pending for the next cycle.
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_dispatches_entry_when_the_forge_returns() {
+        // The same entry with an empty down set dispatches: a
+        // forge that returns is re-polled next cycle and its items
+        // dispatch then.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let dispatcher =
+            Dispatcher::new(&worker, &cfg, &dry, false, &gate).with_down_set(DownSet::default());
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(*gate_calls.lock().unwrap(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_down_set_matches_stamped_instance_exactly() {
+        // A stamped instance matches only its own down entry: an
+        // entry stamped for api.opensuse.org skips when that
+        // instance is down.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut stamped = entry("foo", UpdateKind::Routine);
+        stamped.instance = "api.opensuse.org".to_string();
+        queue.add(stamped, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(false);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Obs,
+            instance: "api.opensuse.org".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate).with_down_set(down);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(*gate_calls.lock().unwrap(), 0);
+        assert!(queue.decisions().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_down_set_other_instance_does_not_skip_stamped_entry() {
+        // ...and dispatches when only another instance is down:
+        // the wildcard applies to unstamped entries only.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut stamped = entry("foo", UpdateKind::Routine);
+        stamped.instance = "api.opensuse.org".to_string();
+        queue.add(stamped, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Obs,
+            instance: "obs".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate).with_down_set(down);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(*gate_calls.lock().unwrap(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
