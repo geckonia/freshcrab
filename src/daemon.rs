@@ -377,6 +377,13 @@ pub fn ingest_poll_items(
             if record.status == "terminal" {
                 return None;
             }
+            // A human-decided record is never swept: the decision
+            // is final, and `record_human_decision` already
+            // terminalizes it — the sweep filter itself must never
+            // retire one on a false absence. Defense in depth.
+            if record.human_decision.is_some() {
+                return None;
+            }
             let forge = match record.backend.as_str() {
                 "github" => ForgeKind::GitHub,
                 "gitlab" => ForgeKind::GitLab,
@@ -2221,10 +2228,13 @@ mod tests {
             "open"
         );
         // Honest absence sweeps the ordinary record, and
-        // re-delivery re-opens it.
+        // re-delivery re-opens it. The complete poll omits the
+        // decided record too: the sweep must spare it — a human
+        // decision is final, and absence from a complete poll
+        // never retires it.
         let report = ingest_poll_items(
             &mut review,
-            &[listed],
+            &[],
             &labels(),
             &Config::default(),
             &complete,
@@ -2239,6 +2249,11 @@ mod tests {
                 .status,
             "terminal"
         );
+        let decided = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(decided.status, "open");
+        assert_eq!(decided.human_decision.as_deref(), Some("approved"));
         let report = ingest_poll_items(
             &mut review,
             &[ordinary],
