@@ -198,6 +198,13 @@ impl<'a> GitHubSource<'a> {
         self.token.is_some() && !self.repos.is_empty()
     }
 
+    /// The configured repos: the discovery pipeline hoists the
+    /// packages scope to the poll by naming the in-scope repos,
+    /// so an out-of-scope repo is never read.
+    pub(crate) fn repos(&self) -> &[String] {
+        &self.repos
+    }
+
     /// The acting login from `GET /user`, once read.
     pub fn identity_login(&self) -> Option<String> {
         self.identity.borrow().clone()
