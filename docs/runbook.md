@@ -385,7 +385,7 @@ reporting an unchecked result.
 
 ## Read the queue
 
-The watcher prints the queue as JSON (one entry per package behind):
+The watcher prints the queue as JSON (one entry per work item behind):
 
 ```json
 [
