@@ -718,9 +718,12 @@ fn non_utf8_argument_is_a_usage_error_not_a_panic() {
     assert!(!stderr.contains("panicked"), "stderr was: {stderr}");
 }
 
-fn heartbeat_fixture(entries: &str, reviews: &str) -> std::path::PathBuf {
+fn heartbeat_fixture(name: &str, entries: &str, reviews: &str) -> std::path::PathBuf {
+    // One directory per test: the tests run in parallel in one
+    // process, so a shared directory would race on the same
+    // queue.json and its lock file.
     let dir = std::env::temp_dir().join(format!(
-        "freshcrab-test-cli-heartbeat-{}.d",
+        "freshcrab-test-cli-heartbeat-{name}-{}.d",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -757,7 +760,7 @@ fn heartbeat_help_lists_the_flags() {
 
 #[test]
 fn heartbeat_unknown_target_exits_one() {
-    let dir = heartbeat_fixture("[]", "[]");
+    let dir = heartbeat_fixture("unknown", "[]", "[]");
     let out = freshcrab()
         .current_dir(&dir)
         .args(["heartbeat", "nope"])
@@ -773,7 +776,7 @@ fn heartbeat_unknown_target_exits_one() {
 
 #[test]
 fn heartbeat_dry_run_on_locked_entry_exits_zero_and_writes_nothing() {
-    let dir = heartbeat_fixture(&format!("[{LOCKED_ENTRY}]"), "[]");
+    let dir = heartbeat_fixture("dry-run", &format!("[{LOCKED_ENTRY}]"), "[]");
     let queue = dir.join("queue.json");
     let before = std::fs::read(&queue).unwrap();
     let out = freshcrab()
@@ -795,7 +798,7 @@ fn heartbeat_dry_run_on_locked_entry_exits_zero_and_writes_nothing() {
 
 #[test]
 fn heartbeat_live_on_unlocked_entry_exits_one() {
-    let dir = heartbeat_fixture(&format!("[{UNLOCKED_ENTRY}]"), "[]");
+    let dir = heartbeat_fixture("unlocked", &format!("[{UNLOCKED_ENTRY}]"), "[]");
     let out = freshcrab()
         .current_dir(&dir)
         .args(["--live", "heartbeat", "foo"])
@@ -808,7 +811,7 @@ fn heartbeat_live_on_unlocked_entry_exits_one() {
 
 #[test]
 fn heartbeat_live_on_locked_entry_writes_the_report() {
-    let dir = heartbeat_fixture(&format!("[{LOCKED_ENTRY}]"), "[]");
+    let dir = heartbeat_fixture("live-entry", &format!("[{LOCKED_ENTRY}]"), "[]");
     let queue = dir.join("queue.json");
     let out = freshcrab()
         .current_dir(&dir)
@@ -832,13 +835,13 @@ fn heartbeat_live_on_locked_entry_writes_the_report() {
     assert!(stdout.contains("\"store\":\"queue\""), "{stdout}");
     assert!(stdout.contains("\"dry_run\":false"), "{stdout}");
     let saved = std::fs::read_to_string(&queue).unwrap();
-    assert!(saved.contains("\"step\":\"build\""), "{saved}");
-    assert!(saved.contains("\"branch_project\":\"home:x\""), "{saved}");
+    assert!(saved.contains("\"step\": \"build\""), "{saved}");
+    assert!(saved.contains("\"branch_project\": \"home:x\""), "{saved}");
 }
 
 #[test]
 fn heartbeat_live_on_locked_record_writes_the_report() {
-    let dir = heartbeat_fixture("[]", &format!("[{LOCKED_RECORD}]"));
+    let dir = heartbeat_fixture("record", "[]", &format!("[{LOCKED_RECORD}]"));
     let queue = dir.join("queue.json");
     let out = freshcrab()
         .current_dir(&dir)
@@ -853,13 +856,13 @@ fn heartbeat_live_on_locked_record_writes_the_report() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("\"store\":\"review\""), "{stdout}");
     let saved = std::fs::read_to_string(&queue).unwrap();
-    assert!(saved.contains("\"step\":\"validate\""), "{saved}");
+    assert!(saved.contains("\"step\": \"validate\""), "{saved}");
 }
 
 #[test]
 fn heartbeat_ambiguous_reference_needs_an_instance() {
     let other = LOCKED_RECORD.replace("\"default\"", "\"other\"");
-    let dir = heartbeat_fixture("[]", &format!("[{LOCKED_RECORD}, {other}]"));
+    let dir = heartbeat_fixture("ambiguous", "[]", &format!("[{LOCKED_RECORD}, {other}]"));
     let out = freshcrab()
         .current_dir(&dir)
         .args(["--live", "heartbeat", "obs:123"])
@@ -873,7 +876,7 @@ fn heartbeat_ambiguous_reference_needs_an_instance() {
 #[test]
 fn heartbeat_instance_pins_the_ambiguous_reference() {
     let other = LOCKED_RECORD.replace("\"default\"", "\"other\"");
-    let dir = heartbeat_fixture("[]", &format!("[{LOCKED_RECORD}, {other}]"));
+    let dir = heartbeat_fixture("pinned", "[]", &format!("[{LOCKED_RECORD}, {other}]"));
     let out = freshcrab()
         .current_dir(&dir)
         .args([
@@ -898,7 +901,7 @@ fn heartbeat_instance_pins_the_ambiguous_reference() {
 
 #[test]
 fn heartbeat_packages_flag_is_refused() {
-    let dir = heartbeat_fixture("[]", "[]");
+    let dir = heartbeat_fixture("packages", "[]", "[]");
     let out = freshcrab()
         .current_dir(&dir)
         .args(["--packages", "foo", "heartbeat", "foo"])
@@ -914,10 +917,17 @@ fn heartbeat_packages_flag_is_refused() {
 
 #[test]
 fn heartbeat_review_decide_flag_is_refused() {
-    let dir = heartbeat_fixture("[]", "[]");
+    let dir = heartbeat_fixture("decide", "[]", "[]");
     let out = freshcrab()
         .current_dir(&dir)
-        .args(["--review-decide", "approve", "heartbeat", "obs:123"])
+        .args([
+            "--review-decide",
+            "default",
+            "obs:123",
+            "approved",
+            "heartbeat",
+            "obs:123",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
