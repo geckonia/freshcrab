@@ -86,7 +86,12 @@ struct GitHubTeamMembership {
 /// The host for a forges-entry instance label: a bare host, the
 /// `github.com` default, or a full base URL
 /// (`https://<host>/api/v3`), reduced to the host so the instance
-/// key stays one spelling. Mirrors the GitLab spelling.
+/// key stays one spelling. Mirrors the GitLab spelling. The host
+/// is lowercased after stripping: host names are case-insensitive,
+/// so `GitHub.COM` is the cloud host, not an Enterprise host with
+/// a differently-cased instance key. The cloud API host maps to
+/// the cloud host too: `api.github.com` is the same instance as
+/// `github.com`.
 pub(crate) fn normalize_host(host: &str) -> String {
     let host = host.trim();
     let host = host
@@ -94,10 +99,13 @@ pub(crate) fn normalize_host(host: &str) -> String {
         .or_else(|| host.strip_prefix("http://"))
         .unwrap_or(host);
     let host = host.trim_end_matches('/');
-    let host = host.strip_suffix("/api/v3").unwrap_or(host);
+    // Lowercase before the suffix strip and the match, so a
+    // differently-cased spelling reduces the same way.
+    let host = host.to_lowercase();
+    let host = host.strip_suffix("/api/v3").unwrap_or(&host);
     let host = host.trim_end_matches('/');
     match host {
-        "" | "github" | "github.com" => "github.com".to_string(),
+        "" | "github" | "github.com" | "api.github.com" => "github.com".to_string(),
         other => other.to_string(),
     }
 }
@@ -668,6 +676,15 @@ mod tests {
         assert_eq!(normalize_host("https://github.com"), "github.com");
         assert_eq!(normalize_host("https://github.com/"), "github.com");
         assert_eq!(normalize_host("http://github.com"), "github.com");
+        // Host names are case-insensitive: a differently-cased
+        // cloud label is the cloud host, not an Enterprise host.
+        assert_eq!(normalize_host("GitHub.COM"), "github.com");
+        assert_eq!(normalize_host("GHE.EXAMPLE.COM"), "ghe.example.com");
+        // The cloud API host is the cloud host.
+        assert_eq!(normalize_host("api.github.com"), "github.com");
+        assert_eq!(normalize_host("API.GITHUB.COM"), "github.com");
+        assert_eq!(normalize_host("https://API.GITHUB.COM/"), "github.com");
+        assert_eq!(normalize_host("GITHUB.COM/API/V3"), "github.com");
         assert_eq!(normalize_host("ghe.example.com/"), "ghe.example.com");
         assert_eq!(
             normalize_host("https://ghe.example.com/api/v3"),
@@ -720,6 +737,11 @@ mod tests {
         );
         assert_eq!(cloud.api_base(), "https://api.github.com");
         assert_eq!(cloud.describe().instance, "github.com");
+        // The cloud API host is the cloud host: it builds the
+        // cloud base and keys the cloud instance.
+        let api = GitHubSource::new(&http, "API.GITHUB.COM", &repos(), Some(TOKEN.to_string()));
+        assert_eq!(api.api_base(), "https://api.github.com");
+        assert_eq!(api.describe().instance, "github.com");
     }
     #[test]
     fn identity_read_once_per_cycle() {

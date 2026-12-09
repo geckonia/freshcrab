@@ -1933,6 +1933,8 @@ mod tests {
         assert_eq!(cfg.forges.len(), 2);
         // A trailing slash is the same spelling, not a second host.
         load_config_text("forges:\n  - github\n  - github:github.com/\n").unwrap();
+        // Case and the cloud API host are the same host too.
+        load_config_text("forges:\n  - github:GitHub.COM\n  - github:api.github.com\n").unwrap();
         // A respelled second host is still a second host.
         assert!(load_config_text(
             "forges:\n  - github:ghe.example.com/\n  - github:other.example.com\n"

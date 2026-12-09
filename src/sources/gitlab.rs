@@ -92,7 +92,10 @@ fn project_path(mr: &GitLabMergeRequest) -> String {
 /// The host for a forges-entry instance label: a bare host, the
 /// `gitlab.com` default, or a full base URL
 /// (`https://<host>/api/v4`), reduced to the host so the instance
-/// key stays one spelling.
+/// key stays one spelling. The host is lowercased after stripping:
+/// host names are case-insensitive, so `GitLab.COM` is the cloud
+/// host, not a differently-cased instance key. Mirrors the GitHub
+/// spelling (which additionally maps the cloud API host).
 pub(crate) fn normalize_host(host: &str) -> String {
     let host = host.trim();
     let host = host
@@ -100,7 +103,10 @@ pub(crate) fn normalize_host(host: &str) -> String {
         .or_else(|| host.strip_prefix("http://"))
         .unwrap_or(host);
     let host = host.trim_end_matches('/');
-    let host = host.strip_suffix("/api/v4").unwrap_or(host);
+    // Lowercase before the suffix strip and the match, so a
+    // differently-cased spelling reduces the same way.
+    let host = host.to_lowercase();
+    let host = host.strip_suffix("/api/v4").unwrap_or(&host);
     let host = host.trim_end_matches('/');
     match host {
         "" | "gitlab" | "gitlab.com" => "gitlab.com".to_string(),
@@ -883,6 +889,10 @@ mod tests {
             normalize_host("  gitlab.example.com  "),
             "gitlab.example.com"
         );
+        // Host names are case-insensitive: a differently-cased
+        // cloud label is the cloud host, not a second instance.
+        assert_eq!(normalize_host("GitLab.COM"), "gitlab.com");
+        assert_eq!(normalize_host("GITLAB.EXAMPLE.COM"), "gitlab.example.com");
         // A host that is not the default never silently resolves
         // to it: it stays verbatim and fails loudly downstream.
         assert_eq!(normalize_host("not-a-host"), "not-a-host");
