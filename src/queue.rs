@@ -196,10 +196,32 @@ impl ItemLock {
     /// refs produced, refreshing both the progress timestamp and
     /// the content timestamp. A report is what distinguishes
     /// "alive" from "advancing": the heartbeat proves liveness,
-    /// the content proves resumability.
+    /// the content proves resumability. Refs merge incrementally:
+    /// a `None` report keeps the old `Some` (the worker reports
+    /// what changed, never a full snapshot), and a `true`
+    /// `pending_filing` sticks for the lock's lifetime — clearing
+    /// it takes a fresh lock (the handoff to the submitter
+    /// releases the lock, see `record_pending_filing`). An
+    /// identical re-report refreshes the progress timestamp only,
+    /// like a heartbeat: it proves liveness, not new content, so
+    /// `progress_at` does not advance.
     pub fn report_content(&mut self, step: Option<String>, progress: HandoffProgress, now: u64) {
+        let HandoffProgress {
+            branch_project,
+            gate_stamp_tree,
+            pending_filing,
+        } = progress;
+        let merged = HandoffProgress {
+            branch_project: branch_project.or_else(|| self.progress.branch_project.clone()),
+            gate_stamp_tree: gate_stamp_tree.or_else(|| self.progress.gate_stamp_tree.clone()),
+            pending_filing: self.progress.pending_filing || pending_filing,
+        };
+        if self.step == step && self.progress == merged {
+            self.heartbeat(now);
+            return;
+        }
         self.step = step;
-        self.progress = progress;
+        self.progress = merged;
         let at = now.to_string();
         self.last_progress_at = at.clone();
         self.progress_at = at;
@@ -415,15 +437,37 @@ impl HandoffProgress {
         }
     }
 
-    /// The progress refs the lock carries: the snapshot a
-    /// re-spawned worker re-verifies instead of redoing. The
-    /// escalation-time source for the handoff record — the lock's
-    /// snapshot, not a re-derivation from the entry. Call sites
-    /// switch to this once the lock carries content (leaves 2–3
-    /// wire the producer); until then the entry-derived refs
-    /// (`from_entry`) are the fuller snapshot, so they stay.
+    /// The progress refs the lock carries: the raw snapshot a
+    /// re-spawned worker re-verifies instead of redoing. Prefer
+    /// `from_lock_with_entry` at escalation time, which falls back
+    /// to the entry for fields the lock never recorded.
     pub fn from_lock(lock: &ItemLock) -> Self {
         lock.progress.clone()
+    }
+
+    /// The progress refs for an entry whose lock may carry content:
+    /// the lock's snapshot with entry fallback. Fields the lock
+    /// never recorded fall back to the entry-derived refs, so
+    /// switching call sites from `from_entry` never drops the gate
+    /// stamp or a pending filing the lock did not yet see. The
+    /// branch project lives only on the lock (and the plan's
+    /// override in `HandoffRecord::from_entry`); the entry carries
+    /// none, so that leg keeps the lock's value.
+    pub fn from_lock_with_entry(lock: &ItemLock, entry: &QueueEntry) -> Self {
+        let entry_refs = Self::from_entry(entry);
+        HandoffProgress {
+            branch_project: lock
+                .progress
+                .branch_project
+                .clone()
+                .or(entry_refs.branch_project),
+            gate_stamp_tree: lock
+                .progress
+                .gate_stamp_tree
+                .clone()
+                .or(entry_refs.gate_stamp_tree),
+            pending_filing: lock.progress.pending_filing || entry_refs.pending_filing,
+        }
     }
 }
 
@@ -566,8 +610,9 @@ impl HandoffRecord {
     }
 
     /// Build the record for an entry that stops at `step` with
-    /// `unknown`: progress refs from the entry, the branch project
-    /// from the plan when one resolved, and the attempt number for
+    /// `unknown`: progress refs from the lock with entry fallback
+    /// when the entry is locked (else from the entry), the branch
+    /// project from the plan when one resolved, and the attempt number for
     /// this unknown — one past the stored record's attempt when the
     /// fingerprint matches (the same unknown again), saturating at
     /// the u32 ceiling, else the first attempt. The worker identity is the entry's lock holder when
@@ -590,7 +635,10 @@ impl HandoffRecord {
             Some(record) if record.fingerprint == fingerprint => record.attempt.saturating_add(1),
             _ => 1,
         };
-        let mut progress = HandoffProgress::from_entry(entry);
+        let mut progress = match &entry.lock {
+            Some(lock) => HandoffProgress::from_lock_with_entry(lock, entry),
+            None => HandoffProgress::from_entry(entry),
+        };
         if let Some(branch) = branch_project {
             progress.branch_project = Some(branch.to_string());
         }
@@ -7148,6 +7196,199 @@ mod tests {
         };
         lock.report_content(Some("file".to_string()), progress.clone(), 2000);
         assert_eq!(HandoffProgress::from_lock(&lock), progress);
+    }
+
+    #[test]
+    fn lock_identical_content_report_is_a_heartbeat() {
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("build".to_string()), progress.clone(), 2000);
+        assert_eq!(lock.progress_at, "2000");
+        // An identical re-report proves liveness only.
+        lock.report_content(Some("build".to_string()), progress.clone(), 3000);
+        assert_eq!(lock.last_progress_at, "3000");
+        assert_eq!(lock.progress_at, "2000");
+        // A new step advances the content timestamp.
+        lock.report_content(Some("validate".to_string()), progress, 4000);
+        assert_eq!(lock.last_progress_at, "4000");
+        assert_eq!(lock.progress_at, "4000");
+    }
+
+    #[test]
+    fn lock_content_report_merges_refs_incrementally() {
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.report_content(
+            Some("branch".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:worker:branches:foo".to_string()),
+                gate_stamp_tree: None,
+                pending_filing: false,
+            },
+            2000,
+        );
+        // A report carrying only the new tree keeps the branch.
+        lock.report_content(
+            Some("build".to_string()),
+            HandoffProgress {
+                branch_project: None,
+                gate_stamp_tree: Some("abc123".to_string()),
+                pending_filing: false,
+            },
+            3000,
+        );
+        assert_eq!(
+            lock.progress.branch_project.as_deref(),
+            Some("home:worker:branches:foo")
+        );
+        assert_eq!(lock.progress.gate_stamp_tree.as_deref(), Some("abc123"));
+        assert_eq!(lock.progress_at, "3000");
+        // A `None` report over a recorded ref is no new content.
+        lock.report_content(
+            Some("build".to_string()),
+            HandoffProgress {
+                branch_project: None,
+                gate_stamp_tree: None,
+                pending_filing: false,
+            },
+            4000,
+        );
+        assert_eq!(
+            lock.progress.branch_project.as_deref(),
+            Some("home:worker:branches:foo")
+        );
+        assert_eq!(lock.progress.gate_stamp_tree.as_deref(), Some("abc123"));
+        assert_eq!(lock.progress_at, "3000");
+        assert_eq!(lock.last_progress_at, "4000");
+        // A `true` filing sticks for the lock's lifetime; a fresh
+        // lock (unlock/relock) is the reset, since handing the
+        // filing to the submitter releases the lock.
+        lock.report_content(
+            Some("file".to_string()),
+            HandoffProgress {
+                branch_project: None,
+                gate_stamp_tree: None,
+                pending_filing: true,
+            },
+            5000,
+        );
+        assert!(lock.progress.pending_filing);
+        lock.report_content(
+            Some("file".to_string()),
+            HandoffProgress {
+                branch_project: None,
+                gate_stamp_tree: None,
+                pending_filing: false,
+            },
+            6000,
+        );
+        assert!(lock.progress.pending_filing);
+        assert_eq!(
+            lock.progress.branch_project.as_deref(),
+            Some("home:worker:branches:foo")
+        );
+    }
+
+    #[test]
+    fn handoff_progress_from_lock_with_entry_falls_back_to_entry() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        entry.pending_filing = Some(pending_filing());
+        let entry_refs = HandoffProgress::from_entry(&entry);
+        assert!(entry_refs.gate_stamp_tree.is_some());
+        assert!(entry_refs.pending_filing);
+        // An empty lock falls back to the entry refs wholesale.
+        let lock = ItemLock::new("worker-1", 1000);
+        assert_eq!(
+            HandoffProgress::from_lock_with_entry(&lock, &entry),
+            entry_refs
+        );
+        // Lock refs win where recorded; the entry fills the rest.
+        let mut branch_lock = ItemLock::new("worker-1", 1000);
+        branch_lock.report_content(
+            Some("branch".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:worker:branches:foo".to_string()),
+                gate_stamp_tree: None,
+                pending_filing: false,
+            },
+            2000,
+        );
+        let merged = HandoffProgress::from_lock_with_entry(&branch_lock, &entry);
+        assert_eq!(
+            merged.branch_project.as_deref(),
+            Some("home:worker:branches:foo")
+        );
+        assert_eq!(merged.gate_stamp_tree, entry_refs.gate_stamp_tree);
+        assert!(merged.pending_filing);
+    }
+
+    #[test]
+    fn handoff_record_from_entry_uses_lock_with_entry_fallback() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        entry.pending_filing = Some(pending_filing());
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.report_content(
+            Some("branch".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:worker:branches:foo".to_string()),
+                gate_stamp_tree: None,
+                pending_filing: false,
+            },
+            2000,
+        );
+        entry.lock = Some(lock);
+        let record = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        // The lock's branch plus the entry's stamp and filing.
+        assert_eq!(
+            record.progress.branch_project.as_deref(),
+            Some("home:worker:branches:foo")
+        );
+        assert_eq!(
+            record.progress.gate_stamp_tree,
+            HandoffProgress::from_entry(&entry).gate_stamp_tree
+        );
+        assert!(record.progress.pending_filing);
+        // The plan's branch still wins when one resolved.
+        let planned = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            Some("home:plan:branches:foo"),
+        );
+        assert_eq!(
+            planned.progress.branch_project.as_deref(),
+            Some("home:plan:branches:foo")
+        );
     }
 
     #[test]
