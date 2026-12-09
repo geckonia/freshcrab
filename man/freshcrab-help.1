@@ -24,5 +24,8 @@ clear the unreadable waits for one package — the retry backoff, cooldown and s
 freshcrab\-help\-decide(1)
 record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step
 .TP
+freshcrab\-help\-record\-verdict(1)
+stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)
+.TP
 freshcrab\-help\-help(1)
 Print this message or the help of the given subcommand(s)
