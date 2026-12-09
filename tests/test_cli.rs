@@ -747,7 +747,11 @@ fn non_utf8_argument_is_a_usage_error_not_a_panic() {
 }
 
 fn heartbeat_fixture(entries: &str, reviews: &str) -> std::path::PathBuf {
-    let dir = temp_dir("heartbeat");
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-heartbeat-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("queue.json"),
         format!("{{\"entries\": {entries}, \"reviews\": {reviews}}}"),
