@@ -2863,12 +2863,7 @@ impl<'a> ReviewQueue<'a> {
         grader: &str,
         key: &str,
     ) -> Result<bool, ReviewQueueError> {
-        if !VERDICT_ROLES.contains(&role) {
-            return Err(ReviewQueueError(format!(
-                "invalid verdict role {role:?} (expected one of {})",
-                VERDICT_ROLES.join(", ")
-            )));
-        }
+        Self::validate_verdict_role(role)?;
         if !VERDICTS.contains(&verdict) {
             return Err(ReviewQueueError(format!(
                 "invalid verdict {verdict:?} (expected one of {})",
@@ -3014,6 +3009,20 @@ impl<'a> ReviewQueue<'a> {
         Ok(())
     }
 
+    /// The role a verdict is recorded under: one of
+    /// `VERDICT_ROLES`. Enforced where a verdict is recorded
+    /// and where a grade is staged or recorded, so a bogus role
+    /// is refused on the same terms at every entry point.
+    fn validate_verdict_role(role: &str) -> Result<(), ReviewQueueError> {
+        if !VERDICT_ROLES.contains(&role) {
+            return Err(ReviewQueueError(format!(
+                "invalid verdict role {role:?} (expected one of {})",
+                VERDICT_ROLES.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     /// Record a graded verdict on the record for (`instance`,
     /// `reference`) through `record_verdict`: the grade bundle
     /// (`PendingGrade` — the role, the verdict, the grader, the
@@ -3056,13 +3065,7 @@ impl<'a> ReviewQueue<'a> {
         // escalate unchecked. `record_verdict` re-validates as
         // the direct choke point.
         Self::validate_grade_shape(&grade.grader, &grade.stamp_key)?;
-        if !VERDICT_ROLES.contains(&grade.role.as_str()) {
-            return Err(ReviewQueueError(format!(
-                "invalid verdict role {:?} (expected one of {})",
-                grade.role,
-                VERDICT_ROLES.join(", ")
-            )));
-        }
+        Self::validate_verdict_role(&grade.role)?;
         if grade.verdict == "FIXABLE" {
             if !VERDICT_GRADES.contains(&grade.finding.grade.as_str()) {
                 return Err(ReviewQueueError(format!(
@@ -3192,13 +3195,7 @@ impl<'a> ReviewQueue<'a> {
         reference: &str,
         grade: PendingGrade,
     ) -> Result<bool, ReviewQueueError> {
-        if !VERDICT_ROLES.contains(&grade.role.as_str()) {
-            return Err(ReviewQueueError(format!(
-                "invalid verdict role {:?} (expected one of {})",
-                grade.role,
-                VERDICT_ROLES.join(", ")
-            )));
-        }
+        Self::validate_verdict_role(&grade.role)?;
         if !VERDICTS.contains(&grade.verdict.as_str()) {
             return Err(ReviewQueueError(format!(
                 "invalid verdict {:?} (expected one of {})",
@@ -13235,6 +13232,44 @@ mod tests {
         assert!(queue
             .record_graded_verdict("default", "obs:42", &grade, "fp")
             .is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verdict_role_refusal_is_identical_at_every_entry_point() {
+        // The role check is one helper called from record_verdict,
+        // record_graded_verdict and stage_pending_grade: a bogus
+        // role is refused with the same message at every entry
+        // point, never with a per-site copy.
+        let path = tmp_path("verdict-role-identical");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        let key = "a".repeat(64);
+        let expected =
+            "review queue error: invalid verdict role \"admin\" (expected one of own-change, contributor)";
+        let err = queue
+            .record_verdict("default", "obs:42", "admin", "PASS", "ocr", &key)
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.role = "admin".to_string();
+        // Borderline: the borderline branch returns before
+        // record_verdict, so only the check here refuses the
+        // grade — the downstream re-validation cannot mask a
+        // missing check at this entry point.
+        grade.finding.borderline = true;
+        let err = queue
+            .record_graded_verdict("default", "obs:42", &grade, "fp")
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        let err = queue
+            .stage_pending_grade("default", "obs:42", grade)
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
