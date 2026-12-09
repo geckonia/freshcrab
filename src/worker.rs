@@ -58,7 +58,8 @@ use crate::gates::{
 use crate::http::map_obs_credentials_error;
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
-    now_unix, HandoffKind, HandoffRecord, PendingFiling, Queue, QueueEntry, UpdateKind,
+    now_unix, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue, QueueEntry,
+    UpdateKind,
 };
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
@@ -287,6 +288,24 @@ pub trait UpdateExecutor {
     /// for the exact final diff, if it ran the grader. Err when the
     /// update cannot be performed (with the reason).
     ///
+    /// `report` is the progress surface: the executor calls it at
+    /// every step boundary it reaches, with the step name (branch,
+    /// bump, build, validate, file) and the artifact refs produced
+    /// so far (the branch project once the branch step resolved
+    /// one; the gate-stamp tree and pending filing stay empty here
+    /// — the gate runs after execution, the submitter owns the
+    /// filing). The caller wires it to the store
+    /// (`Queue::heartbeat_entry`), so a report refreshes the lock's
+    /// progress timestamp and, when the step or refs advance, its
+    /// content. A failed report fails the execution: a worker that
+    /// cannot report progress must not keep mutating — the lock may
+    /// have been reclaimed mid-run, and the next step would run on
+    /// an assignment the daemon no longer believes is held. In
+    /// dry-run the store call logs the would-do and writes nothing,
+    /// so the shipped executor's reports show up in the dry-run
+    /// plan. The live executor reports through the same surface,
+    /// via the `freshcrab heartbeat` CLI (see `worker/brief.md`).
+    ///
     /// Branching is the first step, and it differs by target: a
     /// Factory plan branches from its devel project; a Leap plan
     /// branches with the gateway's `maintenance_branch` into
@@ -306,6 +325,7 @@ pub trait UpdateExecutor {
         plan: &UpdatePlan,
         gateway: &dyn ObsGateway,
         dry_run: &DryRun,
+        report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
     ) -> Result<Execution, String>;
 }
 
@@ -323,6 +343,7 @@ impl UpdateExecutor for DryRunExecutor {
         plan: &UpdatePlan,
         gateway: &dyn ObsGateway,
         dry_run: &DryRun,
+        report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
     ) -> Result<Execution, String> {
         if dry_run.live() {
             return Err(
@@ -335,6 +356,16 @@ impl UpdateExecutor for DryRunExecutor {
             .branch_project
             .clone()
             .unwrap_or_else(|| "<unresolved home project>".to_string());
+        // The branch step's refs: the branch project once the plan
+        // resolved one. The gate-stamp tree and pending filing stay
+        // empty here — the gate runs after execution, the submitter
+        // owns the filing — and `report_content` merges refs
+        // incrementally, so a report that carries only the branch
+        // project never drops a ref recorded earlier.
+        let branch_progress = || HandoffProgress {
+            branch_project: plan.branch_project.clone(),
+            ..HandoffProgress::default()
+        };
         match &plan.target {
             // A Leap update is a backport, not a version bump, and
             // its branch is the server-derived maintenance branch
@@ -412,10 +443,12 @@ impl UpdateExecutor for DryRunExecutor {
                         plan.target
                     ));
                 }
+                report("branch", branch_progress())?;
                 dry_run.note(&format!(
                     "would apply the Leap update for {} (backport patch + Release bump + one .changes entry)",
                     plan.package
                 ));
+                report("bump", HandoffProgress::default())?;
             }
             Target::Factory => {
                 dry_run.note(&format!(
@@ -426,10 +459,12 @@ impl UpdateExecutor for DryRunExecutor {
                         .unwrap_or("<no devel project>"),
                     branch
                 ));
+                report("branch", branch_progress())?;
                 dry_run.note(&format!(
                     "would bump {} to {} (tarball + Version + one .changes entry)",
                     plan.package, plan.upstream_version
                 ));
+                report("bump", HandoffProgress::default())?;
             }
         }
         dry_run.note(&format!(
@@ -437,6 +472,7 @@ impl UpdateExecutor for DryRunExecutor {
             plan.package
         ));
         dry_run.note(&format!("would build {} in OBS ({})", plan.package, branch));
+        report("build", HandoffProgress::default())?;
         dry_run.note(&format!(
             "would run rpmcrab over the built RPMs for {} (target 0E/0W)",
             plan.package
@@ -448,6 +484,7 @@ impl UpdateExecutor for DryRunExecutor {
             "would run the pre-filing adversarial audit for {}",
             plan.package
         ));
+        report("validate", HandoffProgress::default())?;
         Ok(Execution::Planned)
     }
 }
@@ -768,7 +805,29 @@ impl<'a> Worker<'a> {
             }
         };
         // 7. Execute the update steps.
-        let execution = match self.executor.execute(&plan, self.gateway, self.dry_run) {
+        // The executor reports progress per step through the store:
+        // the report is wired to the entry's lock, so a long step
+        // keeps the lock alive and a re-spawned worker re-verifies
+        // the refs instead of redoing them. A failed report fails
+        // the execution (see `UpdateExecutor::execute`); the
+        // reporter is dropped before the outcome is handled, so the
+        // queue borrow ends with the call.
+        let mut report = |step: &str, progress: HandoffProgress| {
+            queue
+                .heartbeat_entry(
+                    &entry.package,
+                    Some(step.to_string()),
+                    progress,
+                    now_unix(),
+                    self.dry_run,
+                )
+                .map_err(|e| e.to_string())
+        };
+        let execution = self
+            .executor
+            .execute(&plan, self.gateway, self.dry_run, &mut report);
+        drop(report);
+        let execution = match execution {
             Ok(execution) => execution,
             Err(reason) => {
                 return self.escalate(entry, "execute", reason, plan.branch_project.as_deref());
@@ -1030,7 +1089,29 @@ impl<'a> Worker<'a> {
             }
         };
         // 5. Execute the update steps.
-        let execution = match self.executor.execute(&plan, self.gateway, self.dry_run) {
+        // The executor reports progress per step through the store:
+        // the report is wired to the entry's lock, so a long step
+        // keeps the lock alive and a re-spawned worker re-verifies
+        // the refs instead of redoing them. A failed report fails
+        // the execution (see `UpdateExecutor::execute`); the
+        // reporter is dropped before the outcome is handled, so the
+        // queue borrow ends with the call.
+        let mut report = |step: &str, progress: HandoffProgress| {
+            queue
+                .heartbeat_entry(
+                    &entry.package,
+                    Some(step.to_string()),
+                    progress,
+                    now_unix(),
+                    self.dry_run,
+                )
+                .map_err(|e| e.to_string())
+        };
+        let execution = self
+            .executor
+            .execute(&plan, self.gateway, self.dry_run, &mut report);
+        drop(report);
+        let execution = match execution {
             Ok(execution) => execution,
             Err(reason) => {
                 return self.escalate(entry, "execute", reason, plan.branch_project.as_deref());
@@ -2540,6 +2621,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -2569,6 +2651,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -2815,6 +2898,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -2940,6 +3024,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -3030,6 +3115,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -3108,6 +3194,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -3283,6 +3370,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -3673,6 +3761,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -3765,6 +3854,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
@@ -3914,6 +4004,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -3988,6 +4079,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -4019,6 +4111,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -4232,7 +4325,9 @@ mod tests {
                 Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string()),
             )
             .unwrap();
-        let err = DryRunExecutor.execute(&plan, &gateway, &dry).unwrap_err();
+        let err = DryRunExecutor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap_err();
         assert!(err.contains("not a maintained Leap release"), "{err}");
     }
 
@@ -4333,6 +4428,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), None))
             }
@@ -4479,6 +4575,7 @@ mod tests {
                 _plan: &UpdatePlan,
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
@@ -4506,12 +4603,119 @@ mod tests {
         let executor = VerdictExecutor {
             verdict: test_verdict(),
         };
-        match executor.execute(&plan, &gateway, &dry) {
+        match executor.execute(&plan, &gateway, &dry, &mut |_, _| Ok(())) {
             Ok(Execution::Completed(steps, Some(verdict))) => {
                 assert_eq!(steps, CompletedSteps::all());
                 assert_eq!(verdict, test_verdict());
             }
             other => panic!("expected Completed with a verdict, got {other:?}"),
         }
+    }
+
+    /// A Factory plan for `foo` 1.9 -> 2.0, for the executor
+    /// reporting tests.
+    fn factory_plan() -> UpdatePlan {
+        UpdatePlan {
+            package: "foo".to_string(),
+            factory_version: "1.9".to_string(),
+            upstream_version: "2.0".to_string(),
+            source: "repology".to_string(),
+            devel_project: Some("devel:languages:python".to_string()),
+            devel_package: Some("foo".to_string()),
+            branch_project: Some("home:scarabeus_iv".to_string()),
+            kind: UpdateKind::Routine,
+            target: Target::Factory,
+            changes_entry: "- Update to version 2.0.".to_string(),
+            description: "Update foo to 2.0.".to_string(),
+            cves: Vec::new(),
+            cve_regression_test: None,
+        }
+    }
+
+    #[test]
+    fn dry_run_executor_reports_each_step_in_order() {
+        // The shipped executor reports per step through the
+        // reporter: branch (with the branch project), bump, build,
+        // validate — the step vocabulary the handoff uses, in
+        // pipeline order. The gate-stamp tree and pending filing
+        // stay empty here: the gate runs after execution, the
+        // submitter owns the filing.
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let plan = factory_plan();
+        let mut reported: Vec<(String, HandoffProgress)> = Vec::new();
+        match DryRunExecutor.execute(&plan, &gateway, &dry, &mut |step, progress| {
+            reported.push((step.to_string(), progress));
+            Ok(())
+        }) {
+            Ok(Execution::Planned) => {}
+            other => panic!("expected Planned, got {other:?}"),
+        }
+        let steps: Vec<&str> = reported.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(steps, ["branch", "bump", "build", "validate"]);
+        assert_eq!(
+            reported[0].1.branch_project.as_deref(),
+            Some("home:scarabeus_iv")
+        );
+        assert!(reported
+            .iter()
+            .skip(1)
+            .all(|(_, p)| p == &HandoffProgress::default()));
+    }
+
+    #[test]
+    fn dry_run_executor_report_failure_fails_execution() {
+        // A failed report fails the execution: a worker that
+        // cannot report progress must not keep mutating.
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let err = DryRunExecutor
+            .execute(&factory_plan(), &gateway, &dry, &mut |_, _| {
+                Err("lock gone".to_string())
+            })
+            .unwrap_err();
+        assert!(err.contains("lock gone"), "{err}");
+    }
+
+    #[test]
+    fn run_dry_run_reports_progress_per_step() {
+        // The worker wires the executor's reports to the entry's
+        // lock: in dry-run the store calls log the would-do, one
+        // per step boundary reached.
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Planned { .. } => {}
+            other => panic!("expected Planned, got {other:?}"),
+        }
+        let heartbeats = dry
+            .plan()
+            .iter()
+            .filter(|l| l.contains("would: heartbeat foo"))
+            .count();
+        assert_eq!(heartbeats, 4);
+    }
+
+    #[test]
+    fn run_maintenance_dry_run_reports_progress_per_step() {
+        // The Leap arm reports the same four steps through the
+        // same wiring: branch (with the maintenance branch
+        // project), bump, build, validate.
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_leap_16_foo();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Planned { .. } => {}
+            other => panic!("expected Planned, got {other:?}"),
+        }
+        let heartbeats = dry
+            .plan()
+            .iter()
+            .filter(|l| l.contains("would: heartbeat foo"))
+            .count();
+        assert_eq!(heartbeats, 4);
     }
 }

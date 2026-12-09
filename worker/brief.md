@@ -56,6 +56,37 @@ and the devel project. Nothing else is assumed.
    `osc submitrequest` (it hangs). The SR carries exactly one new
    `.changes` entry.
 
+## Report progress
+
+The daemon treats a lock with no progress for 30 minutes as stale,
+and reclaims a stale lock once it is over 1 hour old — so report
+where you are while you work, or a long step looks stuck and
+another worker redoes it.
+
+- Report at every step boundary: `branch` once the branch project
+  resolves, `bump` once the version is set, `build` once the OBS
+  build is submitted, `validate` once rpmcrab and the audit pass,
+  `file` once the filing is pending. The step names are fixed;
+  do not invent others.
+- Report through the CLI — it is the contract surface, no library
+  link needed. Run it live (dry-run only logs the would-do):
+  `freshcrab --live heartbeat <package> --step <step> --branch-project <project> --gate-stamp-tree <tree> --pending-filing`
+  Pass the refs you know and omit the ones you do not: a report
+  carries what changed, never a full snapshot. `--branch-project`
+  once the branch resolves; `--gate-stamp-tree` once the gate
+  stamp is known; `--pending-filing` once the filing is pending
+  with the submitter. A bare `freshcrab heartbeat <package>` with
+  no step and no refs is a keep-alive: it proves liveness, never
+  new content.
+- Report at least every 10 minutes inside a long step, even when
+  nothing new exists to report — a step that never reports reads
+  as a hung worker, and content that never advances escalates for
+  human judgment. The daemon never auto-reclaims on content
+  silence alone.
+- A failed report fails the step: if the lock is gone (reclaimed
+  mid-run, or never taken), stop and escalate instead of working
+  on an assignment the daemon no longer believes is held.
+
 ## Dry-run
 
 Dry-run is the default, and it is global: the same mode

@@ -202,6 +202,33 @@ pub enum Commands {
         #[arg(long, value_name = "key")]
         stamp_key: String,
     },
+
+    /// report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag)
+    Heartbeat {
+        /// the package (updater entry) or reference (review record) whose lock reports progress
+        #[arg(value_name = "target")]
+        target: String,
+
+        /// the pipeline step reached (branch, bump, build, validate, file; review stages use their stage names)
+        #[arg(long, value_name = "step")]
+        step: Option<String>,
+
+        /// the branch project the worker resolved
+        #[arg(long, value_name = "project")]
+        branch_project: Option<String>,
+
+        /// the gate-stamp tree key for the tree under work
+        #[arg(long, value_name = "tree")]
+        gate_stamp_tree: Option<String>,
+
+        /// a filing is pending for this item
+        #[arg(long)]
+        pending_filing: bool,
+
+        /// the instance the reference lives on (review records only): the reference carries no host, so the same ref on two instances is two records — without this, an ambiguous reference is refused
+        #[arg(long, value_name = "instance")]
+        instance: Option<String>,
+    },
 }
 
 /// The shared clap `Command` definition, for the generator.
@@ -253,6 +280,68 @@ mod tests {
         assert_eq!(cli.review_ruleset, "rules.json");
         assert!(cli.live);
         assert!(!cli.dry_run);
+    }
+
+    #[test]
+    fn heartbeat_full_flags_parsed() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "heartbeat",
+            "foo",
+            "--step",
+            "build",
+            "--branch-project",
+            "home:alice:branches:foo",
+            "--gate-stamp-tree",
+            "abc123",
+            "--pending-filing",
+            "--instance",
+            "default",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Heartbeat {
+                target,
+                step,
+                branch_project,
+                gate_stamp_tree,
+                pending_filing,
+                instance,
+            }) => {
+                assert_eq!(target, "foo");
+                assert_eq!(step.as_deref(), Some("build"));
+                assert_eq!(branch_project.as_deref(), Some("home:alice:branches:foo"));
+                assert_eq!(gate_stamp_tree.as_deref(), Some("abc123"));
+                assert!(pending_filing);
+                assert_eq!(instance.as_deref(), Some("default"));
+            }
+            _ => panic!("expected the heartbeat subcommand"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_bare_target_parsed() {
+        // A bare heartbeat is a keep-alive: no step, no refs, just
+        // the progress timestamp.
+        let cli = Cli::try_parse_from(["freshcrab", "heartbeat", "foo"]).unwrap();
+        match cli.command {
+            Some(Commands::Heartbeat {
+                target,
+                step,
+                branch_project,
+                gate_stamp_tree,
+                pending_filing,
+                instance,
+            }) => {
+                assert_eq!(target, "foo");
+                assert_eq!(step, None);
+                assert_eq!(branch_project, None);
+                assert_eq!(gate_stamp_tree, None);
+                assert!(!pending_filing);
+                assert_eq!(instance, None);
+            }
+            _ => panic!("expected the heartbeat subcommand"),
+        }
     }
 
     #[test]

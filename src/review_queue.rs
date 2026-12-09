@@ -2500,6 +2500,52 @@ impl<'a> ReviewQueue<'a> {
         }
     }
 
+    /// Report content on the locked record for `reference`, across
+    /// instances: the reference carries no host, so the same ref on
+    /// two instances is two records. Exactly one match heartbeats;
+    /// none returns false; several is an ambiguity error naming the
+    /// instances, never a guess — the caller names the instance
+    /// (see `heartbeat_record`) instead. A matched record that
+    /// holds no lock is an error, not a silent skip: the live
+    /// executor only heartbeats an item it holds the lock for, so
+    /// an unlocked match means the lock was reclaimed or never
+    /// taken. In dry-run, logs the would-do and changes nothing.
+    pub fn heartbeat_by_reference(
+        &mut self,
+        reference: &str,
+        step: Option<String>,
+        progress: HandoffProgress,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<bool, ReviewQueueError> {
+        let instances: Vec<String> = self
+            .records
+            .iter()
+            .filter(|r| r.reference == reference)
+            .map(|r| r.instance.clone())
+            .collect();
+        match instances.len() {
+            0 => Ok(false),
+            1 => {
+                let instance = instances[0].clone();
+                let Some(i) = self.position(&instance, reference) else {
+                    return Ok(false);
+                };
+                if self.records[i].lock.is_none() {
+                    return Err(ReviewQueueError(format!(
+                        "cannot heartbeat {reference} on {instance}: record is not locked"
+                    )));
+                }
+                self.heartbeat_record(&instance, reference, step, progress, now, dry_run);
+                Ok(true)
+            }
+            _ => Err(ReviewQueueError(format!(
+                "cannot heartbeat {reference}: the reference exists on several instances ({}); name the instance",
+                instances.join(", ")
+            ))),
+        }
+    }
+
     /// Release the assignment lock on the record for (`instance`,
     /// `reference`). Idempotent: an unlocked record stays unlocked.
     /// A pending action intent survives the unlock: it is the
@@ -26311,6 +26357,89 @@ mod tests {
         assert_eq!(lock.progress, progress);
         assert_eq!(lock.progress_at, "2000");
         assert_eq!(lock.last_progress_at, "4000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_by_reference_reports_the_one_match() {
+        // The reference alone resolves when it exists on exactly
+        // one instance: the lock carries the step and refs.
+        let path = tmp_path("record-heartbeat-by-ref");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:obs:123".to_string()),
+            gate_stamp_tree: None,
+            pending_filing: false,
+        };
+        assert!(q
+            .heartbeat_by_reference(
+                "obs:123",
+                Some("build".to_string()),
+                progress.clone(),
+                2000,
+                &live()
+            )
+            .unwrap());
+        let lock = q.find("default", "obs:123").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_by_reference_returns_false_for_no_match() {
+        let path = tmp_path("record-heartbeat-by-ref-miss");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(!q
+            .heartbeat_by_reference("obs:999", None, HandoffProgress::default(), 2000, &live())
+            .unwrap());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_by_reference_refuses_an_ambiguous_reference() {
+        // The same ref on two instances is two records: the
+        // reference alone cannot pick one, so the call refuses and
+        // names the instances instead of guessing.
+        let path = tmp_path("record-heartbeat-by-ref-ambiguous");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.upsert(ReviewRecord::new(
+            "obs:123", "other", "obs", "bump foo", "someone", None,
+        ));
+        let err = q
+            .heartbeat_by_reference("obs:123", None, HandoffProgress::default(), 2000, &live())
+            .unwrap_err();
+        assert!(err.to_string().contains("several instances"), "{err}");
+        assert!(err.to_string().contains("default"), "{err}");
+        assert!(err.to_string().contains("other"), "{err}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_by_reference_errors_on_an_unlocked_match() {
+        // A matched record that holds no lock is an error, not a
+        // silent skip: the live executor only heartbeats an item
+        // it holds the lock for.
+        let path = tmp_path("record-heartbeat-by-ref-unlocked");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        let err = q
+            .heartbeat_by_reference("obs:123", None, HandoffProgress::default(), 2000, &live())
+            .unwrap_err();
+        assert!(err.to_string().contains("not locked"), "{err}");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

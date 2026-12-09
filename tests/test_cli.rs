@@ -745,3 +745,209 @@ fn non_utf8_argument_is_a_usage_error_not_a_panic() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("panicked"), "stderr was: {stderr}");
 }
+
+fn heartbeat_fixture(entries: &str, reviews: &str) -> std::path::PathBuf {
+    let dir = temp_dir("heartbeat");
+    std::fs::write(
+        dir.join("queue.json"),
+        format!("{{\"entries\": {entries}, \"reviews\": {reviews}}}"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    dir
+}
+
+const LOCKED_ENTRY: &str = r#"{"package": "foo", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-1", "locked_at": "1000", "last_progress_at": "1000"}}"#;
+
+const UNLOCKED_ENTRY: &str = r#"{"package": "foo", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000"}"#;
+
+const LOCKED_RECORD: &str = r#"{"reference": "obs:123", "instance": "default", "status": "open", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-1", "locked_at": "1000", "last_progress_at": "1000"}}"#;
+
+#[test]
+fn heartbeat_help_lists_the_flags() {
+    let out = freshcrab().args(["heartbeat", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    for flag in [
+        "--step",
+        "--branch-project",
+        "--gate-stamp-tree",
+        "--pending-filing",
+        "--instance",
+    ] {
+        assert!(stdout.contains(flag), "help missing {flag}:\n{stdout}");
+    }
+}
+
+#[test]
+fn heartbeat_unknown_target_exits_one() {
+    let dir = heartbeat_fixture("[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("no queue entry or review record for nope"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn heartbeat_dry_run_on_locked_entry_exits_zero_and_writes_nothing() {
+    let dir = heartbeat_fixture(&format!("[{LOCKED_ENTRY}]"), "[]");
+    let queue = dir.join("queue.json");
+    let before = std::fs::read(&queue).unwrap();
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "foo", "--step", "build"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"store\":\"queue\""), "{stdout}");
+    assert!(stdout.contains("\"step\":\"build\""), "{stdout}");
+    assert!(stdout.contains("\"dry_run\":true"), "{stdout}");
+    assert_eq!(std::fs::read(&queue).unwrap(), before);
+}
+
+#[test]
+fn heartbeat_live_on_unlocked_entry_exits_one() {
+    let dir = heartbeat_fixture(&format!("[{UNLOCKED_ENTRY}]"), "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--live", "heartbeat", "foo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("not locked"), "{stderr}");
+}
+
+#[test]
+fn heartbeat_live_on_locked_entry_writes_the_report() {
+    let dir = heartbeat_fixture(&format!("[{LOCKED_ENTRY}]"), "[]");
+    let queue = dir.join("queue.json");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args([
+            "--live",
+            "heartbeat",
+            "foo",
+            "--step",
+            "build",
+            "--branch-project",
+            "home:x",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"store\":\"queue\""), "{stdout}");
+    assert!(stdout.contains("\"dry_run\":false"), "{stdout}");
+    let saved = std::fs::read_to_string(&queue).unwrap();
+    assert!(saved.contains("\"step\":\"build\""), "{saved}");
+    assert!(saved.contains("\"branch_project\":\"home:x\""), "{saved}");
+}
+
+#[test]
+fn heartbeat_live_on_locked_record_writes_the_report() {
+    let dir = heartbeat_fixture("[]", &format!("[{LOCKED_RECORD}]"));
+    let queue = dir.join("queue.json");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--live", "heartbeat", "obs:123", "--step", "validate"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"store\":\"review\""), "{stdout}");
+    let saved = std::fs::read_to_string(&queue).unwrap();
+    assert!(saved.contains("\"step\":\"validate\""), "{saved}");
+}
+
+#[test]
+fn heartbeat_ambiguous_reference_needs_an_instance() {
+    let other = LOCKED_RECORD.replace("\"default\"", "\"other\"");
+    let dir = heartbeat_fixture("[]", &format!("[{LOCKED_RECORD}, {other}]"));
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--live", "heartbeat", "obs:123"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("several instances"), "{stderr}");
+}
+
+#[test]
+fn heartbeat_instance_pins_the_ambiguous_reference() {
+    let other = LOCKED_RECORD.replace("\"default\"", "\"other\"");
+    let dir = heartbeat_fixture("[]", &format!("[{LOCKED_RECORD}, {other}]"));
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args([
+            "--live",
+            "heartbeat",
+            "obs:123",
+            "--instance",
+            "other",
+            "--step",
+            "validate",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"store\":\"review\""), "{stdout}");
+}
+
+#[test]
+fn heartbeat_packages_flag_is_refused() {
+    let dir = heartbeat_fixture("[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--packages", "foo", "heartbeat", "foo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--packages has no effect on heartbeat"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn heartbeat_review_decide_flag_is_refused() {
+    let dir = heartbeat_fixture("[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--review-decide", "approve", "heartbeat", "obs:123"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--review-decide has no effect on heartbeat"),
+        "{stderr}"
+    );
+}

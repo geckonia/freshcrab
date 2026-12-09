@@ -602,10 +602,10 @@ mod tests {
         run(root.clone()).unwrap();
         // The walk recurses into the automatic `help` subcommand, so
         // its `hygiene`, `daemon`, `status`, `clear-backoff` and `help`
-        // children get pages too, and `decide` adds its own page plus
-        // a help page, and `record-verdict` adds its own page plus
-        // a help page: fifteen in all.
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 15);
+        // children get pages too, and `decide`, `record-verdict` and
+        // `heartbeat` each add their own page plus a help page:
+        // seventeen in all.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 17);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
         let hygiene_page =
             fs::read_to_string(root.join("man").join("freshcrab-hygiene.1")).unwrap();
@@ -638,6 +638,7 @@ mod tests {
                 "freshcrab-help-record-verdict.1",
                 "freshcrab-help-record-verdict",
             ),
+            ("freshcrab-help-heartbeat.1", "freshcrab-help-heartbeat"),
         ] {
             let page = fs::read_to_string(root.join("man").join(name)).unwrap();
             assert!(page.contains(needle), "page {name} misses {needle}");
@@ -651,6 +652,7 @@ mod tests {
             "freshcrab-help.1",
             "freshcrab-decide.1",
             "freshcrab-record-verdict.1",
+            "freshcrab-heartbeat.1",
             "freshcrab-help-hygiene.1",
             "freshcrab-help-daemon.1",
             "freshcrab-help-status.1",
@@ -658,6 +660,7 @@ mod tests {
             "freshcrab-help-help.1",
             "freshcrab-help-decide.1",
             "freshcrab-help-record-verdict.1",
+            "freshcrab-help-heartbeat.1",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -668,7 +671,7 @@ mod tests {
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 15);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 17);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
     }
 
