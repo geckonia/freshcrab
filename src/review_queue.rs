@@ -263,7 +263,10 @@ use crate::queue::{
 };
 use crate::sources::ForgeKind;
 use crate::target::Target;
-use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
+use geectl::auth::{
+    gitea_alias_vars, obs_alias_vars, same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth,
+    GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR, OBS_APIKEY_FILE_VAR, OBS_APIKEY_VAR, OBS_USERNAME_VAR,
+};
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaClient, GiteaUser};
@@ -460,6 +463,14 @@ pub struct ReviewRecord {
     /// Empty for records written before the URL was stored.
     #[serde(default)]
     pub instance_url: String,
+    /// The credential reference naming the source that supplied
+    /// the credentials for this record: "<forge>:<instance>:<source>"
+    /// (the environment variable name, never the value). Empty for
+    /// records written before the field existed, or when the source
+    /// cannot be determined; the next re-check re-fills it (see
+    /// `upsert`).
+    #[serde(default)]
+    pub credential_ref: String,
     /// `obs` or `gitea` (the backend the handle came from).
     #[serde(default)]
     pub backend: String,
@@ -761,6 +772,88 @@ pub struct ReviewRecord {
     pub updated_at: String,
 }
 
+/// The credential reference for one ingest: "<forge>:<instance>:<source>",
+/// computed from the variables the resolution read. `forge` is `obs` |
+/// `gitea` | `github` | `gitlab`; `instance` is the geectl alias
+/// (OBS/Gitea) or the normalized host (GitHub/GitLab). `is_set`
+/// reports whether a variable is set — production passes the process
+/// environment, tests pass a canned map — so the source names the
+/// variable that supplied the credentials, never the value. The
+/// naming follows geectl's precedence: alias variables win when set,
+/// else the plain variables; a token wins over a Basic pair. Empty
+/// when no variable supplied the credentials: never a guess.
+pub fn credential_ref_for(forge: &str, instance: &str, is_set: &dyn Fn(&str) -> bool) -> String {
+    let source = match forge {
+        "obs" => obs_credential_source(instance, is_set),
+        "gitea" => gitea_credential_source(instance, is_set),
+        "github" => forge_token_source("GITHUB_TOKEN", instance, is_set),
+        "gitlab" => forge_token_source("GITLAB_TOKEN", instance, is_set),
+        _ => String::new(),
+    };
+    if source.is_empty() {
+        String::new()
+    } else {
+        format!("{forge}:{instance}:{source}")
+    }
+}
+
+/// The environment-variable name that supplied the OBS credentials
+/// for one instance, in geectl's precedence: the alias token
+/// (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`), then the alias username
+/// (`GEECTL_OBS_USERNAME_<ALIAS>`), then the plain variables in
+/// the same order. Empty when none supplied them.
+fn obs_credential_source(alias: &str, is_set: &dyn Fn(&str) -> bool) -> String {
+    let (username_var, _password_var, _password_file_var, apikey_var, apikey_file_var) =
+        obs_alias_vars(alias);
+    for var in [
+        apikey_var,
+        apikey_file_var,
+        username_var,
+        OBS_APIKEY_VAR.to_string(),
+        OBS_APIKEY_FILE_VAR.to_string(),
+        OBS_USERNAME_VAR.to_string(),
+    ] {
+        if is_set(&var) {
+            return var;
+        }
+    }
+    String::new()
+}
+
+/// The environment-variable name that supplied the Gitea token for
+/// one instance, in geectl's precedence: the alias token, then the
+/// plain token. Empty when none supplied it.
+fn gitea_credential_source(alias: &str, is_set: &dyn Fn(&str) -> bool) -> String {
+    let (token_var, token_file_var) = gitea_alias_vars(alias);
+    for var in [
+        token_var,
+        token_file_var,
+        GITEA_TOKEN_VAR.to_string(),
+        GITEA_TOKEN_FILE_VAR.to_string(),
+    ] {
+        if is_set(&var) {
+            return var;
+        }
+    }
+    String::new()
+}
+
+/// The environment-variable name that supplied the GitHub/GitLab
+/// token for one host, in the host-based naming: the per-host
+/// variable (`<PLAIN>_<HOST>`, host uppercased with dots and
+/// dashes to underscores), then the plain variable. Empty when
+/// neither is set.
+fn forge_token_source(plain_var: &str, host: &str, is_set: &dyn Fn(&str) -> bool) -> String {
+    let host_var = format!("{plain_var}_{}", crate::sources::host_env_suffix(host));
+    if is_set(&host_var) {
+        return host_var;
+    }
+    if is_set(plain_var) {
+        return plain_var.to_string();
+    }
+    String::new()
+}
+
 impl ReviewRecord {
     pub fn new(
         reference: &str,
@@ -775,6 +868,7 @@ impl ReviewRecord {
             reference: reference.to_string(),
             instance: instance.to_string(),
             instance_url: String::new(),
+            credential_ref: String::new(),
             backend: backend.to_string(),
             title: title.to_string(),
             author: author.to_string(),
@@ -1879,6 +1973,14 @@ impl<'a> ReviewQueue<'a> {
                 existing.binding = record.binding;
                 if !record.instance_url.is_empty() {
                     existing.instance_url = record.instance_url;
+                }
+                // The credential reference re-fills the same way:
+                // a record written before the field existed, or
+                // whose source could not be determined at ingest,
+                // takes the freshly computed reference; an empty
+                // incoming reference never clobbers a known one.
+                if !record.credential_ref.is_empty() {
+                    existing.credential_ref = record.credential_ref;
                 }
                 existing.last_checked = now.clone();
                 existing.updated_at = now.clone();
@@ -4068,7 +4170,35 @@ pub fn discover_on(
     config: &Config,
     own_filings: &[OwnFiling],
     queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+) -> InstanceReport {
+    discover_on_with_vars(
+        source,
+        backend,
+        instance,
+        config,
+        own_filings,
+        queue,
+        dry_run,
+        &|name: &str| std::env::var_os(name).is_some(),
+    )
+}
+
+/// The injectable half of `discover_on`: `vars` reports whether a
+/// variable is set, so tests pin the credential reference with a
+/// canned map instead of the process environment.
+// The arm takes its inputs flat; the injected variable lookup
+// pushes this one past clippy's argument count.
+#[allow(clippy::too_many_arguments)]
+fn discover_on_with_vars(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &Instance,
+    config: &Config,
+    own_filings: &[OwnFiling],
+    queue: &mut ReviewQueue,
     _dry_run: &DryRun,
+    vars: &dyn Fn(&str) -> bool,
 ) -> InstanceReport {
     let instance_alias = &instance.alias;
     let mut report = InstanceReport {
@@ -4160,6 +4290,7 @@ pub fn discover_on(
             }),
         );
         record.instance_url = instance.url.clone();
+        record.credential_ref = credential_ref_for(backend.as_str(), instance_alias, vars);
         if queue.upsert(record) {
             report.new_records += 1;
         } else {
@@ -4227,6 +4358,8 @@ pub fn discover_on(
                         }),
                     );
                     record.instance_url = instance.url.clone();
+                    record.credential_ref =
+                        credential_ref_for(backend.as_str(), instance_alias, vars);
                     if !queue.upsert(record) {
                         report.updated_records += 1;
                     }
@@ -16001,6 +16134,258 @@ mod tests {
         let (_, reason) = &scan.unscannable[0];
         assert!(!reason.contains("never forwarded"));
         assert!(reason.contains("no OBS credentials and no Gitea token configured"));
+    }
+
+    #[test]
+    fn credential_ref_for_obs_alias_apikey() {
+        let set = ["GEECTL_OBS_APIKEY_STAGING"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "staging", &is_set),
+            "obs:staging:GEECTL_OBS_APIKEY_STAGING"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_obs_token_beats_basic() {
+        let set = ["GEECTL_OBS_APIKEY_STAGING", "GEECTL_OBS_USERNAME_STAGING"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "staging", &is_set),
+            "obs:staging:GEECTL_OBS_APIKEY_STAGING"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_obs_alias_username_beats_plain_apikey() {
+        // The alias variables form the set geectl resolves from: a
+        // set alias username wins over a plain token.
+        let set = ["GEECTL_OBS_USERNAME_STAGING", "GEECTL_OBS_APIKEY"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "staging", &is_set),
+            "obs:staging:GEECTL_OBS_USERNAME_STAGING"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_obs_plain_vars() {
+        let set = ["GEECTL_OBS_APIKEY"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "default", &is_set),
+            "obs:default:GEECTL_OBS_APIKEY"
+        );
+        let set = ["GEECTL_OBS_APIKEY_FILE"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "default", &is_set),
+            "obs:default:GEECTL_OBS_APIKEY_FILE"
+        );
+        let set = ["GEECTL_OBS_USERNAME"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "default", &is_set),
+            "obs:default:GEECTL_OBS_USERNAME"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_gitea_alias_plain_and_file() {
+        let set = ["GEECTL_GITEA_TOKEN_FOO"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("gitea", "foo", &is_set),
+            "gitea:foo:GEECTL_GITEA_TOKEN_FOO"
+        );
+        let set = ["GEECTL_GITEA_TOKEN"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("gitea", "default", &is_set),
+            "gitea:default:GEECTL_GITEA_TOKEN"
+        );
+        let set = ["GEECTL_GITEA_TOKEN_FILE"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("gitea", "default", &is_set),
+            "gitea:default:GEECTL_GITEA_TOKEN_FILE"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_github_plain_and_per_host() {
+        let set = ["GITHUB_TOKEN"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("github", "github.com", &is_set),
+            "github:github.com:GITHUB_TOKEN"
+        );
+        let set = ["GITHUB_TOKEN_GHE_EXAMPLE_COM"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("github", "ghe.example.com", &is_set),
+            "github:ghe.example.com:GITHUB_TOKEN_GHE_EXAMPLE_COM"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_gitlab_per_host() {
+        let set = ["GITLAB_TOKEN_GITLAB_EXAMPLE_ORG"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("gitlab", "gitlab.example.org", &is_set),
+            "gitlab:gitlab.example.org:GITLAB_TOKEN_GITLAB_EXAMPLE_ORG"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_empty_when_nothing_set() {
+        let set: [&str; 0] = [];
+        let is_set = |name: &str| set.contains(&name);
+        for forge in ["obs", "gitea", "github", "gitlab"] {
+            assert_eq!(credential_ref_for(forge, "default", &is_set), "");
+        }
+        // An unknown forge names no source either.
+        assert_eq!(credential_ref_for("bugwarden", "default", &is_set), "");
+    }
+
+    #[test]
+    fn credential_ref_for_names_no_secret() {
+        // The helper only ever sees whether a variable is set, so
+        // the value cannot leak into the reference.
+        let set = ["GEECTL_OBS_APIKEY"];
+        let is_set = |name: &str| set.contains(&name);
+        let reference = credential_ref_for("obs", "default", &is_set);
+        assert_eq!(reference, "obs:default:GEECTL_OBS_APIKEY");
+        assert!(!reference.contains("s3cr3t-value"));
+    }
+
+    #[test]
+    fn old_record_loads_with_empty_credential_ref() {
+        let record: ReviewRecord = serde_json::from_str(
+            r#"{"reference": "obs:1", "instance": "default", "status": "open", "created_at": "", "updated_at": ""}"#,
+        )
+        .unwrap();
+        assert_eq!(record.credential_ref, "");
+    }
+
+    #[test]
+    fn upsert_refills_empty_credential_ref() {
+        let path = tmp_path("cred-refill");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:1", "default", "obs", "title", "author", None,
+        ));
+        let mut fresh = ReviewRecord::new("obs:1", "default", "obs", "title", "author", None);
+        fresh.credential_ref = "obs:default:GEECTL_OBS_USERNAME".to_string();
+        queue.upsert(fresh);
+        assert_eq!(
+            queue.find("default", "obs:1").unwrap().credential_ref,
+            "obs:default:GEECTL_OBS_USERNAME"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_keeps_credential_ref_when_incoming_empty() {
+        let path = tmp_path("cred-kept");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut stored = ReviewRecord::new("obs:1", "default", "obs", "title", "author", None);
+        stored.credential_ref = "obs:default:GEECTL_OBS_USERNAME".to_string();
+        queue.upsert(stored);
+        queue.upsert(ReviewRecord::new(
+            "obs:1",
+            "default",
+            "obs",
+            "new title",
+            "author",
+            None,
+        ));
+        assert_eq!(
+            queue.find("default", "obs:1").unwrap().credential_ref,
+            "obs:default:GEECTL_OBS_USERNAME"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_with_vars_sets_credential_ref() {
+        let path = tmp_path("cred-discover");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Obs(1),
+            "bump foo",
+            "devel:foo/foo",
+        )]);
+        let set = ["GEECTL_OBS_USERNAME"];
+        let is_set = |name: &str| set.contains(&name);
+        let report = discover_on_with_vars(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &is_set,
+        );
+        assert_eq!(report.new_records, 1);
+        assert_eq!(
+            queue.find("default", "obs:1").unwrap().credential_ref,
+            "obs:default:GEECTL_OBS_USERNAME"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_with_vars_refills_credential_ref_on_recheck() {
+        let path = tmp_path("cred-recheck");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        queue.upsert(ReviewRecord::new(
+            "obs:58",
+            "default",
+            "obs",
+            "old title",
+            "someone",
+            None,
+        ));
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:58",
+            Ok(fake_pr(
+                PullRequestRef::Obs(58),
+                PullRequestStatus::Open,
+                "devel:foo/foo",
+                None,
+            )),
+        );
+        let set = ["GEECTL_OBS_USERNAME"];
+        let is_set = |name: &str| set.contains(&name);
+        let report = discover_on_with_vars(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &is_set,
+        );
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(
+            queue.find("default", "obs:58").unwrap().credential_ref,
+            "obs:default:GEECTL_OBS_USERNAME"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]

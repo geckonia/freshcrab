@@ -46,7 +46,7 @@ use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, Token
 use crate::pipeline::run_pipeline_once;
 use crate::queue::{now_unix, HygieneFirstSeen, Queue};
 use crate::review_queue::{
-    enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
+    credential_ref_for, enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
 };
 use crate::sources::registry::{build_registry, ForgePoll, PollOutcome};
 use crate::sources::{env_token, ForgeKind, ItemKind, PollScope, SourceItem};
@@ -301,6 +301,29 @@ pub fn ingest_poll_items(
     complete_polls: &[(ForgeKind, String)],
     dry_run: &DryRun,
 ) -> Result<IngestReport, ReviewQueueError> {
+    ingest_poll_items_with_vars(
+        review,
+        items,
+        label_to_alias,
+        config,
+        complete_polls,
+        dry_run,
+        &|name: &str| std::env::var_os(name).is_some(),
+    )
+}
+
+/// The injectable half of `ingest_poll_items`: `vars` reports
+/// whether a variable is set, so tests pin the credential
+/// reference with a canned map instead of the process environment.
+fn ingest_poll_items_with_vars(
+    review: &mut ReviewQueue,
+    items: &[SourceItem],
+    label_to_alias: &HashMap<String, String>,
+    config: &Config,
+    complete_polls: &[(ForgeKind, String)],
+    dry_run: &DryRun,
+    vars: &dyn Fn(&str) -> bool,
+) -> Result<IngestReport, ReviewQueueError> {
     let mut report = IngestReport::default();
     let mut delivered: HashSet<(String, String)> = HashSet::new();
     for item in items {
@@ -352,6 +375,7 @@ pub fn ingest_poll_items(
             &item.author,
             binding,
         );
+        record.credential_ref = credential_ref_for(item.forge.as_str(), &instance, vars);
         if !item_is_open(item) {
             record.status = "terminal".to_string();
         }
@@ -1950,6 +1974,73 @@ mod tests {
         .unwrap();
         let stored = review.record("default", "obs:1400001").unwrap();
         assert_eq!(stored.status, "open");
+    }
+
+    #[test]
+    fn ingest_poll_items_with_vars_sets_credential_ref() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("ghe.example.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        let mut gitlab = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        gitlab.target = "group/project".to_string();
+        gitlab.status = "opened".to_string();
+        let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
+        // The labels carry the production shape: a GitHub/GitLab
+        // host maps to itself, an OBS host to its geectl alias.
+        let labels = HashMap::from([
+            ("ghe.example.com".to_string(), "ghe.example.com".to_string()),
+            (
+                "gitlab.example.com".to_string(),
+                "gitlab.example.com".to_string(),
+            ),
+            ("api.opensuse.org".to_string(), "default".to_string()),
+        ]);
+        let set = [
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM",
+            "GITLAB_TOKEN",
+            "GEECTL_OBS_APIKEY",
+        ];
+        let is_set = |name: &str| set.contains(&name);
+        let report = ingest_poll_items_with_vars(
+            &mut review,
+            &[github, gitlab, obs],
+            &labels,
+            &Config::default(),
+            &[],
+            &live(),
+            &is_set,
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 3);
+        assert_eq!(
+            review
+                .record("ghe.example.com", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .credential_ref,
+            "github:ghe.example.com:GITHUB_TOKEN_GHE_EXAMPLE_COM"
+        );
+        assert_eq!(
+            review
+                .record("gitlab.example.com", "gitlab:group/project!7")
+                .unwrap()
+                .credential_ref,
+            "gitlab:gitlab.example.com:GITLAB_TOKEN"
+        );
+        assert_eq!(
+            review
+                .record("default", "obs:1400001")
+                .unwrap()
+                .credential_ref,
+            "obs:default:GEECTL_OBS_APIKEY"
+        );
     }
 
     #[test]
