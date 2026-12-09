@@ -2983,7 +2983,10 @@ impl<'a> ReviewQueue<'a> {
     /// secrets, auth, or the secrecy rule is refused and records
     /// nothing; a borderline FIXABLE is escalated to the human
     /// reviewer for the grade (see `escalate`) and records no
-    /// verdict — the grade that lands is the one a human or the
+    /// verdict — unless the record is terminal (nothing to grade),
+    /// the role is own-change (refused like the direct shape),
+    /// or the key moved or no key is stored over a live verdict
+    /// (the verdict is dropped and the grade refused). The grade that lands is the one a human or the
     /// independent OCR gave, never the fixing agent's own call.
     /// The `escalation_fingerprint` is the classification
     /// fingerprint of the record's current snapshot (see
@@ -3023,8 +3026,53 @@ impl<'a> ReviewQueue<'a> {
                 )));
             }
             if grade.finding.borderline {
-                if self.position(instance, reference).is_none() {
+                let Some(i) = self.position(instance, reference) else {
                     return Ok(GradedVerdictOutcome::Recorded(false));
+                };
+                // A terminal record's submission is gone: the
+                // grade has nothing to grade.
+                if self.records[i].status == "terminal" {
+                    return Ok(GradedVerdictOutcome::Recorded(false));
+                }
+                // An own-change FIXABLE is refused like the direct
+                // shape: the own-change review is binary.
+                if grade.role == "own-change" {
+                    return Err(ReviewQueueError(
+                        "an own-change verdict is binary PASS/BLOCK: FIXABLE is a contributor verdict"
+                            .to_string(),
+                    ));
+                }
+                // A moved key drops the verdict like the direct
+                // shape instead of escalating the stale one.
+                if let Some(stored) = self.records[i].stamp_key.clone() {
+                    if stored != grade.stamp_key {
+                        let now = now_iso();
+                        Self::drop_verdict_for_key_change(
+                            &mut self.records[i],
+                            &now,
+                            "stamp key moved; verdict dropped",
+                        );
+                        return Err(ReviewQueueError(format!(
+                            "stamp key moved for {reference} ({instance}): the review named a key the content no longer has; re-review what changed"
+                        )));
+                    }
+                }
+                // A live verdict with no key to check the new
+                // grade against is refused like the direct shape:
+                // the verdict predates keys, so the grade cannot
+                // be checked against what was reviewed. Drop it
+                // like a moved key instead of escalating the
+                // stale one.
+                else if self.records[i].verdict.is_some() {
+                    let now = now_iso();
+                    Self::drop_verdict_for_key_change(
+                        &mut self.records[i],
+                        &now,
+                        "live verdict without a stamp key; verdict dropped",
+                    );
+                    return Err(ReviewQueueError(format!(
+                        "live verdict without a stamp key for {reference} ({instance}): the verdict was recorded without a key the new grade cannot be checked against; re-review what changed"
+                    )));
                 }
                 let question = format!(
                     "Grade this {}: is it a FIXABLE low/nit, or does it need a different verdict?",
@@ -12549,6 +12597,145 @@ mod tests {
         assert_eq!(
             queue.find("default", "obs:42").unwrap().verdict.as_deref(),
             Some("FIXABLE")
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_graded_verdict_borderline_refuses_own_change_fixable() {
+        // The borderline branch never reaches record_verdict, so
+        // an own-change FIXABLE escalated instead of being
+        // refused like the direct shape. It is refused here,
+        // with the direct shape's error.
+        let path = tmp_path("verdict-borderline-own-change");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.role = "own-change".to_string();
+        grade.finding.borderline = true;
+        let err = queue
+            .record_graded_verdict("default", "obs:42", &grade, "fp")
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("an own-change verdict is binary PASS/BLOCK"));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.status, "open");
+        assert_eq!(record.escalation_reason.as_deref(), None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_graded_verdict_borderline_terminal_does_not_escalate() {
+        // A terminal record's submission is gone: a borderline
+        // grade has nothing to grade, so it records nothing and
+        // escalates nothing.
+        let path = tmp_path("verdict-borderline-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.finding.borderline = true;
+        assert_eq!(
+            queue
+                .record_graded_verdict("default", "obs:42", &grade, "fp")
+                .unwrap(),
+            GradedVerdictOutcome::Recorded(false)
+        );
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.status, "terminal");
+        assert_eq!(record.escalation_reason.as_deref(), None);
+        assert_eq!(record.verdict, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_graded_verdict_borderline_moved_key_drops_verdict() {
+        // The moved-key drop lives in record_verdict, which the
+        // borderline path never calls — so a borderline grade
+        // under a moved key escalated the stale verdict instead
+        // of dropping it. It drops it now, like the direct shape.
+        let path = tmp_path("verdict-borderline-moved-key");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert_eq!(
+            queue
+                .record_graded_verdict("default", "obs:42", &pending_grade("FIXABLE", "low"), "")
+                .unwrap(),
+            GradedVerdictOutcome::Recorded(true)
+        );
+        let mut moved_key = pending_grade("FIXABLE", "low");
+        moved_key.stamp_key = "b".repeat(64);
+        moved_key.finding.borderline = true;
+        assert!(queue
+            .record_graded_verdict("default", "obs:42", &moved_key, "fp")
+            .is_err());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hotfix);
+        assert_eq!(record.status, "open");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_graded_verdict_borderline_refuses_first_keying() {
+        // The first-keying refusal lives in record_verdict,
+        // which the borderline path never calls — so a borderline
+        // grade over a live verdict with no stamp key escalated
+        // the stale verdict instead of dropping it. It drops it
+        // now, like the direct shape.
+        let path = tmp_path("verdict-borderline-first-keying");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        record.verdict = Some("FIXABLE".to_string());
+        record.verdict_role = "contributor".to_string();
+        record.verdict_grader = "ocr".to_string();
+        record.hold = true;
+        record.hotfix = true;
+        queue.upsert(record);
+        let mut grade = pending_grade("FIXABLE", "low");
+        grade.finding.borderline = true;
+        assert!(queue
+            .record_graded_verdict("default", "obs:42", &grade, "fp")
+            .is_err());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        assert!(!record.hotfix);
+        assert_eq!(record.status, "open");
+        assert!(record.escalation_reason.is_none());
+        // The drop is self-healing: the next grade records under
+        // its own key.
+        let grade = pending_grade("FIXABLE", "low");
+        assert_eq!(
+            queue
+                .record_graded_verdict("default", "obs:42", &grade, "")
+                .unwrap(),
+            GradedVerdictOutcome::Recorded(true)
+        );
+        assert_eq!(
+            queue
+                .find("default", "obs:42")
+                .unwrap()
+                .stamp_key
+                .as_deref(),
+            Some("a".repeat(64).as_str())
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
