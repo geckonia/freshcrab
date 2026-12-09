@@ -2880,6 +2880,11 @@ impl<'a> ReviewQueue<'a> {
                     .to_string(),
             ));
         }
+        // Shape is validated before the record lookup: a
+        // malformed grade is refused on its own terms even when
+        // no record exists, instead of silently reporting
+        // nothing recorded.
+        Self::validate_grade_shape(grader, key)?;
         let now = now_iso();
         match self.position(instance, reference) {
             Some(i) => {
@@ -2971,6 +2976,32 @@ impl<'a> ReviewQueue<'a> {
         }
     }
 
+    /// The shape rules a grade must pass before any semantic
+    /// check: the grader is named and the stamp key is 64
+    /// lowercase hex. Enforced where a grade is staged and
+    /// re-enforced where it is recorded — in
+    /// `record_graded_verdict`, which covers the borderline
+    /// branch, and again in `record_verdict`, the direct choke
+    /// point — so a hand-edited store grade never records.
+    fn validate_grade_shape(grader: &str, stamp_key: &str) -> Result<(), ReviewQueueError> {
+        if grader.is_empty() {
+            return Err(ReviewQueueError(
+                "grader is required: the grade comes from the independent OCR or review"
+                    .to_string(),
+            ));
+        }
+        if stamp_key.len() != 64
+            || !stamp_key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ReviewQueueError(
+                "invalid stamp key: expected 64 lowercase hex characters".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Record a graded verdict on the record for (`instance`,
     /// `reference`) through `record_verdict`: the grade bundle
     /// (`PendingGrade` — the role, the verdict, the grader, the
@@ -2980,7 +3011,9 @@ impl<'a> ReviewQueue<'a> {
     /// live here, not in the caller: a FIXABLE verdict needs a
     /// grade (`low` | `nit`); a FIXABLE whose finding touches
     /// secrets, auth, or the secrecy rule is refused and records
-    /// nothing; a borderline FIXABLE is escalated to the human
+    /// nothing; a grade with an empty grader or a malformed stamp
+    /// key is refused and records nothing; a borderline FIXABLE
+    /// is escalated to the human
     /// reviewer for the grade (see `escalate`) and records no
     /// verdict — unless the record is terminal (nothing to grade),
     /// the role is own-change (refused like the direct shape),
@@ -3001,6 +3034,12 @@ impl<'a> ReviewQueue<'a> {
         grade: &PendingGrade,
         escalation_fingerprint: &str,
     ) -> Result<GradedVerdictOutcome, ReviewQueueError> {
+        // Shape is validated here, not only in `record_verdict`
+        // below: the borderline branch returns before reaching
+        // it, so a malformed borderline grade would escalate
+        // unrefused. `record_verdict` re-validates as the
+        // direct choke point.
+        Self::validate_grade_shape(&grade.grader, &grade.stamp_key)?;
         if grade.verdict == "FIXABLE" {
             if !VERDICT_GRADES.contains(&grade.finding.grade.as_str()) {
                 return Err(ReviewQueueError(format!(
@@ -3133,12 +3172,7 @@ impl<'a> ReviewQueue<'a> {
                 VERDICTS.join(", ")
             )));
         }
-        if grade.grader.is_empty() {
-            return Err(ReviewQueueError(
-                "grader is required: the grade comes from the independent OCR or review"
-                    .to_string(),
-            ));
-        }
+        Self::validate_grade_shape(&grade.grader, &grade.stamp_key)?;
         if grade.verdict == "FIXABLE" {
             if !VERDICT_GRADES.contains(&grade.finding.grade.as_str()) {
                 return Err(ReviewQueueError(format!(
@@ -3166,16 +3200,6 @@ impl<'a> ReviewQueue<'a> {
                     "borderline applies to a FIXABLE grade only".to_string(),
                 ));
             }
-        }
-        if grade.stamp_key.len() != 64
-            || !grade
-                .stamp_key
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(ReviewQueueError(
-                "invalid stamp key: expected 64 lowercase hex characters".to_string(),
-            ));
         }
         let now = now_iso();
         match self.position(instance, reference) {
@@ -12950,6 +12974,101 @@ mod tests {
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_graded_verdict_refuses_malformed_store_grade() {
+        // A hand-edited store grade bypasses staging, so the
+        // record path re-validates shape: an empty grader or a
+        // malformed key is refused and records nothing.
+        let path = tmp_path("verdict-malformed-grade");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        let mut bad = pending_grade("FIXABLE", "low");
+        bad.grader = String::new();
+        assert!(queue
+            .record_graded_verdict("default", "obs:42", &bad, "")
+            .is_err());
+        let mut bad = pending_grade("FIXABLE", "low");
+        bad.stamp_key = "zz".to_string();
+        assert!(queue
+            .record_graded_verdict("default", "obs:42", &bad, "")
+            .is_err());
+        let mut bad = pending_grade("FIXABLE", "low");
+        bad.stamp_key = "a".repeat(63);
+        assert!(queue
+            .record_graded_verdict("default", "obs:42", &bad, "")
+            .is_err());
+        assert_eq!(queue.find("default", "obs:42").unwrap().verdict, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_refuses_malformed_shape() {
+        // Defense in depth: the direct record path validates
+        // the same shape the graded path enforces.
+        let path = tmp_path("verdict-malformed-shape");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "",
+                &"a".repeat(64)
+            )
+            .is_err());
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", "zz")
+            .is_err());
+        assert_eq!(queue.find("default", "obs:42").unwrap().verdict, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_pending_verdicts_refuses_malformed_store_grade() {
+        // A staged grade the store carries verbatim — staging
+        // never saw it, so the producer refuses it and clears
+        // it with an audit note instead of recording it.
+        let path = tmp_path("verdict-stage-malformed");
+        let ruleset_path = tmp_path("verdict-stage-ruleset-malformed");
+        write_ruleset(&ruleset_path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        let mut grade = pending_grade("FIXABLE", "low");
+        grade.grader = String::new();
+        record.pending_grade = Some(grade);
+        queue.upsert(record);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let report = record_pending_verdicts(&mut store, &live(), &ruleset_path).unwrap();
+        assert_eq!(report.pending, 1);
+        assert_eq!(report.refused, 1);
+        assert_eq!(report.recorded, 0);
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert!(record.pending_grade.is_none());
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|entry| entry.contains("pending grade refused")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(&ruleset_path);
     }
 
     #[test]
