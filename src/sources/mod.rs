@@ -332,6 +332,22 @@ pub(crate) fn map_keyed_error(
     }
 }
 
+/// Reject a normalized host that still carries a scheme:
+/// `normalize_host` strips `https://` only, so an `http://` label
+/// survives normalization with its scheme — and must never be
+/// silently upgraded to https (a bearer token over plain http) nor
+/// baked into a broken base URL. The poll fails loudly instead;
+/// config load rejects the same spelling first, so a
+/// directly-constructed source is the only way here.
+pub(crate) fn reject_schemed_host(host: &str, forge: &str) -> Result<(), SourceError> {
+    if host.contains("://") {
+        return Err(SourceError::Down(format!(
+            "{forge} host label carries an http:// scheme; use the bare host (https only)"
+        )));
+    }
+    Ok(())
+}
+
 /// The token for `var` from the environment: empty, blank, or
 /// unset reads as no token. The value is trimmed on read: a pasted
 /// token with surrounding whitespace is the token, not a rejection.
