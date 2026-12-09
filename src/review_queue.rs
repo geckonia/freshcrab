@@ -2468,15 +2468,19 @@ impl<'a> ReviewQueue<'a> {
         Ok(true)
     }
 
-    /// Report progress on the locked record for (`instance`,
-    /// `reference`): refreshes the lock's progress timestamp, so a
-    /// long-running worker is never reclaimed while it reports.
-    /// Returns false when no such record exists or it holds no lock.
-    /// In dry-run, logs the would-do and changes nothing.
+    /// Report content on the locked record for (`instance`,
+    /// `reference`): record the step reached and the artifact refs
+    /// produced, refreshing both the progress timestamp and the
+    /// content timestamp. A report that carries no new content
+    /// refreshes the progress timestamp only. Returns false when
+    /// no such record exists or it holds no lock. In dry-run, logs
+    /// the would-do and changes nothing.
     pub fn heartbeat_record(
         &mut self,
         instance: &str,
         reference: &str,
+        step: Option<String>,
+        progress: HandoffProgress,
         now: u64,
         dry_run: &DryRun,
     ) -> bool {
@@ -2488,7 +2492,7 @@ impl<'a> ReviewQueue<'a> {
         };
         match &mut self.records[i].lock {
             Some(lock) => {
-                lock.heartbeat(now);
+                lock.report_content(step, progress, now);
                 self.records[i].updated_at = now_iso();
                 true
             }
@@ -25984,7 +25988,14 @@ mod tests {
         assert!(!q
             .lock_record("default", "obs:124", "worker-2", 1000, &dry_run)
             .unwrap());
-        assert!(!q.heartbeat_record("default", "obs:123", 2000, &dry_run));
+        assert!(!q.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            HandoffProgress::default(),
+            2000,
+            &dry_run
+        ));
         assert!(!q.unlock_record("default", "obs:123", &dry_run));
         assert!(!q.record_action_intent("default", "obs:123", "comment", &dry_run));
         assert!(!q.record_self_filed("default", "obs:124", 1000, &dry_run));
@@ -26038,6 +26049,93 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_record_content_round_trips_through_save_and_load() {
+        // A content report persists: after save and re-open the
+        // record's lock still carries the step, the refs, and the
+        // content timestamp.
+        let path = tmp_path("record-heartbeat-content");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:obs:123".to_string()),
+            gate_stamp_tree: Some("def456".to_string()),
+            pending_filing: true,
+        };
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("build".to_string()),
+            progress.clone(),
+            2000,
+            &live()
+        ));
+        q.save(&live()).unwrap();
+        drop(q);
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let q = ReviewQueue::new(&mut store);
+        let lock = q.find("default", "obs:123").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_record_without_new_content_keeps_the_snapshot() {
+        // The store method routes through the same rule: a
+        // keep-alive through `heartbeat_record` never erases the
+        // snapshot a re-spawned worker re-verifies.
+        let path = tmp_path("record-heartbeat-keeps-snapshot");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:obs:123".to_string()),
+            gate_stamp_tree: Some("def456".to_string()),
+            pending_filing: false,
+        };
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("build".to_string()),
+            progress.clone(),
+            2000,
+            &live()
+        ));
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            HandoffProgress::default(),
+            3000,
+            &live()
+        ));
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("build".to_string()),
+            progress.clone(),
+            4000,
+            &live()
+        ));
+        let lock = q.find("default", "obs:123").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "4000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn record_lock_conflict_and_relock() {
         let path = tmp_path("record-lock");
         let mut store = Queue::open(&path).unwrap();
@@ -26053,9 +26151,32 @@ mod tests {
             .lock_record("default", "obs:123", "worker-1", 2000, &live())
             .unwrap());
         assert_eq!(q.find("default", "obs:123").unwrap().attempts, 1);
-        assert!(q.heartbeat_record("default", "obs:123", 2500, &live()));
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:obs:123".to_string()),
+            gate_stamp_tree: None,
+            pending_filing: false,
+        };
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("validate".to_string()),
+            progress.clone(),
+            2500,
+            &live()
+        ));
+        let lock = q.find("default", "obs:123").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("validate"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2500");
         assert!(q.unlock_record("default", "obs:123", &live()));
-        assert!(!q.heartbeat_record("default", "obs:123", 2600, &live()));
+        assert!(!q.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            HandoffProgress::default(),
+            2600,
+            &live()
+        ));
         assert!(!q.record_action_intent("default", "obs:123", "comment", &live()));
         assert!(!q
             .lock_record("default", "obs:999", "worker-1", 1000, &live())
