@@ -446,9 +446,10 @@ impl ForgeSource for GitHubSource<'_> {
         // no rotation state survives to carry a start offset, and
         // the cap is what bounds one repo within a single poll.
         // The shares sum exactly to the cap: the first
-        // MAX_POLL_PAGES % n repos get one page over the floor,
-        // the rest get the floor, so every repo gets at least one
-        // page while n stays within the cap. A repo the poll
+        // MAX_POLL_PAGES % n in-scope repos get one page over the
+        // floor, the rest get the floor, so every in-scope repo
+        // gets at least one page while n stays within the cap.
+        // A repo the poll
         // could not read reports truncated too: a 404 skips the
         // repo, and a malformed entry is never read, so the list
         // omits that repo's items and is a prefix, never a
@@ -461,14 +462,38 @@ impl ForgeSource for GitHubSource<'_> {
             .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
             .unwrap_or(POLL_LIMIT);
         let page_size = limit.saturating_add(1).min(GITHUB_MAX_PER_PAGE);
-        let repo_count = self.repos.len() as u32;
+        // The shares are computed over the in-scope repos only: an
+        // out-of-scope repo is never read, so it must not reserve a
+        // share of the page budget — with trailing out-of-scope
+        // repos the first repo would otherwise be capped at its
+        // share of the full list while the reserved pages sit
+        // idle. A malformed entry cannot be scope-checked, so it
+        // reserves no share; it still consumes a skip page when
+        // the loop encounters it. A 404 repo does count: it was
+        // admitted, it just cannot be read.
+        let repo_count = self
+            .repos
+            .iter()
+            .filter(|repo| {
+                let Some((owner, name)) = split_repo_entry(repo) else {
+                    return false;
+                };
+                scope.admits(&format!("{owner}/{name}"))
+            })
+            .count() as u32;
+        // The division runs even with zero in-scope repos, so
+        // the divisor is clamped to one rather than dividing by
+        // zero; the loop's continues only keep `allocated_through`
+        // uncomputed on that path.
+        let repo_count = repo_count.max(1);
         let base_share = MAX_POLL_PAGES / repo_count;
         let extra_pages = MAX_POLL_PAGES % repo_count;
         let mut items: Vec<SourceItem> = Vec::new();
         let mut foreign: usize = 0;
         let mut truncated = false;
         let mut pages: u32 = 0;
-        'repos: for (index, repo) in self.repos.iter().enumerate() {
+        let mut scoped_index: u32 = 0;
+        'repos: for repo in self.repos.iter() {
             let Some((owner, name)) = split_repo_entry(repo) else {
                 eprintln!(
                     "github: skipping malformed github_repos entry {repo:?}: expected owner/repo"
@@ -487,15 +512,16 @@ impl ForgeSource for GitHubSource<'_> {
             if !scope.admits(&target) {
                 continue;
             }
-            // The first `extra_pages` repos get one page over the
-            // floor; the rest get the floor. The cap is the
-            // allocation through this repo less the pages spent
+            // The first `extra_pages` in-scope repos get one page
+            // over the floor; the rest get the floor. The cap is
+            // the allocation through this repo less the pages spent
             // so far: a repo may spend the unused share of the
-            // repos before it, but never the share reserved for
-            // the repos after it.
+            // in-scope repos before it, but never the share
+            // reserved for the in-scope repos after it.
             let allocated_through =
-                (index as u32 + 1) * base_share + (index as u32 + 1).min(extra_pages);
+                (scoped_index + 1) * base_share + (scoped_index + 1).min(extra_pages);
             let per_repo_pages = allocated_through.saturating_sub(pages);
+            scoped_index += 1;
             let mut page: u32 = 1;
             let mut repo_pages: u32 = 0;
             loop {
@@ -1289,6 +1315,123 @@ mod tests {
             MAX_POLL_PAGES as usize
         );
     }
+    #[test]
+    fn poll_reads_past_trailing_out_of_scope_repos() {
+        // Trailing out-of-scope repos must not reserve shares: a
+        // single in-scope repo gets the whole ten-page budget.
+        // The in-scope repo needs five pages — more than its old
+        // three-repo share of four — and exhausts on the fifth, so
+        // the poll is complete, not truncated. With the old share
+        // math the repo would stop after four full pages and
+        // report truncated while the trailing repos' pages sat
+        // idle. The limit is raised so the item cap does not trip
+        // before the page budget does.
+        let scope = PollScope {
+            repositories: vec!["geckonia/freshcrab".to_string()],
+            limit: Some(10_000),
+        };
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json());
+        for page in 1..=4 {
+            let url = if page == 1 {
+                pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE)
+            } else {
+                pulls_url_page("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE, page)
+            };
+            http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+        }
+        http = http.with(
+            &pulls_url_page("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE, 5),
+            pulls_json(),
+        );
+        let source = new_source(
+            &http,
+            &[
+                "geckonia/freshcrab".to_string(),
+                "geckonia/geectl".to_string(),
+                "geckonia/other".to_string(),
+            ],
+        );
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 4 * GITHUB_MAX_PER_PAGE as usize + 2);
+        // The in-scope repo was read for five pages; the
+        // out-of-scope repos were never read.
+        let gets = http.bearer_gets();
+        assert_eq!(
+            gets.iter()
+                .filter(|url| url.contains("repos/geckonia/freshcrab/pulls"))
+                .count(),
+            5
+        );
+        assert_eq!(
+            gets.iter()
+                .filter(|url| url.contains("repos/geckonia/geectl/pulls"))
+                .count(),
+            0
+        );
+        assert_eq!(
+            gets.iter()
+                .filter(|url| url.contains("repos/geckonia/other/pulls"))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn poll_splits_the_budget_over_in_scope_repos_only() {
+        // Two in-scope repos with a trailing out-of-scope repo
+        // split the ten-page budget evenly: five pages each. The
+        // out-of-scope repo reserves no share, so the split is
+        // over two, not three. Both repos answer full pages, so
+        // the poll reports truncated. The limit is raised so the
+        // item cap does not trip before the page budget does.
+        let scope = PollScope {
+            repositories: vec![
+                "geckonia/freshcrab".to_string(),
+                "geckonia/geectl".to_string(),
+            ],
+            limit: Some(10_000),
+        };
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json());
+        for page in 1..=MAX_POLL_PAGES {
+            for repo in ["freshcrab", "geectl"] {
+                let url = if page == 1 {
+                    pulls_url("geckonia", repo, GITHUB_MAX_PER_PAGE)
+                } else {
+                    pulls_url_page("geckonia", repo, GITHUB_MAX_PER_PAGE, page)
+                };
+                http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+            }
+        }
+        let source = new_source(
+            &http,
+            &[
+                "geckonia/freshcrab".to_string(),
+                "geckonia/geectl".to_string(),
+                "geckonia/other".to_string(),
+            ],
+        );
+        let page = source.poll(&scope).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 10 * GITHUB_MAX_PER_PAGE as usize);
+        // Five pages each; the out-of-scope repo was never read.
+        let gets = http.bearer_gets();
+        for repo in ["freshcrab", "geectl"] {
+            assert_eq!(
+                gets.iter()
+                    .filter(|url| url.contains(&format!("repos/geckonia/{repo}/pulls")))
+                    .count(),
+                5
+            );
+        }
+        assert_eq!(
+            gets.iter()
+                .filter(|url| url.contains("repos/geckonia/other/pulls"))
+                .count(),
+            0
+        );
+    }
+
     #[test]
     fn poll_lets_a_repo_use_the_remaining_page_budget() {
         // Two repos, uneven needs: the first exhausts after one
