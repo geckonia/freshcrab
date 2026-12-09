@@ -282,6 +282,19 @@ impl ForgeSource for BugwardenSource<'_> {
                     (product, "") => product.to_string(),
                     (product, component) => format!("{product}/{component}"),
                 };
+                // A bug with no product names no target: it cannot
+                // be keyed or scoped, so the poll cannot enumerate
+                // identities completely — it reports truncated, and
+                // the row is dropped before counting toward the
+                // limit, so an unkeyable row never consumes a slot
+                // a keyable row needs. Before the scope filter, so
+                // a named scope that cannot admit an empty target
+                // still blocks the sweep. Mirrors the GitLab poll's
+                // unkeyable-row handling.
+                if target.is_empty() {
+                    truncated = true;
+                    continue;
+                }
                 if !scope.admits(&target) {
                     continue;
                 }
@@ -528,7 +541,37 @@ mod tests {
         let source = BugwardenSource::new(&http, search, &assignees(), None);
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items[0].target, "p");
-        assert_eq!(page.items[1].target, "");
+        // A bug with no product names no target: it is dropped
+        // before counting, and the poll reports truncated for it.
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn poll_drops_empty_target_rows_before_the_limit() {
+        // An unkeyable row must not consume a limit slot: with a
+        // limit of one, the keyable bug still comes back, and the
+        // poll reports truncated for the dropped row.
+        let search = "foo";
+        let body = r#"{"bugs": [
+            {"id": 1, "summary": "no product", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "", "component": "c"},
+            {"id": 2, "summary": "good", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"}
+        ]}"#;
+        let http = FakeHttpClient::new()
+            .with(&search_url(search, &assignees(), 2), body)
+            .with(
+                &format!("{}&offset=2", search_url(search, &assignees(), 2)),
+                r#"{"bugs": []}"#,
+            );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let scope = PollScope {
+            repositories: Vec::new(),
+            limit: Some(1),
+        };
+        let page = source.poll(&scope).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].target, "p/c");
     }
 
     #[test]
