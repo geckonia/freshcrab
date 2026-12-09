@@ -26,9 +26,9 @@
 use crate::collectors::encode_path;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    github_handle, map_keyed_error, parse_failure_description, parse_list_rows, ForgeDescription,
-    ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
-    MAX_POLL_PAGES, POLL_LIMIT,
+    github_handle, map_keyed_error, parse_failure_description, parse_list_rows,
+    reject_schemed_host, ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope,
+    SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -95,13 +95,12 @@ struct GitHubTeamMembership {
 /// so `GitHub.COM` is the cloud host, not an Enterprise host with
 /// a differently-cased instance key. The cloud API host maps to
 /// the cloud host too: `api.github.com` is the same instance as
-/// `github.com`.
+/// `github.com`. Only `https://` is stripped: an `http://` label
+/// keeps its scheme, so the poll guard can reject it explicitly
+/// instead of silently upgrading it to https.
 pub(crate) fn normalize_host(host: &str) -> String {
     let host = host.trim();
-    let host = host
-        .strip_prefix("https://")
-        .or_else(|| host.strip_prefix("http://"))
-        .unwrap_or(host);
+    let host = host.strip_prefix("https://").unwrap_or(host);
     let host = host.trim_end_matches('/');
     // Lowercase before the suffix strip and the match, so a
     // differently-cased spelling reduces the same way.
@@ -399,6 +398,11 @@ impl ForgeSource for GitHubSource<'_> {
                 "no github_repos configured".to_string(),
             ));
         }
+        // An `http://` label is rejected, never silently upgraded
+        // to https: the normalizer strips `https://` only, so a
+        // schemed host reaching here is an http label, and a bearer
+        // token must never go out over plain http.
+        reject_schemed_host(&self.host, "github")?;
         // The identity read is best-effort, never a precondition
         // of the poll: a transient user-read failure cannot fail
         // an ingest-only poll — the poll lists without an identity
@@ -705,7 +709,9 @@ mod tests {
         assert_eq!(normalize_host("github.com//api/v3//"), "github.com");
         assert_eq!(normalize_host("https://github.com"), "github.com");
         assert_eq!(normalize_host("https://github.com/"), "github.com");
-        assert_eq!(normalize_host("http://github.com"), "github.com");
+        // An `http://` label is never silently upgraded: it keeps
+        // its scheme, and the poll guard rejects it explicitly.
+        assert_eq!(normalize_host("http://github.com"), "http://github.com");
         // Host names are case-insensitive: a differently-cased
         // cloud label is the cloud host, not an Enterprise host.
         assert_eq!(normalize_host("GitHub.COM"), "github.com");
@@ -773,6 +779,26 @@ mod tests {
         assert_eq!(api.api_base(), "https://api.github.com");
         assert_eq!(api.describe().instance, "github.com");
     }
+    #[test]
+    fn http_host_label_is_rejected_not_upgraded() {
+        // An `http://` label is rejected explicitly: the poll fails
+        // before any request, so no bearer token goes out over
+        // plain http — and no request is made at all.
+        let http = FakeHttpClient::new();
+        let source = GitHubSource::new(
+            &http,
+            "http://ghe.example.com",
+            &repos(),
+            Some(TOKEN.to_string()),
+        );
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "source down: github host label carries an http:// scheme; use the bare host (https only)"
+        );
+        assert!(http.bearer_gets().is_empty());
+    }
+
     #[test]
     fn identity_read_once_per_cycle() {
         // The identity is cached on the source: a second poll on

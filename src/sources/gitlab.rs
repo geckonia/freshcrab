@@ -24,9 +24,9 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    gitlab_handle, map_keyed_error, parse_failure_description, parse_list_rows, ForgeDescription,
-    ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
-    MAX_POLL_PAGES, POLL_LIMIT,
+    gitlab_handle, map_keyed_error, parse_failure_description, parse_list_rows,
+    reject_schemed_host, ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope,
+    SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -99,13 +99,13 @@ fn project_path(mr: &GitLabMergeRequest) -> String {
 /// key stays one spelling. The host is lowercased after stripping:
 /// host names are case-insensitive, so `GitLab.COM` is the cloud
 /// host, not a differently-cased instance key. Mirrors the GitHub
-/// spelling (which additionally maps the cloud API host).
+/// spelling (which additionally maps the cloud API host). Only
+/// `https://` is stripped: an `http://` label keeps its scheme, so
+/// the poll guard can reject it explicitly instead of silently
+/// upgrading it to https.
 pub(crate) fn normalize_host(host: &str) -> String {
     let host = host.trim();
-    let host = host
-        .strip_prefix("https://")
-        .or_else(|| host.strip_prefix("http://"))
-        .unwrap_or(host);
+    let host = host.strip_prefix("https://").unwrap_or(host);
     let host = host.trim_end_matches('/');
     // Lowercase before the suffix strip and the match, so a
     // differently-cased spelling reduces the same way.
@@ -259,6 +259,11 @@ impl ForgeSource for GitLabSource<'_> {
                 "no GITLAB_TOKEN configured".to_string(),
             ));
         };
+        // An `http://` label is rejected, never silently upgraded
+        // to https: the normalizer strips `https://` only, so a
+        // schemed host reaching here is an http label, and a bearer
+        // token must never go out over plain http.
+        reject_schemed_host(&self.host, "gitlab")?;
         // The identity read is best-effort, never a precondition
         // of the poll: a transient user-read failure cannot fail
         // an ingest-only poll — the poll lists without an identity
@@ -471,6 +476,21 @@ mod tests {
         assert_eq!(source.identity_username().as_deref(), Some("octocat"));
         assert!(http.gets().is_empty());
         assert!(http.bearer_gets().contains(&user_url()));
+    }
+
+    #[test]
+    fn http_host_label_is_rejected_not_upgraded() {
+        // An `http://` label is rejected explicitly: the poll fails
+        // before any request, so no bearer token goes out over
+        // plain http — and no request is made at all.
+        let http = FakeHttpClient::new();
+        let source = GitLabSource::new(&http, "http://gitlab.example.com", Some(TOKEN.to_string()));
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "source down: gitlab host label carries an http:// scheme; use the bare host (https only)"
+        );
+        assert!(http.bearer_gets().is_empty());
     }
 
     #[test]
@@ -971,6 +991,12 @@ mod tests {
         // cloud label is the cloud host, not a second instance.
         assert_eq!(normalize_host("GitLab.COM"), "gitlab.com");
         assert_eq!(normalize_host("GITLAB.EXAMPLE.COM"), "gitlab.example.com");
+        // An `http://` label is never silently upgraded: it keeps
+        // its scheme, and the poll guard rejects it explicitly.
+        assert_eq!(
+            normalize_host("http://gitlab.example.com"),
+            "http://gitlab.example.com"
+        );
         // A host that is not the default never silently resolves
         // to it: it stays verbatim and fails loudly downstream.
         assert_eq!(normalize_host("not-a-host"), "not-a-host");

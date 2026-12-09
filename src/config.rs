@@ -1576,6 +1576,17 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
             Some((name, instance)) => (name, Some(instance)),
             None => (forge.as_str(), None),
         };
+        // An `http://` label is rejected explicitly, with its own
+        // message: the normalizer never upgrades it to https, and
+        // the colon check below would otherwise reject it with a
+        // misleading message about colons.
+        if matches!(name, "github" | "gitlab")
+            && instance.is_some_and(|label| label.to_ascii_lowercase().starts_with("http://"))
+        {
+            return Err(ConfigError(format!(
+                "invalid forges entry {forge:?}: http:// labels are not accepted; use the bare host (https only)"
+            )));
+        }
         if !matches!(
             name,
             "obs" | "gitea" | "bugwarden" | "github" | "gitlab" | "jira"
@@ -1935,6 +1946,13 @@ mod tests {
         load_config_text("forges:\n  - github\n  - github:github.com/\n").unwrap();
         // Case and the cloud API host are the same host too.
         load_config_text("forges:\n  - github:GitHub.COM\n  - github:api.github.com\n").unwrap();
+        // An `http://` label is rejected with its own message, not
+        // the colon message.
+        let err = load_config_text("forges:\n  - github:http://ghe.example.com\n").unwrap_err();
+        assert!(
+            err.to_string().contains("http:// labels are not accepted"),
+            "unexpected error: {err}"
+        );
         // A respelled second host is still a second host.
         assert!(load_config_text(
             "forges:\n  - github:ghe.example.com/\n  - github:other.example.com\n"
