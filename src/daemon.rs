@@ -654,9 +654,7 @@ fn poll_and_ingest_with_tokens(
         .iter()
         .map(|(label, i)| (label.as_str(), &gitea_clients[*i]))
         .collect();
-    let bugzilla_api_key = std::env::var("BUGZILLA_API_KEY")
-        .ok()
-        .filter(|key| !key.is_empty());
+    let bugzilla_api_key = env_token("BUGZILLA_API_KEY");
     let registry = build_registry(
         config,
         &obs_pairs,

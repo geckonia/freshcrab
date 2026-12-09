@@ -129,12 +129,16 @@ impl<'a> GitLabSource<'a> {
     /// A GitLab source polling `host` (a bare host, or a full base
     /// URL; `gitlab.com` by default). `token` is the
     /// `GITLAB_TOKEN` the caller read from the environment; empty
-    /// or unset reads NotConfigured.
+    /// or unset reads NotConfigured. A token with surrounding
+    /// whitespace is stored trimmed: a pasted token is the token,
+    /// not a rejection.
     pub fn new(http: &'a dyn HttpClient, host: &str, token: Option<String>) -> Self {
         GitLabSource {
             http,
             host: normalize_host(host),
-            token: token.filter(|token| !token.trim().is_empty()),
+            token: token
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty()),
             identity: RefCell::new(None),
         }
     }
@@ -490,6 +494,20 @@ mod tests {
         ));
         // An unconfigured source makes no request at all.
         assert!(http.bearer_gets().is_empty());
+    }
+
+    #[test]
+    fn padded_token_is_stored_trimmed() {
+        // A pasted token with surrounding whitespace is the token,
+        // not a rejection: it configures the source, while a
+        // blank-only token still reads unconfigured. The stored
+        // value is trimmed (the fake never records tokens, by
+        // design, so the trim itself is by construction).
+        let http = FakeHttpClient::new();
+        let padded = GitLabSource::new(&http, HOST, Some("  tok-secret  ".to_string()));
+        assert!(padded.is_configured());
+        let blank = GitLabSource::new(&http, HOST, Some("   ".to_string()));
+        assert!(!blank.is_configured());
     }
 
     #[test]

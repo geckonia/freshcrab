@@ -333,12 +333,15 @@ pub(crate) fn map_keyed_error(
 }
 
 /// The token for `var` from the environment: empty, blank, or
-/// unset reads as no token. The sources re-filter the same way,
-/// so a blank token reads unconfigured at every layer.
+/// unset reads as no token. The value is trimmed on read: a pasted
+/// token with surrounding whitespace is the token, not a rejection.
+/// The sources re-trim on store, so a directly-constructed source
+/// trims the same way.
 pub(crate) fn env_token(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
-        .filter(|token| !token.trim().is_empty())
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
 }
 
 /// The scope one poll covers, as the daemon core passes it. The

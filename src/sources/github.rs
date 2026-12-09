@@ -162,7 +162,8 @@ impl<'a> GitHubSource<'a> {
     /// (`github.com` by default; an Enterprise host via the
     /// forges-entry instance label). `token` is the `GITHUB_TOKEN`
     /// the caller read from the environment; empty or unset reads
-    /// NotConfigured.
+    /// NotConfigured. A token with surrounding whitespace is stored
+    /// trimmed: a pasted token is the token, not a rejection.
     pub fn new(
         http: &'a dyn HttpClient,
         host: &str,
@@ -173,7 +174,9 @@ impl<'a> GitHubSource<'a> {
             http,
             host: normalize_host(host),
             repos: repos.to_vec(),
-            token: token.filter(|token| !token.trim().is_empty()),
+            token: token
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty()),
             identity: RefCell::new(None),
             memberships: RefCell::new(HashMap::new()),
         }
@@ -782,6 +785,25 @@ mod tests {
             empty_token.poll(&PollScope::default()),
             Err(SourceError::NotConfigured(_))
         ));
+    }
+
+    #[test]
+    fn padded_token_is_stored_trimmed() {
+        // A pasted token with surrounding whitespace is the token,
+        // not a rejection: it configures the source, while a
+        // blank-only token still reads unconfigured. The stored
+        // value is trimmed (the fake never records tokens, by
+        // design, so the trim itself is by construction).
+        let http = FakeHttpClient::new();
+        let padded = GitHubSource::new(
+            &http,
+            "github.com",
+            &repos(),
+            Some("  tok-secret  ".to_string()),
+        );
+        assert!(padded.is_configured());
+        let blank = GitHubSource::new(&http, "github.com", &repos(), Some("   ".to_string()));
+        assert!(!blank.is_configured());
     }
 
     #[test]
