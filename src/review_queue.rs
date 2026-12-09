@@ -6812,9 +6812,13 @@ pub fn route_hotfix_fix_work(
             // marker: the guard above needs Some on both sides, and
             // the marker write after a routing stores the same None.
             // Without this deferral the record re-routes every cycle
-            // after each completion. A None key only arrives from a
-            // pre-key queue file (record_verdict always stores Some),
-            // so the record waits until a verdict with a key is
+            // after each completion. A None key arrives from a
+            // pre-key queue file, and also live: a binding change
+            // resets the record, and the key-change drop clears
+            // the verdict — both leave the stamp key at None. Both
+            // live arms clear the verdict too, so only a pre-key
+            // file delivers a keyless FIXABLE record to this branch;
+            // the record waits until a verdict with a key is
             // recorded.
             if record.stamp_key.is_none() {
                 report.deferred += 1;
@@ -6867,6 +6871,10 @@ pub fn route_hotfix_fix_work(
                 "verdict FIXABLE by {} ({}); stamp key {}",
                 candidate.grader, candidate.role, key
             ),
+            // Unreachable: the candidate filter above defers
+            // records with no stamp key, so every candidate
+            // carries one. The arm stays only because the match
+            // must be exhaustive.
             None => format!(
                 "verdict FIXABLE by {} ({})",
                 candidate.grader, candidate.role
