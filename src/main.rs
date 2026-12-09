@@ -26,7 +26,7 @@ use freshcrab::dry_run::{parse_env_bool, resolve as resolve_dry_run};
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
-use freshcrab::queue::{HandoffDecision, Queue};
+use freshcrab::queue::{now_unix, HandoffDecision, HandoffProgress, Queue};
 use freshcrab::review_queue::{PendingGrade, ReviewQueue, VerdictFinding};
 use freshcrab::testing::resolve as resolve_testing;
 use freshcrab::watcher::Watcher;
@@ -53,6 +53,20 @@ type DecideArgs = (
 /// — before the hygiene branch moves `cli.command` — to the
 /// record-verdict arm below, after the config load and dry-run
 /// resolve.
+
+/// The `heartbeat` subcommand's args (target, step, branch project,
+/// gate-stamp tree key, pending filing, instance), carried from
+/// detection — before the hygiene branch moves `cli.command` — to
+/// the heartbeat arm below, after the config load and dry-run
+/// resolve.
+type HeartbeatArgs = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+);
 type RecordVerdictArgs = (
     String,
     String,
@@ -270,6 +284,44 @@ fn main() -> ExitCode {
             *touches_secrecy,
             *borderline,
             stamp_key.clone(),
+        ));
+    }
+    // The heartbeat subcommand is detected before the hygiene
+    // branch (which moves `cli.command`): it reports progress on
+    // a locked queue item, like --review-decide records a decision,
+    // so only its args are kept here and the run happens after the
+    // dry-run mode resolves.
+    let mut heartbeat_args: Option<HeartbeatArgs> = None;
+    if let Some(freshcrab::cli::Commands::Heartbeat {
+        target,
+        step,
+        branch_project,
+        gate_stamp_tree,
+        pending_filing,
+        instance,
+    }) = &cli.command
+    {
+        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
+            eprintln!("--packages has no effect on heartbeat: the report answers one target");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
+            eprintln!(
+                "--review-ruleset has no effect on heartbeat: the report lands in the queue store"
+            );
+            return ExitCode::from(2);
+        }
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!("--review-decide has no effect on heartbeat: record one report per run");
+            return ExitCode::from(2);
+        }
+        heartbeat_args = Some((
+            target.clone(),
+            step.clone(),
+            branch_project.clone(),
+            gate_stamp_tree.clone(),
+            *pending_filing,
+            instance.clone(),
         ));
     }
     if let Some(freshcrab::cli::Commands::Hygiene {
@@ -680,6 +732,126 @@ fn main() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    // Report progress on a locked queue item (`heartbeat`): an
+    // operator action on local state, not a pipeline stage, so it
+    // runs before the kill switch like --review-decide: a paused
+    // pipeline must not block a worker reporting progress — the
+    // worker holds the lock and the report is what keeps it alive.
+    // The target resolves as an updater entry by package first,
+    // then as a review record by reference; `--instance` pins the
+    // record lookup to one instance, and an ambiguous reference
+    // without one is refused, never guessed. Dry-run by default:
+    // pass --live before heartbeat to write.
+    if let Some((target, step, branch_project, gate_stamp_tree, pending_filing, instance)) =
+        heartbeat_args
+    {
+        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
+            eprintln!("--review-decide has no effect on heartbeat: record one report per run");
+            return ExitCode::from(2);
+        }
+        let progress = HandoffProgress {
+            branch_project,
+            gate_stamp_tree,
+            pending_filing,
+        };
+        let now = now_unix();
+        match Queue::open(&queue_path) {
+            Ok(mut store) => {
+                // An updater entry by package first: the live
+                // executor reports the update it is running.
+                if store.entries().iter().any(|e| e.package == target) {
+                    if let Err(e) =
+                        store.heartbeat_entry(&target, step.clone(), progress, now, &dry_run)
+                    {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                    if let Err(e) = store.save(&dry_run) {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "target": target,
+                            "store": "queue",
+                            "step": step,
+                            "dry_run": dry_run.enabled(),
+                        })
+                    );
+                    return ExitCode::from(0);
+                }
+                // Otherwise a review record by reference. With
+                // `--instance` the lookup is (instance, reference)
+                // and the lock is checked before reporting, so a
+                // missing record and an unlocked one report
+                // differently; without it `heartbeat_by_reference`
+                // refuses an ambiguous reference, never guesses.
+                let mut queue = ReviewQueue::new(&mut store);
+                let reported = match &instance {
+                    Some(instance) => match queue.record(instance, &target) {
+                        None => {
+                            eprintln!("no review record for {target} on {instance}");
+                            return ExitCode::from(1);
+                        }
+                        Some(record) if record.lock.is_none() => {
+                            eprintln!(
+                                "cannot heartbeat {target} on {instance}: record is not locked"
+                            );
+                            return ExitCode::from(1);
+                        }
+                        Some(_) => {
+                            queue.heartbeat_record(
+                                instance,
+                                &target,
+                                step.clone(),
+                                progress,
+                                now,
+                                &dry_run,
+                            );
+                            true
+                        }
+                    },
+                    None => match queue.heartbeat_by_reference(
+                        &target,
+                        step.clone(),
+                        progress,
+                        now,
+                        &dry_run,
+                    ) {
+                        Ok(reported) => reported,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                    },
+                };
+                if !reported {
+                    eprintln!("no queue entry or review record for {target}");
+                    return ExitCode::from(1);
+                }
+                if let Err(e) = queue.save(&dry_run) {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "target": target,
+                        "store": "review",
+                        "step": step,
+                        "dry_run": dry_run.enabled(),
+                    })
+                );
+                return ExitCode::from(0);
             }
             Err(e) => {
                 eprintln!("{e}");
