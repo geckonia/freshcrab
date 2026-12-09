@@ -260,6 +260,7 @@ use crate::queue::{
     now_unix, unreadable_wait, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
     Queue, QueueEntry, ReclaimReport, UpdateKind,
 };
+use crate::sources::ForgeKind;
 use crate::target::Target;
 use geectl::auth::{same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth};
 use geectl::config as geectl_config;
@@ -2889,7 +2890,18 @@ impl<'a> ReviewQueue<'a> {
         match self.position(instance, reference) {
             Some(i) => {
                 let existing = &mut self.records[i];
-                if verdict == "FIXABLE" && grader == existing.author {
+                // The self-grade compare normalizes both sides per
+                // the record's forge: GitHub, Gitea and GitLab logins
+                // are case-insensitive, so a case variant is the same
+                // account; OBS compares exactly. An unparsed
+                // backend fails toward exact, never toward folding.
+                let self_graded = match existing.backend.parse::<ForgeKind>() {
+                    Ok(forge) => {
+                        forge.normalize_login(grader) == forge.normalize_login(&existing.author)
+                    }
+                    Err(_) => grader == existing.author,
+                };
+                if verdict == "FIXABLE" && self_graded {
                     return Err(ReviewQueueError(format!(
                         "self-graded FIXABLE refused for {reference} ({instance}): the grader {grader:?} is the submission's author; the grade comes from the independent OCR or review"
                     )));
@@ -12175,6 +12187,146 @@ mod tests {
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_grader, "ocr");
+        assert!(record.hold);
+        assert!(record.hotfix);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_refuses_case_variant_grader_on_gitea() {
+        let path = tmp_path("verdict-gitea-case-variant");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "gitea:openSUSE/geectl#42",
+            "default",
+            "gitea",
+            "bump foo",
+            "Someone",
+            None,
+        ));
+        // Gitea logins are case-insensitive: a grader in another
+        // casing is the same account, so the FIXABLE is
+        // self-graded and refused, recording nothing.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "gitea:openSUSE/geectl#42",
+                "contributor",
+                "FIXABLE",
+                "SOMEONE",
+                &"a".repeat(64)
+            )
+            .is_err());
+        let record = queue.find("default", "gitea:openSUSE/geectl#42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.verdict_role, "");
+        assert_eq!(record.verdict_grader, "");
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        assert!(!record.hotfix);
+        assert_eq!(record.hotfix_arrivals, 0);
+        // The refusal left no state behind: an independent
+        // FIXABLE under the same key is still accepted.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "gitea:openSUSE/geectl#42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "gitea:openSUSE/geectl#42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert_eq!(record.verdict_grader, "ocr");
+        assert!(record.hold);
+        assert!(record.hotfix);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_refuses_case_variant_grader_on_gitlab() {
+        let path = tmp_path("verdict-gitlab-case-variant");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "gitlab:group/project!7",
+            "default",
+            "gitlab",
+            "bump foo",
+            "Someone",
+            None,
+        ));
+        // GitLab usernames are case-insensitively unique: a grader
+        // in another casing is the same account, so the FIXABLE is
+        // self-graded and refused, recording nothing.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "gitlab:group/project!7",
+                "contributor",
+                "FIXABLE",
+                "SOMEONE",
+                &"a".repeat(64)
+            )
+            .is_err());
+        let record = queue.find("default", "gitlab:group/project!7").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.verdict_role, "");
+        assert_eq!(record.verdict_grader, "");
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        assert!(!record.hotfix);
+        assert_eq!(record.hotfix_arrivals, 0);
+        // The refusal left no state behind: an independent
+        // FIXABLE under the same key is still accepted.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "gitlab:group/project!7",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "gitlab:group/project!7").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert_eq!(record.verdict_grader, "ocr");
+        assert!(record.hold);
+        assert!(record.hotfix);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_accepts_case_variant_grader_on_obs() {
+        let path = tmp_path("verdict-obs-case-variant");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "Someone", None,
+        ));
+        // OBS logins are case-sensitive: a grader in another
+        // casing is a different account, so the FIXABLE is not
+        // self-graded and records.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "SOMEONE",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert_eq!(record.verdict_grader, "SOMEONE");
         assert!(record.hold);
         assert!(record.hotfix);
         let _ = fs::remove_file(&path);
