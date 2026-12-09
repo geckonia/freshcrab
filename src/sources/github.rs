@@ -15,7 +15,11 @@
 //! (`GET /repos/{owner}/{repo}/pulls?state=open`), with the list
 //! carrying author, requested reviewers, requested teams, and
 //! assignees, so the discovery classifier needs no per-row detail
-//! read. A team ask is re-verified through the membership read
+//! read. The identity read is best-effort: a failed read never
+//! fails the poll — the poll lists without an identity (every item
+//! counts foreign) and the discovery legs read UNKNOWN from the
+//! missing identity, so a transient user-read failure cannot fail
+//! an ingest-only poll. A team ask is re-verified through the membership read
 //! (`GET /orgs/{org}/teams/{team}/memberships/{username}`), cached
 //! per team per cycle.
 
@@ -213,7 +217,9 @@ impl<'a> GitHubSource<'a> {
     /// The acting identity: `GET /user` once, cached. A 404 here
     /// reads Down as an endpoint failure, never as a rejected
     /// token: a missing identity endpoint cannot be an auth
-    /// failure. It is not a per-repo skip.
+    /// failure. It is not a per-repo skip. The poll calls this
+    /// best-effort: a failure leaves the identity unset instead
+    /// of failing the poll.
     fn fetch_identity(&self, token: &str) -> Result<String, SourceError> {
         if let Some(login) = self.identity.borrow().clone() {
             return Ok(login);
@@ -393,12 +399,23 @@ impl ForgeSource for GitHubSource<'_> {
                 "no github_repos configured".to_string(),
             ));
         }
-        // The identity read opens the cycle: a rejected token
-        // fails the poll here, before any repo is read. The
-        // identity is kept: the poll counts only foreign items
-        // against the limit, so the acting user's own items never
-        // starve the discovery leg of foreign rows.
-        let identity = self.fetch_identity(token)?;
+        // The identity read is best-effort, never a precondition
+        // of the poll: a transient user-read failure cannot fail
+        // an ingest-only poll — the poll lists without an identity
+        // (every item counts foreign, and the discovery leg reads
+        // UNKNOWN from the missing identity) instead. A rejected
+        // token still fails the poll, at the list fetch below: the
+        // same token reads the repos. The identity is kept when
+        // read: the poll counts only foreign items against the
+        // limit, so the acting user's own items never starve the
+        // discovery leg of foreign rows.
+        let identity = match self.fetch_identity(token) {
+            Ok(login) => Some(login),
+            Err(error) => {
+                eprintln!("github: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN");
+                None
+            }
+        };
         // The poll asks for one more than the limit per page and
         // reports truncated when more foreign in-scope items
         // arrive than the limit takes, so a count of exactly the
@@ -506,7 +523,10 @@ impl ForgeSource for GitHubSource<'_> {
                 }
                 let exhausted = raw_rows < page_size as usize;
                 for pull in pulls {
-                    if pull.user.login != identity {
+                    // Without an identity every item counts foreign:
+                    // the limit may truncate, and the next cycle
+                    // re-polls — never a silent loss.
+                    if identity.as_deref() != Some(pull.user.login.as_str()) {
                         foreign += 1;
                     }
                     items.push(SourceItem {
@@ -555,7 +575,7 @@ impl ForgeSource for GitHubSource<'_> {
         // like any item).
         let mut foreign_kept = 0usize;
         items.retain(|item| {
-            if item.author == identity {
+            if identity.as_deref() == Some(item.author.as_str()) {
                 true
             } else {
                 foreign_kept += 1;
@@ -864,8 +884,16 @@ mod tests {
     #[test]
     fn auth_rejection_with_fixed_string() {
         // A rejected token fails the poll with a fixed string: the
-        // error carries neither the token nor the request URL.
-        let http = FakeHttpClient::new().with_status(&user_url(), 401, "unauthorized");
+        // error carries neither the token nor the request URL. The
+        // rejection surfaces at the list fetch: the identity read
+        // is best-effort, so a 401 there alone never fails the poll.
+        let http = FakeHttpClient::new()
+            .with_status(&user_url(), 401, "unauthorized")
+            .with_status(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                401,
+                "unauthorized",
+            );
         let source = new_source(&http, &repos());
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::Down(_)));
@@ -888,14 +916,34 @@ mod tests {
     }
 
     #[test]
+    fn identity_404_does_not_fail_the_poll() {
+        // A 404 on the identity read is an endpoint failure, not
+        // a rejected token — and it never fails the poll: the poll
+        // lists without an identity, and the discovery leg reads
+        // UNKNOWN from the missing identity.
+        let http = FakeHttpClient::new()
+            .with_status(&user_url(), 404, "not found")
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            );
+        let source = new_source(&http, &repos()[..1]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(source.identity_login(), None);
+    }
+
+    #[test]
     fn identity_404_reads_down() {
         // A 404 on the identity read is an endpoint failure, not
         // a rejected token: a missing identity endpoint cannot be
-        // an auth failure. The whole poll fails, never a per-repo
-        // skip.
+        // an auth failure. The mapping is pinned here, on the read
+        // itself — the poll tolerates the failure and lists
+        // without an identity.
         let http = FakeHttpClient::new().with_status(&user_url(), 404, "not found");
         let source = new_source(&http, &repos());
-        let err = source.poll(&PollScope::default()).unwrap_err();
+        let err = source.fetch_identity(TOKEN).unwrap_err();
         assert_eq!(
             err.to_string(),
             "source down: github user endpoint not found"
@@ -959,11 +1007,38 @@ mod tests {
 
     #[test]
     fn malformed_identity_is_wrong_response() {
+        // The mapping is pinned here, on the read itself: the poll
+        // tolerates a malformed identity read and lists without an
+        // identity.
         let http = FakeHttpClient::new().with(&user_url(), "{not json");
         let source = new_source(&http, &repos());
-        let err = source.poll(&PollScope::default()).unwrap_err();
+        let err = source.fetch_identity(TOKEN).unwrap_err();
         assert!(matches!(err, SourceError::WrongResponse(_)));
         assert!(err.to_string().contains("invalid JSON syntax"));
+    }
+
+    #[test]
+    fn poll_succeeds_without_identity_when_the_user_read_fails() {
+        // A transient user-read failure cannot fail an
+        // ingest-only poll: the poll lists the items, the identity
+        // stays unset, and the discovery leg reads UNKNOWN from
+        // it. Without an identity every item counts foreign, so
+        // the limit still bounds the poll.
+        let http = FakeHttpClient::new()
+            .with_status(&user_url(), 500, "server error")
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with(
+                &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 4);
+        assert_eq!(source.identity_login(), None);
     }
 
     #[test]
