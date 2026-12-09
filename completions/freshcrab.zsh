@@ -102,6 +102,19 @@ _arguments "${_arguments_options[@]}" : \
 ':grader -- who graded it:_default' \
 && ret=0
 ;;
+(heartbeat)
+_arguments "${_arguments_options[@]}" : \
+'--step=[the pipeline step reached (branch, bump, build, validate, file; review stages use their stage names)]:step:_default' \
+'--branch-project=[the branch project the worker resolved]:project:_default' \
+'--gate-stamp-tree=[the gate-stamp tree key for the tree under work]:tree:_default' \
+'--instance=[the instance the reference lives on (review records only)\: the reference carries no host, so the same ref on two instances is two records — without this, an ambiguous reference is refused]:instance:_default' \
+'*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'--pending-filing[a filing is pending for this item]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':target -- the package (updater entry) or reference (review record) whose lock reports progress:_default' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_freshcrab__subcmd__help_commands" \
@@ -138,6 +151,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(heartbeat)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -160,6 +177,7 @@ _freshcrab_commands() {
 'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)' \
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
 'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
+'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab commands' commands "$@"
@@ -179,6 +197,11 @@ _freshcrab__subcmd__decide_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab decide commands' commands "$@"
 }
+(( $+functions[_freshcrab__subcmd__heartbeat_commands] )) ||
+_freshcrab__subcmd__heartbeat_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab heartbeat commands' commands "$@"
+}
 (( $+functions[_freshcrab__subcmd__help_commands] )) ||
 _freshcrab__subcmd__help_commands() {
     local commands; commands=(
@@ -188,6 +211,7 @@ _freshcrab__subcmd__help_commands() {
 'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)' \
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
 'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
+'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab help commands' commands "$@"
@@ -206,6 +230,11 @@ _freshcrab__subcmd__help__subcmd__daemon_commands() {
 _freshcrab__subcmd__help__subcmd__decide_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab help decide commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__help__subcmd__heartbeat_commands] )) ||
+_freshcrab__subcmd__help__subcmd__heartbeat_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help heartbeat commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__help__subcmd__help_commands] )) ||
 _freshcrab__subcmd__help__subcmd__help_commands() {

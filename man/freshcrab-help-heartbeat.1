@@ -1,0 +1,9 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-help-heartbeat 1  "freshcrab-help-heartbeat 0.1.2" 
+.SH NAME
+freshcrab\-help\-heartbeat \- report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag)
+.SH SYNOPSIS
+\fBfreshcrab help heartbeat\fR 
+.SH DESCRIPTION
+report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag)
