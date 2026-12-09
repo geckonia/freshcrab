@@ -12709,12 +12709,92 @@ mod tests {
     }
 
     #[test]
+    fn route_hotfix_fix_work_done_entry_first_does_not_hide_pending_same_instance() {
+        // A done entry first in the file must not hide a pending
+        // entry for the same work item behind it: the pre-check
+        // scans every entry for the work item, not the first
+        // entry for the package. A first-match lookup sees no
+        // entry for the package at all here, routes the re-grade,
+        // and refreshes the pending entry's handoff away
+        // mid-flight.
+        let path = tmp_path("fix-work-done-first-hides-pending");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut done = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::default(),
+            UpdateKind::Hotfix,
+        );
+        done.instance = "gitlab:example".to_string();
+        store.add(done, DedupChecks::none(), &live).unwrap();
+        store
+            .set_status_for("foo", "gitlab:example", "done", &live)
+            .unwrap();
+        let mut pending = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::default(),
+            UpdateKind::Hotfix,
+        );
+        pending.instance = "github:example".to_string();
+        pending.handoff = Some(HandoffRecord::new(
+            HandoffKind::Llm,
+            "fix",
+            HandoffProgress::from_entry(&pending),
+            Vec::new(),
+            "fix the graded finding on obs:42 (github:example)",
+            &format!(
+                "verdict FIXABLE by ocr (contributor); stamp key {}; instance github:example",
+                "b".repeat(64)
+            ),
+            0,
+            "daemon",
+            None,
+        ));
+        store.add(pending, DedupChecks::none(), &live).unwrap();
+        let mut record = fixable_record("obs:42", "foo");
+        record.instance = "github:example".to_string();
+        record.fix_work_routed_key = Some("b".repeat(64));
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 1);
+        // The pending entry keeps the old grade's handoff: the
+        // re-grade waits for the next cycle instead of
+        // refreshing it away.
+        let entry = store.find_for("foo", "github:example").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry
+            .handoff
+            .as_ref()
+            .unwrap()
+            .evidence
+            .contains(&"b".repeat(64)));
+        assert!(!entry
+            .handoff
+            .as_ref()
+            .unwrap()
+            .evidence
+            .contains(&"a".repeat(64)));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn route_hotfix_fix_work_pending_other_instance_does_not_block() {
         // A pending Hotfix entry for another instance does not
         // block this instance's grade: the pre-check scans the
-        // work item, not the first entry for the package. A
-        // first-match lookup would skip on the pending entry
-        // and route nothing.
+        // work item, so an entry for a different instance never
+        // counts as this instance's fix work in flight.
         let path = tmp_path("fix-work-pending-other-instance");
         let mut store = Queue::open(&path).unwrap();
         let live = live();
