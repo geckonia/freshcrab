@@ -1,0 +1,49 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-record-verdict 1  "freshcrab-record-verdict 0.1.2" 
+.SH NAME
+freshcrab\-record\-verdict \- stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)
+.SH SYNOPSIS
+\fBfreshcrab record\-verdict\fR [\fB\-\-grade\fR] [\fB\-\-packages\fR] [\fB\-\-touches\-secrets\fR] [\fB\-\-touches\-auth\fR] [\fB\-\-touches\-secrecy\fR] [\fB\-\-borderline\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-stamp\-key\fR> <\fIinstance\fR> <\fIref\fR> <\fIrole\fR> <\fIverdict\fR> <\fIgrader\fR> 
+.SH DESCRIPTION
+stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)
+.SH OPTIONS
+.TP
+\fB\-\-grade\fR \fI<grade>\fR
+the grade of the finding the verdict grades: low | nit (FIXABLE only)
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-touches\-secrets\fR
+the finding touches secrets (FIXABLE only)
+.TP
+\fB\-\-touches\-auth\fR
+the finding touches authentication (FIXABLE only)
+.TP
+\fB\-\-touches\-secrecy\fR
+the finding touches secrecy (FIXABLE only)
+.TP
+\fB\-\-borderline\fR
+the grade is borderline: escalate to a human for the grade instead of recording (FIXABLE only)
+.TP
+\fB\-\-stamp\-key\fR \fI<key>\fR
+the stamp key derived from fresh forge reads contemporaneous with the grade
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIinstance\fR>
+the instance the record belongs to
+.TP
+<\fIref\fR>
+the reference the verdict grades
+.TP
+<\fIrole\fR>
+the role the verdict grades
+.TP
+<\fIverdict\fR>
+the verdict: PASS | FIXABLE | BLOCK
+.TP
+<\fIgrader\fR>
+who graded it

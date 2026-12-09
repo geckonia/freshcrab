@@ -82,6 +82,24 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- the package whose escalated entry the decision answers:_default' \
 && ret=0
 ;;
+(record-verdict)
+_arguments "${_arguments_options[@]}" : \
+'--grade=[the grade of the finding the verdict grades\: low | nit (FIXABLE only)]:grade:_default' \
+'--stamp-key=[the stamp key derived from fresh forge reads contemporaneous with the grade]:key:_default' \
+'*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'--touches-secrets[the finding touches secrets (FIXABLE only)]' \
+'--touches-auth[the finding touches authentication (FIXABLE only)]' \
+'--touches-secrecy[the finding touches secrecy (FIXABLE only)]' \
+'--borderline[the grade is borderline\: escalate to a human for the grade instead of recording (FIXABLE only)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':instance -- the instance the record belongs to:_default' \
+':reference -- the reference the verdict grades:_default' \
+':role -- the role the verdict grades:_default' \
+':verdict -- the verdict\: PASS | FIXABLE | BLOCK:_default' \
+':grader -- who graded it:_default' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_freshcrab__subcmd__help_commands" \
@@ -114,6 +132,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(record-verdict)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -135,6 +157,7 @@ _freshcrab_commands() {
 'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows' \
 'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)' \
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
+'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab commands' commands "$@"
@@ -162,6 +185,7 @@ _freshcrab__subcmd__help_commands() {
 'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows' \
 'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)' \
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
+'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab help commands' commands "$@"
@@ -191,6 +215,11 @@ _freshcrab__subcmd__help__subcmd__hygiene_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab help hygiene commands' commands "$@"
 }
+(( $+functions[_freshcrab__subcmd__help__subcmd__record-verdict_commands] )) ||
+_freshcrab__subcmd__help__subcmd__record-verdict_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help record-verdict commands' commands "$@"
+}
 (( $+functions[_freshcrab__subcmd__help__subcmd__status_commands] )) ||
 _freshcrab__subcmd__help__subcmd__status_commands() {
     local commands; commands=()
@@ -200,6 +229,11 @@ _freshcrab__subcmd__help__subcmd__status_commands() {
 _freshcrab__subcmd__hygiene_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab hygiene commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__record-verdict_commands] )) ||
+_freshcrab__subcmd__record-verdict_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab record-verdict commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__status_commands] )) ||
 _freshcrab__subcmd__status_commands() {
