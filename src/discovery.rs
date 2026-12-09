@@ -2540,6 +2540,7 @@ mod tests {
         /// view shows, never for rows the cap hid.
         shown: std::cell::RefCell<Vec<String>>,
         maintainers: BTreeMap<String, Vec<NamedRole>>,
+        pull_request_project_maintainers: BTreeMap<String, Vec<NamedRole>>,
         project_maintainers: BTreeMap<String, Vec<String>>,
         reviewers: BTreeMap<(String, String), Vec<String>>,
         team_members: BTreeMap<i64, Vec<String>>,
@@ -2556,6 +2557,7 @@ mod tests {
                 gitea: Vec::new(),
                 details: BTreeMap::new(),
                 maintainers: BTreeMap::new(),
+                pull_request_project_maintainers: BTreeMap::new(),
                 project_maintainers: BTreeMap::new(),
                 reviewers: BTreeMap::new(),
                 team_members: BTreeMap::new(),
@@ -2617,6 +2619,14 @@ mod tests {
             Ok(self
                 .maintainers
                 .get(&format!("{project}/{package}"))
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
+            Ok(self
+                .pull_request_project_maintainers
+                .get(project)
                 .cloned()
                 .unwrap_or_default())
         }
