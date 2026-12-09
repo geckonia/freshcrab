@@ -2010,6 +2010,7 @@ mod tests {
             _plan: &UpdatePlan,
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
+            _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
         ) -> Result<Execution, String> {
             Ok(Execution::Completed(CompletedSteps::all(), None))
         }
@@ -5895,6 +5896,7 @@ mod tests {
             plan: &UpdatePlan,
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
+            _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
         ) -> Result<Execution, String> {
             if plan.package == "slow-a" {
                 std::thread::sleep(std::time::Duration::from_secs(1));

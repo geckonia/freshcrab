@@ -47,13 +47,6 @@ type DecideArgs = (
     Option<String>,
 );
 
-/// The `record-verdict` subcommand's args (instance, reference,
-/// role, verdict, grader, grade, touches-secrets, touches-auth,
-/// touches-secrecy, borderline, stamp key), carried from detection
-/// — before the hygiene branch moves `cli.command` — to the
-/// record-verdict arm below, after the config load and dry-run
-/// resolve.
-
 /// The `heartbeat` subcommand's args (target, step, branch project,
 /// gate-stamp tree key, pending filing, instance), carried from
 /// detection — before the hygiene branch moves `cli.command` — to
@@ -67,6 +60,12 @@ type HeartbeatArgs = (
     bool,
     Option<String>,
 );
+/// The `record-verdict` subcommand's args (instance, reference,
+/// role, verdict, grader, grade, touches-secrets, touches-auth,
+/// touches-secrecy, borderline, stamp key), carried from detection
+/// — before the hygiene branch moves `cli.command` — to the
+/// record-verdict arm below, after the config load and dry-run
+/// resolve.
 type RecordVerdictArgs = (
     String,
     String,
