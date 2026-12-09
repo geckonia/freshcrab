@@ -109,7 +109,11 @@ pub const RECLAIM_AFTER_SECS: u64 = 60 * 60;
 /// lock (a long OBS build is working, not stuck). A lock whose
 /// worker recorded a mutating action intent is never auto-reclaimed
 /// into the queue: reclaim parks it for manual handling instead
-/// (see `Queue::reclaim_stale`).
+/// (see `Queue::reclaim_stale`). A lock also carries the content
+/// the holder has produced: the step reached and the artifact refs
+/// (`step`, `progress`), with `progress_at` recording when the
+/// content last changed — the heartbeat refreshes the progress
+/// timestamp, a content report refreshes both.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemLock {
     /// The executor holding the lock (worker id).
@@ -126,6 +130,24 @@ pub struct ItemLock {
     /// parks for manual handling, never auto-retries.
     #[serde(default)]
     pub action_intent: Option<String>,
+    /// The pipeline step the holder has reached (the step names
+    /// the worker and the handoff already use: branch, bump,
+    /// build, validate, file; the review stages use their stage
+    /// names). None when the holder has taken the lock and
+    /// reached no step yet.
+    #[serde(default)]
+    pub step: Option<String>,
+    /// The durable artifact refs the holder has produced (branch
+    /// project, gate-stamp tree key, pending filing): the content
+    /// a re-spawned worker re-verifies instead of redoing. Empty
+    /// when the holder has produced no refs yet.
+    #[serde(default)]
+    pub progress: HandoffProgress,
+    /// When the content last changed (epoch seconds). A lock
+    /// written before this field exists reads as content as old
+    /// as the lock (see `progress_at_secs`).
+    #[serde(default)]
+    pub progress_at: String,
 }
 
 impl ItemLock {
@@ -135,8 +157,13 @@ impl ItemLock {
         ItemLock {
             locked_by: executor.to_string(),
             locked_at: at.clone(),
-            last_progress_at: at,
+            last_progress_at: at.clone(),
             action_intent: None,
+            // Content as old as the lock at take time: no step
+            // reached, no refs produced yet.
+            step: None,
+            progress: HandoffProgress::default(),
+            progress_at: at,
         }
     }
 
@@ -159,8 +186,35 @@ impl ItemLock {
 
     /// Report progress: refresh the progress timestamp, so a
     /// long-running worker is never reclaimed while it reports.
+    /// A bare heartbeat refreshes the progress timestamp only;
+    /// it never advances the content (see `report_content`).
     pub fn heartbeat(&mut self, now: u64) {
         self.last_progress_at = now.to_string();
+    }
+
+    /// Report content: record the step reached and the artifact
+    /// refs produced, refreshing both the progress timestamp and
+    /// the content timestamp. A report is what distinguishes
+    /// "alive" from "advancing": the heartbeat proves liveness,
+    /// the content proves resumability.
+    pub fn report_content(&mut self, step: Option<String>, progress: HandoffProgress, now: u64) {
+        self.step = step;
+        self.progress = progress;
+        let at = now.to_string();
+        self.last_progress_at = at.clone();
+        self.progress_at = at;
+    }
+
+    /// Epoch seconds of the last content change. An unreadable or
+    /// empty value reads as the lock-take time: a lock written
+    /// before this field exists carries content as old as the lock.
+    /// (Fail-closed toward "content as old as the lock", like
+    /// `is_stale` treats an unreadable progress timestamp as no
+    /// progress.)
+    pub fn progress_at_secs(&self) -> u64 {
+        self.progress_at
+            .parse::<u64>()
+            .unwrap_or_else(|_| self.locked_at.parse::<u64>().unwrap_or(0))
     }
 }
 
@@ -359,6 +413,17 @@ impl HandoffProgress {
             gate_stamp_tree: entry.gate_stamp.as_ref().map(|stamp| stamp.tree.clone()),
             pending_filing: entry.pending_filing.is_some(),
         }
+    }
+
+    /// The progress refs the lock carries: the snapshot a
+    /// re-spawned worker re-verifies instead of redoing. The
+    /// escalation-time source for the handoff record — the lock's
+    /// snapshot, not a re-derivation from the entry. Call sites
+    /// switch to this once the lock carries content (leaves 2–3
+    /// wire the producer); until then the entry-derived refs
+    /// (`from_entry`) are the fuller snapshot, so they stay.
+    pub fn from_lock(lock: &ItemLock) -> Self {
+        lock.progress.clone()
     }
 }
 
@@ -7005,6 +7070,60 @@ mod tests {
         // An unreadable timestamp counts as no progress.
         lock.last_progress_at = "garbage".to_string();
         assert!(lock.is_stale(6200));
+    }
+
+    #[test]
+    fn lock_without_content_fields_loads_empty() {
+        // A lock written before the content fields exist loads
+        // with no step, no refs, and content as old as the lock.
+        let old: ItemLock = serde_json::from_str(
+            r#"{"locked_by":"worker-1","locked_at":"1000","last_progress_at":"1000"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.step, None);
+        assert_eq!(old.progress, HandoffProgress::default());
+        assert_eq!(old.progress_at, "");
+        assert_eq!(old.progress_at_secs(), 1000);
+        assert_eq!(old.action_intent, None);
+    }
+
+    #[test]
+    fn lock_content_report_refreshes_progress_at() {
+        let mut lock = ItemLock::new("worker-1", 1000);
+        assert_eq!(lock.progress_at, "1000");
+        assert_eq!(lock.progress_at_secs(), 1000);
+        // A bare heartbeat refreshes the progress timestamp only.
+        lock.heartbeat(1500);
+        assert_eq!(lock.last_progress_at, "1500");
+        assert_eq!(lock.progress_at, "1000");
+        // A content report refreshes both timestamps.
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("build".to_string()), progress.clone(), 2000);
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.last_progress_at, "2000");
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.progress_at_secs(), 2000);
+    }
+
+    #[test]
+    fn handoff_progress_from_lock_is_the_locks_snapshot() {
+        let mut lock = ItemLock::new("worker-1", 1000);
+        assert_eq!(
+            HandoffProgress::from_lock(&lock),
+            HandoffProgress::default()
+        );
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: None,
+            pending_filing: true,
+        };
+        lock.report_content(Some("file".to_string()), progress.clone(), 2000);
+        assert_eq!(HandoffProgress::from_lock(&lock), progress);
     }
 
     #[test]
