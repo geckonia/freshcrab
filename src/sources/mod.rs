@@ -85,6 +85,25 @@ impl ForgeKind {
     pub fn is_inert(&self) -> bool {
         matches!(self, ForgeKind::Jira)
     }
+
+    /// Normalize a login for comparison on this forge: the case
+    /// rule is the forge's identity rule, not a caller choice.
+    /// GitHub, Gitea and GitLab logins are case-insensitive —
+    /// GitHub resolves every casing to the same account, Gitea
+    /// keys accounts on a unique lowercased column, GitLab
+    /// usernames are case-insensitively unique — so both sides
+    /// fold to lowercase before comparing. OBS logins are
+    /// case-sensitive (uniqueness is case-sensitive and the login
+    /// column is byte-exact), so the login is returned unchanged.
+    /// Every other forge compares exactly — the fail-closed
+    /// default, like any unknown one. A false refusal is safe
+    /// noise; a false acceptance is not.
+    pub fn normalize_login(&self, login: &str) -> String {
+        match self {
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::GitLab => login.to_lowercase(),
+            _ => login.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for ForgeKind {
@@ -564,6 +583,18 @@ mod tests {
         assert!(!ForgeKind::GitHub.is_inert());
         assert!(!ForgeKind::GitLab.is_inert());
         assert!(ForgeKind::Jira.is_inert());
+    }
+
+    #[test]
+    fn normalize_login_folds_case_insensitive_forges_only() {
+        assert_eq!(ForgeKind::GitHub.normalize_login("SomeOne"), "someone");
+        assert_eq!(ForgeKind::Gitea.normalize_login("SomeOne"), "someone");
+        assert_eq!(ForgeKind::Obs.normalize_login("SomeOne"), "SomeOne");
+        assert_eq!(ForgeKind::GitLab.normalize_login("SomeOne"), "someone");
+        assert_eq!(ForgeKind::Bugwarden.normalize_login("SomeOne"), "SomeOne");
+        assert_eq!(ForgeKind::Jira.normalize_login("SomeOne"), "SomeOne");
+        assert_eq!(ForgeKind::GitHub.normalize_login("someone"), "someone");
+        assert_eq!(ForgeKind::Obs.normalize_login("someone"), "someone");
     }
 
     #[test]
