@@ -457,6 +457,7 @@ pub fn reviewer_discovery_split(
         obs_user,
         row_limit,
         packages,
+        in_scope,
         &mut discovery,
         &mut |acting_user, summary, leg_discovery| {
             classify_obs(
@@ -486,6 +487,7 @@ pub fn reviewer_discovery_split(
         gitea_user,
         row_limit,
         packages,
+        in_scope,
         &mut discovery,
         &mut |acting_user, summary, leg_discovery| {
             classify_gitea(
@@ -511,19 +513,38 @@ pub fn reviewer_discovery_split(
 /// the list entry may predate a retarget, so a summary target
 /// outside the queue proves nothing — only the fresh detail
 /// target can drop a row, and only when it names a package
-/// outside the set. The split is the strict `split_repository`:
-/// the loose last-segment parse would drop a retargeted row
-/// (`a/b/c` reads as package `c`) or keep one misattributed to
-/// `c` — a malformed target is kept and reads UNKNOWN in
-/// `classify_obs`, never dropped on a guessed segment.
-fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
+/// outside the set. The package is the strict split
+/// (`split_repository`): a well-formed OBS/Gitea target is one
+/// slash (`project/package`); a multi-slash target names no
+/// package and is kept — it classifies UNKNOWN ("not
+/// project/package") instead of being dropped on a guessed
+/// segment. A target naming no package reads `""` and is kept.
+/// GitHub/GitLab targets are nested paths, so they scope on the
+/// last segment instead (`in_scope_nested`).
+pub(crate) fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
     let Some(packages) = packages else {
         return true;
     };
-    match split_repository(repository) {
-        None => true,
-        Some((_, package)) => packages.contains(package),
-    }
+    let Some((_, package)) = split_repository(repository) else {
+        return true;
+    };
+    packages.contains(package)
+}
+
+/// The same scope rule for nested forge paths: a GitHub/GitLab
+/// project path names its project by the last segment
+/// (`last_segment_package`), the way `watched_repository` reads
+/// it — a nested path (`group/sub/project`) matches on
+/// `project`, never bypasses the filter as an unparsable target.
+/// A well-formed two-segment target reads the same package the
+/// strict split reads; a target naming no package reads `""`
+/// and is kept.
+pub(crate) fn in_scope_nested(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
+    let Some(packages) = packages else {
+        return true;
+    };
+    let package = last_segment_package(repository);
+    package.is_empty() || packages.contains(package)
 }
 
 /// One discovery-leg driver, parameterized by forge: the legs
@@ -550,7 +571,10 @@ fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
 /// before the classifier sees its fresh detail target. A dropped
 /// tail row still truncates the leg: its summary may predate a
 /// retarget into scope, so dropping it unproven would read Known
-/// over a contributor row.
+/// over a contributor row. The scope predicate is the caller's:
+/// OBS/Gitea targets are one slash, so the strict split
+/// (`in_scope`); GitHub/GitLab targets are nested paths, so the
+/// last segment (`in_scope_nested`).
 ///
 /// The classifier takes the acting identity as its first argument:
 /// the driver unwraps it, so the closure is never called without
@@ -566,6 +590,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     user: Option<&str>,
     row_limit: usize,
     packages: Option<&BTreeSet<String>>,
+    scope: fn(&str, Option<&BTreeSet<String>>) -> bool,
     discovery: &mut ReviewerDiscovery,
     classify: &mut dyn FnMut(&str, &R, &mut ReviewerDiscovery),
 ) -> LegOutcome {
@@ -600,8 +625,8 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // confirmation stays in the classifier: a row sorted
     // last on a stale summary target still classifies on
     // its fresh detail target when the cap covers it.
-    rows.sort_by_key(|row| !in_scope(row.target_repository(), packages));
-    let (kept, truncated) = cap_leg(rows, row_limit, leg, packages, discovery);
+    rows.sort_by_key(|row| !scope(row.target_repository(), packages));
+    let (kept, truncated) = cap_leg(rows, row_limit, leg, packages, scope, discovery);
     let shown = kept.len();
     for row in kept {
         classify(user, &row, discovery);
@@ -636,6 +661,7 @@ fn cap_leg<R: DiscoveryRow>(
     row_limit: usize,
     leg: &str,
     packages: Option<&BTreeSet<String>>,
+    scope: fn(&str, Option<&BTreeSet<String>>) -> bool,
     discovery: &mut ReviewerDiscovery,
 ) -> (Vec<R>, bool) {
     if row_limit == 0 || rows.len() <= row_limit {
@@ -652,7 +678,7 @@ fn cap_leg<R: DiscoveryRow>(
         None => total,
         Some(packages) => rows
             .iter()
-            .filter(|row| in_scope(row.target_repository(), Some(packages)))
+            .filter(|row| scope(row.target_repository(), Some(packages)))
             .count(),
     };
     let kept: Vec<R> = match packages {
@@ -674,7 +700,7 @@ fn cap_leg<R: DiscoveryRow>(
             let mut kept = Vec::with_capacity(total.min(row_limit.max(in_scope_total)));
             let mut out_kept = 0usize;
             for row in rows {
-                if in_scope(row.target_repository(), Some(packages)) {
+                if scope(row.target_repository(), Some(packages)) {
                     kept.push(row);
                 } else if out_kept < allowance {
                     out_kept += 1;
@@ -1087,7 +1113,7 @@ pub(crate) fn classify_github(
     // no detail fetch stands between the row and its scope. A
     // target naming no package is kept — it cannot be proven
     // irrelevant, so dropping it would be a silent loss.
-    if !in_scope(&row.target, packages) {
+    if !in_scope_nested(&row.target, packages) {
         return;
     }
     // Asked of the user by exact login.
@@ -1177,7 +1203,7 @@ pub(crate) fn classify_gitlab(
     // Scope is decided on the list target — see
     // `classify_github`: only fresh data can drop a row, and the
     // list target is the fresh data here.
-    if !in_scope(&row.target, packages) {
+    if !in_scope_nested(&row.target, packages) {
         return;
     }
     if row.asked_direct.iter().any(|login| login == user)
@@ -3655,6 +3681,43 @@ mod tests {
     }
 
     #[test]
+    fn in_scope_keeps_unparsable_targets() {
+        // A multi-slash target names no package under the strict
+        // split, so it is kept, never dropped on a guessed
+        // segment — `classify_obs` reads it UNKNOWN.
+        let packages: BTreeSet<String> = ["project".to_string()].into_iter().collect();
+        assert!(in_scope("group/sub/project", Some(&packages)));
+        assert!(in_scope("group/sub/other", Some(&packages)));
+        // A two-segment target reads the package.
+        assert!(in_scope("owner/project", Some(&packages)));
+        assert!(!in_scope("owner/repo", Some(&packages)));
+        // A target naming no package is kept, never dropped.
+        assert!(in_scope("", Some(&packages)));
+        assert!(in_scope("devel:foo", Some(&packages)));
+        assert!(in_scope("group//project", Some(&packages)));
+        // Unscoped keeps every row.
+        assert!(in_scope("group/sub/other", None));
+    }
+
+    #[test]
+    fn in_scope_nested_matches_on_the_last_segment() {
+        // A nested GitLab path matches on its project, never
+        // bypasses the filter as an unparsable target.
+        let packages: BTreeSet<String> = ["project".to_string()].into_iter().collect();
+        assert!(in_scope_nested("group/sub/project", Some(&packages)));
+        assert!(!in_scope_nested("group/sub/other", Some(&packages)));
+        // A two-segment target reads the same as the strict split.
+        assert!(in_scope_nested("owner/project", Some(&packages)));
+        assert!(!in_scope_nested("owner/repo", Some(&packages)));
+        // A target naming no package is kept, never dropped.
+        assert!(in_scope_nested("", Some(&packages)));
+        assert!(in_scope_nested("devel:foo", Some(&packages)));
+        assert!(in_scope_nested("group//project", Some(&packages)));
+        // Unscoped keeps every row.
+        assert!(in_scope_nested("group/sub/other", None));
+    }
+
+    #[test]
     fn reviewer_by_group_skipped_even_as_member() {
         let mut source = FakeSource::new();
         let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
@@ -4367,6 +4430,24 @@ mod tests {
     }
 
     #[test]
+    fn classify_gitlab_nested_target_scopes_on_the_last_segment() {
+        // A nested GitLab path scopes on its project: an ask on a
+        // queued project buckets, an ask on any other project does
+        // not — the row never bypasses the filter as unparsable.
+        let packages: BTreeSet<String> = ["project".to_string()].into_iter().collect();
+        let mut row = gitlab_row("alice", &["octocat"], &[]);
+        row.target = "group/sub/project".to_string();
+        let mut discovery = ReviewerDiscovery::default();
+        classify_gitlab("octocat", &row, Some(&packages), &mut discovery);
+        assert_eq!(discovery.bucket_gitlab.len(), 1);
+        let mut other = gitlab_row("alice", &["octocat"], &[]);
+        other.target = "group/sub/other".to_string();
+        let mut discovery = ReviewerDiscovery::default();
+        classify_gitlab("octocat", &other, Some(&packages), &mut discovery);
+        assert!(discovery.bucket_gitlab.is_empty());
+    }
+
+    #[test]
     fn classify_gitlab_closed_row_is_skipped() {
         let mut row = gitlab_row("alice", &["octocat"], &[]);
         row.status = "merged".to_string();
@@ -4412,6 +4493,7 @@ mod tests {
             Some("octocat"),
             1,
             None,
+            in_scope_nested,
             &mut discovery,
             &mut |_user, row: &ReviewRow, leg_discovery| {
                 leg_discovery.bucket_github.push(row.clone());
@@ -4438,6 +4520,7 @@ mod tests {
             Some("octocat"),
             0,
             None,
+            in_scope_nested,
             &mut discovery,
             &mut |_user, _row: &ReviewRow, _leg_discovery| {},
         );
@@ -4462,6 +4545,7 @@ mod tests {
             None,
             0,
             None,
+            in_scope_nested,
             &mut discovery,
             &mut |_user, _row, _leg_discovery| {},
         );
@@ -4482,6 +4566,7 @@ mod tests {
             None,
             0,
             None,
+            in_scope_nested,
             &mut discovery,
             &mut |_user, _row, _leg_discovery| {},
         );
