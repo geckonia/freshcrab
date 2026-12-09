@@ -3272,7 +3272,7 @@ mod tests {
     /// not pass on the canned maintainership.
     #[test]
     fn scmsync_colon_project_reaches_the_gateway_verbatim() {
-        use geectl::gitea::{MaintainerInfo, Maintainership};
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
         let dry = live();
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());

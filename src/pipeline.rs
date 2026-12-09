@@ -52,7 +52,7 @@ use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
-use geectl::obs::BuildResults;
+use geectl::obs::{BuildResults, DevelRecord};
 use geectl::pull_request::{PullRequestBackend, PullRequestClient};
 
 /// The outcome of one pipeline pass: the dispatch counts and the
@@ -410,7 +410,7 @@ pub fn run_pipeline_once(
         // devel-version check above): the check still runs, just
         // under the old name.
         let devel_package = |pkg: &str| match obs.devel_project(FACTORY_PROJECT, pkg) {
-            Ok(Some((_, package))) => Some(package),
+            Ok(Some(record)) => Some(record.package),
             Ok(None) => None,
             Err(e) => {
                 eprintln!("warning: devel package lookup failed for {pkg}: {e}");
@@ -1484,8 +1484,8 @@ fn queued_package_set(
         // otherwise be silently dropped, so the gate fails that
         // package closed instead of filing over it.
         match devel_project_with_retry(&obs, FACTORY_PROJECT, &package) {
-            Ok(Some((_, devel_package))) => {
-                packages.insert(devel_package);
+            Ok(Some(record)) => {
+                packages.insert(record.package);
             }
             Ok(None) => {}
             Err(_) => unresolved.push(package),
@@ -1507,7 +1507,7 @@ fn devel_project_with_retry(
     obs: &geectl::obs::ObsClient,
     project: &str,
     package: &str,
-) -> Result<Option<(String, String)>, GeectlError> {
+) -> Result<Option<DevelRecord>, GeectlError> {
     crate::obs_gateway::retry_transient(|| obs.devel_project(project, package))
 }
 
@@ -2726,7 +2726,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // cannot read its inputs, so it fails closed.
         let (devel_project, devel_package) = match self.obs.devel_project(FACTORY_PROJECT, package)
         {
-            Ok(Some((project, package))) => (project, package),
+            Ok(Some(record)) => (record.project, record.package),
             Ok(None) => {
                 return Ok(GateInput {
                     package: package.to_string(),
@@ -3143,7 +3143,12 @@ impl GateSource for PipelineGateSource<'_, '_> {
 
     fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
         let devel = self.obs.devel_project(FACTORY_PROJECT, package)?;
-        let Some((devel_project, devel_package)) = devel else {
+        let Some(DevelRecord {
+            project: devel_project,
+            package: devel_package,
+            ..
+        }) = devel
+        else {
             // No devel project: nothing builds there. An empty
             // matrix reads NoAnswer, so the dispatcher proceeds to
             // the worker, which escalates NoDevelProject.
@@ -5815,7 +5820,14 @@ mod gate_tests {
         let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
         let obs = geectl::obs::ObsClient::new(http);
         let found = devel_project_with_retry(&obs, "openSUSE:Factory", "foo").unwrap();
-        assert_eq!(found, Some(("devel:foo".to_string(), "foo".to_string())));
+        assert_eq!(
+            found,
+            Some(geectl::obs::DevelRecord {
+                project: "devel:foo".to_string(),
+                package: "foo".to_string(),
+                source: geectl::obs::DevelSource::ObsMeta,
+            })
+        );
         assert_eq!(*http.calls.lock().unwrap(), 2);
     }
 

@@ -235,6 +235,7 @@ impl freshcrab::review_queue::PullRequestSource for FakeSource {
             reviewer,
             team_id: None,
             group: None,
+            event_id: None,
             state: geectl::pull_request::OpinionState::ChangesRequested,
             comment: message.unwrap_or_default().to_string(),
             when: None,
@@ -316,6 +317,7 @@ fn fake_pr(reference: PullRequestRef, status: PullRequestStatus) -> PullRequest 
         },
         reviews: Vec::new(),
         action_count: 1,
+        actions: Vec::new(),
         labels: Vec::new(),
     }
 }
@@ -648,6 +650,7 @@ fn request_changes_stage_posts_once_across_runs() {
         },
         reviews: Vec::new(),
         action_count: 1,
+        actions: Vec::new(),
         labels: Vec::new(),
     };
     // The review is asked of freshcrab, so freshcrab has the
@@ -656,6 +659,7 @@ fn request_changes_stage_posts_once_across_runs() {
         reviewer: "user freshcrab".to_string(),
         team_id: None,
         group: None,
+        event_id: None,
         state: geectl::pull_request::OpinionState::Asked,
         comment: String::new(),
         when: None,

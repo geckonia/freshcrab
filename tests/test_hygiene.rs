@@ -80,7 +80,7 @@ fn search_url_for(package: &str) -> String {
     )
 }
 
-/// The devel-package search URL geectl 0.3.3's delete guard reads
+/// The devel-package search URL the delete guard reads
 /// (search_packages_by_devel_package): the packages naming the
 /// given project/package as their devel package. A literal, like
 /// search_url_for: geectl builds this URL; the test only needs the
@@ -94,6 +94,13 @@ fn devel_package_search_url_for(project: &str, package: &str) -> String {
         package
     )
 }
+
+/// The Factory devel-packages index the delete guard also unions:
+/// a literal, like `devel_package_search_url_for` — no geectl URL
+/// builder exists for it. `broken` is recorded with no devel
+/// project, so the union finds nothing and the delete proceeds.
+const DEVEL_PACKAGES_INDEX_URL: &str =
+    "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages";
 
 /// A repository in a project meta document: (name, architectures,
 /// paths as (project, repository) pairs).
@@ -1285,6 +1292,7 @@ fn execute_cleanup_deletes_due_packages_and_removes_due_repositories() {
             &devel_package_search_url_for("home:alice", "broken"),
             &empty_collection(),
         )
+        .with(DEVEL_PACKAGES_INDEX_URL, "broken\n")
         .with_delete(DELETE_URL, "<status code=\"ok\"/>")
         .with(&meta_url("home:alice"), &alice_meta())
         .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
@@ -1366,6 +1374,7 @@ fn execute_cleanup_records_failures_and_continues() {
             &devel_package_search_url_for("home:alice", "broken"),
             &empty_collection(),
         )
+        .with(DEVEL_PACKAGES_INDEX_URL, "broken\n")
         .with_delete(DELETE_URL, "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
     let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
@@ -1389,6 +1398,7 @@ fn execute_cleanup_repo_project_gone_is_already_gone() {
             &devel_package_search_url_for("home:alice", "broken"),
             &empty_collection(),
         )
+        .with(DEVEL_PACKAGES_INDEX_URL, "broken\n")
         .with_delete(DELETE_URL, "<status code=\"ok\"/>")
         .with_status(&meta_url("home:alice"), 404, "");
     let obs = obs_with_creds(&http);

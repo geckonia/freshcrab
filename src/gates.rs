@@ -14,11 +14,12 @@
 //! area owns all record fields; this module computes verdicts and
 //! the daemon core wires them into the store.
 //!
-//! Geectl floor: the gate consumes 0.3.3-only leaves — the
-//! `changelog validate` target args ([`validate_changelog`]) and
-//! the `pull-request submit` leaf the pool route files through —
-//! so the Cargo requirement (`geectl = "0.3.3"`) is the floor and
-//! cargo refuses anything older. An older geectl has no
+//! Geectl floor: the gate consumes leaves only the required
+//! geectl carries — the `changelog validate` target args
+//! ([`validate_changelog`]) and the `pull-request submit` leaf
+//! the pool route files through — so the Cargo requirement is
+//! the floor and cargo refuses anything older. An older geectl
+//! has no
 //! patch-mention check and no submit leaf, and running the gate
 //! without them would be a silent coverage loss. The build
 //! enforces the floor (the leaves do not exist in older geectl);

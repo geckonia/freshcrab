@@ -13,9 +13,9 @@ use crate::dry_run::DryRun;
 use crate::forward::ReviewerRole;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{
-    GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, Maintainership,
-    PoolResolution,
+    GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution,
 };
+use geectl::maintainership::Maintainership;
 use geectl::obs::{
     ChangeDevelPayload, DeletePayload, FiledRequest, MaintainedInstance, MaintenanceBranchOptions,
     MaintenanceBranchResult, NamedRole, ObsClient, Owner, Request, RequestSearch, RevisionSpec,
@@ -42,8 +42,8 @@ pub(crate) fn is_transient_error(error: &GeectlError) -> bool {
 /// the failure — the caller surfaces it, so a retried read never
 /// hides its diagnostic.
 ///
-/// This stacks on geectl's own GET retry (pinned geectl 0.3.4
-/// retries each GET up to 3 times, 1s/2s/4s backoff): one logical
+/// This stacks on geectl's own GET retry (geectl retries each
+/// GET up to 3 times, 1s/2s/4s backoff): one logical
 /// read can cost up to 12 HTTP attempts, and the outer 100/200 ms
 /// backoff is small next to the inner one. Bounded and fail-safe,
 /// so the layering stands — it is documented here, not hidden.
@@ -350,7 +350,10 @@ impl ObsGateway for GeectlObsGateway<'_> {
         project: &str,
         package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
-        self.obs.devel_project(project, package)
+        // geectl returns the record; the gateway's contract is the pair.
+        self.obs
+            .devel_project(project, package)
+            .map(|record| record.map(|r| (r.project, r.package)))
     }
 
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
