@@ -587,7 +587,7 @@ impl<'a> Dispatcher<'a> {
         // gated/waiting/lock-skipped prefix cannot starve the tail
         // forever: each run resumes where the last scan stopped.
         let batch: Vec<_> = queue
-            .pending_prioritized_rotated(self.config, now)
+            .pending_prioritized_rotated(self.config, now, batch_size)
             .into_iter()
             .take(max_scanned)
             .cloned()
@@ -681,8 +681,13 @@ impl<'a> Dispatcher<'a> {
             // per-fingerprint budget allows, else the escalation
             // with the record) and take the next entry. A Hotfix
             // entry without a record is malformed — the fix work
-            // has no instruction to route — so it records a
-            // skipped outcome and never reaches the worker. While
+            // has no instruction to route — so it escalates to a
+            // human instead of skipping: a skip would re-record
+            // every run while the entry stays pending, and a drop
+            // would silently delete fix work for a graded finding.
+            // The escalation parks the entry, so it is not
+            // re-skipped next cycle. It never reaches the worker.
+            // While
             // an LLM-backend outage is declared the fix work
             // waits: routing would present new LLM work to a down
             // backend, so it skips and stays pending with its
@@ -745,11 +750,25 @@ impl<'a> Dispatcher<'a> {
                         )?;
                     }
                     None => {
-                        report.skipped += 1;
+                        // Malformed input, fail-closed: escalate
+                        // to a human instead of skipping. A skip
+                        // would re-record every run while the entry
+                        // stays pending, and a drop would silently
+                        // delete fix work for a graded finding.
+                        // The escalation parks the entry, so it is
+                        // not re-skipped next cycle.
+                        let reason = "hotfix entry without a handoff record: the fix work has no instruction to route";
+                        queue.escalate_for(
+                            &entry.package,
+                            &entry.instance,
+                            reason,
+                            self.dry_run,
+                        )?;
+                        report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
-                            outcome: "skipped".to_string(),
-                            reason: "hotfix entry without a handoff record: the fix work has no instruction to route".to_string(),
+                            outcome: "escalated".to_string(),
+                            reason: reason.to_string(),
                             sr_id: None,
                             forward: false,
                         });
@@ -2408,7 +2427,12 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_skips_a_hotfix_entry_without_a_handoff() {
+    fn dispatch_escalates_a_hotfix_entry_without_a_handoff() {
+        // A Hotfix entry without a handoff record is malformed
+        // input: it escalates to a human (210-3) instead of
+        // skipping every run while staying pending. The single
+        // skip below is the Routine entry, whose worker stub
+        // returns Skipped.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -2438,15 +2462,20 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 0);
-        assert_eq!(report.skipped, 2);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.skipped, 1);
         assert_eq!(report.outcomes[0].package, "hotfix-pkg");
-        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes[0]
             .reason
             .contains("without a handoff record"));
         assert_eq!(*worker.called.lock().unwrap(), vec!["routine-pkg"]);
         let entry = queue.find("hotfix-pkg").unwrap();
-        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(
+            entry.escalation_reason.as_deref(),
+            Some("hotfix entry without a handoff record: the fix work has no instruction to route")
+        );
         assert!(entry.handoff.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -4002,6 +4031,106 @@ mod tests {
         for outcome in &report.outcomes {
             assert!(decided.contains(outcome.package.as_str()));
         }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+    #[test]
+    fn record_less_hotfix_entry_escalates_once() {
+        // A Hotfix entry without a handoff record is malformed
+        // input: it escalates to a human instead of recording a
+        // skipped outcome every run while staying pending.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(entry("foo", UpdateKind::Hotfix), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(2, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert_eq!(report.outcomes[0].package, "foo");
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(
+            entry.escalation_reason.as_deref(),
+            Some("hotfix entry without a handoff record: the fix work has no instruction to route")
+        );
+        // A second run does not re-skip it: the escalated entry
+        // is no longer pending.
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 0);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.skipped, 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn outage_hotfix_prefix_does_not_starve_routine_behind_the_scan_bound() {
+        // Five record-less Hotfix entries wait out a declared
+        // LLM-backend outage while three Routine entries sit
+        // behind them. Batch size 2, scan bound 4: without the
+        // urgent cap the Hotfix prefix would occupy the whole
+        // bound and no Routine entry would evaluate. With the cap
+        // at the batch size, two Hotfix entries lead and Routine
+        // entries follow within the bound.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for name in ["h1", "h2", "h3", "h4", "h5"] {
+            queue
+                .add(entry(name, UpdateKind::Hotfix), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        for name in ["r1", "r2", "r3"] {
+            queue
+                .add(entry(name, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.declare_llm_outage(now_iso(), 3, &live);
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(2, 20);
+        let gate = StopAllGateSource {
+            inner: allow_gate(),
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        // Two Hotfix entries skip on the outage; two Routine
+        // entries reach the gate inside the scan bound. (A gated
+        // outcome counts toward `skipped` too, like the gate arm.)
+        assert_eq!(report.outcomes.len(), 4);
+        let skipped: Vec<&str> = report
+            .outcomes
+            .iter()
+            .filter(|o| o.outcome == "skipped")
+            .map(|o| o.package.as_str())
+            .collect();
+        assert_eq!(skipped, vec!["h1", "h2"]);
+        let gated: Vec<&str> = report
+            .outcomes
+            .iter()
+            .filter(|o| o.outcome == "gated")
+            .map(|o| o.package.as_str())
+            .collect();
+        assert_eq!(gated, vec!["r1", "r2"]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
