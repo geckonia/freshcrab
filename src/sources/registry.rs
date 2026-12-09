@@ -466,11 +466,22 @@ impl<'a> SourceRegistry<'a> {
     /// stand. The core must pass the scope on every cycle: the
     /// registry never polls unscoped on its own.
     pub fn poll_all(&self, scope: &PollScope) -> PollReport {
+        self.poll_all_scoped(|_| scope.clone())
+    }
+
+    /// Poll every registered source, with the scope the core
+    /// passes per forge: `scope_for` names the scope each forge
+    /// polls in. The core decides scope, the sources only apply
+    /// it — a forge whose vocabulary the watch list cannot name
+    /// (Bugzilla's `product/component` against the OBS
+    /// `project/package` list) polls in the broad scope instead
+    /// of a scope that would drop every row.
+    pub fn poll_all_scoped(&self, scope_for: impl Fn(ForgeKind) -> PollScope) -> PollReport {
         let mut items = Vec::new();
         let mut outcomes = Vec::new();
         for source in &self.sources {
             let description = source.describe();
-            match source.poll(scope) {
+            match source.poll(&scope_for(description.kind)) {
                 Ok(page) => {
                     let count = page.items.len();
                     items.extend(page.items);

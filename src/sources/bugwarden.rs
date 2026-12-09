@@ -21,8 +21,9 @@
 //! matches the operator's quicksearch and one of the pinned open
 //! statuses (`OPEN_STATUSES`), is assigned to one of the
 //! configured assignee emails (Bugzilla `assigned_to`), and falls
-//! within the repositories the daemon core puts in the
-//! `PollScope`. Assignee-only: unassigned bugs do not enter, and
+//! within the broad scope the daemon core passes bugwarden — the
+//! quicksearch is the bug scope, the OBS package list never
+//! filters bugs. Assignee-only: unassigned bugs do not enter, and
 //! every matching bug enters the queue for overview and triage.
 //! No severity, priority, or keyword selection — the queue does
 //! not triage by them, and keywords are empty on most bugs.
@@ -35,13 +36,25 @@ use crate::sources::{
 };
 use serde::Deserialize;
 
-/// The Bugzilla REST base. Only this host is ever read.
-const BUGZILLA_BASE: &str = "https://bugzilla.opensuse.org";
+/// The Bugzilla host the source polls: the label the ingest maps
+/// to the bug record's instance alias, and the instance the bug
+/// handle names. One spelling, shared by the poll, the describe,
+/// and the ingest.
+pub(crate) const BUGZILLA_HOST: &str = "bugzilla.opensuse.org";
 
 /// The open Bugzilla statuses a poll covers. A quicksearch defaults
 /// to open bugs, so the statuses are named explicitly to keep the
-/// poll to what the queue can act on.
-const OPEN_STATUSES: &str = "UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED";
+/// poll to what the queue can act on. The one shared spelling of
+/// the open set: the poll, the ingest's open mapping, and the
+/// status backstop all read this constant, never a second copy.
+pub(crate) const OPEN_STATUSES: &str = "UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED";
+
+/// True when `status` is one of the pinned open Bugzilla statuses:
+/// the ingest's open mapping for a bug, reading the one shared
+/// `OPEN_STATUSES` constant.
+pub(crate) fn is_open_status(status: &str) -> bool {
+    OPEN_STATUSES.split(',').any(|open| open == status)
+}
 
 /// The bug fields one poll reads: exactly the fields a queue item
 /// carries — the identity, the title, the state, the reporter, the
@@ -82,7 +95,7 @@ fn percent_encode(value: &str) -> String {
 /// filter is what keeps sparse matches reachable under the cap.
 fn search_url(search: &str, assignees: &[String], limit: u32) -> String {
     let mut url = format!(
-        "{BUGZILLA_BASE}/rest/bug?quicksearch={}&include_fields={INCLUDE_FIELDS}&bug_status={OPEN_STATUSES}&limit={limit}",
+        "https://{BUGZILLA_HOST}/rest/bug?quicksearch={}&include_fields={INCLUDE_FIELDS}&bug_status={OPEN_STATUSES}&limit={limit}",
         percent_encode(search)
     );
     for assignee in assignees {
@@ -218,8 +231,8 @@ impl ForgeSource for BugwardenSource<'_> {
     fn describe(&self) -> ForgeDescription {
         ForgeDescription {
             kind: ForgeKind::Bugwarden,
-            instance: "bugzilla.opensuse.org".to_string(),
-            label: "bugwarden (bugzilla.opensuse.org)".to_string(),
+            instance: BUGZILLA_HOST.to_string(),
+            label: format!("bugwarden ({BUGZILLA_HOST})"),
         }
     }
 
@@ -312,9 +325,9 @@ impl ForgeSource for BugwardenSource<'_> {
                     continue;
                 }
                 items.push(SourceItem {
-                    handle: bugzilla_handle("bugzilla.opensuse.org", bug.id),
+                    handle: bugzilla_handle(BUGZILLA_HOST, bug.id),
                     forge: ForgeKind::Bugwarden,
-                    instance: "bugzilla.opensuse.org".to_string(),
+                    instance: BUGZILLA_HOST.to_string(),
                     title: bug.summary,
                     author: bug.creator,
                     kind: ItemKind::Bug,
