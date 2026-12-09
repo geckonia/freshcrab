@@ -2951,10 +2951,12 @@ impl GateSource for PipelineGateSource<'_, '_> {
             }
         }
         // Contributor items for this package, from the
-        // reviewer-discovery record's buckets A, B and C: a
-        // bucket-C Gitea PR is a contributor's submission on a
-        // scmsync devel repo awaiting the user's review, so it
-        // gates INCOMING like the OBS buckets do. A bucket item
+        // reviewer-discovery record's buckets A, B, C, GitHub and
+        // GitLab: a bucket-C Gitea PR is a contributor's submission
+        // on a scmsync devel repo awaiting the user's review, and a
+        // GitHub or GitLab bucket item is a contributor's submission
+        // on that forge awaiting the user's review, so they gate
+        // INCOMING like the OBS buckets do. A bucket item
         // names its devel package, so it matches the Factory name
         // or the devel name: comparing to the Factory name only
         // misses renamed devel packages. Only the filing
@@ -2978,6 +2980,8 @@ impl GateSource for PipelineGateSource<'_, '_> {
                             .iter()
                             .chain(instance.bucket_b.iter())
                             .chain(instance.bucket_c.iter())
+                            .chain(instance.bucket_github.iter())
+                            .chain(instance.bucket_gitlab.iter())
                             // An empty package cannot be proven
                             // irrelevant: the target was unparsable,
                             // so the item matches (fails closed) —
@@ -5888,6 +5892,16 @@ mod gate_tests {
     }
 
     fn discovery_record(bucket_c: Vec<ReviewerDiscoveryBucketItem>) -> ReviewerDiscoveryRecord {
+        discovery_record_buckets(Vec::new(), Vec::new(), bucket_c, Vec::new(), Vec::new())
+    }
+
+    fn discovery_record_buckets(
+        bucket_a: Vec<ReviewerDiscoveryBucketItem>,
+        bucket_b: Vec<ReviewerDiscoveryBucketItem>,
+        bucket_c: Vec<ReviewerDiscoveryBucketItem>,
+        bucket_github: Vec<ReviewerDiscoveryBucketItem>,
+        bucket_gitlab: Vec<ReviewerDiscoveryBucketItem>,
+    ) -> ReviewerDiscoveryRecord {
         ReviewerDiscoveryRecord {
             unresolved_devel_packages: Vec::new(),
             recorded_at: "2026-12-02T00:00:00Z".to_string(),
@@ -5896,7 +5910,11 @@ mod gate_tests {
                 user: "scarabeusiv".to_string(),
                 obs_leg: "known".to_string(),
                 gitea_leg: "known".to_string(),
+                bucket_a,
+                bucket_b,
                 bucket_c,
+                bucket_github,
+                bucket_gitlab,
                 complete: true,
                 ..Default::default()
             }],
@@ -6364,6 +6382,172 @@ mod gate_tests {
         );
         let verdict = dispatch_gate(input).unwrap();
         assert_eq!(verdict.kind, GateKind::Incoming);
+    }
+
+    #[test]
+    fn gate_input_includes_github_contributor_items() {
+        // A GitHub contributor item for the package gates INCOMING
+        // like a bucket-C Gitea PR: it is a contributor's submission
+        // awaiting the user's review.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(discovery_record_buckets(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![ReviewerDiscoveryBucketItem {
+                    reference: "github:geckonia/freshcrab#7".to_string(),
+                    package: "foo".to_string(),
+                }],
+                Vec::new(),
+            )),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert_eq!(
+            input.contributor_incoming,
+            vec!["github:geckonia/freshcrab#7".to_string()]
+        );
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::Incoming);
+    }
+
+    #[test]
+    fn gate_input_includes_gitlab_contributor_items() {
+        // A GitLab contributor item for the package gates INCOMING
+        // like a bucket-C Gitea PR: it is a contributor's submission
+        // awaiting the user's review.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(discovery_record_buckets(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![ReviewerDiscoveryBucketItem {
+                    reference: "gitlab:group/sub/foo!7".to_string(),
+                    package: "foo".to_string(),
+                }],
+            )),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert_eq!(
+            input.contributor_incoming,
+            vec!["gitlab:group/sub/foo!7".to_string()]
+        );
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::Incoming);
+    }
+
+    #[test]
+    fn gate_input_ignores_other_package_github_gitlab_items() {
+        // A GitHub or GitLab contributor item for another package
+        // does not gate this filing: the package filter applies to
+        // the forge buckets like it does to buckets A, B and C.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(discovery_record_buckets(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![ReviewerDiscoveryBucketItem {
+                    reference: "github:geckonia/bar#7".to_string(),
+                    package: "bar".to_string(),
+                }],
+                vec![ReviewerDiscoveryBucketItem {
+                    reference: "gitlab:group/sub/bar!7".to_string(),
+                    package: "bar".to_string(),
+                }],
+            )),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(input.contributor_incoming.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
+    }
+
+    #[test]
+    fn gate_github_gitlab_contributor_on_other_instance_does_not_gate_filing() {
+        // A GitHub or GitLab contributor item on a non-filing
+        // instance must not INCOMING-gate a filing on the first:
+        // the instance filter applies to the forge buckets like it
+        // does to buckets A, B and C.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "other".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: "known".to_string(),
+                gitea_leg: "known".to_string(),
+                bucket_github: vec![ReviewerDiscoveryBucketItem {
+                    reference: "github:geckonia/freshcrab#7".to_string(),
+                    package: "foo".to_string(),
+                }],
+                bucket_gitlab: vec![ReviewerDiscoveryBucketItem {
+                    reference: "gitlab:group/sub/foo!7".to_string(),
+                    package: "foo".to_string(),
+                }],
+                complete: true,
+                ..Default::default()
+            }],
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(input.contributor_incoming.is_empty());
+        assert!(input.input_errors.is_empty());
+        assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Proceed);
     }
 
     #[test]
