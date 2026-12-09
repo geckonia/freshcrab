@@ -172,6 +172,16 @@ impl freshcrab::review_queue::PullRequestSource for FakeSource {
         ))
     }
 
+    fn project_maintainers(
+        &self,
+        project: &str,
+    ) -> Result<Vec<geectl::obs::NamedRole>, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no project maintainers answer for {project}"),
+        ))
+    }
+
     fn comment(
         &self,
         reference: &PullRequestRef,

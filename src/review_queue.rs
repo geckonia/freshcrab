@@ -203,13 +203,12 @@
 //! read, not a guess: the maintainers of the target package
 //! (`maintainers(project, package)`, the union of the OBS
 //! `_meta` and git `_maintainership.json` indexes) — a
-//! non-empty list is the package tier (7 days), an empty list
-//! the factory tier (1 day); a failed maintainer read fails
-//! closed and the item is skipped. The project tier (3 days)
-//! is unreachable through this read — the read cannot tell a
-//! project maintainer from a package one — so a
-//! project-maintained package gets the package tier, never a
-//! shorter grace. On Gitea the tier cannot be resolved through
+//! non-empty list is the package tier (7 days); an empty list
+//! falls through to the maintainers of the target project
+//! (`project_maintainers(project)`), whose non-empty list is
+//! the project tier (3 days) and whose empty list is the
+//! factory tier (1 day); a failed maintainer read fails
+//! closed and the item is skipped. On Gitea the tier cannot be resolved through
 //! the existing reads at all, so the record is escalated for a
 //! human instead of acted on. The pull request is re-read right
 //! before acting and must be Open with the exact recorded
@@ -3562,6 +3561,13 @@ pub trait PullRequestSource {
     /// The maintainers of `package` in `project`, as `(name, role)`
     /// pairs (persons and groups flattened).
     fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError>;
+    /// The maintainers of `project` itself, as `(name, role)`
+    /// pairs (persons and groups flattened), through geectl's
+    /// `ObsClient::project_maintainers` — the project owners
+    /// filtered to role `maintainer`. No package entry is in
+    /// the list, so a name here maintains the project or an
+    /// ancestor project.
+    fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError>;
     /// Post a comment on the pull request (step 5), through
     /// geectl's `PullRequestClient::comment`. Returns the created
     /// comment, or `None` in dry-run.
@@ -3654,6 +3660,16 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
             )
         })?;
         obs.maintainers(project, package)
+    }
+
+    fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        let obs = self.obs().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "project maintainers need the OBS arm: this client has no OBS backend",
+            )
+        })?;
+        obs.project_maintainers(project)
     }
 
     fn comment(
@@ -8720,15 +8736,15 @@ pub fn request_changes_on(
 /// the stage posts the triage comment — with the grace period
 /// the owner gets — and records the grace on the record: the
 /// tier resolved from the authority indexes
-/// (`maintainers(project, package)`), the deadline `now` plus
+/// (`maintainers(project, package)`, then
+/// `project_maintainers(project)`), the deadline `now` plus
 /// the tier's days. The tier is a read, not a guess: a
-/// non-empty maintainer list is the package tier (7 days); an
+/// non-empty package-maintainer list is the package tier
+/// (7 days); an empty one falls through to the project read,
+/// whose non-empty list is the project tier (3 days) and whose
 /// empty list is the factory tier (1 day); a failed maintainer
 /// read fails closed and the item is skipped, retried next run.
-/// The project tier (3 days) is unreachable through this read —
-/// the maintainer read cannot tell a project maintainer from a
-/// package one — so a project-maintained package gets the
-/// package tier, never a shorter grace. On Gitea the tier
+/// On Gitea the tier
 /// cannot be resolved through the existing reads at all, so the
 /// record is escalated for a human instead of acted on. A
 /// re-run acts only on change: a comment already recorded for
@@ -8814,16 +8830,15 @@ fn act_accept_trivial_with_scan(
 }
 
 /// Resolve the trivial-fix grace tier for a snapshot from the
-/// authority indexes: the maintainers of the target package.
-/// Returns the tier and its days from the record's
-/// `GracePeriods` (package 7, project 3, factory 1): a
-/// non-empty maintainer list is the package tier, an empty list
-/// the factory tier. The days live in one place — the record's
-/// grace periods — never in stage constants. The project tier
-/// (3 days) is unreachable through this read — the maintainer
-/// read cannot tell a project maintainer from a package one —
-/// so a project-maintained package gets the package tier, never
-/// a shorter grace. The error names why the tier could not be
+/// authority indexes: the maintainers of the target package,
+/// then of the target project. Returns the tier and its days
+/// from the record's `GracePeriods` (package 7, project 3,
+/// factory 1): a non-empty package-maintainer list is the
+/// package tier; an empty one falls through to the project
+/// read, whose non-empty list is the project tier; an empty
+/// project list is the factory tier. The days live in one
+/// place — the record's grace periods — never in stage
+/// constants. The error names why the tier could not be
 /// resolved: a target that does not split into project/package,
 /// or a failed maintainer read. Both fail closed in the caller.
 fn resolve_grace_tier(
@@ -8839,10 +8854,18 @@ fn resolve_grace_tier(
     };
     match source.maintainers(project, package) {
         Ok(maintainers) => {
-            if maintainers.is_empty() {
-                Ok(("factory", grace_periods.factory_maintainer_days))
-            } else {
-                Ok(("package", grace_periods.package_maintainer_days))
+            if !maintainers.is_empty() {
+                return Ok(("package", grace_periods.package_maintainer_days));
+            }
+            match source.project_maintainers(project) {
+                Ok(project_maintainers) => {
+                    if project_maintainers.is_empty() {
+                        Ok(("factory", grace_periods.factory_maintainer_days))
+                    } else {
+                        Ok(("project", grace_periods.project_maintainer_days))
+                    }
+                }
+                Err(e) => Err(format!("project maintainer read failed: {e}")),
             }
         }
         Err(e) => Err(format!("maintainer read failed: {e}")),
@@ -10972,6 +10995,7 @@ mod tests {
         diff_answers: Vec<(String, Result<String, GeectlError>)>,
         build_answers: Vec<(String, Result<BuildResults, GeectlError>)>,
         maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
+        project_maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
         comments_answers: Vec<(String, Vec<ReviewComment>)>,
         obs_request_answers: Vec<(u64, Result<Request, GeectlError>)>,
         whoami_login: String,
@@ -11016,6 +11040,7 @@ mod tests {
                 diff_answers: Vec::new(),
                 build_answers: Vec::new(),
                 maintainers_answers: Vec::new(),
+                project_maintainers_answers: Vec::new(),
                 comments_answers: Vec::new(),
                 obs_request_answers: Vec::new(),
                 whoami_login: "freshcrab".to_string(),
@@ -11122,6 +11147,16 @@ mod tests {
         ) -> Self {
             self.maintainers_answers
                 .push((format!("{project}/{package}"), answer));
+            self
+        }
+
+        fn with_project_maintainers(
+            mut self,
+            project: &str,
+            answer: Result<Vec<NamedRole>, GeectlError>,
+        ) -> Self {
+            self.project_maintainers_answers
+                .push((project.to_string(), answer));
             self
         }
 
@@ -11266,6 +11301,22 @@ mod tests {
             Err(GeectlError::new(
                 ErrorKind::NotFound,
                 format!("fake source has no maintainers answer for {key}"),
+            ))
+        }
+
+        fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
+            let key = project.to_string();
+            for (stored, answer) in &self.project_maintainers_answers {
+                if *stored == key {
+                    return match answer {
+                        Ok(maintainers) => Ok(maintainers.clone()),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("fake source has no project maintainers answer for {key}"),
             ))
         }
 
@@ -19864,7 +19915,8 @@ mod tests {
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_maintainers("devel:foo", "foo", Ok(vec![]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -19888,6 +19940,44 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("factory"));
         assert_eq!(record.grace_until.as_deref(), Some("87400"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_starts_project_grace_when_no_package_maintainers() {
+        let path = tmp_path("accept-project");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert!(source.posted()[0]
+            .1
+            .body
+            .contains("grace: the owner has 3 days (project maintainer)"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_tier.as_deref(), Some("project"));
+        assert_eq!(record.grace_until.as_deref(), Some("260200"));
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -21864,6 +21954,48 @@ mod tests {
                 Err(GeectlError::new(
                     geectl::error::ErrorKind::NotFound,
                     "no such package",
+                )),
+            );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "triaged");
+        assert!(record.grace_until.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_skips_when_project_maintainer_read_fails() {
+        let path = tmp_path("accept-project-maint-fail");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![]))
+            .with_project_maintainers(
+                "devel:foo",
+                Err(GeectlError::new(
+                    geectl::error::ErrorKind::NotFound,
+                    "no such project",
                 )),
             );
         let mut store = Queue::open(&path).unwrap();
