@@ -2143,7 +2143,14 @@ impl Queue {
     /// prefix per scan is capped at `urgent_cap`: urgent entries
     /// past the cap go behind the rotated Routine tail, so a
     /// persistent urgent skip prefix cannot occupy the whole scan
-    /// bound and starve Routine work.
+    /// bound and starve Routine work. A zero `urgent_cap` counts
+    /// as 1: otherwise every urgent entry would trail Routine,
+    /// inverting urgency. Entries past the cap trail the whole
+    /// Routine tail, so with a long Routine list they sit outside
+    /// the dispatcher's scan bound (twice the batch size) until
+    /// the head drains out of pending and promotes them; with a
+    /// short Routine list they fill the leftover bound slots
+    /// instead of being dropped.
     /// `pending_prioritized()` itself is unrotated.
     pub fn pending_prioritized_rotated(
         &self,
@@ -2151,6 +2158,12 @@ impl Queue {
         now: u64,
         urgent_cap: usize,
     ) -> Vec<&QueueEntry> {
+        // A zero cap would invert urgency: every urgent entry
+        // would trail Routine (see the split below). The only
+        // caller passes a batch size clamped to at least 1;
+        // clamp here too so a future zero-cap caller cannot
+        // invert.
+        let urgent_cap = urgent_cap.max(1);
         let pending = self.pending_prioritized(config, now);
         let (urgent, routine): (Vec<&QueueEntry>, Vec<&QueueEntry>) =
             pending.into_iter().partition(|e| {
@@ -7664,6 +7677,86 @@ mod tests {
         // leads and the third Hotfix entry still trails.
         q.set_scan_cursor(Some("h2".to_string()));
         assert_eq!(order(&q, &config), vec!["h1", "h2", "r1", "r2", "r3", "h3"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_prioritized_rotated_zero_cap_counts_as_one() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "h1", UpdateKind::Hotfix);
+        add_entry(&mut q, "h2", UpdateKind::Hotfix);
+        add_entry(&mut q, "r1", UpdateKind::Routine);
+        let config = crate::config::Config::default();
+        let order = |q: &Queue, config: &crate::config::Config, cap: usize| {
+            q.pending_prioritized_rotated(config, 0, cap)
+                .iter()
+                .map(|e| e.package.clone())
+                .collect::<Vec<_>>()
+        };
+        // A zero cap would put every urgent entry behind Routine;
+        // it counts as 1 instead: one Hotfix entry leads, the
+        // other trails the Routine tail like a cap of 1.
+        assert_eq!(order(&q, &config, 0), vec!["h1", "r1", "h2"]);
+        assert_eq!(order(&q, &config, 0), order(&q, &config, 1));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_prioritized_rotated_urgent_tail_promotes_as_head_drains() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "h1", UpdateKind::Hotfix);
+        add_entry(&mut q, "h2", UpdateKind::Hotfix);
+        add_entry(&mut q, "h3", UpdateKind::Hotfix);
+        add_entry(&mut q, "r1", UpdateKind::Routine);
+        add_entry(&mut q, "r2", UpdateKind::Routine);
+        add_entry(&mut q, "r3", UpdateKind::Routine);
+        let config = crate::config::Config::default();
+        let order = |q: &Queue, config: &crate::config::Config| {
+            q.pending_prioritized_rotated(config, 0, 2)
+                .iter()
+                .map(|e| e.package.clone())
+                .collect::<Vec<_>>()
+        };
+        // The capped head leads, the Routine tail follows, the
+        // urgent trailer waits behind it — outside the
+        // dispatcher's scan bound (twice the cap) while Routine
+        // is long, without starving Routine.
+        assert_eq!(order(&q, &config), vec!["h1", "h2", "r1", "r2", "r3", "h3"]);
+        // The head drains as its entries leave pending (dispatch
+        // or escalation spends their attempts), promoting the
+        // trailer into the head — the wait self-resolves.
+        q.set_status("h1", "done", &live()).unwrap();
+        q.set_status("h2", "done", &live()).unwrap();
+        assert_eq!(order(&q, &config), vec!["h3", "r1", "r2", "r3"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_prioritized_rotated_urgent_tail_shares_leftover_slots() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "h1", UpdateKind::Hotfix);
+        add_entry(&mut q, "h2", UpdateKind::Hotfix);
+        add_entry(&mut q, "h3", UpdateKind::Hotfix);
+        add_entry(&mut q, "r1", UpdateKind::Routine);
+        let config = crate::config::Config::default();
+        let order = |q: &Queue, config: &crate::config::Config| {
+            q.pending_prioritized_rotated(config, 0, 2)
+                .iter()
+                .map(|e| e.package.clone())
+                .collect::<Vec<_>>()
+        };
+        // With a short Routine tail the urgent trailer fills the
+        // leftover scan slots instead of being dropped: the
+        // dispatcher's bound of twice the cap (4 here) still
+        // reaches it, so a short Routine tail cannot starve it.
+        assert_eq!(order(&q, &config), vec!["h1", "h2", "r1", "h3"]);
+        assert_eq!(order(&q, &config).len(), 4);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
