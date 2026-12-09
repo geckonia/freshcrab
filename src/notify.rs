@@ -1813,6 +1813,7 @@ mod tests {
     fn notify_blocked_package_item_links_sr_then_package() {
         let mut entry = QueueEntry {
             package: "foo".to_string(),
+            instance: String::new(),
             factory_version: "1".to_string(),
             upstream_version: "2".to_string(),
             source: String::new(),

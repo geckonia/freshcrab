@@ -619,6 +619,16 @@ impl HandoffDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub package: String,
+    /// The review instance this entry's work belongs to (the forge
+    /// instance the graded record came from, e.g. `default`): the
+    /// entry identity is (package, instance), so two fix-work
+    /// entries for the same package on different instances are
+    /// different work items and never collapse onto one entry (see
+    /// `matches_work_item`). Empty for entries the fix-work router
+    /// did not stamp -- every Routine entry and every queue file
+    /// written before this field existed, which load with "".
+    #[serde(default)]
+    pub instance: String,
     pub factory_version: String,
     pub upstream_version: String,
     /// The collector that confirmed the upstream version.
@@ -872,6 +882,7 @@ impl QueueEntry {
         let now = now_iso();
         QueueEntry {
             package: package.to_string(),
+            instance: String::new(),
             factory_version: factory_version.to_string(),
             upstream_version: upstream_version.to_string(),
             source: source.to_string(),
@@ -893,6 +904,33 @@ impl QueueEntry {
             created_at: now.clone(),
             updated_at: now,
         }
+    }
+
+    /// Whether this entry is the same work item as the (package,
+    /// instance) pair: the same package, and the same instance --
+    /// except an entry with no instance ("", every entry the
+    /// fix-work router did not stamp, including all legacy queue
+    /// files) matches any instance for the package, and a pair
+    /// with no instance matches any entry for the package. Two
+    /// Hotfix entries for the same package with different
+    /// non-empty instances are different work items and never
+    /// collide. This is the enqueue / pre-check / load identity:
+    /// `Queue::add`, the fix-work router pre-check, and `compact`
+    /// all key on it, so a second instance's fix work never
+    /// refreshes away the first's, and a Routine entry never
+    /// coexists with fix work for the same package.
+    pub fn matches_work_item(&self, package: &str, instance: &str) -> bool {
+        self.package == package
+            && (self.instance.is_empty() || instance.is_empty() || self.instance == instance)
+    }
+
+    /// Whether this entry is exactly the (package, instance) pair:
+    /// the same package and the same instance, no wildcard. The
+    /// dispatcher and submitter act on the entry they hold, so
+    /// their lookups match strictly -- an empty instance matches
+    /// only entries with no instance.
+    pub fn matches_identity(&self, package: &str, instance: &str) -> bool {
+        self.package == package && self.instance == instance
     }
 
     /// Attach the CVE ids this entry fixes (security entries).
@@ -1152,30 +1190,32 @@ impl std::fmt::Display for QueueError {
 
 impl std::error::Error for QueueError {}
 
-/// One entry per package: keep the most recently updated entry for
-/// each package (latest `updated_at`, later position wins ties).
-/// Order follows first appearance, so a compacted file stays stable.
+/// One entry per work item: keep the most recently updated entry
+/// for each (package, instance) identity (latest `updated_at`,
+/// later position wins ties). Two Hotfix entries for the same
+/// package on different instances are different work items (see
+/// `QueueEntry::matches_work_item`) and both survive; a Routine
+/// entry and a Hotfix entry for the same package collide, so the
+/// newer wins. Order follows first appearance, so a compacted
+/// file stays stable.
 fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
-    use std::collections::HashMap;
-    let mut best: HashMap<&str, usize> = HashMap::new();
-    let mut order: Vec<&str> = Vec::new();
-    for (i, e) in entries.iter().enumerate() {
-        let key = e.package.as_str();
-        let ts = e.updated_at.parse::<u64>().unwrap_or(0);
-        match best.get(key) {
-            Some(&j) => {
-                let prev = entries[j].updated_at.parse::<u64>().unwrap_or(0);
+    let mut kept: Vec<QueueEntry> = Vec::new();
+    for entry in entries {
+        let at = kept
+            .iter()
+            .position(|kept| kept.matches_work_item(&entry.package, &entry.instance));
+        match at {
+            Some(at) => {
+                let prev = kept[at].updated_at.parse::<u64>().unwrap_or(0);
+                let ts = entry.updated_at.parse::<u64>().unwrap_or(0);
                 if ts >= prev {
-                    best.insert(key, i);
+                    kept[at] = entry;
                 }
             }
-            None => {
-                best.insert(key, i);
-                order.push(key);
-            }
+            None => kept.push(entry),
         }
     }
-    order.iter().map(|key| entries[best[key]].clone()).collect()
+    kept
 }
 
 /// One dispatcher decision (issue #40, component 7): the outcome
@@ -1515,10 +1555,10 @@ impl Queue {
                 .map_err(|e| QueueError(format!("invalid queue file {}: {e}", self.path)))?
         };
         // Compact duplicates: a file can hold several entries for one
-        // package. Keep the most recently updated entry per package
-        // (latest `updated_at`, later position wins ties) and drop the
-        // rest, so the file converges to one entry per package on the
-        // next save.
+        // package. Keep the most recently updated entry per work
+        // item (latest `updated_at`, later position wins ties) and
+        // drop the rest, so the file converges to one entry per work
+        // item on the next save.
         self.entries = compact(store.entries);
         // The same for review records: one record per (instance, ref).
         self.reviews = repair_review_records(compact_review_records(store.reviews));
@@ -1655,9 +1695,35 @@ impl Queue {
         Ok(())
     }
 
-    /// Return the entry for `package`, or None.
+    /// The error for a lookup that found no entry for the
+    /// (package, instance) pair. The instance is named only when
+    /// one was given, so the legacy package-only callers keep
+    /// their exact message.
+    fn no_entry_error(package: &str, instance: &str) -> QueueError {
+        if instance.is_empty() {
+            QueueError(format!("no queue entry for package {package:?}"))
+        } else {
+            QueueError(format!(
+                "no queue entry for package {package:?} (instance {instance:?})"
+            ))
+        }
+    }
+
+    /// Return the entry for `package`, or None. Matches the first
+    /// entry for the package with no instance (see `find_for`):
+    /// callers that hold an instance-carrying entry use that
+    /// instead, so they never act on another instance's entry.
     pub fn find(&self, package: &str) -> Option<&QueueEntry> {
-        self.entries.iter().find(|e| e.package == package)
+        self.find_for(package, "")
+    }
+
+    /// Return the entry for the (package, instance) pair, or None.
+    /// Matches strictly (see `QueueEntry::matches_identity`): an
+    /// empty instance matches only entries with no instance.
+    pub fn find_for(&self, package: &str, instance: &str) -> Option<&QueueEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.matches_identity(package, instance))
     }
 
     /// True when a task for `package` is already pending or running.
@@ -1665,16 +1731,42 @@ impl Queue {
     /// entry (blocked / done) exists for a package, `find` would return
     /// that one and miss a later pending duplicate.
     pub fn in_flight(&self, package: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.package == package && (e.status == "pending" || e.status == "in_progress"))
+        self.in_flight_for(package, "")
+    }
+
+    /// True when a task for the (package, instance) work item is
+    /// already pending or running. Keys on the work-item identity
+    /// (see `QueueEntry::matches_work_item`): a pending Hotfix
+    /// entry for another instance does not count, and a pending
+    /// Routine entry (no instance) counts for every instance.
+    pub fn in_flight_for(&self, package: &str, instance: &str) -> bool {
+        self.entries.iter().any(|e| {
+            e.matches_work_item(package, instance)
+                && (e.status == "pending" || e.status == "in_progress")
+        })
     }
 
     /// Set the status of the entry for `package`. In dry-run, prints what
-    /// it WOULD set and changes nothing.
+    /// it WOULD set and changes nothing. Matches the entry with no
+    /// instance (see `set_status_for`).
     pub fn set_status(
         &mut self,
         package: &str,
+        status: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.set_status_for(package, "", status, dry_run)
+    }
+
+    /// Set the status of the entry for the (package, instance)
+    /// pair. Matches strictly (see `QueueEntry::matches_identity`),
+    /// so the dispatcher acting on the entry it holds never marks
+    /// another instance's entry done. In dry-run, prints what it
+    /// WOULD set and changes nothing.
+    pub fn set_status_for(
+        &mut self,
+        package: &str,
+        instance: &str,
         status: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
@@ -1690,8 +1782,8 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.status = status.to_string();
         // A terminal transition drops the pending filing: an
         // escalated, done, or blocked entry must never file past
@@ -1729,9 +1821,10 @@ impl Queue {
     /// ([`ErrorKind::AuthFailed`]) is returned as an error instead:
     /// with rotated or expired credentials every candidate would
     /// otherwise be skipped one by one and the run would exit 0 with
-    /// an empty batch. When an entry for the package already exists
-    /// (done, blocked, or escalated), it is refreshed in place instead
-    /// of pushing a duplicate — one entry per package, always.
+    /// an empty batch. When an entry for the same work item already
+    /// exists (done, blocked, or escalated), it is refreshed in place
+    /// instead of pushing a duplicate — one entry per work item,
+    /// always (see `QueueEntry::matches_work_item`).
     ///
     /// In dry-run, the dedup rules are still evaluated and the decision is
     /// printed (would-enqueue / would-skip + reason), but nothing is
@@ -1742,7 +1835,7 @@ impl Queue {
         dedup: DedupChecks<'_>,
         dry_run: &DryRun,
     ) -> Result<Option<QueueEntry>, GeectlError> {
-        if self.in_flight(&entry.package) {
+        if self.in_flight_for(&entry.package, &entry.instance) {
             dry_run.note(&format!(
                 "would-skip {}: task already in flight",
                 entry.package
@@ -1757,7 +1850,11 @@ impl Queue {
         // refreshes an escalated Hotfix entry the same way: the
         // dead fix work is replaced by the new grade's, since no
         // handoff decision unparks the old one.
-        if let Some(existing) = self.entries.iter().find(|e| e.package == entry.package) {
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|e| e.matches_work_item(&entry.package, &entry.instance))
+        {
             // Same update by rpmvercmp, not by spelling: "1.01" vs
             // "1.1" stays parked instead of re-escalating.
             // `compare_evr` (not raw `rpmvercmp`) because it is the
@@ -1842,12 +1939,16 @@ impl Queue {
             UpdateKind::Hotfix => " (hotfix)",
             UpdateKind::Routine => "",
         };
-        // One entry per package: when an entry already exists (done,
-        // blocked, or escalated — not in flight, or `in_flight` above
-        // would have skipped), refresh it in place instead of pushing
-        // a duplicate. A duplicate pending entry would also make
-        // `set_status` act on the wrong (first) entry.
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.package == entry.package) {
+        // One entry per work item: when an entry already exists (done,
+        // blocked, or escalated — not in flight, or `in_flight_for`
+        // above would have skipped), refresh it in place instead of
+        // pushing a duplicate. A duplicate pending entry would also
+        // make `set_status` act on the wrong (first) entry.
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_work_item(&entry.package, &entry.instance))
+        {
             if !dry_run.allow(&format!(
                 "update {} {} -> {} (source: {}){kind_suffix}",
                 entry.package, entry.factory_version, entry.upstream_version, entry.source
@@ -1859,6 +1960,10 @@ impl Queue {
             existing.source = entry.source;
             existing.target = entry.target;
             existing.kind = entry.kind;
+            // The refresh carries the incoming identity: a Hotfix
+            // refresh stamps the entry with its instance, and a
+            // Routine refresh clears the stamp the entry had.
+            existing.instance = entry.instance.clone();
             // A refresh is a new update: the old assignment, attempt
             // count, and per-source states belong to the old version.
             existing.lock = None;
@@ -2100,14 +2205,30 @@ impl Queue {
         sr_id: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.mark_filed_for(package, "", sr_id, dry_run)
+    }
+
+    /// Mark the entry for the (package, instance) pair filed with
+    /// the submit-request id: the entry goes `done`, its lock and
+    /// pending filing clear. Matches strictly (see
+    /// `QueueEntry::matches_identity`), so the submitter marks the
+    /// entry whose filing landed, never another instance's entry
+    /// for the same package.
+    pub fn mark_filed_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        sr_id: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("record filed SR {sr_id} for {package}")) {
             return Ok(());
         }
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.sr_id = Some(sr_id.to_string());
         entry.status = "done".to_string();
         entry.lock = None;
@@ -2130,14 +2251,28 @@ impl Queue {
         filing: PendingFiling,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.record_pending_filing_for(package, "", filing, dry_run)
+    }
+
+    /// Record the filing for the (package, instance) pair.
+    /// Matches strictly (see `QueueEntry::matches_identity`), so a
+    /// filing (or its retry backoff) lands on the entry that built
+    /// it, never another instance's entry for the same package.
+    pub fn record_pending_filing_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        filing: PendingFiling,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("record pending filing for {package}")) {
             return Ok(());
         }
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         // An active backoff survives a fresh handoff: the worker
         // rebuilt the filing while the submitter's retry was still
         // waiting, so recording the fresh filing must not clear the
@@ -2174,10 +2309,27 @@ impl Queue {
     /// dry-run, logs the would-do and changes nothing, like every
     /// other queue mutator.
     pub fn clear_pending_filing(&mut self, package: &str, dry_run: &DryRun) -> bool {
+        self.clear_pending_filing_for(package, "", dry_run)
+    }
+
+    /// Drop the pending filing for the (package, instance) pair
+    /// without filing it. Matches strictly (see
+    /// `QueueEntry::matches_identity`), so clearing one
+    /// instance's stale filing never drops another's.
+    pub fn clear_pending_filing_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> bool {
         if !dry_run.allow(&format!("clear pending filing for {package}")) {
             return false;
         }
-        match self.entries.iter_mut().find(|e| e.package == package) {
+        match self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        {
             Some(entry) => {
                 let had = entry.pending_filing.is_some();
                 entry.pending_filing = None;
@@ -2295,7 +2447,21 @@ impl Queue {
         reason: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.escalate_with_handoff(package, reason, None, dry_run)
+        self.escalate_for(package, "", reason, dry_run)
+    }
+
+    /// Escalate the entry for the (package, instance) pair.
+    /// Matches strictly (see `QueueEntry::matches_identity`), so
+    /// the dispatcher escalates the entry it holds, never another
+    /// instance's entry for the same package.
+    pub fn escalate_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        reason: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.escalate_with_handoff_for(package, instance, reason, None, dry_run)
     }
 
     /// Escalate with the handoff record the worker left: the reason
@@ -2312,7 +2478,24 @@ impl Queue {
         handoff: Option<HandoffRecord>,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        let at = self.entries.iter().position(|e| e.package == package);
+        self.escalate_with_handoff_for(package, "", reason, handoff, dry_run)
+    }
+
+    /// Escalate with the handoff record the worker left, for the
+    /// (package, instance) pair. Matches strictly (see
+    /// `QueueEntry::matches_identity`).
+    pub fn escalate_with_handoff_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        reason: &str,
+        handoff: Option<HandoffRecord>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(package, instance));
         if !dry_run.allow(&format!("escalate {package}: {reason}")) {
             // Dry-run: the entry is unchanged, but the notification
             // the escalation would have sent is still previewed —
@@ -2326,7 +2509,7 @@ impl Queue {
             }
             return Ok(());
         }
-        let at = at.ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        let at = at.ok_or_else(|| Self::no_entry_error(package, instance))?;
         let entry = &mut self.entries[at];
         entry.status = "escalated".to_string();
         // An escalated entry keeps no pending filing: the human
@@ -2364,6 +2547,21 @@ impl Queue {
         handoff: HandoffRecord,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.record_stuck_handoff_for(package, "", handoff, dry_run)
+    }
+
+    /// Park a stuck worker's handoff on the entry for the
+    /// (package, instance) pair. Matches strictly (see
+    /// `QueueEntry::matches_identity`), so a stuck handoff parks
+    /// on the entry that produced it, never another instance's
+    /// entry for the same package.
+    pub fn record_stuck_handoff_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        handoff: HandoffRecord,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!(
             "park stuck handoff for {package} at step {} (attempt {})",
             handoff.step, handoff.attempt
@@ -2373,8 +2571,8 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.status = "pending".to_string();
         entry.lock = None;
         // A parked entry keeps no pending filing: the re-spawn
@@ -2477,15 +2675,15 @@ impl Queue {
     /// through the dry-run guard, so in dry-run it only records the
     /// would-do. Returns how many entries were reset.
     pub fn reset_stale_in_progress(&mut self, dry_run: &DryRun) -> Result<usize, QueueError> {
-        let stranded: Vec<String> = self
+        let stranded: Vec<(String, String)> = self
             .entries
             .iter()
             .filter(|e| e.status == "in_progress")
-            .map(|e| e.package.clone())
+            .map(|e| (e.package.clone(), e.instance.clone()))
             .collect();
         let count = stranded.len();
-        for package in &stranded {
-            self.set_status(package, "pending", dry_run)?;
+        for (package, instance) in &stranded {
+            self.set_status_for(package, instance, "pending", dry_run)?;
         }
         Ok(count)
     }
@@ -2509,14 +2707,30 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.lock_entry_for(package, "", executor, now, dry_run)
+    }
+
+    /// Take the assignment lock on the entry for the (package,
+    /// instance) pair. Matches strictly (see
+    /// `QueueEntry::matches_identity`), so the dispatcher locks
+    /// the entry it dispatches, never another instance's entry
+    /// for the same package.
+    pub fn lock_entry_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        executor: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("lock {package} for {executor}")) {
             return Ok(());
         }
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.status != "pending" && entry.status != "in_progress" {
             return Err(QueueError(format!(
                 "cannot lock {package}: entry is {}",
@@ -2576,14 +2790,26 @@ impl Queue {
     /// Idempotent: an unlocked entry stays unlocked. Errors when
     /// there is no such entry.
     pub fn unlock_entry(&mut self, package: &str, dry_run: &DryRun) -> Result<(), QueueError> {
+        self.unlock_entry_for(package, "", dry_run)
+    }
+
+    /// Release the assignment lock on the entry for the (package,
+    /// instance) pair. Matches strictly (see
+    /// `QueueEntry::matches_identity`).
+    pub fn unlock_entry_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("unlock {package}")) {
             return Ok(());
         }
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.lock = None;
         entry.updated_at = now_iso();
         Ok(())
@@ -2686,6 +2912,22 @@ impl Queue {
         state: SourceState,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.set_source_state_for(package, "", source, state, dry_run)
+    }
+
+    /// Record a per-source state on the entry for the (package,
+    /// instance) pair. Matches strictly (see
+    /// `QueueEntry::matches_identity`), so a sweep records states
+    /// on the Routine entry it covers, never a Hotfix entry for
+    /// the same package.
+    pub fn set_source_state_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        source: &str,
+        state: SourceState,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!(
             "record source {source} state {state:?} for {package}"
         )) {
@@ -2694,8 +2936,8 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.source_states.insert(source.to_string(), state);
         entry.updated_at = now_iso();
         Ok(())
@@ -2803,14 +3045,26 @@ impl Queue {
     /// there is no entry for the package. In dry-run, logs the
     /// would-do and changes nothing.
     pub fn clear_wait_state(&mut self, package: &str, dry_run: &DryRun) -> Result<(), QueueError> {
+        self.clear_wait_state_for(package, "", dry_run)
+    }
+
+    /// Clear the wait state on the entry for the (package,
+    /// instance) pair. Matches strictly (see
+    /// `QueueEntry::matches_identity`).
+    pub fn clear_wait_state_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("clear wait state for {package}")) {
             return Ok(());
         }
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.wait = None;
         entry.updated_at = now_iso();
         Ok(())
@@ -3134,6 +3388,215 @@ mod tests {
             )
             .unwrap()
             .is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    fn hotfix_entry(package: &str, instance: &str) -> QueueEntry {
+        let mut entry = QueueEntry::new(
+            package,
+            "",
+            "",
+            "obs:42",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        entry.instance = instance.to_string();
+        entry
+    }
+
+    #[test]
+    fn matches_work_item_truth_table() {
+        let routine = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        // No instance matches any instance for the package.
+        assert!(routine.matches_work_item("foo", ""));
+        assert!(routine.matches_work_item("foo", "github:example"));
+        assert!(!routine.matches_work_item("bar", "github:example"));
+        let hotfix = hotfix_entry("foo", "github:example");
+        assert!(hotfix.matches_work_item("foo", ""));
+        assert!(hotfix.matches_work_item("foo", "github:example"));
+        assert!(!hotfix.matches_work_item("foo", "gitlab:example"));
+        assert!(!hotfix.matches_work_item("bar", "github:example"));
+        assert!(hotfix.matches_identity("foo", "github:example"));
+        assert!(!hotfix.matches_identity("foo", ""));
+        assert!(!hotfix.matches_identity("foo", "gitlab:example"));
+    }
+
+    #[test]
+    fn add_second_instance_hotfix_coexists() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        let second = q
+            .add(
+                hotfix_entry("foo", "gitlab:example"),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(second.is_some());
+        let foos: Vec<&QueueEntry> = q.entries().iter().filter(|e| e.package == "foo").collect();
+        assert_eq!(foos.len(), 2);
+        assert!(foos.iter().any(|e| e.instance == "github:example"));
+        assert!(foos.iter().any(|e| e.instance == "gitlab:example"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_routine_does_not_coexist_with_hotfix() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        // A Routine entry (no instance) collides with the pending
+        // Hotfix entry: the update waits for the fix work.
+        assert!(q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_file(&path);
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        // And the reverse: fix work waits for a pending Routine entry.
+        assert!(q
+            .add(
+                hotfix_entry("foo", "github:example"),
+                DedupChecks::none(),
+                &live()
+            )
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_same_instance_hotfix_refreshes_in_place() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.set_status_for("foo", "github:example", "done", &live())
+            .unwrap();
+        // A new grade for the same instance refreshes the done
+        // entry in place instead of pushing a duplicate.
+        let refreshed = q
+            .add(
+                hotfix_entry("foo", "github:example"),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_some());
+        let foos: Vec<&QueueEntry> = q.entries().iter().filter(|e| e.package == "foo").collect();
+        assert_eq!(foos.len(), 1);
+        assert_eq!(foos[0].instance, "github:example");
+        assert_eq!(foos[0].status, "pending");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_status_for_marks_only_its_instance() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.add(
+            hotfix_entry("foo", "gitlab:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.set_status_for("foo", "gitlab:example", "done", &live())
+            .unwrap();
+        assert_eq!(
+            q.find_for("foo", "github:example").unwrap().status,
+            "pending"
+        );
+        assert_eq!(q.find_for("foo", "gitlab:example").unwrap().status, "done");
+        // The package-only lookup matches no instance: it no
+        // longer returns another instance's entry.
+        assert!(q.find("foo").is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compact_keeps_both_instances() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.add(
+            hotfix_entry("foo", "gitlab:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        // A load compacts the file: both instances survive, because
+        // they are different work items.
+        let q = Queue::open(&path).unwrap();
+        let foos: Vec<&QueueEntry> = q.entries().iter().filter(|e| e.package == "foo").collect();
+        assert_eq!(foos.len(), 2);
         let _ = fs::remove_file(&path);
     }
 
