@@ -96,7 +96,7 @@ fn project_path(mr: &GitLabMergeRequest) -> String {
 /// The host for a forges-entry instance label: a bare host, the
 /// `gitlab.com` default, or a full base URL
 /// (`https://<host>/api/v4`), reduced to the host so the instance
-/// key stays one spelling. The host is lowercased after stripping:
+/// key stays one spelling. The host is lowercased before stripping:
 /// host names are case-insensitive, so `GitLab.COM` is the cloud
 /// host, not a differently-cased instance key. Mirrors the GitHub
 /// spelling (which additionally maps the cloud API host). Only
@@ -105,12 +105,15 @@ fn project_path(mr: &GitLabMergeRequest) -> String {
 /// upgrading it to https.
 pub(crate) fn normalize_host(host: &str) -> String {
     let host = host.trim();
-    let host = host.strip_prefix("https://").unwrap_or(host);
-    let host = host.trim_end_matches('/');
-    // Lowercase before the suffix strip and the match, so a
-    // differently-cased spelling reduces the same way.
+    // Lowercase before the scheme strip and the suffix strip, so
+    // a case-variant `Https://` label strips the same way as
+    // `https://`: it reaches the cloud host instead of surviving
+    // with its scheme and being rejected as an `http://` label by
+    // the poll guard.
     let host = host.to_lowercase();
-    let host = host.strip_suffix("/api/v4").unwrap_or(&host);
+    let host = host.strip_prefix("https://").unwrap_or(host.as_str());
+    let host = host.trim_end_matches('/');
+    let host = host.strip_suffix("/api/v4").unwrap_or(host);
     let host = host.trim_end_matches('/');
     match host {
         "" | "gitlab" | "gitlab.com" => "gitlab.com".to_string(),
@@ -991,6 +994,12 @@ mod tests {
         // cloud label is the cloud host, not a second instance.
         assert_eq!(normalize_host("GitLab.COM"), "gitlab.com");
         assert_eq!(normalize_host("GITLAB.EXAMPLE.COM"), "gitlab.example.com");
+        // A case-variant scheme strips the same way: the label
+        // reaches the cloud host instead of surviving with its
+        // scheme and being rejected as an `http://` label.
+        assert_eq!(normalize_host("Https://gitlab.com"), "gitlab.com");
+        assert_eq!(normalize_host("HTTPS://GITLAB.COM"), "gitlab.com");
+        assert_eq!(normalize_host("Http://gitlab.com"), "http://gitlab.com");
         // An `http://` label is never silently upgraded: it keeps
         // its scheme, and the poll guard rejects it explicitly.
         assert_eq!(
