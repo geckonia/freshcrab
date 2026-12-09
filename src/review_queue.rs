@@ -6610,7 +6610,9 @@ pub struct FixWorkRouteReport {
     pub already_routed: usize,
     /// FIXABLE records with no fix work to route: terminal
     /// records (the submission is gone, so there is nothing to
-    /// fix) and records with no readable package.
+    /// fix), records with no readable package, and records with
+    /// no stamp key (the verdict cannot match the routed marker
+    /// until a key is recorded).
     pub deferred: usize,
     /// FIXABLE records the queue refused to enqueue (an
     /// in-flight race between the pre-check and the add).
@@ -6650,7 +6652,10 @@ pub struct FixWorkRouteReport {
 /// fix runs once per grade, and a repeat FIXABLE under the
 /// same key is the same content, not a new arrival. A record
 /// with no readable package defers: without a package there
-/// is nothing to enqueue. The finding text itself is not on
+/// is nothing to enqueue. A record with no stamp key defers the
+/// same way: the marker guard needs Some on both sides, so a None-key
+/// record would re-route every cycle after each completion — it waits
+/// until a verdict with a key is recorded. The finding text itself is not on
 /// the record (the staged grade's finding is cleared when the
 /// verdict is recorded), so the handoff names the submission
 /// and the stamp key that pins the reviewed content; the worker
@@ -6692,6 +6697,18 @@ pub fn route_hotfix_fix_work(
                     report.already_routed += 1;
                     return None;
                 }
+            }
+            // A record with no stamp key never matches the routed
+            // marker: the guard above needs Some on both sides, and
+            // the marker write after a routing stores the same None.
+            // Without this deferral the record re-routes every cycle
+            // after each completion. A None key only arrives from a
+            // pre-key queue file (record_verdict always stores Some),
+            // so the record waits until a verdict with a key is
+            // recorded.
+            if record.stamp_key.is_none() {
+                report.deferred += 1;
+                return None;
             }
             let package = record
                 .signal_snapshot
@@ -12269,6 +12286,37 @@ mod tests {
             .find(|record| record.reference == "obs:42")
             .unwrap();
         assert_eq!(record.fix_work_routed_key, Some("a".repeat(64)));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_defers_a_fixable_record_with_no_stamp_key() {
+        // A FIXABLE record with no stamp key — as loaded from a
+        // pre-key queue file — never matches the routed marker, so
+        // without the deferral it re-routes every cycle after each
+        // completion. It defers until a verdict with a key is
+        // recorded, and no entry is enqueued on either cycle.
+        let path = tmp_path("fix-work-defers-no-stamp-key");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = fixable_record("obs:42", "foo");
+        record.stamp_key = None;
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(store.find("foo").is_none());
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.deferred, 1);
+        assert!(store.find("foo").is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
