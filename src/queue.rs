@@ -2947,7 +2947,11 @@ impl Queue {
     /// is still `pending` (the worker transitions it to
     /// `in_progress` after locking), so a worker that dies
     /// between the lock and the transition strands a reclaimable
-    /// lock on a `pending` entry. Each reclaim goes through the
+    /// lock on a `pending` entry. Reclaim is scoped by (package,
+    /// instance): each reclaimable lock acts on its own entry via
+    /// `escalate_for` / `set_status_for`, so a stale lock on one
+    /// instance never touches another instance's entry for the
+    /// same package. Each reclaim goes through the
     /// dry-run guard. Returns what happened (in dry-run the report
     /// is all zeros: nothing was requeued or parked, only planned).
     pub fn reclaim_stale(
@@ -2955,7 +2959,7 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<ReclaimReport, QueueError> {
-        let reclaimable: Vec<(String, Option<String>)> = self
+        let reclaimable: Vec<(String, String, Option<String>)> = self
             .entries
             .iter()
             .filter(|e| e.status == "in_progress" || e.status == "pending")
@@ -2963,15 +2967,22 @@ impl Queue {
                 e.lock
                     .as_ref()
                     .filter(|lock| lock.reclaimable(now))
-                    .map(|lock| (e.package.clone(), lock.action_intent.clone()))
+                    .map(|lock| {
+                        (
+                            e.package.clone(),
+                            e.instance.clone(),
+                            lock.action_intent.clone(),
+                        )
+                    })
             })
             .collect();
         let mut report = ReclaimReport::default();
-        for (package, intent) in reclaimable {
+        for (package, instance, intent) in reclaimable {
             match intent {
                 Some(intent) => {
-                    self.escalate(
+                    self.escalate_for(
                         &package,
+                        &instance,
                         &format!("reclaimed with unreconciled action intent: {intent}"),
                         dry_run,
                     )?;
@@ -2980,7 +2991,7 @@ impl Queue {
                     }
                 }
                 None => {
-                    self.set_status(&package, "pending", dry_run)?;
+                    self.set_status_for(&package, &instance, "pending", dry_run)?;
                     if dry_run.live() {
                         report.requeued += 1;
                     }
@@ -7299,6 +7310,110 @@ mod tests {
             .unwrap()
             .contains("file SR 1401757 for foo"));
         assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_requeues_only_its_instance() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.add(
+            hotfix_entry("foo", "gitlab:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.set_status_for("foo", "github:example", "in_progress", &live())
+            .unwrap();
+        q.set_status_for("foo", "gitlab:example", "in_progress", &live())
+            .unwrap();
+        // Only the github lock is old enough to reclaim; the
+        // gitlab lock was taken recently.
+        q.lock_entry_for("foo", "github:example", "worker-1", 1000, &live())
+            .unwrap();
+        q.lock_entry_for("foo", "gitlab:example", "worker-2", 4000, &live())
+            .unwrap();
+        let report = q.reclaim_stale(4600, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 1,
+                parked: 0
+            }
+        );
+        let stale = q.find_for("foo", "github:example").unwrap();
+        assert_eq!(stale.status, "pending");
+        assert!(stale.lock.is_none());
+        let fresh = q.find_for("foo", "gitlab:example").unwrap();
+        assert_eq!(fresh.status, "in_progress");
+        assert!(fresh.lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_parks_only_its_instance() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.add(
+            hotfix_entry("foo", "gitlab:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.set_status_for("foo", "github:example", "in_progress", &live())
+            .unwrap();
+        q.set_status_for("foo", "gitlab:example", "in_progress", &live())
+            .unwrap();
+        q.lock_entry_for("foo", "github:example", "worker-1", 1000, &live())
+            .unwrap();
+        q.lock_entry_for("foo", "gitlab:example", "worker-2", 4000, &live())
+            .unwrap();
+        // No `record_action_intent_for` exists: attach the intent
+        // to the stale lock directly.
+        let at = q
+            .entries
+            .iter()
+            .position(|e| e.matches_identity("foo", "github:example"))
+            .unwrap();
+        q.entries[at].lock.as_mut().unwrap().action_intent =
+            Some("file SR 1401757 for foo".to_string());
+        let report = q.reclaim_stale(4600, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 0,
+                parked: 1
+            }
+        );
+        let parked = q.find_for("foo", "github:example").unwrap();
+        assert_eq!(parked.status, "escalated");
+        assert!(parked
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("file SR 1401757 for foo"));
+        assert!(parked.lock.is_none());
+        let other = q.find_for("foo", "gitlab:example").unwrap();
+        assert_eq!(other.status, "in_progress");
+        assert!(other.lock.is_some());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
