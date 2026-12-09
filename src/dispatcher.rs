@@ -182,6 +182,8 @@ pub struct DispatchReport {
     /// Entries parked with a handoff record for re-spawn with
     /// context (the LLM-side takeover).
     pub stuck: usize,
+    /// Entries whose filing the submitter held in testing mode.
+    pub held: usize,
     /// Daily SR cap remaining after this run.
     pub cap_remaining: u32,
     pub outcomes: Vec<DispatchEntryOutcome>,
@@ -234,6 +236,10 @@ pub struct Dispatcher<'a> {
     worker: &'a dyn WorkerRunner,
     config: &'a Config,
     dry_run: &'a DryRun,
+    /// Testing mode, snapshotted at construction: the dispatcher is
+    /// built fresh every pipeline run, so the per-cycle mode is the
+    /// snapshot — it never changes under a running dispatcher.
+    testing: bool,
     gate_source: &'a dyn GateSource,
 }
 
@@ -242,12 +248,14 @@ impl<'a> Dispatcher<'a> {
         worker: &'a dyn WorkerRunner,
         config: &'a Config,
         dry_run: &'a DryRun,
+        testing: bool,
         gate_source: &'a dyn GateSource,
     ) -> Self {
         Dispatcher {
             worker,
             config,
             dry_run,
+            testing,
             gate_source,
         }
     }
@@ -619,6 +627,7 @@ impl<'a> Dispatcher<'a> {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            held: 0,
             cap_remaining: remaining_cap,
             outcomes: Vec::new(),
         };
@@ -857,7 +866,10 @@ impl<'a> Dispatcher<'a> {
                     entry.target.maintenance_route(),
                     MaintenanceRoute::Obs { .. }
                 );
-            if remaining_cap == 0 && sr_bound {
+            // A testing run files nothing, so the cap never stops
+            // it: the worker must still run and hand the filing
+            // over, or the submitter has nothing to hold.
+            if remaining_cap == 0 && sr_bound && !self.testing {
                 report.skipped += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -1468,11 +1480,22 @@ impl<'a> Dispatcher<'a> {
                         // The handoff spends one of the remaining cap:
                         // the submitter files it in the same pipeline
                         // run. A Gitea pull request is not an SR and
-                        // spends nothing. No stop fires here: an OBS
-                        // filing can only reach the handoff while the
-                        // cap has room — SR-bound entries skip at the
-                        // top of the loop once it is exhausted.
-                        if filing.kind != "maintenance-gitea" {
+                        // spends nothing. No stop fires here in a live
+                        // run: an OBS filing can only reach the
+                        // handoff while the cap has room — SR-bound
+                        // entries skip at the top of the loop once it
+                        // is exhausted.
+                        // A testing filing spends none of the daily
+                        // SR cap: it is held, never filed. The entry
+                        // is marked testing as the filing is recorded,
+                        // so a crash after the handoff cannot lose the
+                        // hold — the submitter re-reads the mark, it
+                        // does not infer it from the run's mode. A
+                        // filing on an entry already marked testing
+                        // spends nothing either: the submitter holds
+                        // it in a live run too, so spending cap for
+                        // it would understate the remaining cap.
+                        if !self.testing && !entry.testing && filing.kind != "maintenance-gitea" {
                             remaining_cap = remaining_cap.saturating_sub(1);
                         }
                         queue.record_pending_filing_for(
@@ -1481,6 +1504,13 @@ impl<'a> Dispatcher<'a> {
                             filing,
                             self.dry_run,
                         )?;
+                        if self.testing {
+                            queue.mark_testing_for(
+                                &entry.package,
+                                &entry.instance,
+                                self.dry_run,
+                            )?;
+                        }
                         let reason = if plan.target.is_leap() {
                             "maintenance update ready to file".to_string()
                         } else {
@@ -2097,7 +2127,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.planned, 1);
@@ -2141,7 +2171,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(1, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let first = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(first.outcomes[0].package, "a-pkg");
         // "b-pkg" was the batch tail but never evaluated (the batch
@@ -2194,7 +2224,7 @@ mod tests {
             inner: allow_gate(),
             fail_auth_for: "b-pkg".to_string(),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(
             err.to_string().contains("authentication rejected"),
@@ -2237,7 +2267,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.planned, 2);
@@ -2310,7 +2340,7 @@ mod tests {
         };
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 1);
         assert_eq!(report.skipped, 1);
@@ -2355,7 +2385,7 @@ mod tests {
         };
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 2);
         assert!(worker.called.lock().unwrap().is_empty());
@@ -2395,7 +2425,7 @@ mod tests {
         };
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 1);
         assert_eq!(report.escalated, 0);
@@ -2412,7 +2442,7 @@ mod tests {
         let worker = RecordingWorker {
             called: Mutex::new(Vec::new()),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 0);
         assert_eq!(report.escalated, 1);
@@ -2459,7 +2489,7 @@ mod tests {
         };
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 0);
         assert_eq!(report.escalated, 1);
@@ -2499,7 +2529,7 @@ mod tests {
         };
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 0);
         assert_eq!(report.skipped, 1);
@@ -2547,7 +2577,7 @@ mod tests {
         };
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 3);
         assert!(worker.called.lock().unwrap().is_empty());
@@ -2591,7 +2621,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(2, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // Concurrency 2: only two of the three entries dispatched.
         assert_eq!(report.dispatched, 2);
@@ -2625,7 +2655,7 @@ mod tests {
             ..config(4, 20)
         };
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.planned, 2);
@@ -2664,7 +2694,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 1);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // First dispatch parks both with handoff records: the LLM
         // re-spawn takes them, so no escalation is recorded yet.
@@ -2731,7 +2761,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.skipped, 1);
@@ -2809,7 +2839,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "gated");
@@ -2858,7 +2888,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "waiting");
@@ -2907,7 +2937,7 @@ mod tests {
             fail_gate_for: Some("foo".to_string()),
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
@@ -2954,7 +2984,7 @@ mod tests {
             kind: ErrorKind::NetworkError,
             error: "transport error".to_string(),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
@@ -3005,7 +3035,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
@@ -3048,7 +3078,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.outcomes[0].outcome, "gated");
@@ -3089,7 +3119,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         // CheckFailed is a "gated" outcome for this package, not a
         // run failure: the gate could not read foo's inputs, so foo
         // waits for the next run — one unreadable package must not
@@ -3139,7 +3169,7 @@ mod tests {
             fail_gate_for: Some("foo".to_string()),
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         // A gate that errors skips this package, never the batch:
         // foo's unreadable input records "skipped" and bar still
         // runs — and parks stuck on its own unproven gate.
@@ -3197,7 +3227,7 @@ mod tests {
             inner: allow_gate(),
             fail_auth_for: "foo".to_string(),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(
             err.to_string().contains("authentication rejected"),
@@ -3243,7 +3273,7 @@ mod tests {
             kind: ErrorKind::AuthFailed,
             error: "unauthorized".to_string(),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(
             err.to_string().contains("authentication rejected"),
@@ -3290,7 +3320,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: Some("foo".to_string()),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // First dispatch parks bar stuck; baz waits for the next
         // run: bar spent the one slot.
@@ -3350,7 +3380,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(2, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(
             err.to_string().contains("authentication rejected"),
@@ -3457,7 +3487,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "waiting");
@@ -3505,7 +3535,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 0);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.planned, 1);
@@ -3547,7 +3577,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 0);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.skipped, 1);
@@ -3606,7 +3636,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.skipped, 1);
@@ -3663,7 +3693,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 0);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.skipped, 1);
@@ -3706,7 +3736,7 @@ mod tests {
             kind: ErrorKind::NetworkError,
             error: "transport error\nforged ledger line".to_string(),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
@@ -3766,7 +3796,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "waiting");
@@ -3819,7 +3849,7 @@ mod tests {
             },
             delay: std::time::Duration::from_secs(2),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let start = now_unix();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
@@ -3894,7 +3924,7 @@ mod tests {
             },
             delay: std::time::Duration::from_secs(2),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "waiting");
@@ -3952,7 +3982,7 @@ mod tests {
             fail_gate_for: Some("bar".to_string()),
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // foo parks stuck on the devel-version read failure; bar's
         // gate then skips bar, and the run completes.
@@ -4013,7 +4043,7 @@ mod tests {
         let gate = StopAllGateSource {
             inner: allow_gate(),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 4);
         assert!(
@@ -4054,7 +4084,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(2, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.escalated, 1);
         assert_eq!(report.skipped, 0);
@@ -4111,7 +4141,7 @@ mod tests {
         let gate = StopAllGateSource {
             inner: allow_gate(),
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // Two Hotfix entries skip on the outage; two Routine
         // entries reach the gate inside the scan bound. (A gated
@@ -4165,7 +4195,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         dispatcher
             .record_outcome(
                 &mut queue,
@@ -4219,7 +4249,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let err = dispatcher
             .record_outcome(
                 &mut queue,
@@ -4270,7 +4300,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes.len(), 1);
@@ -4317,7 +4347,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes.len(), 1);
@@ -4374,7 +4404,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "stuck");
@@ -4443,7 +4473,7 @@ mod tests {
             fail_gate_for: None,
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "stuck");
@@ -4498,7 +4528,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert!(report.outcomes.is_empty());
@@ -4548,7 +4578,7 @@ mod tests {
         // unproven gates, and nothing files.
         let cfg = config(4, 1);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // First dispatch parks both stuck; the cap is not consumed
         // by a park, and nothing files.
@@ -4599,7 +4629,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 0);
@@ -4642,7 +4672,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(format!("{err}").contains("authentication rejected"));
         // bar was never reached: the batch stopped at foo — the
@@ -4687,7 +4717,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         let err = format!("{err}");
         assert!(err.contains("Gitea authentication rejected"), "{err}");
@@ -4731,7 +4761,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         assert!(format!("{err}").contains("authentication rejected"));
         // The retry fired on the abort path — and the recorded
@@ -4769,7 +4799,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let _err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         // The retry fired on the abort path; the recorded event
         // did not.
@@ -4805,7 +4835,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let _err = dispatcher.dispatch(&mut queue, None).unwrap_err();
         // The retry fired on the abort path; the escalation
         // recorded during this run did not (its save failed).
@@ -4846,7 +4876,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The stranded entry was reset to pending, dispatched,
         // and parked stuck — not lost.
@@ -4889,7 +4919,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.stuck, 1);
@@ -4928,7 +4958,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.planned, 1);
         // Dry-run plans the lock and takes none: no lock, no
@@ -4979,7 +5009,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // foo is skipped, not stolen; bar parks stuck.
         assert_eq!(report.dispatched, 1);
@@ -5037,7 +5067,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "stuck");
@@ -5089,7 +5119,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The park happens in the reclaim before the batch is
         // taken, so it is not a batch outcome: the report counts
@@ -5132,7 +5162,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(queue.find("foo").unwrap().status, "in_progress");
@@ -5170,7 +5200,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // First dispatch parks the failure with its handoff record;
         // the re-spawn hits the same unknown, so it escalates.
@@ -5227,7 +5257,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // First dispatch parks the failure with its handoff record;
         // the re-spawn hits the same unknown, so it escalates.
@@ -5269,7 +5299,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 0);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.filed, 0);
@@ -5322,7 +5352,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 1);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         // The cap skip records an outcome now (see
@@ -5367,7 +5397,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // First dispatch parks stuck on the unproven gate; the
         // re-spawn hits the same unknown, so it escalates.
@@ -5411,7 +5441,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // First dispatch parks stuck; the re-spawn hits the same
         // unknown, so it escalates.
@@ -5454,7 +5484,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -5509,7 +5539,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // First dispatch parks stuck on the unproven gate; the
         // re-spawn hits the same unknown, so it escalates.
@@ -5560,7 +5590,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
@@ -5657,7 +5687,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
@@ -5699,7 +5729,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
@@ -5737,7 +5767,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
@@ -5762,7 +5792,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap();
@@ -5827,7 +5857,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         // Disk-full: the queue dir is removed after open, so the
         // immediate save after the escalation recording fails. A
         // read-only dir does not fail the save for a root runner,
@@ -5905,7 +5935,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         // The batch takes a second before slow-b locks: slow-a's
         // worker run sleeps, then slow-b's worker panics, stranding
         // slow-b's lock like a crash mid-batch. The panic is caught
@@ -5975,7 +6005,7 @@ mod tests {
             fail_gate_for: Some("bar".to_string()),
             stop_for: None,
         };
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.skipped, 1);
@@ -6027,7 +6057,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let mut report = DispatchReport {
             dispatched: 0,
             filed: 0,
@@ -6037,6 +6067,7 @@ mod tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            held: 0,
             cap_remaining: 20,
             outcomes: Vec::new(),
         };
@@ -6169,7 +6200,7 @@ mod tests {
         let worker = StuckWorker;
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 1);
         let record = queue.find("foo").unwrap().handoff.as_ref().unwrap();
@@ -6179,6 +6210,233 @@ mod tests {
             (3500..=3600).contains(&remaining),
             "remainder {remaining} is not the fresh lock window"
         );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A worker that hands back a filing ready to file: the seam
+    /// the testing-mode cap/mark tests drive the dispatcher through.
+    struct ReadyWorker;
+
+    impl WorkerRunner for ReadyWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            WorkerOutcome::ReadyToFile {
+                plan: UpdatePlan {
+                    package: entry.package.clone(),
+                    factory_version: entry.factory_version.clone(),
+                    upstream_version: entry.upstream_version.clone(),
+                    source: "repology".to_string(),
+                    devel_project: Some("devel:languages:python".to_string()),
+                    devel_package: Some(entry.package.clone()),
+                    branch_project: Some("home:alice:branches:devel:languages:python".to_string()),
+                    kind: UpdateKind::Routine,
+                    target: Target::Factory,
+                    changes_entry: "- Update to 2.0.".to_string(),
+                    description: "Update to 2.0.".to_string(),
+                    cves: Vec::new(),
+                    cve_regression_test: None,
+                },
+                filing: PendingFiling {
+                    kind: "submit".to_string(),
+                    source_project: "home:alice:branches:devel:languages:python".to_string(),
+                    source_packages: vec![entry.package.clone()],
+                    target_project: "devel:languages:python".to_string(),
+                    target_releaseproject: None,
+                    description: "Update to 2.0.".to_string(),
+                    changes_entry: "- Update to 2.0.".to_string(),
+                    cves: Vec::new(),
+                    tree: "tree".to_string(),
+                    gitea_owner: None,
+                    gitea_repo: None,
+                    gitea_head: None,
+                    gitea_base: None,
+                    gitea_title: None,
+                    retry_after: None,
+                },
+                ocr_verdict: None,
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_testing_ready_to_file_marks_and_keeps_cap() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker;
+        // Daily cap 1: a live filing would spend it.
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, true, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.cap_remaining, 1);
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        // The dispatcher marks the entry; the submitter counts the
+        // hold, so the dispatcher holds nothing itself.
+        assert_eq!(report.held, 0);
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_some());
+        assert!(found.testing);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_live_ready_to_file_spends_cap_and_leaves_unmarked() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker;
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.cap_remaining, 0);
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        assert_eq!(report.held, 0);
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_some());
+        assert!(!found.testing);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_live_marked_entry_keeps_cap_for_its_held_filing() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        // Marked in an earlier testing run: the submitter will hold
+        // this filing, so the handoff must not spend the cap.
+        queue.mark_testing_for("foo", "", &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker;
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.cap_remaining, 1);
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_some());
+        assert!(found.testing);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_testing_runs_past_spent_cap() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("filed-pkg", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.mark_filed("filed-pkg", "1400001", &live).unwrap();
+        assert_eq!(queue.srs_filed_today(), 1);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker;
+        // Daily cap 1, already spent by the filed entry: a live run
+        // would skip foo, but a testing run files nothing, so the
+        // worker must still run and hand the filing over to hold.
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, true, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.cap_remaining, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_some());
+        assert!(found.testing);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_live_skips_past_spent_cap() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("filed-pkg", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.mark_filed("filed-pkg", "1400001", &live).unwrap();
+        assert_eq!(queue.srs_filed_today(), 1);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker;
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.cap_remaining, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(report.outcomes[0].reason, "daily SR cap reached");
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_none());
+        assert!(!found.testing);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -6235,7 +6493,7 @@ mod tests {
         let worker = StuckWorker;
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.stuck, 1);
@@ -6286,7 +6544,7 @@ mod tests {
         let gate = allow_gate();
         for run in 1..=3usize {
             let mut queue = Queue::open(&path).unwrap();
-            let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
             let report = dispatcher.dispatch(&mut queue, None).unwrap();
             assert_eq!(report.stuck, 1, "run {run}");
             if run < 3 {
@@ -6326,7 +6584,7 @@ mod tests {
         let gate = allow_gate();
         for _ in 0..3 {
             let mut queue = Queue::open(&path).unwrap();
-            let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
             dispatcher.dispatch(&mut queue, None).unwrap();
             assert!(queue.llm_backend_outage().is_none());
             assert_eq!(queue.llm_outage_packages().len(), 1);
@@ -6362,7 +6620,7 @@ mod tests {
         let gate = allow_gate();
         for _ in 0..3 {
             let mut queue = Queue::open(&path).unwrap();
-            let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
             dispatcher.dispatch(&mut queue, None).unwrap();
             assert!(queue.llm_backend_outage().is_none());
             assert_eq!(queue.llm_outage_packages().len(), 1);
@@ -6410,7 +6668,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 3);
         assert_eq!(report.escalated, 0);
@@ -6458,7 +6716,7 @@ mod tests {
         let worker = StuckWorker;
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 3);
         let outage = queue.llm_backend_outage().expect("outage declared");
@@ -6504,7 +6762,7 @@ mod tests {
                 ..config(4, 20)
             };
             let gate = allow_gate();
-            let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
             let report = dispatcher.dispatch(&mut queue, None).unwrap();
             assert_eq!(
                 report.stuck,
@@ -6562,7 +6820,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(queue.find("bar").unwrap().status, "done");
@@ -6621,7 +6879,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.stuck, 1);
         assert!(queue.llm_backend_outage().is_some());
@@ -6680,7 +6938,7 @@ mod tests {
         let worker = EscalatedWithoutHandoffWorker;
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.escalated, 1);
         assert!(queue.llm_backend_outage().is_some());
@@ -6745,7 +7003,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         // First run: the probe is foo, which parks stuck on the
         // gate failure — the outage stays declared.
         let report = dispatcher.dispatch(&mut queue, None).unwrap();

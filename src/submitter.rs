@@ -108,6 +108,10 @@ pub struct SubmitterReport {
     pub direct_filed: usize,
     pub direct_planned: usize,
     pub direct_skipped: usize,
+    /// Filings held in testing mode (work is real, nothing filed):
+    /// counted apart from `direct_skipped`, so a held filing is
+    /// visible in the counts instead of reading as a skip.
+    pub direct_held: usize,
     pub forwards_evaluated: usize,
     pub forwards_filed: usize,
     pub forwards_planned: usize,
@@ -137,7 +141,7 @@ pub struct SubmitterReport {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubmitterEntryOutcome {
     pub package: String,
-    /// `filed`, `planned`, `skipped`, or `escalated`.
+    /// `filed`, `planned`, `skipped`, `escalated`, or `held`.
     pub outcome: String,
     /// Why (for skipped/escalated), or the SR id (for filed).
     pub reason: String,
@@ -162,6 +166,7 @@ pub fn run_submitter(
     acting_login: Option<&str>,
     filing_instance: Option<&str>,
     dry_run: &DryRun,
+    testing: bool,
 ) -> Result<SubmitterReport, GeectlError> {
     let mut report = SubmitterReport::default();
     run_direct_filings(
@@ -171,6 +176,7 @@ pub fn run_submitter(
         acting_login,
         filing_instance,
         dry_run,
+        testing,
         &mut report,
     )?;
     run_forward_evaluations(
@@ -180,6 +186,7 @@ pub fn run_submitter(
         acting_login,
         filing_instance,
         dry_run,
+        testing,
         &mut report,
     )?;
     Ok(report)
@@ -209,6 +216,7 @@ enum FileOutcome {
     AuthFailed { forge: &'static str },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_direct_filings(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -216,6 +224,7 @@ fn run_direct_filings(
     acting_login: Option<&str>,
     filing_instance: Option<&str>,
     dry_run: &DryRun,
+    testing: bool,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
     // Collect the pending filings first: filing mutates the queue,
@@ -263,6 +272,40 @@ fn run_direct_filings(
             });
             continue;
         }
+        let Some(entry) = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.matches_identity(&package, &instance))
+            .cloned()
+        else {
+            report.direct_skipped += 1;
+            continue;
+        };
+        // Testing mode holds the filing: the work is real, the filing
+        // is not filed. The hold reads the run's mode or the entry's
+        // mark — a filing recorded in a testing run stays held even
+        // when the daemon later runs live, so a reload or a mode
+        // flip never turns a held filing into a live one. A held
+        // filing spends none of the daily SR cap: it is not filed.
+        // Dry-run plans, never holds: in dry-run nothing files, so
+        // the hold has nothing to withhold.
+        if dry_run.live() && (testing || entry.testing) {
+            queue
+                .mark_testing_for(&package, &instance, dry_run)
+                .map_err(|err| {
+                    store_error(&format!("cannot mark {package} as a testing entry: {err}"))
+                })?;
+            eprintln!("submitter: holding the filing for {package} (testing mode)");
+            report.direct_held += 1;
+            report.outcomes.push(SubmitterEntryOutcome {
+                package: package.clone(),
+                outcome: "held".to_string(),
+                reason: "testing mode: filing held for human review".to_string(),
+                sr_id: None,
+                forward: false,
+            });
+            continue;
+        }
         // The daily SR cap bounds the run: OBS filings stop when
         // the cap is reached. Gitea pull requests are not SRs and
         // do not count against it.
@@ -279,15 +322,6 @@ fn run_direct_filings(
             });
             continue;
         }
-        let Some(entry) = queue
-            .entries()
-            .iter()
-            .find(|entry| entry.matches_identity(&package, &instance))
-            .cloned()
-        else {
-            report.direct_skipped += 1;
-            continue;
-        };
         match file_pending_filing(
             queue,
             gateway,
@@ -1194,6 +1228,7 @@ fn stranded_or_landed(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_forward_evaluations(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -1201,6 +1236,7 @@ fn run_forward_evaluations(
     acting_login: Option<&str>,
     filing_instance: Option<&str>,
     dry_run: &DryRun,
+    testing: bool,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
     let Some(instance) = filing_instance else {
@@ -1214,6 +1250,15 @@ fn run_forward_evaluations(
         // cannot judge maintainership, so no forward is evaluated.
         return Ok(());
     };
+    // Testing mode holds the forwards too: a testing run files
+    // nothing, and a forward is a filing. The records stay DUE for
+    // the next cycle — evaluation itself waits with them. Dry-run
+    // plans, never holds: in dry-run nothing files, so the hold has
+    // nothing to withhold.
+    if dry_run.live() && testing {
+        eprintln!("submitter: forward evaluations held in testing mode");
+        return Ok(());
+    }
     // Collect the candidates first: evaluation mutates the queue,
     // so the iteration cannot borrow it.
     let now = now_unix();
@@ -2426,7 +2471,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 1);
         assert_eq!(report.direct_skipped, 0);
@@ -2455,7 +2500,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.has_open_sr = Ok(true);
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 0);
@@ -2528,7 +2573,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 0);
@@ -2558,7 +2603,7 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
-        let err = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let err = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect_err("a failed save must fail the run");
         assert_eq!(err.kind(), ErrorKind::InternalError);
         assert!(
@@ -2578,7 +2623,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
@@ -2607,7 +2652,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.escalated, 1);
@@ -2641,7 +2686,7 @@ mod tests {
             .record_pending_filing("foo", filing, &dry)
             .expect("record filing");
         let gateway = FakeObsGateway::new();
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.escalated, 1);
@@ -2675,7 +2720,7 @@ mod tests {
             .record_pending_filing("foo", filing, &dry)
             .expect("record filing");
         let gateway = FakeObsGateway::new();
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.escalated, 1);
@@ -2704,7 +2749,7 @@ mod tests {
             .record_pending_filing("foo", submit_filing(tree), &dry)
             .expect("record filing");
         let gateway = FakeObsGateway::new();
-        let report = run_submitter(&mut queue, &gateway, &config(0), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(0), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
@@ -2714,6 +2759,137 @@ mod tests {
             .find(|entry| entry.package == "foo")
             .expect("entry");
         assert!(entry.pending_filing.is_some());
+    }
+
+    #[test]
+    fn testing_run_holds_the_filing_and_files_nothing() {
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        // The gateway would file if reached: the hold must keep the
+        // run out of the filing path entirely.
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "held");
+        assert_eq!(
+            report.outcomes[0].reason,
+            "testing mode: filing held for human review"
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.testing);
+        assert_eq!(entry.status, "pending");
+        // A held filing spends none of the daily SR cap.
+        assert_eq!(queue.srs_filed_today(), 0);
+    }
+
+    #[test]
+    fn testing_hold_does_not_consume_the_daily_cap() {
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let gateway = FakeObsGateway::new();
+        // Cap zero: a live run would stop at the cap and keep the
+        // filing. The testing hold runs first and never touches it.
+        let report = run_submitter(&mut queue, &gateway, &config(0), None, None, &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.direct_skipped, 0);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.testing);
+        assert_eq!(queue.srs_filed_today(), 0);
+    }
+
+    #[test]
+    fn testing_run_holds_forward_evaluations() {
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            true,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 0);
+        assert_eq!(report.forwards_filed, 0);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        // The record stays DUE for the next cycle: evaluation waits
+        // with it instead of filing in testing mode.
+        assert_eq!(record.status, "open");
+        assert!(!record.self_filed);
+    }
+
+    #[test]
+    fn marked_entry_stays_held_in_a_live_run() {
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.mark_testing_for("foo", "", &dry).unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        // Testing off: the mark alone holds the filing.
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_held, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.testing);
+        // A second live run holds it again: a held filing never
+        // files itself.
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_held, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.testing);
     }
 
     #[test]
@@ -2730,7 +2906,7 @@ mod tests {
             ErrorKind::AlreadyExists,
             "a submit request already exists for foo",
         ));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         // An escalation is not a skip.
@@ -2765,7 +2941,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
-        let err = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let err = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect_err("an auth failure must fail the run");
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
         assert!(
@@ -2804,7 +2980,7 @@ mod tests {
             ErrorKind::InvalidInput,
             "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
         ));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         // An escalation is not a skip.
@@ -2844,7 +3020,7 @@ mod tests {
             ErrorKind::AlreadyExists,
             "https://src.opensuse.org/api/v1/repos/pool/foo/pulls returned 409: a pull request already exists for scarabeus_iv:foo-leap-16.0",
         ));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         // An escalation is not a skip.
@@ -2875,7 +3051,7 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.file_maintenance_update =
             Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
@@ -2904,7 +3080,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         // An escalation is not a skip.
@@ -2943,7 +3119,7 @@ mod tests {
         gateway.gitea_branch_files = Ok(gate_files());
         gateway.file_maintenance_update = Ok(None);
         let dry = DryRun::new(true);
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_planned, 1);
@@ -2979,7 +3155,7 @@ mod tests {
         gateway.file_maintenance_update =
             Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let err = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let err = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect_err("an auth failure must fail the run");
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
         assert!(
@@ -3017,7 +3193,7 @@ mod tests {
             ErrorKind::InvalidInput,
             "maintenance incident payload failed validation: unknown field",
         ));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
@@ -3056,7 +3232,7 @@ mod tests {
             ErrorKind::InvalidInput,
             "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
         ));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 1);
         // The escalated bar filing is not a skip.
@@ -3115,6 +3291,7 @@ mod tests {
             Some("mallory"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3324,6 +3501,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_filed, 1);
@@ -3397,6 +3575,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3421,6 +3600,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 0);
@@ -3443,7 +3623,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
@@ -3480,7 +3660,7 @@ mod tests {
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no such package"));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
@@ -3548,6 +3728,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3664,6 +3845,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3709,6 +3891,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3756,6 +3939,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3817,6 +4001,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3870,6 +4055,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3922,6 +4108,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -3993,6 +4180,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -4060,6 +4248,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -4119,6 +4308,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -4194,6 +4384,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 2);
@@ -4280,6 +4471,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -4306,6 +4498,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 0);
@@ -4347,6 +4540,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -4373,6 +4567,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 0);
@@ -4398,6 +4593,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect_err("an auth failure must fail the run");
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
@@ -4443,6 +4639,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 1);
@@ -4505,6 +4702,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
@@ -4617,6 +4815,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
@@ -4745,6 +4944,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
@@ -4789,7 +4989,7 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway.devel_version = Ok(Some("2.0".to_string()));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry)
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
@@ -4846,6 +5046,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.direct_filed, 1);
@@ -4881,6 +5082,7 @@ mod tests {
             Some("alice"),
             Some("default"),
             &dry,
+            false,
         )
         .expect("submitter run");
         assert_eq!(report.direct_filed, 0);

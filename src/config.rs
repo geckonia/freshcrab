@@ -57,6 +57,7 @@ const KNOWN_KEYS: &[&str] = &[
     "kill_switch",
     "report_only",
     "dry_run",
+    "testing",
     "home_project",
     "review_comment_stage",
     "review_request_changes_stage",
@@ -236,6 +237,12 @@ pub struct Config {
     /// is report-only anyway). Overridable by `--dry-run` / `--live` and
     /// by the `FRESHCRAB_DRY_RUN` env var.
     pub dry_run: bool,
+    /// Testing mode: when true, the daemon does the real work and
+    /// files nothing — the submitter holds every filing for human
+    /// review instead of filing it. Default false. Overridable by
+    /// `--testing` / `--no-testing` and by the `FRESHCRAB_TESTING`
+    /// env var.
+    pub testing: bool,
     /// The OBS home project the worker branches into (e.g.
     /// `home:scarabeus_iv`). Empty (the default) means "derive it from
     /// the OBS username" (`home:{OSC_USERNAME}`). The worker needs a
@@ -329,6 +336,7 @@ impl Default for Config {
             kill_switch: false,
             report_only: true,
             dry_run: true,
+            testing: false,
             home_project: String::new(),
             review_comment_stage: false,
             review_request_changes_stage: false,
@@ -938,6 +946,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         kill_switch: require_bool(map, "kill_switch", false)?,
         report_only: require_bool(map, "report_only", true)?,
         dry_run: require_bool(map, "dry_run", true)?,
+        testing: require_bool(map, "testing", false)?,
         home_project: validate_home_project(require_string(map, "home_project")?)?,
         review_comment_stage: require_bool(map, "review_comment_stage", false)?,
         review_request_changes_stage: require_bool(map, "review_request_changes_stage", false)?,
@@ -1766,6 +1775,16 @@ mod tests {
         // A leading `+` fails the config-integer check (Rust's parser would
         // accept it; the subset rejects it).
         assert!(load_config_text("concurrency: +3\n").is_err());
+    }
+
+    #[test]
+    fn testing_key_defaults_off_and_loads() {
+        let cfg = load_config_text("").unwrap();
+        assert!(!cfg.testing);
+        let cfg = load_config_text("testing: true\n").unwrap();
+        assert!(cfg.testing);
+        let cfg = load_config_text("testing: false\n").unwrap();
+        assert!(!cfg.testing);
     }
 
     #[test]

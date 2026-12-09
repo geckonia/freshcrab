@@ -4,7 +4,7 @@
 .SH NAME
 freshcrab \- Automatic updater and validator for openSUSE Tumbleweed/Factory
 .SH SYNOPSIS
-\fBfreshcrab\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-queue\fR] [\fB\-\-review\-ruleset\fR] [\fB\-\-review\-decide\fR] [\fB\-\-dry\-run\fR] [\fB\-\-live\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
+\fBfreshcrab\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-queue\fR] [\fB\-\-review\-ruleset\fR] [\fB\-\-review\-decide\fR] [\fB\-\-dry\-run\fR] [\fB\-\-live\fR] [\fB\-\-testing\fR] [\fB\-\-no\-testing\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Report\-only by default: prints the queue (packages behind on Factory) and files nothing. Dry\-run mode (default true) is global: the watcher polls the collectors and prints what it WOULD queue, the queue evaluates the dedup rules and prints the decision for each candidate, and the dispatcher logs the would\-do plan and the exact SR payload and files nothing. All plan output goes to stderr, so stdout stays machine\-readable JSON. Report\-only mode gates only the dispatcher: the watcher still runs and produces its entries; in live mode it enqueues and the queue state file is still written.
 .SH OPTIONS
@@ -29,6 +29,12 @@ force dry\-run mode (default)
 .TP
 \fB\-\-live\fR
 force live mode (writes the queue; overrides config and env)
+.TP
+\fB\-\-testing\fR
+testing mode: do the real work and file nothing (the submitter holds every filing for human review); overrides config and env
+.TP
+\fB\-\-no\-testing\fR
+force live filing mode (overrides config and env; cancels \-\-testing)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
