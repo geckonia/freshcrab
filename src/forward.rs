@@ -549,10 +549,10 @@ pub fn may_file(verdict: ForwardVerdict) -> bool {
 /// the snapshot hash of the exact reviewed revision, and the head
 /// commit it was read at — the review record's `approval_*` fields,
 /// which land with #139 (see `record_approval` in the review queue).
-/// The server-side
-/// review-event id is not recorded yet, so it is never required
-/// here — the proof binds on approver + snapshot + head, and the
-/// id stays None, never an invented value.
+/// The server-side review-event id is recorded when the backend
+/// supplies one (Gitea); OBS reviews carry none, so it is never
+/// required here — the proof binds on approver + snapshot + head,
+/// and a missing id is never an invented value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ForwardProof {
     /// The login that approved on the forge.
@@ -572,9 +572,9 @@ pub struct ForwardProof {
 /// account (a self-authored submission needs an independent human
 /// approval), the snapshot hash equals the current classification
 /// fingerprint, and the head equals the binding's source commit.
-/// The review-event id is not required:
-/// geectl exposes none, so requiring it would refuse every proof;
-/// it joins the check when the surface lands.
+/// The review-event id is not required: OBS reviews carry none,
+/// so requiring it would refuse every OBS proof; it rides along
+/// when the backend supplies one.
 pub fn proof_binds(
     proof: &ForwardProof,
     current_fingerprint: &str,
@@ -1170,9 +1170,9 @@ mod tests {
         assert!(!proof_binds(&proof(), "fp-2", "abc123", "freshcrab"));
         // The head is not the binding's source commit.
         assert!(!proof_binds(&proof(), "fp-1", "def456", "freshcrab"));
-        // The review-event id is not required: geectl exposes
-        // none, so requiring it would refuse every proof. It
-        // rides along and joins the check when the surface lands.
+        // The review-event id is not required: OBS reviews carry
+        // none, so requiring it would refuse every OBS proof. It
+        // rides along when the backend supplies one.
         let mut p = proof();
         p.review_id = Some("review-7".to_string());
         assert!(proof_binds(&p, "fp-1", "abc123", "freshcrab"));

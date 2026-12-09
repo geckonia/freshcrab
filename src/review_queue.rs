@@ -187,8 +187,8 @@
 //! binding — the binding check is the exact-revision binding,
 //! since the head commit is the binding's source commit. The
 //! approval evidence is recorded on the record (approver,
-//! snapshot, head, review time); the server-side review-event
-//! id stays empty — freshcrab does not record it yet — and is
+//! snapshot, head, review time, and the server-side
+//! review-event id when the backend supplies one); the id is
 //! never invented. Without a verifiable approval the item
 //! waits — skipped, never written. A group or project approval
 //! names the addressee, not the person who accepted — geectl
@@ -459,10 +459,11 @@ pub struct ReviewRecord {
     /// stays actionable for it.
     #[serde(default)]
     pub approval_approver: Option<String>,
-    /// The server-side review-event id of the approval. None:
-    /// freshcrab does not record it yet (geectl exposes it as
-    /// `ReviewOpinion.event_id`), so no read surfaces one. Never
-    /// invented: this stays None, and the stage authorizes on
+    /// The server-side review-event id of the approval, from
+    /// `ReviewOpinion.event_id` when the backend supplies one
+    /// (the Gitea review id; always None on OBS, whose reviews
+    /// carry no id). Never invented: this stays None when the
+    /// approval carries none, and the stage authorizes on
     /// approver + state + exact-revision binding + fresh snapshot
     /// instead.
     #[serde(default)]
@@ -480,9 +481,9 @@ pub struct ReviewRecord {
     #[serde(default)]
     pub approval_head: Option<String>,
     /// When the approval was given (the review's server
-    /// timestamp). Together with the approver and the head this
-    /// is the approval's event key, in the absence of a
-    /// server-side review-event id.
+    /// timestamp). Together with the approver, the head, and the
+    /// review-event id when one is recorded, this is the
+    /// approval's event key.
     #[serde(default)]
     pub approval_at: Option<String>,
     #[serde(default)]
@@ -1088,11 +1089,16 @@ pub struct ReviewEntry {
     /// When the review was given (the server timestamp, as geectl
     /// reads it). None for snapshots written before the field
     /// existed, or when the server carries none. Together with
-    /// the reviewer and the head commit the review was read at,
-    /// this is the approval's event key (see the approval
-    /// evidence on the record).
+    /// the reviewer, the review-event id, and the head commit the
+    /// review was read at, this is the approval's event key (see
+    /// the approval evidence on the record).
     #[serde(default)]
     pub when: Option<String>,
+    /// The server-side review-event id (`ReviewOpinion.event_id`):
+    /// the Gitea review id. None on OBS, whose reviews carry no
+    /// id, and for snapshots written before the field existed.
+    #[serde(default)]
+    pub event_id: Option<i64>,
 }
 
 /// The diff-scope signal: what the submission changes, parsed from
@@ -1382,8 +1388,9 @@ pub(crate) const TERMINAL_RETENTION_DAYS: u64 = 90;
 /// The approval evidence `record_approval` stores (stage 7b):
 /// the approver identity, the snapshot hash of the exact reviewed
 /// revision, the head commit it was read at, and the review's
-/// timestamp. The server-side review-event id is not recorded
-/// yet and stays None, never invented.
+/// timestamp. The server-side review-event id comes from the
+/// approval's `ReviewOpinion.event_id` when the backend supplies
+/// one; None otherwise, never invented.
 pub struct ApprovalEvidence<'a> {
     pub approver: &'a str,
     pub review_id: Option<&'a str>,
@@ -2619,8 +2626,9 @@ impl<'a> ReviewQueue<'a> {
     /// item (stage 7b): the approver identity, the snapshot hash
     /// of the exact reviewed revision, the head commit it was read
     /// at, and the review's timestamp. The server-side review-
-    /// event id is not recorded yet, so `review_id` is None (see
-    /// the field doc — never invented). The record
+    /// event id, when the approval carries one
+    /// (`ReviewOpinion.event_id`); None otherwise, never invented
+    /// (see the field doc). The record
     /// stays actionable: the approval authorizes the follow-up
     /// stage, it does not close the item. The caller saves after
     /// recording (the evidence is queue state). Returns false
@@ -4332,6 +4340,7 @@ fn review_state(pr: &PullRequest) -> ReviewSignal {
             reviewer: r.reviewer.clone(),
             state: r.state.as_str().to_string(),
             when: r.when.clone(),
+            event_id: r.event_id,
         })
         .collect();
     let state = if reviews
@@ -6028,20 +6037,19 @@ pub fn classification_fingerprint(
     binding: &Option<ReviewBinding>,
 ) -> String {
     let mut snapshot = scrubbed_snapshot(snapshot);
-    // `when` on each review is the same class: the server
-    // timestamp of a review event, not the content it classified.
-    // It must be blanked too, or the first serialization after
-    // the field was introduced flips every fingerprint at once
-    // (old files lack the key; new ones emit `"when":null`) and
-    // reposts every comment. This fingerprint is the comment and
-    // escalation identity, not the grace identity (see
-    // `content_fingerprint`), so the blanking never restarts a
-    // grace.
-    snapshot
-        .review
-        .reviews
-        .iter_mut()
-        .for_each(|review| review.when = None);
+    // `when` and `event_id` on each review are the same class:
+    // the server timestamp and id of a review event, not the
+    // content it classified. They must be blanked too, or the
+    // first serialization after a field was introduced flips
+    // every fingerprint at once (old files lack the key; new
+    // ones emit `"when":null`) and reposts every comment. This
+    // fingerprint is the comment and escalation identity, not
+    // the grace identity (see `content_fingerprint`), so the
+    // blanking never restarts a grace.
+    snapshot.review.reviews.iter_mut().for_each(|review| {
+        review.when = None;
+        review.event_id = None;
+    });
     hash_fingerprint(ruleset_version, &snapshot, binding)
 }
 
@@ -9559,13 +9567,16 @@ pub fn follow_up_trivial_on(
                 // write above is the act it authorizes. Recording
                 // it before the write would leave evidence for a
                 // write that never landed. The review-event id
-                // stays empty — freshcrab does not record it yet.
+                // comes from the approval itself
+                // (`ReviewOpinion.event_id`); None on OBS, whose
+                // reviews carry no id.
+                let review_id = approver.event_id.map(|id| id.to_string());
                 match queue.record_approval(
                     instance_alias,
                     &record.reference,
                     ApprovalEvidence {
                         approver: &approver.reviewer,
-                        review_id: None,
+                        review_id: review_id.as_deref(),
                         snapshot: &fingerprint,
                         head: fresh_review.head_commit.as_deref(),
                         at: approver.when.as_deref(),
@@ -13837,6 +13848,7 @@ mod tests {
                     reviewer: "alice".to_string(),
                     state: "approved".to_string(),
                     when: None,
+                    event_id: None,
                 }],
                 head_commit: Some("srcmd5".to_string()),
                 reason: None,
@@ -13942,10 +13954,9 @@ mod tests {
     #[test]
     fn review_state_carries_the_review_timestamp() {
         // The timestamp is the approval's event key component
-        // alongside reviewer + head (freshcrab records no
-        // server-side review-event id): dropping it would
-        // leave the follow-up stage nothing to key the approval
-        // on.
+        // alongside reviewer + head (and the review-event id
+        // when one is recorded): dropping it would leave the
+        // follow-up stage nothing to key the approval on.
         let mut opinion = review_opinion("alice", OpinionState::Approved);
         opinion.when = Some("2026-12-06T10:00:00Z".to_string());
         let pr = obs_pr_with_reviews(vec![opinion]);
@@ -13957,6 +13968,20 @@ mod tests {
         // An opinion without a timestamp keeps None.
         let pr = obs_pr_with_reviews(vec![review_opinion("bob", OpinionState::Approved)]);
         assert_eq!(review_state(&pr).reviews[0].when, None);
+    }
+
+    #[test]
+    fn review_state_carries_the_review_event_id() {
+        // The Gitea review id rides the opinion into the entry;
+        // an OBS opinion carries none.
+        let mut opinion = review_opinion("alice", OpinionState::Approved);
+        opinion.event_id = Some(987654);
+        let pr = obs_pr_with_reviews(vec![opinion]);
+        let signal = review_state(&pr);
+        assert_eq!(signal.reviews[0].event_id, Some(987654));
+        // An opinion without an event id keeps None.
+        let pr = obs_pr_with_reviews(vec![review_opinion("bob", OpinionState::Approved)]);
+        assert_eq!(review_state(&pr).reviews[0].event_id, None);
     }
 
     #[test]
@@ -15659,7 +15684,7 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_ne!(record.status, "terminal");
         assert_eq!(record.approval_approver.as_deref(), Some("alice"));
-        // No review-event id is recorded yet: the field stays
+        // No review-event id was supplied: the field stays
         // None and is never invented.
         assert_eq!(record.approval_review_id, None);
         assert_eq!(record.approval_snapshot.as_deref(), Some("fp-snapshot"));
@@ -15689,6 +15714,22 @@ mod tests {
             .unwrap());
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.approval_head, None);
+        // A supplied review-event id is recorded.
+        assert!(queue
+            .record_approval(
+                "default",
+                "obs:123",
+                ApprovalEvidence {
+                    approver: "alice",
+                    review_id: Some("987654"),
+                    snapshot: "fp-snapshot",
+                    head: Some("srcmd5"),
+                    at: Some("2026-12-06T10:00:00Z"),
+                },
+            )
+            .unwrap());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.approval_review_id.as_deref(), Some("987654"));
         assert!(!queue
             .record_approval(
                 "default",
@@ -15876,6 +15917,7 @@ mod tests {
             reviewer: "alice".to_string(),
             state: "approved".to_string(),
             when: Some("2025-12-25T00:58:20Z".to_string()),
+            event_id: None,
         }];
         let mut without_when = with_when.clone();
         without_when.review.reviews[0].when = None;
@@ -15890,6 +15932,36 @@ mod tests {
         let from_old: SignalSnapshot = serde_json::from_str(&old_file).unwrap();
         assert_eq!(base, classification_fingerprint("1", &from_old, &None));
         let new_file = serialized.replace("\"when\":\"2025-12-25T00:58:20Z\"", "\"when\":null");
+        let from_new: SignalSnapshot = serde_json::from_str(&new_file).unwrap();
+        assert_eq!(base, classification_fingerprint("1", &from_new, &None));
+    }
+
+    #[test]
+    fn classification_fingerprint_ignores_review_event_id() {
+        // The event id is the same class as `when`: server
+        // metadata, not classified content — a snapshot with an
+        // id, the same snapshot without one, and the two
+        // serializations an upgrade produces (the old file
+        // without the key, the new one with `"event_id":null`)
+        // all hash identically, or the upgrade reposts every
+        // comment at once.
+        let mut with_id = trivial_snapshot();
+        with_id.review.reviews = vec![ReviewEntry {
+            reviewer: "alice".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: Some(987654),
+        }];
+        let mut without_id = with_id.clone();
+        without_id.review.reviews[0].event_id = None;
+        let base = classification_fingerprint("1", &with_id, &None);
+        assert_eq!(base, classification_fingerprint("1", &without_id, &None));
+        let serialized = serde_json::to_string(&with_id).unwrap();
+        let old_file = serialized.replace(",\"event_id\":987654", "");
+        assert_ne!(old_file, serialized);
+        let from_old: SignalSnapshot = serde_json::from_str(&old_file).unwrap();
+        assert_eq!(base, classification_fingerprint("1", &from_old, &None));
+        let new_file = serialized.replace("\"event_id\":987654", "\"event_id\":null");
         let from_new: SignalSnapshot = serde_json::from_str(&new_file).unwrap();
         assert_eq!(base, classification_fingerprint("1", &from_new, &None));
     }
@@ -15910,6 +15982,7 @@ mod tests {
             reviewer: "alice".to_string(),
             state: "approved".to_string(),
             when: Some("2025-12-25T00:58:20Z".to_string()),
+            event_id: None,
         }];
         assert_eq!(
             content_fingerprint("1", &before, &None),
@@ -18422,6 +18495,7 @@ mod tests {
             reviewer: "alice".to_string(),
             state: "approved".to_string(),
             when: Some(FOLLOW_UP_APPROVED_AT.to_string()),
+            event_id: None,
         }];
         queue.set_signal_snapshot(
             "default",
@@ -20161,6 +20235,7 @@ mod tests {
             reviewer: "alice".to_string(),
             state: "approved".to_string(),
             when: Some("2025-12-25T00:58:20Z".to_string()),
+            event_id: None,
         }];
         queue.set_signal_snapshot(
             "default",
