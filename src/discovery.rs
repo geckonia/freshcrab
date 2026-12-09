@@ -2513,6 +2513,7 @@ mod tests {
                 commit: None,
             },
             action_count: 1,
+            actions: Vec::new(),
             reviews,
             labels: Vec::new(),
         }
@@ -2523,6 +2524,7 @@ mod tests {
             reviewer: reviewer.to_string(),
             team_id,
             group: group.map(|g| g.to_string()),
+            event_id: None,
             state: OpinionState::Asked,
             comment: String::new(),
             when: None,

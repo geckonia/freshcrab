@@ -3017,7 +3017,7 @@ mod tests {
         obs.package_requests_search_url("home:alice", "broken")
             .unwrap()
     }
-    /// The devel-package search URL geectl 0.3.3's delete guard reads
+    /// The devel-package search URL the delete guard reads
     /// (search_packages_by_devel_package): the packages naming
     /// home:alice/broken as their devel package. No geectl URL
     /// builder exists for it, so the URL is literal — it must match
@@ -3081,6 +3081,14 @@ mod tests {
                 // proceeds.
                 &devel_package_search_url(),
                 "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                // The delete guard also unions the Factory
+                // devel-packages index; broken is recorded there with
+                // no devel project, so the union finds nothing and
+                // the delete proceeds.
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "broken\n",
             )
             .with(
                 "https://api.opensuse.org/source/openSUSE:Leap:15.6/_meta",

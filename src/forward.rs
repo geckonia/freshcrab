@@ -550,11 +550,9 @@ pub fn may_file(verdict: ForwardVerdict) -> bool {
 /// commit it was read at — the review record's `approval_*` fields,
 /// which land with #139 (see `record_approval` in the review queue).
 /// The server-side
-/// review-event id rides along when geectl exposes one; geectl
-/// 0.3.3 exposes none, so it is never required here — until the
-/// surface lands, the proof binds on approver + snapshot + head,
-/// and the missing id stays a reported geectl gap, never an
-/// invented value.
+/// review-event id is not recorded yet, so it is never required
+/// here — the proof binds on approver + snapshot + head, and the
+/// id stays None, never an invented value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ForwardProof {
     /// The login that approved on the forge.

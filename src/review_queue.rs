@@ -188,7 +188,7 @@
 //! since the head commit is the binding's source commit. The
 //! approval evidence is recorded on the record (approver,
 //! snapshot, head, review time); the server-side review-event
-//! id stays empty because geectl 0.3.3 exposes none, and is
+//! id stays empty — freshcrab does not record it yet — and is
 //! never invented. Without a verifiable approval the item
 //! waits — skipped, never written. A group or project approval
 //! names the addressee, not the person who accepted — geectl
@@ -460,13 +460,11 @@ pub struct ReviewRecord {
     #[serde(default)]
     pub approval_approver: Option<String>,
     /// The server-side review-event id of the approval. None:
-    /// geectl 0.3.3 exposes no review-event id anywhere on the
-    /// pull-request surface (`ReviewOpinion` carries reviewer +
-    /// state + comment + time only; the Gitea review id and
-    /// commit id are dropped in `GiteaReview`), so no 0.3.3 read
-    /// can surface one. Never invented: until geectl exposes it
-    /// this stays None, and the stage authorizes on approver +
-    /// state + exact-revision binding + fresh snapshot instead.
+    /// freshcrab does not record it yet (geectl exposes it as
+    /// `ReviewOpinion.event_id`), so no read surfaces one. Never
+    /// invented: this stays None, and the stage authorizes on
+    /// approver + state + exact-revision binding + fresh snapshot
+    /// instead.
     #[serde(default)]
     pub approval_review_id: Option<String>,
     /// The snapshot hash (classification fingerprint) of the exact
@@ -1384,8 +1382,8 @@ pub(crate) const TERMINAL_RETENTION_DAYS: u64 = 90;
 /// The approval evidence `record_approval` stores (stage 7b):
 /// the approver identity, the snapshot hash of the exact reviewed
 /// revision, the head commit it was read at, and the review's
-/// timestamp. The server-side review-event id rides along when
-/// geectl exposes one; it is None on geectl 0.3.3, never invented.
+/// timestamp. The server-side review-event id is not recorded
+/// yet and stays None, never invented.
 pub struct ApprovalEvidence<'a> {
     pub approver: &'a str,
     pub review_id: Option<&'a str>,
@@ -2621,9 +2619,8 @@ impl<'a> ReviewQueue<'a> {
     /// item (stage 7b): the approver identity, the snapshot hash
     /// of the exact reviewed revision, the head commit it was read
     /// at, and the review's timestamp. The server-side review-
-    /// event id is recorded when geectl exposes one; geectl 0.3.3
-    /// exposes none, so `review_id` is None until the surface
-    /// lands (see the field doc — never invented). The record
+    /// event id is not recorded yet, so `review_id` is None (see
+    /// the field doc — never invented). The record
     /// stays actionable: the approval authorizes the follow-up
     /// stage, it does not close the item. The caller saves after
     /// recording (the evidence is queue state). Returns false
@@ -9562,7 +9559,7 @@ pub fn follow_up_trivial_on(
                 // write above is the act it authorizes. Recording
                 // it before the write would leave evidence for a
                 // write that never landed. The review-event id
-                // stays empty — geectl 0.3.3 exposes none.
+                // stays empty — freshcrab does not record it yet.
                 match queue.record_approval(
                     instance_alias,
                     &record.reference,
@@ -10229,6 +10226,7 @@ mod tests {
             },
             reviews: Vec::new(),
             action_count: 1,
+            actions: Vec::new(),
             labels: Vec::new(),
         }
     }
@@ -10628,6 +10626,7 @@ mod tests {
                 reviewer,
                 team_id: None,
                 group: None,
+                event_id: None,
                 state: OpinionState::ChangesRequested,
                 comment: message.unwrap_or_default().to_string(),
                 when: None,
@@ -13740,6 +13739,7 @@ mod tests {
             reviewer: reviewer.to_string(),
             team_id: None,
             group: None,
+            event_id: None,
             state,
             comment: String::new(),
             when: None,
@@ -13942,8 +13942,8 @@ mod tests {
     #[test]
     fn review_state_carries_the_review_timestamp() {
         // The timestamp is the approval's event key component
-        // alongside reviewer + head (there is no server-side
-        // review-event id in geectl 0.3.3): dropping it would
+        // alongside reviewer + head (freshcrab records no
+        // server-side review-event id): dropping it would
         // leave the follow-up stage nothing to key the approval
         // on.
         let mut opinion = review_opinion("alice", OpinionState::Approved);
@@ -15659,8 +15659,8 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_ne!(record.status, "terminal");
         assert_eq!(record.approval_approver.as_deref(), Some("alice"));
-        // No review-event id exists in geectl 0.3.3: the field
-        // stays None and is never invented.
+        // No review-event id is recorded yet: the field stays
+        // None and is never invented.
         assert_eq!(record.approval_review_id, None);
         assert_eq!(record.approval_snapshot.as_deref(), Some("fp-snapshot"));
         assert_eq!(record.approval_head.as_deref(), Some("srcmd5"));
@@ -21529,6 +21529,7 @@ mod tests {
             reviewer: "user freshcrab".to_string(),
             team_id: None,
             group: None,
+            event_id: None,
             state: OpinionState::ChangesRequested,
             comment: body,
             when: None,
@@ -21837,6 +21838,7 @@ mod tests {
             reviewer: "user freshcrab".to_string(),
             team_id: None,
             group: None,
+            event_id: None,
             state: OpinionState::ChangesRequested,
             comment: body,
             when: None,
