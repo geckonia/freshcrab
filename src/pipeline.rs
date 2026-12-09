@@ -22,9 +22,9 @@
 
 use crate::config::Config;
 use crate::discovery::{
-    classify_github, classify_gitlab, discover_leg, fetch_final_states, last_segment_package,
-    reviewer_discovery_split, split_repository, GateError, GateInput, LegOutcome, ProjectMetaRead,
-    ReviewRow, ReviewerDiscovery, ReviewerRoleRead,
+    classify_github, classify_gitlab, discover_leg, fetch_final_states, in_scope_nested,
+    last_segment_package, reviewer_discovery_split, split_repository, GateError, GateInput,
+    LegOutcome, ProjectMetaRead, ReviewRow, ReviewerDiscovery, ReviewerRoleRead,
 };
 use crate::dispatcher::Dispatcher;
 use crate::dispatcher::GateSource;
@@ -1826,6 +1826,7 @@ fn run_reviewer_discovery_with(
                 github_user.as_deref(),
                 row_limit,
                 Some(&packages),
+                in_scope_nested,
                 &mut discovery,
                 &mut |acting_user, row, leg_discovery| {
                     classify_github(
@@ -1856,6 +1857,7 @@ fn run_reviewer_discovery_with(
                 gitlab_user.as_deref(),
                 row_limit,
                 Some(&packages),
+                in_scope_nested,
                 &mut discovery,
                 &mut |acting_user, row, leg_discovery| {
                     classify_gitlab(acting_user, row, Some(&packages), leg_discovery);
