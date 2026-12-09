@@ -28,6 +28,7 @@ use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
 use freshcrab::queue::{now_unix, HandoffDecision, HandoffProgress, Queue};
 use freshcrab::review_queue::{PendingGrade, ReviewQueue, VerdictFinding};
+use freshcrab::sources::registry::DownSet;
 use freshcrab::testing::resolve as resolve_testing;
 use freshcrab::watcher::Watcher;
 use geectl::auth::Credentials;
@@ -974,6 +975,7 @@ fn main() -> ExitCode {
         &dry_run,
         &testing,
         None,
+        DownSet::default(),
     ) {
         Ok(report) => {
             println!("{}", report.stdout_json);
