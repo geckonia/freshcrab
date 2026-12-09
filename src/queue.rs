@@ -2074,12 +2074,17 @@ impl Queue {
     /// entries (an effective priority above Routine) never
     /// rotate: the rotation only re-orders the Routine tail, so
     /// a Hotfix entry the cursor already passed stays ahead of
-    /// Routine work instead of wrapping behind it.
+    /// Routine work instead of wrapping behind it. The urgent
+    /// prefix per scan is capped at `urgent_cap`: urgent entries
+    /// past the cap go behind the rotated Routine tail, so a
+    /// persistent urgent skip prefix cannot occupy the whole scan
+    /// bound and starve Routine work.
     /// `pending_prioritized()` itself is unrotated.
     pub fn pending_prioritized_rotated(
         &self,
         config: &crate::config::Config,
         now: u64,
+        urgent_cap: usize,
     ) -> Vec<&QueueEntry> {
         let pending = self.pending_prioritized(config, now);
         let (urgent, routine): (Vec<&QueueEntry>, Vec<&QueueEntry>) =
@@ -2089,15 +2094,35 @@ impl Queue {
                     .rank()
                     < Priority::Routine.rank()
             });
-        let Some(cursor) = &self.scan_cursor else {
-            return urgent.into_iter().chain(routine).collect();
+        // Cap the urgent prefix per scan at `urgent_cap` (the
+        // dispatcher batch size): the urgent entries past the
+        // cap go behind the rotated Routine tail, so a persistent
+        // urgent skip prefix cannot occupy the whole scan bound
+        // and starve Routine work. Urgent entries still lead
+        // while they dispatch.
+        let (urgent_head, urgent_tail): (Vec<&QueueEntry>, Vec<&QueueEntry>) =
+            if urgent.len() > urgent_cap {
+                let (head, tail) = urgent.split_at(urgent_cap);
+                (head.to_vec(), tail.to_vec())
+            } else {
+                (urgent, Vec::new())
+            };
+        let rotated = match &self.scan_cursor {
+            Some(cursor) => match routine.iter().position(|e| &e.package == cursor) {
+                Some(pos) => {
+                    let mut rotated = routine[pos + 1..].to_vec();
+                    rotated.extend_from_slice(&routine[..=pos]);
+                    rotated
+                }
+                None => routine,
+            },
+            None => routine,
         };
-        let Some(pos) = routine.iter().position(|e| &e.package == cursor) else {
-            return urgent.into_iter().chain(routine).collect();
-        };
-        let mut rotated = routine[pos + 1..].to_vec();
-        rotated.extend_from_slice(&routine[..=pos]);
-        urgent.into_iter().chain(rotated).collect()
+        urgent_head
+            .into_iter()
+            .chain(rotated)
+            .chain(urgent_tail)
+            .collect()
     }
 
     /// The dispatch scan cursor: the package the last scan stopped
@@ -7309,7 +7334,8 @@ mod tests {
         add_entry(&mut q, "ddd", UpdateKind::Routine);
         let config = crate::config::Config::default();
         let order = |q: &Queue, config: &crate::config::Config| {
-            q.pending_prioritized_rotated(config, 0)
+            // The urgent cap is not under test here: no cap binds.
+            q.pending_prioritized_rotated(config, 0, usize::MAX)
                 .iter()
                 .map(|e| e.package.clone())
                 .collect::<Vec<_>>()
@@ -7346,7 +7372,8 @@ mod tests {
         add_entry(&mut q, "ddd", UpdateKind::Routine);
         let config = crate::config::Config::default();
         let order = |q: &Queue, config: &crate::config::Config| {
-            q.pending_prioritized_rotated(config, 0)
+            // The urgent cap is not under test here: no cap binds.
+            q.pending_prioritized_rotated(config, 0, usize::MAX)
                 .iter()
                 .map(|e| e.package.clone())
                 .collect::<Vec<_>>()
@@ -7364,6 +7391,45 @@ mod tests {
         // Cursor at the last Routine entry: the tail wraps.
         q.set_scan_cursor(Some("ddd".to_string()));
         assert_eq!(order(&q, &config), vec!["ccc", "aaa", "bbb", "ddd"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+    #[test]
+    fn pending_prioritized_rotated_caps_urgent_prefix_at_batch_size() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "h1", UpdateKind::Hotfix);
+        add_entry(&mut q, "h2", UpdateKind::Hotfix);
+        add_entry(&mut q, "h3", UpdateKind::Hotfix);
+        add_entry(&mut q, "r1", UpdateKind::Routine);
+        add_entry(&mut q, "r2", UpdateKind::Routine);
+        add_entry(&mut q, "r3", UpdateKind::Routine);
+        let config = crate::config::Config::default();
+        let order = |q: &Queue, config: &crate::config::Config| {
+            q.pending_prioritized_rotated(config, 0, 2)
+                .iter()
+                .map(|e| e.package.clone())
+                .collect::<Vec<_>>()
+        };
+        // No cursor: two Hotfix entries lead, Routine follows,
+        // the third Hotfix entry goes behind the Routine tail.
+        assert_eq!(order(&q, &config), vec!["h1", "h2", "r1", "r2", "r3", "h3"]);
+        // Cursor at a Routine entry: the Routine tail rotates
+        // around it, the capped Hotfix head still leads and the
+        // third Hotfix entry still trails.
+        q.set_scan_cursor(Some("r1".to_string()));
+        assert_eq!(order(&q, &config), vec!["h1", "h2", "r2", "r3", "r1", "h3"]);
+        // Cursor at a missing package: no rotation anywhere, the
+        // capped Hotfix head still leads and the third Hotfix
+        // entry still trails.
+        q.set_scan_cursor(Some("gone".to_string()));
+        assert_eq!(order(&q, &config), vec!["h1", "h2", "r1", "r2", "r3", "h3"]);
+        // Cursor at an urgent entry: the cursor is looked up
+        // only in the Routine tail, so an urgent entry can never
+        // be rotated behind the tail — the capped head still
+        // leads and the third Hotfix entry still trails.
+        q.set_scan_cursor(Some("h2".to_string()));
+        assert_eq!(order(&q, &config), vec!["h1", "h2", "r1", "r2", "r3", "h3"]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

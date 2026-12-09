@@ -12432,7 +12432,7 @@ mod tests {
         assert_eq!(pending[1].package, "bar");
         store.set_scan_cursor(Some("foo".to_string()));
         let config = Config::default();
-        let rotated = store.pending_prioritized_rotated(&config, 0);
+        let rotated = store.pending_prioritized_rotated(&config, 0, usize::MAX);
         assert_eq!(rotated[0].package, "foo");
         assert_eq!(rotated[1].package, "bar");
         let _ = fs::remove_file(&path);
