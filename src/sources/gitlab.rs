@@ -185,14 +185,17 @@ impl<'a> GitLabSource<'a> {
     /// exactly the URL the list builds. The default scope is the
     /// acting user's own merge requests, so `scope=all` is
     /// required. The second element says whether a row was
-    /// skipped: one malformed row never fails the page — the poll
-    /// reports truncated for it instead.
+    /// skipped, and the third is the raw row count before any row
+    /// is dropped: one malformed row never fails the page — the poll
+    /// reports truncated for it instead — and exhaustion keys on
+    /// the raw count, so a full page with one skipped row still
+    /// pages on.
     fn fetch_mrs(
         &self,
         token: &str,
         page: u32,
         page_size: u32,
-    ) -> Result<(Vec<GitLabMergeRequest>, bool), SourceError> {
+    ) -> Result<(Vec<GitLabMergeRequest>, bool, usize), SourceError> {
         let mut url = format!(
             "{}/merge_requests?state=opened&scope=all&per_page={page_size}",
             self.api_base()
@@ -279,12 +282,12 @@ impl ForgeSource for GitLabSource<'_> {
                 truncated = true;
                 break;
             }
-            let (mrs, skipped_row) = self.fetch_mrs(token, page, page_size)?;
+            let (mrs, skipped_row, raw_rows) = self.fetch_mrs(token, page, page_size)?;
             pages += 1;
             if skipped_row {
                 truncated = true;
             }
-            let exhausted = mrs.len() < page_size as usize;
+            let exhausted = raw_rows < page_size as usize;
             for mr in mrs {
                 let target = project_path(&mr);
                 // A row with no derivable project path cannot be
@@ -705,6 +708,29 @@ mod tests {
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(!page.truncated);
         assert_eq!(page.items.len(), POLL_LIMIT as usize);
+    }
+    #[test]
+    fn poll_continues_past_a_full_page_with_a_skipped_row() {
+        // A full raw page with one skipped row still pages on:
+        // exhaustion keys on the raw count, so the short parsed
+        // length does not stop the sweep early — the next page's
+        // rows still come back, and the skipped row reports
+        // truncated.
+        let mut body = many_mrs_json(GITLAB_MAX_PER_PAGE as u64 - 1, "group/project");
+        body.pop();
+        body.push_str(r#", {"iid": "not-a-number", "project_id": 42, "title": "t", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": []}]"#);
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), &body)
+            .with(
+                &mrs_url_page(GITLAB_MAX_PER_PAGE, 2),
+                r#"[{"iid": 100, "project_id": 42, "title": "page two", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!100", "relative": "!100", "full": "group/project!100"}}]"#,
+            );
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), GITLAB_MAX_PER_PAGE as usize);
+        assert_eq!(page.items[99].title, "page two");
     }
 
     #[test]
