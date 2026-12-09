@@ -1,0 +1,34 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-heartbeat 1  "freshcrab-heartbeat 0.1.2" 
+.SH NAME
+freshcrab\-heartbeat \- report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag)
+.SH SYNOPSIS
+\fBfreshcrab heartbeat\fR [\fB\-\-step\fR] [\fB\-\-branch\-project\fR] [\fB\-\-packages\fR] [\fB\-\-gate\-stamp\-tree\fR] [\fB\-\-pending\-filing\fR] [\fB\-\-instance\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fItarget\fR> 
+.SH DESCRIPTION
+report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag)
+.SH OPTIONS
+.TP
+\fB\-\-step\fR \fI<step>\fR
+the pipeline step reached (branch, bump, build, validate, file; review stages use their stage names)
+.TP
+\fB\-\-branch\-project\fR \fI<project>\fR
+the branch project the worker resolved
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-gate\-stamp\-tree\fR \fI<tree>\fR
+the gate\-stamp tree key for the tree under work
+.TP
+\fB\-\-pending\-filing\fR
+a filing is pending for this item
+.TP
+\fB\-\-instance\fR \fI<instance>\fR
+the instance the reference lives on (review records only): the reference carries no host, so the same ref on two instances is two records — without this, an ambiguous reference is refused
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fItarget\fR>
+the package (updater entry) or reference (review record) whose lock reports progress
