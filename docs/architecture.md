@@ -307,7 +307,15 @@ flowchart TD
   wall time. The budget carries two caps: a raw-token cap and a
   monetary cap, with per-model pricing — prices differ per model
   and token type. The budget values are per-lab config, default
-  unlimited, with no numbers in the docs. The pacing mechanism is
+  unlimited, with no numbers in the docs. The prices are
+  hand-written by the lab in the `prices:` list of the `observer:`
+  section, copied from the provider's published pricing page
+  (`model=input:output` USD per 1M tokens). There is no price
+  table in the repo, no provider fetch, and no default price. A
+  model with no price is refused: at load, when a nonzero
+  action-unit estimate needs a priced model, and at cost time,
+  when a nonzero spend has no price; zero-token records cost
+  nothing and need no price. The pacing mechanism is
   a daily allowance: the month's budget is divided into a daily
   allowance. The initial setup is 'unlimited' by default.
 - The observer's pacing counts the worker's brief and tool output as
