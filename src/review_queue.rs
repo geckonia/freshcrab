@@ -202,13 +202,14 @@
 //! stage is escalated for a human. The tier is a
 //! read, not a guess: the maintainers of the target package
 //! (`maintainers(project, package)`, the union of the OBS
-//! `_meta` and git `_maintainership.json` indexes) — a
-//! non-empty list is the package tier (7 days); an empty list
-//! falls through to the maintainers of the target project
-//! (`project_maintainers(project)`), whose non-empty list is
-//! the project tier (3 days) and whose empty list is the
-//! factory tier (1 day); a failed maintainer read fails
-//! closed and the item is skipped. On Gitea the tier cannot be resolved through
+//! `_meta` and git `_maintainership.json` indexes) and of the
+//! target project (`project_maintainers(project)`) — the
+//! package tier (7 days) when the package list holds a name
+//! the project list does not; the project tier (3 days) when
+//! every package name is also a project name and the project
+//! list is non-empty; the factory tier (1 day) when both lists
+//! are empty; a failed maintainer read fails closed and the
+//! item is skipped. On Gitea the tier cannot be resolved through
 //! the existing reads at all, so the record is escalated for a
 //! human instead of acted on. The pull request is re-read right
 //! before acting and must be Open with the exact recorded
@@ -8894,14 +8895,15 @@ pub fn request_changes_on(
 /// the stage posts the triage comment — with the grace period
 /// the owner gets — and records the grace on the record: the
 /// tier resolved from the authority indexes
-/// (`maintainers(project, package)`, then
+/// (`maintainers(project, package)` and
 /// `project_maintainers(project)`), the deadline `now` plus
 /// the tier's days. The tier is a read, not a guess: a
-/// non-empty package-maintainer list is the package tier
-/// (7 days); an empty one falls through to the project read,
-/// whose non-empty list is the project tier (3 days) and whose
-/// empty list is the factory tier (1 day); a failed maintainer
-/// read fails closed and the item is skipped, retried next run.
+/// package-maintainer name missing from the project list is
+/// the package tier (7 days); every package name also a
+/// project name, with a non-empty project list, is the project
+/// tier (3 days); empty lists are the factory tier (1 day); a
+/// failed maintainer read fails closed and the item is skipped,
+/// retried next run.
 /// On Gitea the tier
 /// cannot be resolved through the existing reads at all, so the
 /// record is escalated for a human instead of acted on. A
@@ -8988,17 +8990,21 @@ fn act_accept_trivial_with_scan(
 }
 
 /// Resolve the trivial-fix grace tier for a snapshot from the
-/// authority indexes: the maintainers of the target package,
-/// then of the target project. Returns the tier and its days
-/// from the record's `GracePeriods` (package 7, project 3,
-/// factory 1): a non-empty package-maintainer list is the
-/// package tier; an empty one falls through to the project
-/// read, whose non-empty list is the project tier; an empty
-/// project list is the factory tier. The days live in one
-/// place — the record's grace periods — never in stage
-/// constants. The error names why the tier could not be
-/// resolved: a target that does not split into project/package,
-/// or a failed maintainer read. Both fail closed in the caller.
+/// authority indexes: the maintainers of the target package and
+/// of the target project. Returns the tier and its days from
+/// the record's `GracePeriods` (package 7, project 3, factory
+/// 1): the package tier when the package list holds a name the
+/// project list does not (a package-only maintainer); the
+/// project tier when every package name is also a project name
+/// and the project list is non-empty; the factory tier when
+/// both lists are empty. The package read is a union of the
+/// package and project entries, so a non-empty package list
+/// alone never proves a package maintainer — the project read
+/// decides that. The days live in one place — the record's
+/// grace periods — never in stage constants. The error names
+/// why the tier could not be resolved: a target that does not
+/// split into project/package, or a failed maintainer read.
+/// Both fail closed in the caller.
 fn resolve_grace_tier(
     source: &dyn PullRequestSource,
     snapshot: &SignalSnapshot,
@@ -9010,23 +9016,25 @@ fn resolve_grace_tier(
             snapshot.target_repository
         ));
     };
-    match source.maintainers(project, package) {
-        Ok(maintainers) => {
-            if !maintainers.is_empty() {
-                return Ok(("package", grace_periods.package_maintainer_days));
-            }
-            match source.project_maintainers(project) {
-                Ok(project_maintainers) => {
-                    if project_maintainers.is_empty() {
-                        Ok(("factory", grace_periods.factory_maintainer_days))
-                    } else {
-                        Ok(("project", grace_periods.project_maintainer_days))
-                    }
-                }
-                Err(e) => Err(format!("project maintainer read failed: {e}")),
-            }
-        }
-        Err(e) => Err(format!("maintainer read failed: {e}")),
+    let maintainers = match source.maintainers(project, package) {
+        Ok(maintainers) => maintainers,
+        Err(e) => return Err(format!("maintainer read failed: {e}")),
+    };
+    let project_maintainers = match source.project_maintainers(project) {
+        Ok(project_maintainers) => project_maintainers,
+        Err(e) => return Err(format!("project maintainer read failed: {e}")),
+    };
+    let package_only = maintainers.iter().any(|maintainer| {
+        !project_maintainers
+            .iter()
+            .any(|project| project.name == maintainer.name)
+    });
+    if package_only {
+        Ok(("package", grace_periods.package_maintainer_days))
+    } else if !project_maintainers.is_empty() {
+        Ok(("project", grace_periods.project_maintainer_days))
+    } else {
+        Ok(("factory", grace_periods.factory_maintainer_days))
     }
 }
 
@@ -9180,12 +9188,13 @@ fn select_fresh_approval<'a>(
 /// base change or a close between classify and post produces a
 /// stale verdict, never a stale comment. The grace tier is
 /// resolved from the authority indexes
-/// (`maintainers(project, package)`): a non-empty list is the
-/// package tier (7 days), an empty list the factory tier (1
-/// day); a failed maintainer read fails closed and the item is
-/// skipped. The project tier (3 days) is unreachable through
-/// this read, so a project-maintained package gets the package
-/// tier, never a shorter grace. On Gitea the tier cannot be
+/// (`maintainers(project, package)` and
+/// `project_maintainers(project)`): a package-maintainer name
+/// missing from the project list is the package tier (7 days),
+/// every package name also a project name is the project tier
+/// (3 days), and empty lists are the factory tier (1 day); a
+/// failed maintainer read fails closed and the item is skipped.
+/// On Gitea the tier cannot be
 /// resolved through the existing reads at all, so the record is
 /// escalated for a human instead of acted on. A re-run acts only
 /// on change: a comment already recorded for the current
@@ -20461,7 +20470,8 @@ mod tests {
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -20757,7 +20767,8 @@ mod tests {
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_show("obs:124", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![server_comment])
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         // The scenarios pin their behaviour only if the arm
@@ -20820,7 +20831,8 @@ mod tests {
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![server_comment])
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -20858,7 +20870,8 @@ mod tests {
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -20981,6 +20994,86 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("project"));
         assert_eq!(record.grace_until.as_deref(), Some("260200"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_starts_project_grace_when_package_names_are_all_project_maintainers() {
+        let path = tmp_path("accept-project-union");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert!(source.posted()[0]
+            .1
+            .body
+            .contains("grace: the owner has 3 days (project maintainer)"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_tier.as_deref(), Some("project"));
+        assert_eq!(record.grace_until.as_deref(), Some("260200"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_starts_package_grace_when_a_package_name_is_not_a_project_maintainer() {
+        let path = tmp_path("accept-package-union");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![named_role("alice"), named_role("bob")]),
+            )
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert!(source.posted()[0]
+            .1
+            .body
+            .contains("grace: the owner has 7 days (package maintainer)"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_tier.as_deref(), Some("package"));
+        assert_eq!(record.grace_until.as_deref(), Some("605800"));
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -23034,7 +23127,8 @@ mod tests {
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -23085,7 +23179,8 @@ mod tests {
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![server_comment])
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -23121,7 +23216,8 @@ mod tests {
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let first = accept_trivial_on(
@@ -23188,7 +23284,8 @@ mod tests {
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let first = accept_trivial_on(
@@ -23262,7 +23359,8 @@ mod tests {
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let first = accept_trivial_on(
@@ -23319,7 +23417,8 @@ mod tests {
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
-            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let first = accept_trivial_on(
@@ -23370,6 +23469,7 @@ mod tests {
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]))
             .with_fail_comment();
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
