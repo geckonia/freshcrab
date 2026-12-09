@@ -478,6 +478,19 @@ impl Config {
         }
         self.packages.iter().any(|p| p == repository)
     }
+
+    /// True when a bug target is in scope: bugs carry a
+    /// `product/component` target, never an OBS `project/package`,
+    /// so the package list cannot name them — only the exclusions
+    /// list applies, on the component name (the last segment). A
+    /// bug in an excluded component stays out of scope, the same
+    /// as a submission for an excluded package.
+    pub fn watched_bug(&self, target: &str) -> bool {
+        let Some(component) = target.rsplit('/').next() else {
+            return false;
+        };
+        !component.is_empty() && !self.exclusions.iter().any(|e| e == component)
+    }
 }
 
 /// Strip a trailing comment (`# ...`) that is preceded by whitespace and
@@ -2129,6 +2142,22 @@ mod tests {
         // A bare entry matches no repository.
         let cfg = load_config_text("packages:\n  - foo\n").unwrap();
         assert!(!cfg.watched_repository("devel:foo/foo"));
+    }
+
+    #[test]
+    fn watched_bug_applies_exclusions_only() {
+        // The package list never filters bugs: a bug target is a
+        // `product/component`, never an OBS `project/package`, so
+        // only the exclusions list applies, on the component name.
+        let cfg =
+            load_config_text("packages:\n  - openSUSE:Factory/somepkg\nexclusions:\n  - gcc\n")
+                .unwrap();
+        assert!(cfg.watched_bug("openSUSE Tumbleweed/foo"));
+        assert!(!cfg.watched_bug("openSUSE Tumbleweed/gcc"));
+        // A product-only target names the product as its last
+        // segment; an empty target names nothing.
+        assert!(cfg.watched_bug("openSUSE Tumbleweed"));
+        assert!(!cfg.watched_bug(""));
     }
 
     #[test]

@@ -49,7 +49,7 @@ use crate::review_queue::{
     credential_ref_for, enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
 };
 use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
-use crate::sources::{env_token, ForgeKind, ItemKind, PollScope, SourceItem};
+use crate::sources::{env_token, ForgeKind, PollScope, SourceItem};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
 use geectl::auth::Credentials;
@@ -174,9 +174,6 @@ pub struct IngestReport {
     pub upserted: usize,
     /// Items that refreshed a record that already existed.
     pub updated: usize,
-    /// Bug items logged and left alone: bugs are not review
-    /// records, and their shape is issue #74's to decide.
-    pub skipped_bugs: usize,
     /// Items whose handle or label could not be mapped to a
     /// record key (an unknown forge label, a handle shape the
     /// ingest does not know).
@@ -195,17 +192,17 @@ pub struct IngestReport {
 /// Map a polled submission to its review-record key: the instance
 /// alias and the reference (`obs:<id>`,
 /// `gitea:<owner>/<repo>#<number>`,
-/// `github:<owner>/<repo>#<number>`, or
-/// `gitlab:<project-path>!<iid>`). The handle is built by
-/// `obs_handle` / `gitea_handle` / `github_handle` /
-/// `gitlab_handle` in [`crate::sources`]; this is the inverse
-/// parse. `label_to_alias` maps the handle's label — the URL host,
-/// the geectl alias, or the forge name for the default instance —
-/// to the alias the record is keyed by. The GitLab reference keys
-/// on the project path (`item.target`) while the handle keys on
-/// the numeric project id: a merge request with no derivable path
-/// maps to no key, since path-less requests would collide on one
-/// reference.
+/// `github:<owner>/<repo>#<number>`,
+/// `gitlab:<project-path>!<iid>`, or `bugzilla:<id>`). The handle
+/// is built by `obs_handle` / `gitea_handle` / `github_handle` /
+/// `gitlab_handle` / `bugzilla_handle` in [`crate::sources`]; this
+/// is the inverse parse. `label_to_alias` maps the handle's label
+/// — the URL host, the geectl alias, or the forge name for the
+/// default instance — to the alias the record is keyed by. The
+/// GitLab reference keys on the project path (`item.target`) while
+/// the handle keys on the numeric project id: a merge request with
+/// no derivable path maps to no key, since path-less requests
+/// would collide on one reference.
 fn ingest_key(
     item: &SourceItem,
     label_to_alias: &HashMap<String, String>,
@@ -239,15 +236,27 @@ fn ingest_key(
             }
             Some((alias.clone(), format!("gitlab:{}!{iid}", item.target)))
         }
+        ForgeKind::Bugwarden => {
+            let rest = item.handle.strip_prefix("bugzilla:")?;
+            let (label, id) = rest.rsplit_once(':')?;
+            let alias = label_to_alias.get(label)?;
+            Some((alias.clone(), format!("bugzilla:{id}")))
+        }
         _ => None,
     }
 }
 
 /// True when a polled item's status names an open submission:
-/// `open` on OBS, Gitea, and GitHub, `opened` on GitLab. The
-/// record vocabulary has one open spelling; the GitLab source
-/// carries the forge-native spelling.
+/// `open` on OBS, Gitea, and GitHub, `opened` on GitLab, and —
+/// for a Bugzilla bug — one of the pinned open statuses
+/// (`OPEN_STATUSES`, shared with the bugwarden source, never
+/// re-spelled here). The record vocabulary has one open spelling;
+/// the GitLab source and the bugwarden source carry the
+/// forge-native spellings.
 fn item_is_open(item: &SourceItem) -> bool {
+    if item.forge == ForgeKind::Bugwarden {
+        return crate::sources::bugwarden::is_open_status(&item.status);
+    }
     item.status == "open" || item.status == "opened"
 }
 
@@ -281,13 +290,20 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// `discover()`. An
 /// existing record keeps its binding (and with it its
 /// classification): upserting with no binding would reset it.
-/// Bugs are not review records — they are logged and skipped,
-/// pending issue #74. Items whose target repository is outside the
-/// watch scope are skipped the same way: the pipeline's discovery
-/// applies the same predicate before acting (and re-discovers
-/// in-scope records on its own search, own filings included), so
-/// dropping one here loses nothing the pipeline would act on — it
-/// only skips the show/refresh an out-of-scope record would cost.
+/// A bug becomes a review record like any submission
+/// (`bugzilla:<id>` on `bugzilla.opensuse.org`, backend
+/// `bugwarden`): binding-less and triage-only — the acting stages
+/// refuse binding-less records, so a bug record is visible for
+/// overview and triage and never acted on. Its status follows the
+/// Bugzilla status through the shared open set. Items whose target
+/// repository is outside the watch scope are skipped the same way:
+/// the pipeline's discovery applies the same predicate before
+/// acting (and re-discovers in-scope records on its own search,
+/// own filings included), so dropping one here loses nothing the
+/// pipeline would act on — it only skips the show/refresh an
+/// out-of-scope record would cost. For a bug the scope check is
+/// the exclusions-only predicate (`Config::watched_bug`): the
+/// package list never names a `product/component` target.
 /// The skip is ingest-only: the item still counts as delivered,
 /// so the sweep leaves its record open, like the OBS/Gitea arm
 /// leaves an open-but-out-of-scope ref untouched.
@@ -327,14 +343,6 @@ fn ingest_poll_items_with_vars(
     let mut report = IngestReport::default();
     let mut delivered: HashSet<(String, String)> = HashSet::new();
     for item in items {
-        if item.kind == ItemKind::Bug {
-            report.skipped_bugs += 1;
-            eprintln!(
-                "ingest: bug {} is not a review record; skipped pending #74",
-                item.handle
-            );
-            continue;
-        }
         // The delivered set keys on the polled item, before the
         // ingest-side filters: the poll listed the ref, so an
         // item the filters skip is still on the server, and the
@@ -345,7 +353,16 @@ fn ingest_poll_items_with_vars(
         if let Some((instance, reference)) = &key {
             delivered.insert((instance.clone(), reference.clone()));
         }
-        if !config.watched_repository(&item.target) {
+        // A bug carries a `product/component` target, never an OBS
+        // `project/package`: the package list cannot name it, so
+        // only the exclusions check applies, on the component name
+        // — the quicksearch is the bug scope.
+        let in_scope = if item.forge == ForgeKind::Bugwarden {
+            config.watched_bug(&item.target)
+        } else {
+            config.watched_repository(&item.target)
+        };
+        if !in_scope {
             report.skipped_out_of_scope += 1;
             eprintln!(
                 "ingest: {} targets {} which is outside the watch scope; skipped",
@@ -479,8 +496,6 @@ pub struct PollSummary {
     pub upserted: usize,
     /// Items that refreshed an existing review record.
     pub updated: usize,
-    /// Bug items skipped, pending issue #74.
-    pub skipped_bugs: usize,
     /// Items skipped for an unmappable handle or label.
     pub skipped_unknown: usize,
     /// Forges whose poll truncated: a truncated poll may omit open
@@ -664,12 +679,14 @@ fn poll_and_ingest_with_tokens(
                 .or_insert_with(|| instance.alias.clone());
         }
     }
-    // GitHub and GitLab carry no geectl instance: the label is the
-    // host the registry polls, and the alias is the label itself.
+    // GitHub, GitLab, and Bugzilla carry no geectl instance: the
+    // label is the host the registry polls, and the alias is the
+    // label itself.
     for entry in &config.forges {
         let label = match entry.forge.as_str() {
             "github" => crate::sources::github::normalize_host(&entry.instance),
             "gitlab" => crate::sources::gitlab::normalize_host(&entry.instance),
+            "bugwarden" => crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
             _ => continue,
         };
         label_to_alias.entry(label.clone()).or_insert(label);
@@ -700,7 +717,20 @@ fn poll_and_ingest_with_tokens(
         github_token,
         gitlab_token,
     );
-    let report = registry.poll_all(&watch_scope(config));
+    // Bugzilla's scope is the quicksearch, not the OBS package
+    // list: the list names `project/package` repositories, a
+    // vocabulary a `product/component` bug target never matches,
+    // so bugwarden polls in the broad scope and the package list
+    // never filters bugs. The exclusions check still applies at
+    // ingest, on the component name.
+    let scope = watch_scope(config);
+    let report = registry.poll_all_scoped(|forge| {
+        if forge == ForgeKind::Bugwarden {
+            PollScope::default()
+        } else {
+            scope.clone()
+        }
+    });
     // The GitHub/GitLab polls that ran completely this cycle: a
     // complete poll lists every open item on the instance, so a
     // record it did not list left the server or the watch. A
@@ -760,7 +790,6 @@ fn poll_and_ingest_with_tokens(
     .map_err(|e| e.0)?;
     summary.upserted = ingest.upserted;
     summary.updated = ingest.updated;
-    summary.skipped_bugs = ingest.skipped_bugs;
     summary.skipped_unknown = ingest.skipped_unknown;
     summary.skipped_out_of_scope = ingest.skipped_out_of_scope;
     summary.marked_terminal = ingest.marked_terminal;
@@ -1430,7 +1459,7 @@ fn cycle(
     let (poll_failed, down_set) = match poll_and_ingest(geectl_http, http, config, queue, dry_run) {
         Ok(summary) => {
             eprintln!(
-                "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} bugs pending #74, {} skipped, {} out of scope",
+                "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} skipped, {} out of scope",
                 summary.items,
                 summary.polled_forges,
                 summary.skipped_down,
@@ -1438,7 +1467,6 @@ fn cycle(
                 summary.truncated_forges,
                 summary.upserted,
                 summary.updated,
-                summary.skipped_bugs,
                 summary.skipped_unknown,
                 summary.skipped_out_of_scope
             );
@@ -1674,7 +1702,9 @@ mod tests {
 
     use crate::queue::{now_iso, DecisionRecord, DedupChecks, QueueEntry, UpdateKind};
     use crate::review_queue::ReviewBinding;
-    use crate::sources::{gitea_handle, github_handle, gitlab_handle, obs_handle};
+    use crate::sources::{
+        bugzilla_handle, gitea_handle, github_handle, gitlab_handle, obs_handle, ItemKind,
+    };
     use crate::target::Target;
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -1696,6 +1726,10 @@ mod tests {
             ("gitea".to_string(), "default".to_string()),
             ("github.com".to_string(), "default".to_string()),
             ("gitlab.example.com".to_string(), "default".to_string()),
+            (
+                "bugzilla.opensuse.org".to_string(),
+                "bugzilla.opensuse.org".to_string(),
+            ),
         ])
     }
 
@@ -1709,6 +1743,22 @@ mod tests {
             kind: ItemKind::Submission,
             status: "open".to_string(),
             target: "devel:foo/foo".to_string(),
+            assignees: Vec::new(),
+            asked_reviewers: Vec::new(),
+            asked_teams: Vec::new(),
+        }
+    }
+
+    fn bug(handle: String) -> SourceItem {
+        SourceItem {
+            handle,
+            forge: ForgeKind::Bugwarden,
+            instance: "bugzilla.opensuse.org".to_string(),
+            title: "a bug".to_string(),
+            author: "reporter".to_string(),
+            kind: ItemKind::Bug,
+            status: "CONFIRMED".to_string(),
+            target: "openSUSE Tumbleweed/foo".to_string(),
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
@@ -1843,29 +1893,17 @@ mod tests {
     }
 
     #[test]
-    fn ingest_upserts_submissions_and_skips_bugs() {
+    fn ingest_upserts_submissions_and_bugs() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
-        let items = vec![
+        let mut items = vec![
             submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs),
             submission(
                 gitea_handle("src.opensuse.org", "openSUSE", "foo", 7),
                 ForgeKind::Gitea,
             ),
-            SourceItem {
-                handle: "bugzilla:bugs.opensuse.org:1234567".to_string(),
-                forge: ForgeKind::Obs,
-                instance: "default".to_string(),
-                title: "a bug".to_string(),
-                author: "reporter".to_string(),
-                kind: ItemKind::Bug,
-                status: "CONFIRMED".to_string(),
-                target: "product/component".to_string(),
-                assignees: Vec::new(),
-                asked_reviewers: Vec::new(),
-                asked_teams: Vec::new(),
-            },
+            bug(bugzilla_handle("bugzilla.opensuse.org", 1234567)),
             submission(obs_handle("unknown.example", 999), ForgeKind::Obs),
         ];
         let report = ingest_poll_items(
@@ -1877,9 +1915,8 @@ mod tests {
             &live(),
         )
         .unwrap();
-        assert_eq!(report.upserted, 2);
+        assert_eq!(report.upserted, 3);
         assert_eq!(report.updated, 0);
-        assert_eq!(report.skipped_bugs, 1);
         assert_eq!(report.skipped_unknown, 1);
         assert_eq!(report.skipped_out_of_scope, 0);
         let stored = review.record("default", "obs:1400001").unwrap();
@@ -1887,7 +1924,20 @@ mod tests {
         assert!(stored.binding.is_none());
         let stored = review.record("default", "gitea:openSUSE/foo#7").unwrap();
         assert_eq!(stored.backend, "gitea");
-        // A second ingest of the same items refreshes, never dupes.
+        // The bug is a review record too: backend `bugwarden`,
+        // reference `bugzilla:<id>`, title the summary, author
+        // the reporter, binding-less and open.
+        let stored = review
+            .record("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.backend, "bugwarden");
+        assert_eq!(stored.title, "a bug");
+        assert_eq!(stored.author, "reporter");
+        assert_eq!(stored.status, "open");
+        assert!(stored.binding.is_none());
+        // A second ingest of the same items refreshes, never dupes;
+        // a changed title updates the record in place.
+        items[2].title = "a bug, updated".to_string();
         let report = ingest_poll_items(
             &mut review,
             &items,
@@ -1898,10 +1948,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.upserted, 0);
-        assert_eq!(report.updated, 2);
-        assert_eq!(report.skipped_bugs, 1);
+        assert_eq!(report.updated, 3);
         assert_eq!(report.skipped_unknown, 1);
         assert_eq!(report.skipped_out_of_scope, 0);
+        let stored = review
+            .record("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.title, "a bug, updated");
+    }
+
+    #[test]
+    fn ingest_marks_bug_with_non_open_status_terminal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
+        item.status = "RESOLVED".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[item],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let stored = review
+            .record("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.status, "terminal");
     }
 
     #[test]
@@ -2608,6 +2684,22 @@ mod tests {
     }
 
     #[test]
+    fn ingest_key_maps_bugzilla_handles() {
+        let labels = labels();
+        let item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
+        assert_eq!(
+            ingest_key(&item, &labels),
+            Some((
+                "bugzilla.opensuse.org".to_string(),
+                "bugzilla:1234567".to_string()
+            ))
+        );
+        // An unknown label maps to no key.
+        let unknown = bug(bugzilla_handle("unknown.example", 1234567));
+        assert_eq!(ingest_key(&unknown, &labels), None);
+    }
+
+    #[test]
     fn reclaim_at_startup_requeues_stale_locks() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("queue.json");
@@ -2851,6 +2943,55 @@ mod tests {
                 .status,
             "open"
         );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn poll_and_ingest_ingests_bugs_with_packages_list_configured() {
+        // The OBS package list never filters bugs: the core passes
+        // the broad scope to bugwarden (the quicksearch is the bug
+        // scope), and the ingest applies only the exclusions check
+        // on the component name — so a bug ingests even with a
+        // packages list configured.
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-bug-packages-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = live();
+        let config = load_config_text(
+            "forges:\n  - bugwarden\nbugzilla_search: product:openSUSE Tumbleweed\nbugzilla_assignees:\n  - alice@example.com\npackages:\n  - openSUSE:Factory/somepkg\n",
+        )
+        .unwrap();
+        let http = FakeHttpClient::new().with(
+            "https://bugzilla.opensuse.org/rest/bug?quicksearch=product%3AopenSUSE%20Tumbleweed&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101&assigned_to=alice%40example.com",
+            r#"{"bugs": [{"id": 1234567, "summary": "crash in foo", "status": "CONFIRMED", "creator": "reporter@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"}]}"#,
+        );
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 1);
+        assert_eq!(summary.items, 1);
+        assert_eq!(summary.upserted, 1);
+        assert_eq!(summary.skipped_out_of_scope, 0);
+        let review = ReviewQueue::new(&mut queue);
+        let stored = review
+            .record("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.backend, "bugwarden");
+        assert_eq!(stored.title, "crash in foo");
+        assert_eq!(stored.author, "reporter@example.com");
+        assert_eq!(stored.status, "open");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
