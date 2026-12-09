@@ -252,21 +252,25 @@ pub(crate) const MAX_POLL_PAGES: u32 = 10;
 
 /// Parse a list answer row by row: the body must be a JSON array,
 /// but one bad row skips only itself instead of failing the page.
-/// Returns the parsed rows and whether any row was skipped; a
-/// skipped row is reported by the caller through `truncated`, so
-/// the incomplete list never reads as complete. The skip warning
+/// Returns the parsed rows, whether any row was skipped, and the
+/// raw row count before any row is dropped; a skipped row is
+/// reported by the caller through `truncated`, so the incomplete
+/// list never reads as complete. Exhaustion keys on the raw
+/// count, so a full page with one skipped row still pages on
+/// instead of reading short and stopping early. The skip warning
 /// names only the forge and the response: a serde error quotes
 /// the offending value, so its text never lands in the diagnostic.
 pub(crate) fn parse_list_rows<T>(
     body: &str,
     forge: &str,
     response: &str,
-) -> Result<(Vec<T>, bool), SourceError>
+) -> Result<(Vec<T>, bool, usize), SourceError>
 where
     T: for<'de> serde::Deserialize<'de>,
 {
     let values: Vec<serde_json::Value> = serde_json::from_str(body)
         .map_err(|error| SourceError::WrongResponse(parse_failure_description(&error, response)))?;
+    let raw_rows = values.len();
     let mut rows = Vec::with_capacity(values.len());
     let mut skipped = false;
     for value in values {
@@ -278,7 +282,7 @@ where
             }
         }
     }
-    Ok((rows, skipped))
+    Ok((rows, skipped, raw_rows))
 }
 
 /// A fixed description of a JSON parse failure in `response`,
@@ -555,6 +559,23 @@ mod tests {
             source.poll(&PollScope::default()),
             Err(SourceError::NotConfigured(_))
         ));
+    }
+    #[test]
+    fn parse_list_rows_reports_the_raw_row_count() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Row {
+            n: u64,
+        }
+        // A full page with one bad row still counts as full: the
+        // raw count is the row count before any row is dropped,
+        // so the caller's exhaustion check keys on it instead of
+        // the parsed length.
+        let body = r#"[{"n": 1}, {"n": "bad"}, {"n": 3}]"#;
+        let (rows, skipped, raw): (Vec<Row>, bool, usize) =
+            parse_list_rows(body, "github", "github pulls response").unwrap();
+        assert_eq!(raw, 3);
+        assert!(skipped);
+        assert_eq!(rows, vec![Row { n: 1 }, Row { n: 3 }]);
     }
 
     #[test]

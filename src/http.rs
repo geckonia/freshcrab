@@ -107,12 +107,15 @@ pub(crate) fn scrub_webhook_url(url: &str, msg: &str) -> String {
 /// miss a normalized or encoded spelling of it); every other error
 /// has the configured URL scrubbed out of its text. The mapped
 /// message never carries the URL; the channel (named by the caller)
-/// is the only identifier a send failure gets.
+/// is the only identifier a send failure gets. A 429 is a rate
+/// limit, like on the other mappers: the status decides it, and
+/// the text is scrubbed like any other error.
 fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
     let text = e.to_string();
     match e {
         ureq::Error::BadUri(_) => HttpError::Other("bad webhook uri".to_string()),
         ureq::Error::StatusCode(404) => HttpError::NotFound(scrub_webhook_url(url, &text)),
+        ureq::Error::StatusCode(429) => HttpError::RateLimited(scrub_webhook_url(url, &text)),
         _ => HttpError::Other(scrub_webhook_url(url, &text)),
     }
 }
@@ -483,7 +486,8 @@ fn truncate_to_range(
 /// other status is a plain failure — except on a credentialed call
 /// (`auth` true), where 401/403 is an auth rejection. A missing
 /// canned response is a plain failure. The status mapping mirrors
-/// the real client's (`map_ureq_error` / `map_ureq_auth_error`), so
+/// the real client's (`map_ureq_error` / `map_ureq_auth_error` /
+/// `map_ureq_webhook_error`), so
 /// a test that cans a 429 exercises the same variant production
 /// reads.
 fn canned(
@@ -1187,6 +1191,24 @@ mod tests {
         assert_eq!(
             scrub_webhook_url("", "http status: 500"),
             "http status: 500"
+        );
+    }
+    #[test]
+    fn webhook_error_mapper_429_is_rate_limited() {
+        // A 429 is a rate limit on the webhook path too, like on
+        // the other mappers: the fake cans a 429 to RateLimited
+        // on every path, so a webhook 429 test must read the same
+        // variant production reads. The text is scrubbed like any
+        // other error, so the URL never lands in it.
+        let err = map_ureq_webhook_error(
+            "https://discord.example/hook/SECRET-TOKEN",
+            ureq::Error::StatusCode(429),
+        );
+        assert!(err.is_rate_limited());
+        assert!(!err.to_string().contains("SECRET-TOKEN"));
+        assert_eq!(
+            err.to_string(),
+            "http error (rate limited): http status: 429"
         );
     }
 

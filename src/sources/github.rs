@@ -227,8 +227,11 @@ impl<'a> GitHubSource<'a> {
     /// URL the list builds. `Ok(None)` is a 404: the repo is
     /// skipped with a named warning, not a poll failure. The
     /// second element of `Ok(Some(..))` says whether a row was
-    /// skipped: one malformed row never fails the page — the poll
-    /// reports truncated for it instead. Path segments are
+    /// skipped, and the third is the raw row count before any row
+    /// is dropped: one malformed row never fails the page — the poll
+    /// reports truncated for it instead — and exhaustion keys on
+    /// the raw count, so a full page with one skipped row still
+    /// pages on. Path segments are
     /// percent-encoded: a name carrying `/`, `?` or a space would
     /// otherwise rewrite the request URL.
     fn fetch_pulls(
@@ -238,7 +241,7 @@ impl<'a> GitHubSource<'a> {
         repo: &str,
         page: u32,
         page_size: u32,
-    ) -> Result<Option<(Vec<GitHubPullRequest>, bool)>, SourceError> {
+    ) -> Result<Option<(Vec<GitHubPullRequest>, bool, usize)>, SourceError> {
         let mut url = format!(
             "{}/repos/{}/{}/pulls?state=open&per_page={page_size}",
             self.api_base(),
@@ -260,8 +263,8 @@ impl<'a> GitHubSource<'a> {
                 ))
             }
         };
-        let (pulls, skipped) = parse_list_rows(&body, "github", "github pulls response")?;
-        Ok(Some((pulls, skipped)))
+        let (pulls, skipped, raw_rows) = parse_list_rows(&body, "github", "github pulls response")?;
+        Ok(Some((pulls, skipped, raw_rows)))
     }
 
     /// The cached team-membership answer for (`org`, `team`,
@@ -384,22 +387,26 @@ impl ForgeSource for GitHubSource<'_> {
         // limit is a complete list, never a silent truncation.
         // Pages are fetched per repo until the limit's worth of
         // foreign in-scope items is found or the repos are
-        // exhausted: the scope filter runs client-side before the
-        // truncation, so in-scope items past the first window are
-        // found instead of hidden by it. The sweep is capped at
+        // exhausted: the scope filter runs before the page loop,
+        // so an out-of-scope repo is never read — its pages stay
+        // in the shared budget for the repos that are in scope —
+        // and in-scope items past the first window are found
+        // instead of hidden by it. The sweep is capped at
         // MAX_POLL_PAGES pages shared across the repos: a narrow
         // scope over many repos must not turn one poll into an
         // unbounded sweep, and hitting the cap reports truncated
-        // (more may exist). Each repo also gets only its fair
-        // share of that budget, so a busy first repo cannot eat
-        // every page and starve the tail repos: the sources are
-        // rebuilt each cycle, so no rotation state survives to
-        // carry a start offset, and the per-repo share is what
-        // bounds one repo within a single poll. The shares sum
-        // exactly to the cap: the first MAX_POLL_PAGES % n repos
-        // get one page over the floor, the rest get the floor, so
-        // every repo gets at least one page while n stays within
-        // the cap. A repo the poll
+        // (more may exist). Each repo's cap is its fair share of
+        // that budget plus the unused share of the repos before
+        // it, so a repo with uneven needs may spend pages earlier
+        // repos left behind — but never the share reserved for
+        // the repos after it, so a busy first repo cannot starve
+        // the tail repos: the sources are rebuilt each cycle, so
+        // no rotation state survives to carry a start offset, and
+        // the cap is what bounds one repo within a single poll.
+        // The shares sum exactly to the cap: the first
+        // MAX_POLL_PAGES % n repos get one page over the floor,
+        // the rest get the floor, so every repo gets at least one
+        // page while n stays within the cap. A repo the poll
         // could not read reports truncated too: a 404 skips the
         // repo, and a malformed entry is never read, so the list
         // omits that repo's items and is a prefix, never a
@@ -430,9 +437,23 @@ impl ForgeSource for GitHubSource<'_> {
                 continue;
             };
             let target = format!("{owner}/{name}");
+            // The scope filter runs before the page loop: a repo
+            // outside the scope is never read, so it spends no
+            // page of the shared budget and reports nothing —
+            // its items are outside the poll's claim, not a
+            // truncation of it.
+            if !scope.admits(&target) {
+                continue;
+            }
             // The first `extra_pages` repos get one page over the
-            // floor; the rest get the floor.
-            let per_repo_pages = base_share + u32::from((index as u32) < extra_pages);
+            // floor; the rest get the floor. The cap is the
+            // allocation through this repo less the pages spent
+            // so far: a repo may spend the unused share of the
+            // repos before it, but never the share reserved for
+            // the repos after it.
+            let allocated_through =
+                (index as u32 + 1) * base_share + (index as u32 + 1).min(extra_pages);
+            let per_repo_pages = allocated_through.saturating_sub(pages);
             let mut page: u32 = 1;
             let mut repo_pages: u32 = 0;
             loop {
@@ -440,7 +461,16 @@ impl ForgeSource for GitHubSource<'_> {
                     truncated = true;
                     break 'repos;
                 }
-                let (pulls, skipped_row) =
+                if repo_pages >= per_repo_pages {
+                    // The repo's share is spent while its list
+                    // may continue: later repos still get their
+                    // pages this poll, and this repo resumes next
+                    // cycle. The list is a prefix, so it reports
+                    // truncated.
+                    truncated = true;
+                    break;
+                }
+                let (pulls, skipped_row, raw_rows) =
                     match self.fetch_pulls(token, owner, name, page, page_size)? {
                         Some(pulls) => pulls,
                         None => {
@@ -456,11 +486,8 @@ impl ForgeSource for GitHubSource<'_> {
                 if skipped_row {
                     truncated = true;
                 }
-                let exhausted = pulls.len() < page_size as usize;
+                let exhausted = raw_rows < page_size as usize;
                 for pull in pulls {
-                    if !scope.admits(&target) {
-                        continue;
-                    }
                     if pull.user.login != identity {
                         foreign += 1;
                     }
@@ -499,15 +526,6 @@ impl ForgeSource for GitHubSource<'_> {
                     break 'repos;
                 }
                 if exhausted {
-                    break;
-                }
-                if repo_pages >= per_repo_pages {
-                    // The repo's fair share is spent while its
-                    // list may continue: later repos still get
-                    // their pages this poll, and this repo resumes
-                    // next cycle. The list is a prefix, so it
-                    // reports truncated.
-                    truncated = true;
                     break;
                 }
                 page = page.saturating_add(1);
@@ -965,18 +983,43 @@ mod tests {
         assert_eq!(page.items.len(), 3);
         assert_eq!(page.items[2].author, "alice");
     }
+    #[test]
+    fn poll_skips_out_of_scope_repos_without_paging() {
+        // The scope admits only the second repo: the first repo
+        // is never read — no request, no page of the shared
+        // budget, no truncation — and the second repo's items
+        // still come back.
+        let scope = PollScope {
+            repositories: vec!["geckonia/geectl".to_string()],
+            limit: None,
+        };
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "github:github.com:geckonia/geectl#12");
+        assert!(!http
+            .bearer_gets()
+            .iter()
+            .any(|url| url.contains("repos/geckonia/freshcrab/pulls")));
+    }
 
     #[test]
     fn poll_gives_each_repo_its_fair_share_of_pages() {
         // Two repos share the page budget: a busy first repo
-        // cannot eat every page and starve the second. The scope
-        // admits only the second repo, and the first repo answers
-        // full pages of out-of-scope rows — without the per-repo
-        // share the poll would spend all ten pages on the first
-        // repo and never read the second.
+        // cannot eat every page and starve the second. Both
+        // repos are in scope, and the first repo answers full
+        // pages — without the per-repo cap the poll would spend
+        // all ten pages on the first repo and never read the
+        // second. The limit is raised so the item cap does not
+        // trip before the page budget does.
         let scope = PollScope {
-            repositories: vec!["geckonia/geectl".to_string()],
-            limit: None,
+            repositories: Vec::new(),
+            limit: Some(10_000),
         };
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         for page in 1..=MAX_POLL_PAGES {
@@ -993,8 +1036,15 @@ mod tests {
         );
         let source = new_source(&http, &repos());
         let page = source.poll(&scope).unwrap();
-        assert_eq!(page.items.len(), 2);
-        assert_eq!(page.items[0].handle, "github:github.com:geckonia/geectl#12");
+        assert_eq!(page.items.len(), 5 * GITHUB_MAX_PER_PAGE as usize + 2);
+        assert_eq!(
+            page.items[0].handle,
+            "github:github.com:geckonia/freshcrab#1"
+        );
+        assert_eq!(
+            page.items[5 * GITHUB_MAX_PER_PAGE as usize].handle,
+            "github:github.com:geckonia/geectl#12"
+        );
         // The first repo's list may continue past its share, so
         // the poll reports truncated.
         assert!(page.truncated);
@@ -1016,11 +1066,12 @@ mod tests {
         // sums to the cap, so every repo is read at least once.
         // With the old ceil share (two pages each) the first five
         // repos would spend all ten pages and the sixth would
-        // never be read. The scope admits only the last repo, and
-        // the first five answer full pages of out-of-scope rows.
+        // never be read. All six repos are in scope and answer
+        // full pages; the limit is raised so the item cap does
+        // not trip before the page budget does.
         let scope = PollScope {
-            repositories: vec!["geckonia/geectl".to_string()],
-            limit: None,
+            repositories: Vec::new(),
+            limit: Some(10_000),
         };
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         let mut repos = Vec::new();
@@ -1043,8 +1094,11 @@ mod tests {
         );
         let source = new_source(&http, &repos);
         let page = source.poll(&scope).unwrap();
-        assert_eq!(page.items.len(), 2);
-        assert_eq!(page.items[0].handle, "github:github.com:geckonia/geectl#12");
+        assert_eq!(page.items.len(), 9 * GITHUB_MAX_PER_PAGE as usize + 2);
+        assert_eq!(
+            page.items[9 * GITHUB_MAX_PER_PAGE as usize].handle,
+            "github:github.com:geckonia/geectl#12"
+        );
         // The first repos' lists may continue past their shares,
         // so the poll reports truncated.
         assert!(page.truncated);
@@ -1071,6 +1125,48 @@ mod tests {
         assert_eq!(
             gets.iter().filter(|url| url.contains("/pulls")).count(),
             MAX_POLL_PAGES as usize
+        );
+    }
+    #[test]
+    fn poll_lets_a_repo_use_the_remaining_page_budget() {
+        // Two repos, uneven needs: the first exhausts after one
+        // page, the second needs nine. The second repo's cap is
+        // its own share plus the first repo's unused share, so
+        // it reads all nine pages instead of stopping at its
+        // fixed five — and the poll is complete, not truncated.
+        // The limit is raised so the item cap does not trip
+        // before the page budget does.
+        let scope = PollScope {
+            repositories: Vec::new(),
+            limit: Some(10_000),
+        };
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json());
+        http = http.with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        for page in 1..=8 {
+            let url = if page == 1 {
+                pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE)
+            } else {
+                pulls_url_page("geckonia", "geectl", GITHUB_MAX_PER_PAGE, page)
+            };
+            http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+        }
+        http = http.with(
+            &pulls_url_page("geckonia", "geectl", GITHUB_MAX_PER_PAGE, 9),
+            r#"[{"number": 900, "title": "last", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+        );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2 + 8 * GITHUB_MAX_PER_PAGE as usize + 1);
+        assert_eq!(
+            http.bearer_gets()
+                .iter()
+                .filter(|url| url.contains("repos/geckonia/geectl/pulls"))
+                .count(),
+            9
         );
     }
 
@@ -1220,6 +1316,29 @@ mod tests {
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(!page.truncated);
         assert_eq!(page.items.len(), POLL_LIMIT as usize);
+    }
+    #[test]
+    fn poll_continues_past_a_full_page_with_a_skipped_row() {
+        // A full raw page with one skipped row still pages on:
+        // exhaustion keys on the raw count, so the short parsed
+        // length does not stop the sweep early — the next page's
+        // rows still come back, and the skipped row reports
+        // truncated.
+        let mut body = many_pulls_json(GITHUB_MAX_PER_PAGE as u64 - 1);
+        body.pop();
+        body.push_str(r#", {"number": "not-a-number", "title": "t", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#);
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE), &body)
+            .with(
+                &pulls_url_page("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE, 2),
+                r#"[{"number": 100, "title": "page two", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            );
+        let source = new_source(&http, &repos()[..1]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), GITHUB_MAX_PER_PAGE as usize);
+        assert_eq!(page.items[99].title, "page two");
     }
 
     #[test]
