@@ -194,15 +194,21 @@ impl ItemLock {
 
     /// Report content: record the step reached and the artifact
     /// refs produced, refreshing both the progress timestamp and
-    /// the content timestamp. A report is what distinguishes
-    /// "alive" from "advancing": the heartbeat proves liveness,
+    /// the content timestamp. A report that carries no new content
+    /// — nothing reported, or the step and refs already recorded —
+    /// is still a heartbeat: it refreshes the progress timestamp
+    /// only, so a timer keep-alive never erases the snapshot a
+    /// re-spawned worker re-verifies and never advances the
+    /// content timestamp the escalation watches. A report is
+    /// what distinguishes "alive" from "advancing": the heartbeat proves liveness,
     /// the content proves resumability. Refs merge incrementally:
     /// a `None` report keeps the old `Some` (the worker reports
     /// what changed, never a full snapshot), and a `true`
     /// `pending_filing` sticks for the lock's lifetime — clearing
     /// it takes a fresh lock (the handoff to the submitter
-    /// releases the lock, see `record_pending_filing`). An
-    /// identical re-report refreshes the progress timestamp only,
+    /// releases the lock, see `record_pending_filing`). A `None`
+    /// step likewise keeps the recorded step. An identical re-report
+    /// refreshes the progress timestamp only,
     /// like a heartbeat: it proves liveness, not new content, so
     /// `progress_at` does not advance.
     pub fn report_content(&mut self, step: Option<String>, progress: HandoffProgress, now: u64) {
@@ -216,6 +222,7 @@ impl ItemLock {
             gate_stamp_tree: gate_stamp_tree.or_else(|| self.progress.gate_stamp_tree.clone()),
             pending_filing: self.progress.pending_filing || pending_filing,
         };
+        let step = step.or_else(|| self.step.clone());
         if self.step == step && self.progress == merged {
             self.heartbeat(now);
             return;
@@ -2907,13 +2914,19 @@ impl Queue {
         Ok(())
     }
 
-    /// Report progress on the locked entry for `package`: refreshes
-    /// the lock's progress timestamp, so a long-running worker is
-    /// never reclaimed while it reports. Errors when the entry has
-    /// no lock (nothing to report progress on) or no such entry.
+    /// Report content on the locked entry for `package`: record the
+    /// step reached and the artifact refs produced, refreshing both
+    /// the progress timestamp and the content timestamp, so a
+    /// long-running worker is never reclaimed while it reports and
+    /// a re-spawned worker re-verifies the refs instead of redoing
+    /// them. A report that carries no new content refreshes the
+    /// progress timestamp only. Errors when the entry has no lock
+    /// (nothing to report content on) or no such entry.
     pub fn heartbeat_entry(
         &mut self,
         package: &str,
+        step: Option<String>,
+        progress: HandoffProgress,
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
@@ -2926,7 +2939,7 @@ impl Queue {
             .find(|e| e.package == package)
             .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
         match &mut entry.lock {
-            Some(lock) => lock.heartbeat(now),
+            Some(lock) => lock.report_content(step, progress, now),
             None => {
                 return Err(QueueError(format!(
                     "cannot heartbeat {package}: entry is not locked"
@@ -7183,6 +7196,36 @@ mod tests {
     }
 
     #[test]
+    fn lock_content_report_without_new_content_is_a_bare_heartbeat() {
+        // A keep-alive that reports nothing, and one that re-passes
+        // the last-known step and refs, both leave the snapshot and
+        // the content timestamp untouched — only the progress
+        // timestamp advances. New content still refreshes both.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("build".to_string()), progress.clone(), 2000);
+        assert_eq!(lock.progress_at, "2000");
+        lock.report_content(None, HandoffProgress::default(), 3000);
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "3000");
+        lock.report_content(Some("build".to_string()), progress.clone(), 4000);
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "4000");
+        lock.report_content(Some("validate".to_string()), progress.clone(), 5000);
+        assert_eq!(lock.step.as_deref(), Some("validate"));
+        assert_eq!(lock.progress_at, "5000");
+        assert_eq!(lock.last_progress_at, "5000");
+    }
+
+    #[test]
     fn handoff_progress_from_lock_is_the_locks_snapshot() {
         let mut lock = ItemLock::new("worker-1", 1000);
         assert_eq!(
@@ -7263,6 +7306,24 @@ mod tests {
         assert_eq!(lock.progress.gate_stamp_tree.as_deref(), Some("abc123"));
         assert_eq!(lock.progress_at, "3000");
         assert_eq!(lock.last_progress_at, "4000");
+        // New refs without a step keep the recorded step.
+        lock.report_content(
+            None,
+            HandoffProgress {
+                branch_project: None,
+                gate_stamp_tree: Some("def456".to_string()),
+                pending_filing: false,
+            },
+            4500,
+        );
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(
+            lock.progress.branch_project.as_deref(),
+            Some("home:worker:branches:foo")
+        );
+        assert_eq!(lock.progress.gate_stamp_tree.as_deref(), Some("def456"));
+        assert_eq!(lock.progress_at, "4500");
+        assert_eq!(lock.last_progress_at, "4500");
         // A `true` filing sticks for the lock's lifetime; a fresh
         // lock (unlock/relock) is the reset, since handing the
         // filing to the submitter releases the lock.
@@ -7413,26 +7474,111 @@ mod tests {
                 .last_progress_at,
             "2000"
         );
-        q.heartbeat_entry("foo", 2500, &live()).unwrap();
-        assert_eq!(
-            q.find("foo")
-                .unwrap()
-                .lock
-                .as_ref()
-                .unwrap()
-                .last_progress_at,
-            "2500"
-        );
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:foo".to_string()),
+            gate_stamp_tree: None,
+            pending_filing: false,
+        };
+        q.heartbeat_entry(
+            "foo",
+            Some("build".to_string()),
+            progress.clone(),
+            2500,
+            &live(),
+        )
+        .unwrap();
+        let lock = q.find("foo").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.last_progress_at, "2500");
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2500");
         q.unlock_entry("foo", &live()).unwrap();
         assert!(q.find("foo").unwrap().lock.is_none());
         // Heartbeat and intent on an unlocked entry fail; unlock is
         // idempotent.
-        assert!(q.heartbeat_entry("foo", 2600, &live()).is_err());
+        assert!(q
+            .heartbeat_entry("foo", None, HandoffProgress::default(), 2600, &live())
+            .is_err());
         assert!(q
             .record_action_intent("foo", "file SR 1 for foo", &live())
             .is_err());
         q.unlock_entry("foo", &live()).unwrap();
         assert!(q.lock_entry("missing", "worker-1", 1000, &live()).is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_entry_content_round_trips_through_save_and_load() {
+        // A content report persists: after save and re-open the
+        // lock still carries the step, the refs, and the content
+        // timestamp — the snapshot a re-spawned worker re-verifies.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: true,
+        };
+        q.heartbeat_entry(
+            "foo",
+            Some("file".to_string()),
+            progress.clone(),
+            2000,
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        let lock = q.find("foo").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("file"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_entry_without_new_content_keeps_the_snapshot() {
+        // The store method routes through the same rule: a
+        // keep-alive through `heartbeat_entry` never erases the
+        // snapshot a re-spawned worker re-verifies.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        q.heartbeat_entry(
+            "foo",
+            Some("build".to_string()),
+            progress.clone(),
+            2000,
+            &live(),
+        )
+        .unwrap();
+        q.heartbeat_entry("foo", None, HandoffProgress::default(), 3000, &live())
+            .unwrap();
+        q.heartbeat_entry(
+            "foo",
+            Some("build".to_string()),
+            progress.clone(),
+            4000,
+            &live(),
+        )
+        .unwrap();
+        let lock = q.find("foo").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "4000");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -7684,7 +7830,8 @@ mod tests {
         q.lock_entry("busy", "worker-2", 1000, &live()).unwrap();
         // The busy worker reported progress at 4000: 1000s of
         // silence at 5000, so its lock is not stale.
-        q.heartbeat_entry("busy", 4000, &live()).unwrap();
+        q.heartbeat_entry("busy", None, HandoffProgress::default(), 4000, &live())
+            .unwrap();
         let report = q.reclaim_stale(5000, &live()).unwrap();
         assert_eq!(
             report,
