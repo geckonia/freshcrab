@@ -2784,6 +2784,29 @@ impl<'a> ReviewQueue<'a> {
             .is_some_and(|until| until.parse::<u64>().is_ok_and(|t| now >= t))
     }
 
+    /// Drop the live verdict and its hold/hotfix membership: the
+    /// key the verdict was bound to moved, or the verdict was
+    /// recorded without a key the new grade cannot be checked
+    /// against. Leaving membership past the cooldown deadline
+    /// consumes the expiry marker without notifying, like the
+    /// normal exit: the period was never waited out.
+    fn drop_verdict_for_key_change(record: &mut ReviewRecord, now: &str, audit: &str) {
+        record.verdict = None;
+        record.verdict_role = String::new();
+        record.verdict_grader = String::new();
+        record.stamp_key = None;
+        record.hold = false;
+        if record.hotfix
+            && Self::cooldown_deadline_passed(record, now.parse::<u64>().unwrap_or(0), false)
+        {
+            record.cooldown_expired_notified = true;
+        }
+        record.hotfix = false;
+        record.audit_log.push(format!("{now}: {audit}"));
+        record.last_checked = now.to_string();
+        record.updated_at = now.to_string();
+    }
+
     /// Record a review verdict on the record for (`instance`,
     /// `reference`): the role, the verdict, the grader that graded
     /// it (the OCR run or the review identity), and the stamp key
@@ -2824,8 +2847,13 @@ impl<'a> ReviewQueue<'a> {
     /// the old stamp is dropped and an error is returned — a moved
     /// key never re-binds silently (incoming-review.sh: KEY MOVED,
     /// exit 3, earlier stamp deleted). Recording again under the
-    /// same key replaces the verdict. Returns Ok(false) when no
-    /// such record exists.
+    /// same key replaces the verdict. A live verdict with no stamp
+    /// key refuses a new grade the same way: the grade cannot be
+    /// checked against what the verdict was recorded for, so the
+    /// verdict is dropped and the grade is refused — a first key
+    /// is never stamped silently onto reviewed content. A record
+    /// with no live verdict records its first grade under the
+    /// grade's key. Returns Ok(false) when no such record exists.
     pub fn record_verdict(
         &mut self,
         instance: &str,
@@ -2864,36 +2892,30 @@ impl<'a> ReviewQueue<'a> {
                 }
                 if let Some(stored) = &existing.stamp_key {
                     if stored != key {
-                        existing.verdict = None;
-                        existing.verdict_role = String::new();
-                        existing.verdict_grader = String::new();
-                        existing.stamp_key = None;
-                        existing.hold = false;
-                        // The verdict the membership rested on is
-                        // gone, so the hotfix flag goes with it.
-                        // Leaving it past the deadline consumes
-                        // the expiry marker without notifying,
-                        // like the normal exit: the period was
-                        // never waited out.
-                        if existing.hotfix
-                            && Self::cooldown_deadline_passed(
-                                existing,
-                                now.parse::<u64>().unwrap_or(0),
-                                false,
-                            )
-                        {
-                            existing.cooldown_expired_notified = true;
-                        }
-                        existing.hotfix = false;
-                        existing
-                            .audit_log
-                            .push(format!("{now}: stamp key moved; verdict dropped"));
-                        existing.last_checked = now.clone();
-                        existing.updated_at = now;
+                        Self::drop_verdict_for_key_change(
+                            existing,
+                            &now,
+                            "stamp key moved; verdict dropped",
+                        );
                         return Err(ReviewQueueError(format!(
                             "stamp key moved for {reference} ({instance}): the review named a key the content no longer has; re-review what changed"
                         )));
                     }
+                } else if existing.verdict.is_some() {
+                    // A live verdict with no key to check the new
+                    // grade against: the verdict was recorded
+                    // before keys existed, so the grade cannot be
+                    // checked against what was reviewed. Drop it
+                    // like a moved key instead of stamping a first
+                    // key silently onto unreviewed content.
+                    Self::drop_verdict_for_key_change(
+                        existing,
+                        &now,
+                        "live verdict without a stamp key; verdict dropped",
+                    );
+                    return Err(ReviewQueueError(format!(
+                        "live verdict without a stamp key for {reference} ({instance}): the verdict was recorded without a key the new grade cannot be checked against; re-review what changed"
+                    )));
                 }
                 existing.verdict = Some(verdict.to_string());
                 existing.verdict_role = role.to_string();
@@ -12584,6 +12606,62 @@ mod tests {
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
         assert!(!record.hotfix);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_refuses_first_keying_over_live_verdict() {
+        // A legacy record with a live verdict and no stamp key:
+        // the verdict predates keys, so a new grade cannot be
+        // checked against what was reviewed. The grade is
+        // refused and the stale verdict is dropped with it; the
+        // next grade records under its own key.
+        let path = tmp_path("verdict-first-keying");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        record.verdict = Some("FIXABLE".to_string());
+        record.verdict_role = "contributor".to_string();
+        record.verdict_grader = "ocr".to_string();
+        record.hold = true;
+        record.hotfix = true;
+        queue.upsert(record);
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"b".repeat(64)
+            )
+            .is_err());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        assert!(!record.hotfix);
+        // The drop is self-healing: the next grade records under
+        // its own key.
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"b".repeat(64)
+            )
+            .unwrap());
+        assert_eq!(
+            queue
+                .find("default", "obs:42")
+                .unwrap()
+                .stamp_key
+                .as_deref(),
+            Some("b".repeat(64).as_str())
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
