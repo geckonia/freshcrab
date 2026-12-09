@@ -1584,15 +1584,19 @@ struct PolledForgeRows {
 /// reads UNKNOWN from it, never an empty list — and is logged
 /// loudly here, once per run: the leg's own no-identity reason
 /// does not name why the poll failed.
+/// Poll one forge's rows for the reviewer-discovery legs, in
+/// `scope`. The GitHub scope names the in-scope repos: the poll
+/// admits only those before any fetch, so an out-of-scope repo
+/// never spends page budget (its repos are known before fetch).
+/// The GitLab scope stays broad: its targets arrive per row from
+/// an instance-wide list, so its scope is checked per row in the
+/// poll and per item in the legs instead.
 fn poll_forge_rows<S: ForgeSource>(
     source: Option<&S>,
-    row_limit: usize,
+    scope: PollScope,
 ) -> Option<PolledForgeRows> {
     let source = source?;
-    let polled = match source.poll(&PollScope {
-        repositories: Vec::new(),
-        limit: Some(row_limit),
-    }) {
+    let polled = match source.poll(&scope) {
         Ok(page) => PolledForgeRows {
             rows: Ok(page.items.iter().map(ReviewRow::from).collect()),
             truncated: page.truncated,
@@ -1714,15 +1718,48 @@ fn run_reviewer_discovery_with(
     // so every group classifies the same rows, and the GitHub team
     // membership cache is shared across groups. No poll when there
     // is no group to classify for.
+    // The GitHub poll knows its repos before fetching, and the
+    // packages scope is computed before the poll: repos whose name
+    // is outside the queued set are named out of the poll's scope,
+    // so an out-of-scope repo is never read — its pages stay in
+    // the shared budget for the repos that are in scope. The legs
+    // still check scope per row: the GitLab list cannot be
+    // pre-filtered, and the shared leg driver applies the same
+    // check to every arm. An empty filter leaves the poll broad
+    // (a scope naming no repository admits every repository), so
+    // a run with no queued package in any configured repo polls
+    // as before and the legs drop the rows per item.
+    let github_scope = PollScope {
+        repositories: github
+            .map(|source| {
+                source
+                    .repos()
+                    .iter()
+                    .filter(|repo| {
+                        repo.rsplit_once('/')
+                            .is_some_and(|(_, name)| packages.contains(name))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        limit: Some(row_limit),
+    };
     let github_rows = if groups.is_empty() {
         None
     } else {
-        poll_forge_rows(github, row_limit)
+        poll_forge_rows(github, github_scope)
     };
     let gitlab_rows = if groups.is_empty() {
         None
     } else {
-        poll_forge_rows(gitlab, row_limit)
+        poll_forge_rows(
+            gitlab,
+            PollScope {
+                repositories: Vec::new(),
+                limit: Some(row_limit),
+            },
+        )
     };
     for (alias, members) in &groups {
         // One client per arm, and one acting login per arm: the
@@ -4695,6 +4732,14 @@ mod discovery_tests {
             .bucket_github
             .iter()
             .all(|item| item.package == "freshcrab"));
+        // The out-of-scope `geectl` repo was never read: the
+        // packages scope is hoisted to the poll, so its list was
+        // not requested at all — the ask drops before fetch, not
+        // in the classifier.
+        assert!(!forge_http
+            .bearer_gets()
+            .iter()
+            .any(|url| url.contains("geckonia/geectl")));
         // The direct reviewer ask and the assignee ask bucket;
         // the identity's own item drops.
         assert_eq!(instance.bucket_gitlab.len(), 2);
