@@ -521,7 +521,7 @@ pub fn reviewer_discovery_split(
 /// segment. A target naming no package reads `""` and is kept.
 /// GitHub/GitLab targets are nested paths, so they scope on the
 /// last segment instead (`in_scope_nested`).
-pub(crate) fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
+fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
     let Some(packages) = packages else {
         return true;
     };
