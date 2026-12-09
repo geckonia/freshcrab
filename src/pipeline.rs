@@ -1649,6 +1649,25 @@ fn gitlab_discovery_source<'a>(
     Some(GitLabSource::new(http, &entry.instance, token))
 }
 
+/// The repos a hoisted GitHub scope admits: the configured repos
+/// whose package is queued. A malformed entry (no slash, so no
+/// package name) is kept: it names no package, so it cannot be
+/// proven out of scope — the same unparsable-target rule as
+/// `in_scope` in `src/discovery.rs`.
+fn github_scope_repositories(
+    repos: &[String],
+    packages: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    repos
+        .iter()
+        .filter(|repo| {
+            repo.rsplit_once('/')
+                .is_none_or(|(_, name)| packages.contains(name))
+        })
+        .cloned()
+        .collect()
+}
+
 fn run_reviewer_discovery_with(
     geectl_http: &dyn geectl::http::HttpClient,
     github: Option<&GitHubSource<'_>>,
@@ -1731,17 +1750,7 @@ fn run_reviewer_discovery_with(
     // as before and the legs drop the rows per item.
     let github_scope = PollScope {
         repositories: github
-            .map(|source| {
-                source
-                    .repos()
-                    .iter()
-                    .filter(|repo| {
-                        repo.rsplit_once('/')
-                            .is_some_and(|(_, name)| packages.contains(name))
-                    })
-                    .cloned()
-                    .collect()
-            })
+            .map(|source| github_scope_repositories(source.repos(), &packages))
             .unwrap_or_default(),
         limit: Some(row_limit),
     };
@@ -3292,6 +3301,31 @@ mod delta_watch_tests {
         assert!(!key_skipped("default::obs:124", &skipped));
         assert!(!key_skipped("obs:124", &skipped));
         assert!(!key_skipped("default::obs:123", &[]));
+    }
+
+    #[test]
+    fn github_scope_repositories_keeps_malformed_entries() {
+        // A malformed entry (no slash) names no package, so the
+        // scope keeps it — it cannot be proven out of scope;
+        // an out-of-scope repo is the only thing dropped here.
+        let packages: std::collections::BTreeSet<String> =
+            ["queued".to_string(), "other".to_string()]
+                .into_iter()
+                .collect();
+        let repos = vec![
+            "owner/queued".to_string(),
+            "owner/unqueued".to_string(),
+            "malformed".to_string(),
+            "owner/other".to_string(),
+        ];
+        assert_eq!(
+            github_scope_repositories(&repos, &packages),
+            vec![
+                "owner/queued".to_string(),
+                "malformed".to_string(),
+                "owner/other".to_string(),
+            ]
+        );
     }
 
     #[test]
