@@ -7242,19 +7242,21 @@ fn check_body_size(body: &str) -> Result<(), ReviewQueueError> {
 }
 
 /// The shared per-run and per-day budget for review actions
-/// (comments and request-changes, steps 5-6): the concurrency and
-/// daily SR caps govern SR filing only, so a PR flood could
-/// otherwise spam comments and reviews and exhaust the forge
-/// limits. One budget is shared across both stages in a run
-/// (main creates it and passes it to both), with pacing between
-/// posts and a stop after repeated failures. Interior mutability
-/// so the budget can be shared as `&ActionBudget` through the
-/// arm drivers.
+/// (comments, request-changes, and trivial-fix follow-ups): the
+/// concurrency and daily SR caps govern SR filing only, so a PR
+/// flood could otherwise spam comments and reviews and exhaust
+/// the forge limits. One budget is shared across the acting
+/// stages in a run (main creates it and passes it to them), with
+/// pacing between posts and a stop after repeated failures — and
+/// with per-kind caps inside the totals, so one kind cannot
+/// spend the whole budget. Interior mutability so the budget can
+/// be shared as `&ActionBudget` through the arm drivers.
 pub struct ActionBudget {
     per_run_limit: usize,
     per_day_limit: usize,
     delay_ms: u64,
     used_this_run: std::cell::Cell<usize>,
+    used_this_run_by_kind: [std::cell::Cell<usize>; 3],
     consecutive_failures: std::cell::Cell<usize>,
 }
 
@@ -7262,20 +7264,90 @@ pub struct ActionBudget {
 const MAX_REVIEW_ACTIONS_PER_RUN: usize = 25;
 /// The most review actions one day may post, across all runs.
 const MAX_REVIEW_ACTIONS_PER_DAY: usize = 100;
+/// The most comments one run may post.
+const MAX_COMMENT_ACTIONS_PER_RUN: usize = 15;
+/// The most comments one day may post, across all runs.
+const MAX_COMMENT_ACTIONS_PER_DAY: usize = 60;
+/// The most request-changes reviews one run may post.
+const MAX_REQUEST_CHANGES_ACTIONS_PER_RUN: usize = 10;
+/// The most request-changes reviews one day may post, across all runs.
+const MAX_REQUEST_CHANGES_ACTIONS_PER_DAY: usize = 40;
+/// The most trivial-fix follow-ups one run may post.
+const MAX_FOLLOW_UP_ACTIONS_PER_RUN: usize = 5;
+/// The most trivial-fix follow-ups one day may post, across all runs.
+const MAX_FOLLOW_UP_ACTIONS_PER_DAY: usize = 20;
 /// The pacing delay between two posted actions.
 const REVIEW_ACTION_PACING_MS: u64 = 250;
 /// Stop the arm after this many consecutive failed actions.
 const MAX_CONSECUTIVE_ACTION_FAILURES: usize = 3;
 
+/// One kind of review action the budget caps: comment,
+/// request-changes, or trivial-fix follow-up. The kind is the
+/// action name recorded in `ReviewAction.action`, so the per-day
+/// kind count reads the same history the total reads — no second
+/// store. Distinct from `ReviewStage`: the accept stage posts a
+/// comment, so its action kind is `Comment`, not `Accept`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewActionKind {
+    Comment,
+    RequestChanges,
+    FollowUp,
+}
+
+impl ReviewActionKind {
+    /// The action name, as recorded in `ReviewAction.action`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ReviewActionKind::Comment => "comment",
+            ReviewActionKind::RequestChanges => "request-changes",
+            ReviewActionKind::FollowUp => "follow-up",
+        }
+    }
+
+    /// The index of the kind's per-run counter.
+    fn index(&self) -> usize {
+        match self {
+            ReviewActionKind::Comment => 0,
+            ReviewActionKind::RequestChanges => 1,
+            ReviewActionKind::FollowUp => 2,
+        }
+    }
+
+    /// The most actions of this kind one run may post.
+    pub fn run_limit(&self) -> usize {
+        match self {
+            ReviewActionKind::Comment => MAX_COMMENT_ACTIONS_PER_RUN,
+            ReviewActionKind::RequestChanges => MAX_REQUEST_CHANGES_ACTIONS_PER_RUN,
+            ReviewActionKind::FollowUp => MAX_FOLLOW_UP_ACTIONS_PER_RUN,
+        }
+    }
+
+    /// The most actions of this kind one day may post, across all runs.
+    pub fn day_limit(&self) -> usize {
+        match self {
+            ReviewActionKind::Comment => MAX_COMMENT_ACTIONS_PER_DAY,
+            ReviewActionKind::RequestChanges => MAX_REQUEST_CHANGES_ACTIONS_PER_DAY,
+            ReviewActionKind::FollowUp => MAX_FOLLOW_UP_ACTIONS_PER_DAY,
+        }
+    }
+}
+
 impl ActionBudget {
-    /// The production budget: 25 actions per run, 100 per day,
-    /// 250 ms pacing between posts.
+    /// The production budget: 25 actions per run, 100 per day —
+    /// with per-kind caps of 15 comments, 10 request-changes,
+    /// and 5 follow-ups per run (60/40/20 per day) — and 250 ms
+    /// pacing between posts.
     pub fn new() -> Self {
         ActionBudget {
             per_run_limit: MAX_REVIEW_ACTIONS_PER_RUN,
             per_day_limit: MAX_REVIEW_ACTIONS_PER_DAY,
             delay_ms: REVIEW_ACTION_PACING_MS,
             used_this_run: std::cell::Cell::new(0),
+            used_this_run_by_kind: [
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+            ],
             consecutive_failures: std::cell::Cell::new(0),
         }
     }
@@ -7287,6 +7359,11 @@ impl ActionBudget {
             per_day_limit: MAX_REVIEW_ACTIONS_PER_DAY,
             delay_ms: 0,
             used_this_run: std::cell::Cell::new(0),
+            used_this_run_by_kind: [
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+            ],
             consecutive_failures: std::cell::Cell::new(0),
         }
     }
@@ -7301,35 +7378,55 @@ impl ActionBudget {
             per_day_limit: MAX_REVIEW_ACTIONS_PER_DAY,
             delay_ms: 0,
             used_this_run: std::cell::Cell::new(0),
+            used_this_run_by_kind: [
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+            ],
             consecutive_failures: std::cell::Cell::new(0),
         }
     }
 
-    /// True when another action may be spent: the per-run cap and
-    /// the per-day cap (counted from the queue's action history,
-    /// this UTC day) both still have room.
-    pub fn can_spend(&self, queue: &ReviewQueue) -> bool {
+    /// True when another action of `kind` may be spent: the
+    /// kind's per-run and per-day caps and the total per-run
+    /// and per-day caps all still have room. The per-day counts
+    /// come from the queue's action history, this UTC day; an
+    /// unparsable timestamp counts as today's, so the cap fails
+    /// closed, like the retention rule keeps unparsable
+    /// `updated_at`.
+    pub fn can_spend(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
         if self.used_this_run.get() >= self.per_run_limit {
+            return false;
+        }
+        if self.used_this_run_by_kind[kind.index()].get() >= kind.run_limit() {
             return false;
         }
         let now = now_unix();
         let day_start = now - (now % 86_400);
-        let today = queue
+        let mut today = 0;
+        let mut today_kind = 0;
+        for action in queue
             .entries()
             .iter()
             .flat_map(|r| r.action_history.iter())
-            // An unparsable timestamp counts as today's: the
-            // cap fails closed, like the retention rule keeps
-            // unparsable `updated_at`.
             .filter(|a| a.at.parse::<u64>().map_or(true, |ts| ts >= day_start))
-            .count();
-        today < self.per_day_limit
+        {
+            today += 1;
+            if action.action == kind.name() {
+                today_kind += 1;
+            }
+        }
+        today < self.per_day_limit && today_kind < kind.day_limit()
     }
 
-    /// Record a spent action (a posted comment or review): the
-    /// per-run count grows and the failure streak resets.
-    pub fn spend(&self) {
+    /// Record a spent action of `kind` (a posted comment,
+    /// request-changes review, or follow-up write): the per-run
+    /// total and the kind's per-run count grow, and the failure
+    /// streak resets.
+    pub fn spend(&self, kind: ReviewActionKind) {
         self.used_this_run.set(self.used_this_run.get() + 1);
+        let used_kind = &self.used_this_run_by_kind[kind.index()];
+        used_kind.set(used_kind.get() + 1);
         self.consecutive_failures.set(0);
     }
 
@@ -8147,7 +8244,7 @@ pub fn comment_on(
                 continue;
             }
         }
-        if !budget.can_spend(queue) {
+        if !budget.can_spend(ReviewActionKind::Comment, queue) {
             eprintln!(
                 "warning: review action budget exhausted; skipping comment on {} on {instance_alias}",
                 record.reference
@@ -8161,7 +8258,7 @@ pub fn comment_on(
             record.reference
         )) {
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            budget.spend();
+            budget.spend(ReviewActionKind::Comment);
             report.planned += 1;
             continue;
         }
@@ -8176,7 +8273,7 @@ pub fn comment_on(
                     &comment.id.to_string(),
                     &fingerprint,
                 );
-                budget.spend();
+                budget.spend(ReviewActionKind::Comment);
                 report.posted += 1;
             }
             Ok(None) => {
@@ -8769,7 +8866,7 @@ pub fn request_changes_on(
                 continue;
             }
         }
-        if !budget.can_spend(queue) {
+        if !budget.can_spend(ReviewActionKind::RequestChanges, queue) {
             eprintln!(
                 "warning: review action budget exhausted; skipping request-changes on {} on {instance_alias}",
                 record.reference
@@ -8783,7 +8880,7 @@ pub fn request_changes_on(
             record.reference
         )) {
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            budget.spend();
+            budget.spend(ReviewActionKind::RequestChanges);
             report.planned += 1;
             continue;
         }
@@ -8824,7 +8921,7 @@ pub fn request_changes_on(
                                 &review_action_id(&opinion.reviewer, expected_head),
                                 &fingerprint,
                             );
-                            budget.spend();
+                            budget.spend(ReviewActionKind::RequestChanges);
                             report.requested += 1;
                         } else {
                             eprintln!(
@@ -9595,7 +9692,7 @@ pub fn accept_trivial_on(
                     continue;
                 }
             }
-            if !budget.can_spend(queue) {
+            if !budget.can_spend(ReviewActionKind::Comment, queue) {
                 eprintln!(
                     "warning: review action budget exhausted; skipping accept-trivial on {} on {instance_alias}",
                     record.reference
@@ -9609,7 +9706,7 @@ pub fn accept_trivial_on(
                 record.reference
             )) {
                 queue.unlock_record(instance_alias, &record.reference, dry_run);
-                budget.spend();
+                budget.spend(ReviewActionKind::Comment);
                 report.planned += 1;
                 continue;
             }
@@ -9623,7 +9720,7 @@ pub fn accept_trivial_on(
                         &comment.id.to_string(),
                         &fingerprint,
                     );
-                    budget.spend();
+                    budget.spend(ReviewActionKind::Comment);
                     report.posted += 1;
                     posted_ok = true;
                 }
@@ -10270,7 +10367,7 @@ pub fn follow_up_trivial_on(
                 continue;
             }
         }
-        if !budget.can_spend(queue) {
+        if !budget.can_spend(ReviewActionKind::FollowUp, queue) {
             eprintln!(
                 "warning: review action budget exhausted; skipping follow-up on {} on {instance_alias}",
                 record.reference
@@ -10284,7 +10381,7 @@ pub fn follow_up_trivial_on(
             record.reference
         )) {
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            budget.spend();
+            budget.spend(ReviewActionKind::FollowUp);
             report.planned += 1;
             continue;
         }
@@ -10494,7 +10591,7 @@ pub fn follow_up_trivial_on(
                         record.reference
                     ),
                 }
-                budget.spend();
+                budget.spend(ReviewActionKind::FollowUp);
                 report.followed_up += 1;
             }
             Err(FollowUpWriteError::Validation(reason)) => {
@@ -19828,8 +19925,11 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let budget = ActionBudget::for_tests();
-        for _ in 0..24 {
-            budget.spend();
+        for _ in 0..14 {
+            budget.spend(ReviewActionKind::Comment);
+        }
+        for _ in 0..10 {
+            budget.spend(ReviewActionKind::RequestChanges);
         }
         let report = comment_on(
             &source,
@@ -24107,8 +24207,11 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let budget = ActionBudget::for_tests();
-        for _ in 0..24 {
-            budget.spend();
+        for _ in 0..15 {
+            budget.spend(ReviewActionKind::Comment);
+        }
+        for _ in 0..9 {
+            budget.spend(ReviewActionKind::RequestChanges);
         }
         let report = request_changes_on(
             &source,
@@ -25094,12 +25197,28 @@ mod tests {
         let day_start = now - (now % 86_400);
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
-        for i in 0..99 {
+        for i in 0..40 {
             record.action_history.push(ReviewAction {
                 action: "comment".to_string(),
-                id: i.to_string(),
+                id: format!("c{i}"),
                 at: now.to_string(),
-                fingerprint: format!("fp{i}"),
+                fingerprint: format!("fpc{i}"),
+            });
+        }
+        for i in 0..39 {
+            record.action_history.push(ReviewAction {
+                action: "request-changes".to_string(),
+                id: format!("r{i}"),
+                at: now.to_string(),
+                fingerprint: format!("req{i}"),
+            });
+        }
+        for i in 0..20 {
+            record.action_history.push(ReviewAction {
+                action: "follow-up".to_string(),
+                id: format!("f{i}"),
+                at: now.to_string(),
+                fingerprint: format!("fpf{i}"),
             });
         }
         record.action_history.push(ReviewAction {
@@ -25113,10 +25232,10 @@ mod tests {
         queue.upsert(record);
         queue.save(&live_run).unwrap();
         let budget = ActionBudget::for_tests();
-        assert!(budget.can_spend(&queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
         // One more today reaches the cap.
         queue.record_action("default", "obs:123", "comment", "100", "fp100");
-        assert!(!budget.can_spend(&queue));
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -25134,12 +25253,28 @@ mod tests {
             .as_secs();
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
-        for i in 0..99 {
+        for i in 0..40 {
             record.action_history.push(ReviewAction {
                 action: "comment".to_string(),
-                id: i.to_string(),
+                id: format!("c{i}"),
                 at: now.to_string(),
-                fingerprint: format!("fp{i}"),
+                fingerprint: format!("fpc{i}"),
+            });
+        }
+        for i in 0..39 {
+            record.action_history.push(ReviewAction {
+                action: "request-changes".to_string(),
+                id: format!("r{i}"),
+                at: now.to_string(),
+                fingerprint: format!("req{i}"),
+            });
+        }
+        for i in 0..20 {
+            record.action_history.push(ReviewAction {
+                action: "follow-up".to_string(),
+                id: format!("f{i}"),
+                at: now.to_string(),
+                fingerprint: format!("fpf{i}"),
             });
         }
         record.action_history.push(ReviewAction {
@@ -25153,23 +25288,68 @@ mod tests {
         queue.upsert(record);
         queue.save(&live_run).unwrap();
         let budget = ActionBudget::for_tests();
-        assert!(!budget.can_spend(&queue));
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_per_kind_day_cap_reads_history() {
+        // The per-kind day cap counts this UTC day's actions of
+        // that kind from the queue's history: 60 comments today
+        // block comments, while request-changes and follow-up
+        // room remains and the total (60 of 100) does not bind.
+        let path = tmp_path("budget-kind-day");
+        let live_run = live();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        for i in 0..60 {
+            record.action_history.push(ReviewAction {
+                action: "comment".to_string(),
+                id: i.to_string(),
+                at: now.to_string(),
+                fingerprint: format!("fp{i}"),
+            });
+        }
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let budget = ActionBudget::for_tests();
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
     fn action_budget_caps_run_failures_and_body_size() {
-        // The per-run cap binds after 25 spends.
+        // The per-kind run caps bind first, then the total binds
+        // the mixed run after 25 spends.
         let budget = ActionBudget::for_tests();
         let path = tmp_path("budget");
         let mut store = Queue::open(&path).unwrap();
         let queue = ReviewQueue::new(&mut store);
-        for _ in 0..25 {
-            assert!(budget.can_spend(&queue));
-            budget.spend();
+        for _ in 0..15 {
+            assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+            budget.spend(ReviewActionKind::Comment);
         }
-        assert!(!budget.can_spend(&queue));
+        // The comment kind cap binds: 15 spent, request-changes
+        // room remains.
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        for _ in 0..10 {
+            assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+            budget.spend(ReviewActionKind::RequestChanges);
+        }
+        // The total binds the mixed run: 25 spent, follow-up
+        // room remains under its own cap.
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         // Three consecutive failures stop the arm; a spend
@@ -25178,7 +25358,7 @@ mod tests {
         assert!(!budget.note_failed());
         assert!(!budget.note_failed());
         assert!(budget.note_failed());
-        budget.spend();
+        budget.spend(ReviewActionKind::Comment);
         assert!(!budget.note_failed());
         // A body past the cap is refused.
         assert!(check_body_size(&"x".repeat(8_000)).is_ok());
