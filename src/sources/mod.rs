@@ -379,6 +379,16 @@ pub(crate) fn env_token(var: &str) -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+/// The host spelling in a per-host variable suffix: uppercased,
+/// dots and dashes to underscores (`ghe.example.com` →
+/// `GHE_EXAMPLE_COM`). The one naming rule for host-based
+/// variables, borrowed from geectl's alias variables: a per-host
+/// token is `<PLAIN>_<SUFFIX>`, a per-host repo list
+/// `<PLAIN>_<SUFFIX>` the same way.
+pub(crate) fn host_env_suffix(host: &str) -> String {
+    host.to_ascii_uppercase().replace(['.', '-'], "_")
+}
+
 /// The scope one poll covers, as the daemon core passes it. The
 /// core decides the scope (from the config's watch list) and the
 /// limit; the sources only apply them — a source never decides
