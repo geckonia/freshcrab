@@ -65,7 +65,7 @@ _freshcrab() {
 
     case "${cmd}" in
         freshcrab)
-            opts="-h -V --config --packages --queue --review-ruleset --review-decide --dry-run --live --help --version hygiene daemon status clear-backoff decide record-verdict help"
+            opts="-h -V --config --packages --queue --review-ruleset --review-decide --dry-run --live --testing --no-testing --help --version hygiene daemon status clear-backoff decide record-verdict help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

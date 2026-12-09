@@ -50,6 +50,7 @@ use crate::review_queue::{
 };
 use crate::sources::registry::{build_registry, ForgePoll, PollOutcome};
 use crate::sources::{env_token, ForgeKind, ItemKind, PollScope, SourceItem};
+use crate::testing::Testing;
 use crate::watcher::Watcher;
 use geectl::auth::Credentials;
 use geectl::gitea::GiteaClient;
@@ -1284,6 +1285,14 @@ fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: bool) -> bo
     dry_run_override.unwrap_or(config_dry_run)
 }
 
+/// The effective testing mode for this cycle: the CLI/env override
+/// given at startup wins when one was given; otherwise the reloaded
+/// config's `testing` — an operator flipping `testing` in the
+/// config flips the daemon from this cycle, with no restart.
+fn effective_testing(testing_override: Option<bool>, config_testing: bool) -> bool {
+    testing_override.unwrap_or(config_testing)
+}
+
 /// Finish one cycle: persist what the cycle recorded. When the
 /// cleanup recorded nothing and the queue entered the cycle clean,
 /// the save would persist nothing — and its failure path would
@@ -1346,6 +1355,7 @@ fn cycle(
     queue_path: &str,
     review_ruleset_path: &str,
     dry_run: &DryRun,
+    testing: &Testing,
     queue_clean: bool,
 ) -> (CycleOutcome, bool) {
     // The observer caps reload every cycle: a tightened cap
@@ -1422,18 +1432,20 @@ fn cycle(
         None,
         review_ruleset_path,
         dry_run,
+        testing,
         Some(observer),
     ) {
         Ok(report) => {
             eprintln!(
-                "pipeline: dispatched {} filed {} planned {} skipped {} cap-stopped {} escalated {} stuck {}",
+                "pipeline: dispatched {} filed {} planned {} skipped {} cap-stopped {} escalated {} stuck {} held {}",
                 report.dispatched,
                 report.filed,
                 report.planned,
                 report.skipped,
                 report.cap_stopped,
                 report.escalated,
-                report.stuck
+                report.stuck,
+                report.held
             );
             if report.save_failed {
                 eprintln!("pipeline: a reviewer-discovery or delta-watch save failed; the cycle-end save takes the rescue path");
@@ -1484,6 +1496,8 @@ pub fn run_daemon(
     review_ruleset_path: &str,
     dry_run: &DryRun,
     dry_run_override: Option<bool>,
+    testing: &Testing,
+    testing_override: Option<bool>,
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
     eprintln!(
@@ -1550,6 +1564,22 @@ pub fn run_daemon(
             );
             dry_run.log_mode();
         }
+        // The testing mode follows the reloaded config the same way:
+        // flipping `testing` in the config flips the daemon from
+        // this cycle. A flip is logged loudly, like the startup mode.
+        let testing_effective = effective_testing(testing_override, current.testing);
+        if testing_effective != testing.enabled() {
+            testing.set_enabled(testing_effective);
+            eprintln!(
+                "testing mode changed from the reloaded config: now {}",
+                if testing_effective {
+                    "testing"
+                } else {
+                    "normal"
+                }
+            );
+            testing.log_mode();
+        }
         maybe_reload_queue(&mut queue, queue_clean, dry_run);
         let (outcome, clean) = cycle(
             geectl_http,
@@ -1564,6 +1594,7 @@ pub fn run_daemon(
             queue_path,
             review_ruleset_path,
             dry_run,
+            testing,
             queue_clean,
         );
         queue_clean = clean;

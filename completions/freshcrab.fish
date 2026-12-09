@@ -1,6 +1,6 @@
 # Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
 function __fish_freshcrab_global_optspecs
-    string join \n config= packages= queue= review-ruleset= review-decide= dry-run live h/help V/version
+    string join \n config= packages= queue= review-ruleset= review-decide= dry-run live testing no-testing h/help V/version
 end
 
 function __fish_freshcrab_needs_command
@@ -31,6 +31,8 @@ complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-ruleset -d '
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-decide -d 'record a human decision (approved | declined | dismissed) on a review item and exit' -r
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l dry-run -d 'force dry-run mode (default)'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l live -d 'force live mode (writes the queue; overrides config and env)'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l testing -d 'testing mode: do the real work and file nothing (the submitter holds every filing for human review); overrides config and env'
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l no-testing -d 'force live filing mode (overrides config and env; cancels --testing)'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -s V -l version -d 'Print version'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -f -a "hygiene" -d 'run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce'

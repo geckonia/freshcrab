@@ -58,6 +58,15 @@ pub struct Cli {
     #[arg(long, conflicts_with = "dry_run")]
     pub live: bool,
 
+    /// testing mode: do the real work and file nothing (the submitter
+    /// holds every filing for human review); overrides config and env
+    #[arg(long, conflicts_with = "no_testing")]
+    pub testing: bool,
+
+    /// force live filing mode (overrides config and env; cancels --testing)
+    #[arg(long, conflicts_with = "testing")]
+    pub no_testing: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -214,6 +223,8 @@ mod tests {
         assert_eq!(cli.review_decide, None);
         assert!(!cli.dry_run);
         assert!(!cli.live);
+        assert!(!cli.testing);
+        assert!(!cli.no_testing);
     }
 
     #[test]
@@ -249,6 +260,27 @@ mod tests {
         let cli = Cli::try_parse_from(["freshcrab", "--dry-run"]).unwrap();
         assert!(cli.dry_run);
         assert!(!cli.live);
+    }
+
+    #[test]
+    fn testing_flag_parsed() {
+        let cli = Cli::try_parse_from(["freshcrab", "--testing"]).unwrap();
+        assert!(cli.testing);
+        assert!(!cli.dry_run);
+        assert!(!cli.live);
+    }
+
+    #[test]
+    fn no_testing_flag_parsed() {
+        let cli = Cli::try_parse_from(["freshcrab", "--no-testing"]).unwrap();
+        assert!(cli.no_testing);
+        assert!(!cli.testing);
+    }
+
+    #[test]
+    fn testing_and_no_testing_conflict() {
+        let err = Cli::try_parse_from(["freshcrab", "--testing", "--no-testing"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

@@ -28,6 +28,7 @@ use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
 use freshcrab::queue::{HandoffDecision, Queue};
 use freshcrab::review_queue::{PendingGrade, ReviewQueue, VerdictFinding};
+use freshcrab::testing::resolve as resolve_testing;
 use freshcrab::watcher::Watcher;
 use geectl::auth::Credentials;
 use geectl::error::GeectlError;
@@ -423,6 +424,31 @@ fn main() -> ExitCode {
     };
     dry_run.log_mode();
 
+    // Resolve the effective testing mode the same way: CLI flag >
+    // env var > config. The daemon re-resolves the config-sourced
+    // value every cycle, so the override is kept alongside the
+    // resolved mode: Some(v) when the CLI or env fixed the mode at
+    // startup, None when the config decides it (and may flip it per
+    // cycle). --no-testing forces the override off, mirroring --live
+    // for dry-run.
+    let cli_testing = if cli.testing {
+        Some(true)
+    } else if cli.no_testing {
+        Some(false)
+    } else {
+        None
+    };
+    let env_testing = std::env::var("FRESHCRAB_TESTING").ok();
+    let testing_override = cli_testing.or_else(|| env_testing.as_deref().and_then(parse_env_bool));
+    let testing = match resolve_testing(cli_testing, env_testing, config.testing) {
+        Ok(testing) => testing,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    testing.log_mode();
+
     // Clear the unreadable waits for one package (clear-backoff):
     // an operator action on local state, not a pipeline stage, so
     // it runs before the kill switch like --review-decide: a paused
@@ -743,6 +769,8 @@ fn main() -> ExitCode {
             &review_ruleset_path,
             &dry_run,
             dry_run_override,
+            &testing,
+            testing_override,
         );
     }
     let mut queue = match Queue::open(&queue_path) {
@@ -769,6 +797,7 @@ fn main() -> ExitCode {
         packages.as_deref(),
         &review_ruleset_path,
         &dry_run,
+        &testing,
         None,
     ) {
         Ok(report) => {

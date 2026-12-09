@@ -38,6 +38,7 @@ pub mod sources;
 pub mod status;
 pub mod submitter;
 pub mod target;
+pub mod testing;
 pub mod version;
 pub mod waits;
 pub mod watcher;

@@ -839,6 +839,13 @@ pub struct QueueEntry {
     /// load with `None`.
     #[serde(default)]
     pub pending_filing: Option<PendingFiling>,
+    /// Testing-mode hold mark: the filing was recorded in a testing
+    /// run (or held by the submitter in one) and stays held for
+    /// human review even when the daemon later runs live — a reload
+    /// or a mode flip never turns a held filing into a live one.
+    /// Queue files without a `testing` field load with `false`.
+    #[serde(default)]
+    pub testing: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1021,6 +1028,7 @@ impl QueueEntry {
             handoff_decision: None,
             gate_stamp: None,
             pending_filing: None,
+            testing: false,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -1913,6 +1921,7 @@ impl Queue {
         // first half.
         if matches!(status, "done" | "blocked" | "escalated") {
             entry.pending_filing = None;
+            entry.testing = false;
         }
         // Leaving `in_progress` releases the assignment: a done,
         // blocked, escalated, or re-pending entry holds no lock, so a
@@ -2100,6 +2109,7 @@ impl Queue {
             // entry's. The old escalation was for the old version too.
             existing.sr_id = None;
             existing.pending_filing = None;
+            existing.testing = false;
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
             existing.escalated_at = None;
@@ -2391,6 +2401,7 @@ impl Queue {
         entry.status = "done".to_string();
         entry.lock = None;
         entry.pending_filing = None;
+        entry.testing = false;
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -2461,6 +2472,30 @@ impl Queue {
         Ok(())
     }
 
+    /// Mark the entry as a testing entry: its pending filing was
+    /// recorded (or held) in a testing run and stays held for human
+    /// review until a decision files it. Idempotent. In dry-run,
+    /// logs the would-do and changes nothing, like every other
+    /// queue mutator.
+    pub fn mark_testing_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("mark {package} as a testing entry")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        entry.testing = true;
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
     /// Drop the pending filing for `package` without filing it (the
     /// submitter refuses a filing whose gate stamp moved, or the
     /// worker hands a fresh one over). The entry stays pending. In
@@ -2491,6 +2526,7 @@ impl Queue {
             Some(entry) => {
                 let had = entry.pending_filing.is_some();
                 entry.pending_filing = None;
+                entry.testing = false;
                 entry.updated_at = now_iso();
                 had
             }
@@ -2674,6 +2710,7 @@ impl Queue {
         // owns the triage now, and the submitter must not file it
         // after the backoff clears (see `set_status`).
         entry.pending_filing = None;
+        entry.testing = false;
         entry.escalation_reason = Some(reason.to_string());
         entry.escalated_at = Some(now_iso());
         if let Some(handoff) = handoff {
@@ -2738,6 +2775,7 @@ impl Queue {
         // submitter must not file the stale one after the backoff
         // clears (see `escalate_with_handoff`).
         entry.pending_filing = None;
+        entry.testing = false;
         // A new handoff answers a new unknown: the decision
         // answering the previous unknown does not carry over.
         entry.handoff = Some(handoff);
@@ -4080,6 +4118,186 @@ mod tests {
         assert_eq!(foo.factory_version, "1.9");
         assert_eq!(foo.upstream_version, "2.0");
         assert_eq!(q2.find("bar").unwrap().status, "blocked");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_mark_round_trips_and_old_files_load_unmarked() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_testing_for("foo", "", &live()).unwrap();
+        q.save(&live()).unwrap();
+
+        // The first Queue holds the flock; drop it before reopening.
+        drop(q);
+        let q2 = Queue::open(&path).unwrap();
+        assert!(q2.find("foo").unwrap().testing);
+        let _ = fs::remove_file(&path);
+
+        // A queue file written before the mark existed loads with
+        // the mark off: the field is serde-defaulted.
+        let legacy = tmp_path();
+        fs::write(
+            &legacy,
+            r#"{"entries":[{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"pending","created_at":"0","updated_at":"0"}]}"#,
+        )
+        .unwrap();
+        let q3 = Queue::open(&legacy).unwrap();
+        assert!(!q3.find("foo").unwrap().testing);
+        let _ = fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn refresh_clears_testing_mark_with_the_filing() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        // A pending entry never refreshes (`add` skips in-flight
+        // work), so the mark reaches the refresh on an escalated
+        // entry: escalate, mark, then refresh for a newer version.
+        q.escalate_with_handoff("foo", "build failure needs judgment", None, &live())
+            .unwrap();
+        q.mark_testing_for("foo", "", &live()).unwrap();
+        assert!(q.find("foo").unwrap().testing);
+        // A newer upstream version refreshes the entry in place: the
+        // old filing is dropped, and its testing mark goes with it —
+        // the new version's live filing must not be held on the stale
+        // mark.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(refreshed.pending_filing.is_none());
+        assert!(!refreshed.testing);
+        assert!(!q.find("foo").unwrap().testing);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalate_with_handoff_clears_testing_mark() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        q.mark_testing_for("foo", "", &live()).unwrap();
+        let record = handoff_record();
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.pending_filing.is_none());
+        assert!(!entry.testing);
+        // The human decision unparks the entry for a resumed worker:
+        // the mark stays cleared, so the resumed live filing files.
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(
+                &fingerprint,
+                "mechanical: retry the build",
+                "tom",
+                None,
+                None,
+            ),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(!entry.testing);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stuck_handoff_clears_testing_mark_with_the_filing() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        q.mark_testing_for("foo", "", &live()).unwrap();
+        q.record_stuck_handoff("foo", handoff_record(), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_none());
+        assert!(!entry.testing);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn filing_drop_sites_clear_testing_mark() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        // mark_filed: a filed entry keeps no mark.
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        q.mark_testing_for("foo", "", &live()).unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(!q.find("foo").unwrap().testing);
+        // clear_pending_filing: a dropped filing takes its mark.
+        q.add(
+            QueueEntry::new(
+                "bar",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.record_pending_filing("bar", pending_filing(), &live())
+            .unwrap();
+        q.mark_testing_for("bar", "", &live()).unwrap();
+        assert!(q.clear_pending_filing_for("bar", "", &live()));
+        assert!(!q.find("bar").unwrap().testing);
+        // Terminal set_status: a done entry keeps no mark.
+        q.add(
+            QueueEntry::new(
+                "baz",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.record_pending_filing("baz", pending_filing(), &live())
+            .unwrap();
+        q.mark_testing_for("baz", "", &live()).unwrap();
+        q.set_status("baz", "done", &live()).unwrap();
+        assert!(!q.find("baz").unwrap().testing);
         let _ = fs::remove_file(&path);
     }
 

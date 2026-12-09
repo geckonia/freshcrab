@@ -1832,6 +1832,7 @@ mod tests {
             handoff_decision: None,
             gate_stamp: None,
             pending_filing: None,
+            testing: false,
             created_at: "0".to_string(),
             updated_at: "0".to_string(),
         };

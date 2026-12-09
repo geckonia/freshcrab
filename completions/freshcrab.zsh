@@ -22,6 +22,8 @@ _freshcrab() {
 '--review-decide=[record a human decision (approved | declined | dismissed) on a review item and exit]:INSTANCE:_default:REF:_default:DECISION:_default' \
 '(--live)--dry-run[force dry-run mode (default)]' \
 '(--dry-run)--live[force live mode (writes the queue; overrides config and env)]' \
+'(--no-testing)--testing[testing mode\: do the real work and file nothing (the submitter holds every filing for human review); overrides config and env]' \
+'(--testing)--no-testing[force live filing mode (overrides config and env; cancels --testing)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \

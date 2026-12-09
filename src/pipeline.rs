@@ -48,6 +48,7 @@ use crate::review_queue::{
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
 use crate::sources::{env_token, ForgeSource, PollScope};
+use crate::testing::Testing;
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
 use geectl::auth::Credentials;
@@ -75,6 +76,8 @@ pub struct PipelineReport {
     /// Entries parked with a handoff record for re-spawn with
     /// context (the LLM-side takeover).
     pub stuck: usize,
+    /// Entries whose filing the submitter held in testing mode.
+    pub held: usize,
     /// A reviewer-discovery or delta-watch queue save failed
     /// mid-run: the in-memory queue holds a mutation the file
     /// lacks, so the cycle-end flush shortcut is unsafe and the
@@ -111,6 +114,7 @@ fn fold_submitter_report(
     // submitter counts them apart from `forwards_skipped`: the
     // totals show cap exhaustion instead of folding it into skips.
     report.cap_stopped += submitter.forwards_cap_stopped;
+    report.held += submitter.direct_held;
     report.escalated += submitter.escalated;
     for outcome in &submitter.outcomes {
         let mapped = crate::dispatcher::DispatchEntryOutcome {
@@ -142,6 +146,7 @@ fn fold_submitter_report(
                     "planned" => report.planned = report.planned.saturating_sub(1),
                     "skipped" => report.skipped = report.skipped.saturating_sub(1),
                     "escalated" => report.escalated = report.escalated.saturating_sub(1),
+                    "held" => report.held = report.held.saturating_sub(1),
                     _ => {}
                 }
             }
@@ -317,6 +322,7 @@ pub fn run_pipeline_once(
     packages: Option<&[String]>,
     review_ruleset_path: &str,
     dry_run: &DryRun,
+    testing: &Testing,
     observer: Option<&mut Observer>,
 ) -> Result<PipelineReport, String> {
     let (entries, coverage) = match packages {
@@ -1125,6 +1131,7 @@ pub fn run_pipeline_once(
             cap_stopped: 0,
             escalated: 0,
             stuck: 0,
+            held: 0,
             save_failed,
             stdout_json: json,
         });
@@ -1189,7 +1196,7 @@ pub fn run_pipeline_once(
         gate_instance_obs,
         filing_alias,
     );
-    let dispatcher = Dispatcher::new(&worker, config, dry_run, &gate_source);
+    let dispatcher = Dispatcher::new(&worker, config, dry_run, testing.enabled(), &gate_source);
     let mut report = dispatcher
         .dispatch(&mut *queue, observer)
         .map_err(|e| format!("error: dispatch failed: {e}"))?;
@@ -1207,6 +1214,7 @@ pub fn run_pipeline_once(
         submitter_acting_login.as_deref(),
         submitter_filing_instance.as_deref(),
         dry_run,
+        testing.enabled(),
     )
     .map_err(|e| format!("error: submitter failed: {e}"))?;
     fold_submitter_report(
@@ -1224,22 +1232,24 @@ pub fn run_pipeline_once(
     // would persist nothing.
     queue.notifier().flush(dry_run);
     eprintln!(
-        "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} cap-stopped, {} escalated, {} stuck",
+        "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} cap-stopped, {} escalated, {} stuck, {} held",
         report.dispatched,
         report.filed,
         report.planned,
         report.skipped,
         report.cap_stopped,
         report.escalated,
-        report.stuck
+        report.stuck,
+        report.held
     );
     eprintln!(
-        "submitter: filed {} direct + {} forward(s), {} planned, {} skipped, {} cap-stopped",
+        "submitter: filed {} direct + {} forward(s), {} planned, {} skipped, {} cap-stopped, {} held",
         submitter_report.direct_filed,
         submitter_report.forwards_filed,
         submitter_report.direct_planned + submitter_report.forwards_planned,
         submitter_report.direct_skipped + submitter_report.forwards_skipped,
-        submitter_report.forwards_cap_stopped
+        submitter_report.forwards_cap_stopped,
+        submitter_report.direct_held
     );
     // The one-shot path prints this report and fails the run
     // on a save failure: the flag rides the stdout JSON so a
@@ -1255,6 +1265,7 @@ pub fn run_pipeline_once(
         cap_stopped: report.cap_stopped,
         escalated: report.escalated,
         stuck: report.stuck,
+        held: report.held,
         save_failed,
         stdout_json: json,
     })
@@ -5467,6 +5478,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 1,
+            held: 0,
             cap_remaining: 10,
             outcomes: vec![
                 crate::dispatcher::DispatchEntryOutcome {
@@ -5489,6 +5501,7 @@ mod gate_tests {
             direct_filed: 1,
             direct_planned: 0,
             direct_skipped: 1,
+            direct_held: 0,
             forwards_evaluated: 1,
             forwards_filed: 1,
             forwards_planned: 0,
@@ -5564,6 +5577,62 @@ mod gate_tests {
     }
 
     #[test]
+    fn fold_submitter_report_counts_held_filings() {
+        // A held filing replaces the dispatcher's pending-filing
+        // outcome for the same package and counts once, in held.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 1,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            held: 0,
+            cap_remaining: 10,
+            outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
+                package: "foo".to_string(),
+                outcome: "pending-filing".to_string(),
+                reason: "submit request ready to file".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 0,
+            direct_planned: 0,
+            direct_skipped: 0,
+            direct_held: 1,
+            forwards_evaluated: 0,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            forwards_cap_stopped: 0,
+            outcomes: vec![crate::submitter::SubmitterEntryOutcome {
+                package: "foo".to_string(),
+                outcome: "held".to_string(),
+                reason: "testing mode: filing held for human review".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 10);
+        assert_eq!(report.held, 1);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.cap_remaining, 10);
+        assert_eq!(report.outcomes.len(), 1);
+        let foo = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "foo")
+            .expect("foo outcome");
+        assert_eq!(foo.outcome, "held");
+        assert_eq!(foo.sr_id, None);
+    }
+
+    #[test]
     fn dispatch_report_stdout_json_carries_a_failed_save() {
         // A failed discovery or delta-watch save rides the
         // stdout JSON: the one-shot path fails the run on it, so
@@ -5577,6 +5646,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: true,
             stuck: 0,
+            held: 0,
             cap_remaining: 0,
             outcomes: Vec::new(),
         };
@@ -5598,6 +5668,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            held: 0,
             cap_remaining: 10,
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
@@ -5611,6 +5682,7 @@ mod gate_tests {
             direct_filed: 0,
             direct_planned: 0,
             direct_skipped: 1,
+            direct_held: 0,
             forwards_evaluated: 0,
             forwards_filed: 0,
             forwards_planned: 0,
@@ -5645,6 +5717,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            held: 0,
             cap_remaining: 0,
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
@@ -5658,6 +5731,7 @@ mod gate_tests {
             direct_filed: 0,
             direct_planned: 0,
             direct_skipped: 1,
+            direct_held: 0,
             forwards_evaluated: 2,
             forwards_filed: 0,
             forwards_planned: 0,
@@ -5719,6 +5793,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            held: 0,
             cap_remaining: 10,
             outcomes: Vec::new(),
         };
@@ -5726,6 +5801,7 @@ mod gate_tests {
             direct_filed: 1,
             direct_planned: 0,
             direct_skipped: 0,
+            direct_held: 0,
             forwards_evaluated: 1,
             forwards_filed: 1,
             forwards_planned: 0,
