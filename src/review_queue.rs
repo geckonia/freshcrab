@@ -3012,8 +3012,9 @@ impl<'a> ReviewQueue<'a> {
     /// grade (`low` | `nit`); a FIXABLE whose finding touches
     /// secrets, auth, or the secrecy rule is refused and records
     /// nothing; a grade with an empty grader or a malformed stamp
-    /// key is refused and records nothing; a borderline FIXABLE
-    /// is escalated to the human
+    /// key is refused and records nothing; a grade under a role
+    /// outside `VERDICT_ROLES` is refused and records nothing; a
+    /// borderline FIXABLE is escalated to the human
     /// reviewer for the grade (see `escalate`) and records no
     /// verdict — unless the record is terminal (nothing to grade),
     /// the role is own-change (refused like the direct shape),
@@ -3025,7 +3026,9 @@ impl<'a> ReviewQueue<'a> {
     /// `classification_fingerprint`): the escalation parks the
     /// record until the server state changes, like any step-4
     /// escalation. Returns `Recorded(false)` when no such record
-    /// exists, `BorderlineEscalated` when the finding escalated.
+    /// exists, `BorderlineEscalated` when the finding escalated;
+    /// a borderline grade on a terminal record is refused, so the
+    /// stage clears it instead of retrying it.
     /// The caller saves after recording, like `record_verdict`.
     pub fn record_graded_verdict(
         &mut self,
@@ -3034,12 +3037,20 @@ impl<'a> ReviewQueue<'a> {
         grade: &PendingGrade,
         escalation_fingerprint: &str,
     ) -> Result<GradedVerdictOutcome, ReviewQueueError> {
-        // Shape is validated here, not only in `record_verdict`
-        // below: the borderline branch returns before reaching
-        // it, so a malformed borderline grade would escalate
-        // unrefused. `record_verdict` re-validates as the
-        // direct choke point.
+        // Shape and role are validated here, not only in
+        // `record_verdict` below: the borderline branch returns
+        // before reaching it, so a malformed borderline grade
+        // would escalate unrefused and a bogus role would
+        // escalate unchecked. `record_verdict` re-validates as
+        // the direct choke point.
         Self::validate_grade_shape(&grade.grader, &grade.stamp_key)?;
+        if !VERDICT_ROLES.contains(&grade.role.as_str()) {
+            return Err(ReviewQueueError(format!(
+                "invalid verdict role {:?} (expected one of {})",
+                grade.role,
+                VERDICT_ROLES.join(", ")
+            )));
+        }
         if grade.verdict == "FIXABLE" {
             if !VERDICT_GRADES.contains(&grade.finding.grade.as_str()) {
                 return Err(ReviewQueueError(format!(
@@ -3068,9 +3079,15 @@ impl<'a> ReviewQueue<'a> {
                     return Ok(GradedVerdictOutcome::Recorded(false));
                 };
                 // A terminal record's submission is gone: the
-                // grade has nothing to grade.
+                // grade has nothing to grade. Refused, not
+                // recorded-as-absent: the stage clears a refused
+                // grade, while `Recorded(false)` leaves it staged
+                // to retry every cycle until pruning and counts
+                // it as not-found.
                 if self.records[i].status == "terminal" {
-                    return Ok(GradedVerdictOutcome::Recorded(false));
+                    return Err(ReviewQueueError(format!(
+                        "record is terminal for {reference} ({instance}): the submission is gone; the grade has nothing to grade"
+                    )));
                 }
                 // An own-change FIXABLE is refused like the direct
                 // shape: the own-change review is binary.
@@ -3081,19 +3098,24 @@ impl<'a> ReviewQueue<'a> {
                     ));
                 }
                 // A moved key drops the verdict like the direct
-                // shape instead of escalating the stale one.
-                if let Some(stored) = self.records[i].stamp_key.clone() {
-                    if stored != grade.stamp_key {
-                        let now = now_iso();
-                        Self::drop_verdict_for_key_change(
-                            &mut self.records[i],
-                            &now,
-                            "stamp key moved; verdict dropped",
-                        );
-                        return Err(ReviewQueueError(format!(
-                            "stamp key moved for {reference} ({instance}): the review named a key the content no longer has; re-review what changed"
-                        )));
-                    }
+                // shape instead of escalating the stale one. The
+                // comparison reads the stored key in place: no
+                // clone — the drop below needs the record
+                // mutably, so the decision is taken first.
+                let key_moved = matches!(
+                    &self.records[i].stamp_key,
+                    Some(stored) if *stored != grade.stamp_key
+                );
+                if key_moved {
+                    let now = now_iso();
+                    Self::drop_verdict_for_key_change(
+                        &mut self.records[i],
+                        &now,
+                        "stamp key moved; verdict dropped",
+                    );
+                    return Err(ReviewQueueError(format!(
+                        "stamp key moved for {reference} ({instance}): the review named a key the content no longer has; re-review what changed"
+                    )));
                 }
                 // A live verdict with no key to check the new
                 // grade against is refused like the direct shape:
@@ -3101,7 +3123,7 @@ impl<'a> ReviewQueue<'a> {
                 // be checked against what was reviewed. Drop it
                 // like a moved key instead of escalating the
                 // stale one.
-                else if self.records[i].verdict.is_some() {
+                else if self.records[i].stamp_key.is_none() && self.records[i].verdict.is_some() {
                     let now = now_iso();
                     Self::drop_verdict_for_key_change(
                         &mut self.records[i],
@@ -6549,7 +6571,7 @@ pub struct VerdictStageReport {
     /// Borderline grades escalated to a human.
     pub escalated: usize,
     /// Grades refused (exclusion, self-graded, moved key,
-    /// invalid shape) and cleared.
+    /// invalid shape, terminal record) and cleared.
     pub refused: usize,
     /// Borderline grades left staged: no readable snapshot to
     /// fingerprint the escalation with.
@@ -12763,10 +12785,12 @@ mod tests {
     }
 
     #[test]
-    fn record_graded_verdict_borderline_terminal_does_not_escalate() {
+    fn record_graded_verdict_borderline_terminal_refuses() {
         // A terminal record's submission is gone: a borderline
-        // grade has nothing to grade, so it records nothing and
-        // escalates nothing.
+        // grade has nothing to grade, so it is refused — the
+        // stage clears a refused grade, while Recorded(false)
+        // would leave it staged to retry every cycle until
+        // pruning and count it as not-found.
         let path = tmp_path("verdict-borderline-terminal");
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
@@ -12775,16 +12799,48 @@ mod tests {
         queue.upsert(record);
         let mut grade = pending_grade("FIXABLE", "nit");
         grade.finding.borderline = true;
-        assert_eq!(
-            queue
-                .record_graded_verdict("default", "obs:42", &grade, "fp")
-                .unwrap(),
-            GradedVerdictOutcome::Recorded(false)
-        );
+        let err = queue
+            .record_graded_verdict("default", "obs:42", &grade, "fp")
+            .unwrap_err();
+        assert!(err.to_string().contains("record is terminal"));
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.status, "terminal");
         assert_eq!(record.escalation_reason.as_deref(), None);
         assert_eq!(record.verdict, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_graded_verdict_borderline_refuses_bogus_role() {
+        // The borderline branch never reaches record_verdict, so
+        // a hand-edited bogus role escalated unchecked instead of
+        // being refused like the direct shape. It is refused here,
+        // with the direct shape's error.
+        let path = tmp_path("verdict-borderline-bogus-role");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.role = "admin".to_string();
+        grade.finding.borderline = true;
+        let err = queue
+            .record_graded_verdict("default", "obs:42", &grade, "fp")
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid verdict role"));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.status, "open");
+        assert_eq!(record.escalation_reason.as_deref(), None);
+        // The same refusal covers a non-borderline grade: the
+        // role check sits before both branches.
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.role = "admin".to_string();
+        assert!(queue
+            .record_graded_verdict("default", "obs:42", &grade, "fp")
+            .is_err());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -12818,6 +12874,41 @@ mod tests {
         assert_eq!(record.stamp_key, None);
         assert!(!record.hotfix);
         assert_eq!(record.status, "open");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_graded_verdict_borderline_matching_key_escalates() {
+        // The matching-key arm is the one the is_none guard
+        // protects: a borderline grade under the key the verdict
+        // already carries escalates, like a fresh grade — it
+        // must not drop the verdict as a keyless one.
+        let path = tmp_path("verdict-borderline-matching-key");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert_eq!(
+            queue
+                .record_graded_verdict("default", "obs:42", &pending_grade("FIXABLE", "low"), "")
+                .unwrap(),
+            GradedVerdictOutcome::Recorded(true)
+        );
+        let mut same_key = pending_grade("FIXABLE", "low");
+        same_key.finding.borderline = true;
+        assert_eq!(
+            queue
+                .record_graded_verdict("default", "obs:42", &same_key, "fp")
+                .unwrap(),
+            GradedVerdictOutcome::BorderlineEscalated
+        );
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        let key = "a".repeat(64);
+        assert_eq!(record.stamp_key.as_deref(), Some(key.as_str()));
+        assert_eq!(record.status, "escalated");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -13321,6 +13412,49 @@ mod tests {
             .unwrap()
             .pending_grade
             .is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(&ruleset_path);
+    }
+
+    #[test]
+    fn record_pending_verdicts_terminal_borderline_refused_and_cleared() {
+        // A borderline grade on a terminal record is refused, not
+        // counted as not-found: the grade clears instead of
+        // retrying every cycle until pruning.
+        let path = tmp_path("verdict-stage-terminal-borderline");
+        let ruleset_path = tmp_path("verdict-stage-ruleset-4");
+        write_ruleset(&ruleset_path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        let snapshot = SignalSnapshot::unknown(vec![]);
+        assert!(queue.set_signal_snapshot(
+            "default",
+            "obs:42",
+            serde_json::to_value(snapshot).unwrap(),
+        ));
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.finding.borderline = true;
+        assert!(queue
+            .stage_pending_grade("default", "obs:42", grade)
+            .unwrap());
+        queue.save(&live()).unwrap();
+        drop(queue);
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let report = record_pending_verdicts(&mut store, &live(), &ruleset_path).unwrap();
+        assert_eq!(report.pending, 1);
+        assert_eq!(report.refused, 1);
+        assert_eq!(report.not_found, 0);
+        assert_eq!(report.recorded, 0);
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.status, "terminal");
+        assert_eq!(record.verdict, None);
+        assert!(record.pending_grade.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(&ruleset_path);
