@@ -284,6 +284,7 @@ impl<'a> Dispatcher<'a> {
         queue: &mut Queue,
         observer: &Option<&mut Observer>,
         package: &str,
+        instance: &str,
         reason: &str,
         handoff: HandoffRecord,
         outage_evidence: bool,
@@ -298,7 +299,7 @@ impl<'a> Dispatcher<'a> {
             outage_packages.insert(package.to_string());
             queue.note_llm_outage_package(package);
         }
-        self.route_handoff(queue, package, reason, handoff, report)
+        self.route_handoff(queue, package, instance, reason, handoff, report)
     }
 
     /// Route a handoff record by its kind and its remaining budget.
@@ -329,6 +330,7 @@ impl<'a> Dispatcher<'a> {
         &self,
         queue: &mut Queue,
         package: &str,
+        instance: &str,
         reason: &str,
         handoff: HandoffRecord,
         report: &mut DispatchReport,
@@ -338,7 +340,7 @@ impl<'a> Dispatcher<'a> {
             && handoff.time_remaining_secs != Some(0)
             && handoff.tokens_remaining != Some(0);
         if respawn {
-            queue.record_stuck_handoff(package, handoff, self.dry_run)?;
+            queue.record_stuck_handoff_for(package, instance, handoff, self.dry_run)?;
             report.stuck += 1;
             report.outcomes.push(DispatchEntryOutcome {
                 package: package.to_string(),
@@ -348,7 +350,13 @@ impl<'a> Dispatcher<'a> {
                 forward: false,
             });
         } else {
-            queue.escalate_with_handoff(package, reason, Some(handoff), self.dry_run)?;
+            queue.escalate_with_handoff_for(
+                package,
+                instance,
+                reason,
+                Some(handoff),
+                self.dry_run,
+            )?;
             report.escalated += 1;
             report.outcomes.push(DispatchEntryOutcome {
                 package: package.to_string(),
@@ -728,6 +736,7 @@ impl<'a> Dispatcher<'a> {
                             queue,
                             &observer,
                             &entry.package,
+                            &entry.instance,
                             &reason,
                             record,
                             false,
@@ -899,7 +908,7 @@ impl<'a> Dispatcher<'a> {
                     // gate reads then. The clear lands before the
                     // outcome save below, so it persists with the
                     // skipped outcome.
-                    queue.clear_pending_filing(&entry.package, self.dry_run);
+                    queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -950,7 +959,7 @@ impl<'a> Dispatcher<'a> {
                     // rebuilds it next cycle if the gate passes then.
                     // The clear lands before the outcome save below,
                     // so it persists with the gated outcome.
-                    queue.clear_pending_filing(&entry.package, self.dry_run);
+                    queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -1043,7 +1052,7 @@ impl<'a> Dispatcher<'a> {
                     // cycle if the build reads then. The clear lands
                     // before the outcome save below, so it persists
                     // with the skipped outcome.
-                    queue.clear_pending_filing(&entry.package, self.dry_run);
+                    queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -1071,7 +1080,11 @@ impl<'a> Dispatcher<'a> {
             match verdict {
                 BuildWaitVerdict::Green => {
                     if wait_state.is_some() {
-                        if let Err(e) = queue.clear_wait_state(&entry.package, self.dry_run) {
+                        if let Err(e) = queue.clear_wait_state_for(
+                            &entry.package,
+                            &entry.instance,
+                            self.dry_run,
+                        ) {
                             eprintln!(
                                 "bounded wait: cannot clear wait state for {}: {e}",
                                 entry.package
@@ -1085,7 +1098,11 @@ impl<'a> Dispatcher<'a> {
                     // of lingering for a later scheduled-only read
                     // to escalate off its stale window.
                     if wait_state.is_some() {
-                        if let Err(e) = queue.clear_wait_state(&entry.package, self.dry_run) {
+                        if let Err(e) = queue.clear_wait_state_for(
+                            &entry.package,
+                            &entry.instance,
+                            self.dry_run,
+                        ) {
                             eprintln!(
                                 "bounded wait: cannot clear wait state for {}: {e}",
                                 entry.package
@@ -1127,7 +1144,7 @@ impl<'a> Dispatcher<'a> {
                     // next cycle if the build goes green then. The
                     // clear lands before the outcome save below, so
                     // it persists with the waiting outcome.
-                    queue.clear_pending_filing(&entry.package, self.dry_run);
+                    queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
                     report.skipped += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -1188,8 +1205,9 @@ impl<'a> Dispatcher<'a> {
             // a late lock look older than it is, so a slow batch's
             // late locks go stale (30 minutes without progress) and
             // reclaimable (1 hour) early by up to the batch duration.
-            if let Err(e) = queue.lock_entry(
+            if let Err(e) = queue.lock_entry_for(
                 &entry.package,
+                &entry.instance,
                 DISPATCHER_EXECUTOR,
                 now_unix(),
                 self.dry_run,
@@ -1206,7 +1224,7 @@ impl<'a> Dispatcher<'a> {
                 // when its worker hands one over. The clear lands
                 // before the outcome save below, so it persists
                 // with the skipped outcome.
-                queue.clear_pending_filing(&entry.package, self.dry_run);
+                queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
                 report.skipped += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -1225,7 +1243,7 @@ impl<'a> Dispatcher<'a> {
             // In dry-run the lock never lands, so the refresh reads
             // back the same unlocked entry.
             let entry = queue
-                .find(&entry.package)
+                .find_for(&entry.package, &entry.instance)
                 .cloned()
                 .unwrap_or_else(|| entry.clone());
             report.dispatched += 1;
@@ -1253,7 +1271,12 @@ impl<'a> Dispatcher<'a> {
                         // Already handled (devel already new, or an open SR
                         // targets it): nothing to file, mark done. The cap
                         // is not consumed — no SR was filed.
-                        queue.set_status(&entry.package, "done", self.dry_run)?;
+                        queue.set_status_for(
+                            &entry.package,
+                            &entry.instance,
+                            "done",
+                            self.dry_run,
+                        )?;
                         report.skipped += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -1268,8 +1291,9 @@ impl<'a> Dispatcher<'a> {
                         )?;
                     }
                     WorkerOutcome::NoDevelProject => {
-                        queue.escalate(
+                        queue.escalate_for(
                             &entry.package,
+                            &entry.instance,
                             "no devel project for this package",
                             self.dry_run,
                         )?;
@@ -1287,7 +1311,12 @@ impl<'a> Dispatcher<'a> {
                         )?;
                     }
                     WorkerOutcome::NotMaintained { reason } => {
-                        queue.escalate(&entry.package, &reason, self.dry_run)?;
+                        queue.escalate_for(
+                            &entry.package,
+                            &entry.instance,
+                            &reason,
+                            self.dry_run,
+                        )?;
                         report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -1331,6 +1360,7 @@ impl<'a> Dispatcher<'a> {
                             queue,
                             &observer,
                             &entry.package,
+                            &entry.instance,
                             &reason,
                             handoff,
                             true,
@@ -1349,6 +1379,7 @@ impl<'a> Dispatcher<'a> {
                                     queue,
                                     &observer,
                                     &entry.package,
+                                    &entry.instance,
                                     &reason,
                                     handoff,
                                     true,
@@ -1361,7 +1392,12 @@ impl<'a> Dispatcher<'a> {
                                 // escalation, not a clean completion:
                                 // the probe keeps the outage declared.
                                 keeps_outage = true;
-                                queue.escalate(&entry.package, &reason, self.dry_run)?;
+                                queue.escalate_for(
+                                    &entry.package,
+                                    &entry.instance,
+                                    &reason,
+                                    self.dry_run,
+                                )?;
                                 report.escalated += 1;
                                 report.outcomes.push(DispatchEntryOutcome {
                                     package: entry.package.clone(),
@@ -1420,7 +1456,12 @@ impl<'a> Dispatcher<'a> {
                         if filing.kind != "maintenance-gitea" {
                             remaining_cap = remaining_cap.saturating_sub(1);
                         }
-                        queue.record_pending_filing(&entry.package, filing, self.dry_run)?;
+                        queue.record_pending_filing_for(
+                            &entry.package,
+                            &entry.instance,
+                            filing,
+                            self.dry_run,
+                        )?;
                         let reason = if plan.target.is_leap() {
                             "maintenance update ready to file".to_string()
                         } else {
@@ -1451,7 +1492,9 @@ impl<'a> Dispatcher<'a> {
                 // (`set_status`, `escalate`, and `mark_filed` clear it
                 // on success) is a no-op here.
                 release_reservation(&mut observer, reservation);
-                if let Err(unlock_err) = queue.unlock_entry(&entry.package, self.dry_run) {
+                if let Err(unlock_err) =
+                    queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)
+                {
                     eprintln!(
                         "failed to unlock {} after dispatch error ({e}): {unlock_err}",
                         entry.package
@@ -1480,7 +1523,7 @@ impl<'a> Dispatcher<'a> {
                         // zero spent and zero reserved for work that
                         // ran; the estimate stays counted until the
                         // reservation TTL expires instead.
-                        queue.unlock_entry(&entry.package, self.dry_run)?;
+                        queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
                         break;
                     }
                 }
@@ -1488,7 +1531,7 @@ impl<'a> Dispatcher<'a> {
             // Release the lock once the outcome is recorded: the
             // lock is the assignment marker while the worker runs,
             // not a status — a recorded outcome needs no lock.
-            queue.unlock_entry(&entry.package, self.dry_run)?;
+            queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
             // LLM-backend outage stop-gap (see `outage_check`): the
             // probe clears the outage only by completing cleanly.
             if self.outage_check(queue, &mut outage_active, keeps_outage, &outage_packages)? {
@@ -2265,6 +2308,48 @@ mod tests {
         assert_eq!(entry.status, "pending");
         assert!(entry.handoff.is_some());
         assert_eq!(entry.handoff.as_ref().unwrap().step, "fix");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_routes_fix_work_for_both_instances_of_a_package() {
+        // Two Hotfix entries for one package, from different
+        // review instances, both route: the dispatcher's handoff
+        // routing names the entry's instance, so the second entry
+        // is not mistaken for the first.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut first = fix_work_entry("hotfix-pkg");
+        first.instance = "github:example".to_string();
+        queue.add(first, DedupChecks::none(), &live).unwrap();
+        let mut second = fix_work_entry("hotfix-pkg");
+        second.instance = "gitlab:example".to_string();
+        queue.add(second, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = RecordingWorker {
+            called: Mutex::new(Vec::new()),
+        };
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.stuck, 2);
+        assert!(worker.called.lock().unwrap().is_empty());
+        let entries: Vec<&QueueEntry> = queue
+            .entries()
+            .iter()
+            .filter(|e| e.package == "hotfix-pkg")
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.status == "pending"));
+        assert!(entries
+            .iter()
+            .all(|e| e.handoff.as_ref().unwrap().attempt == 1));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -5843,6 +5928,7 @@ mod tests {
             .route_handoff(
                 &mut queue,
                 "park",
+                "",
                 "is this build failure mechanical?",
                 record(HandoffKind::Llm, 1, Some(3000)),
                 &mut report,
@@ -5852,6 +5938,7 @@ mod tests {
             .route_handoff(
                 &mut queue,
                 "capped",
+                "",
                 "is this build failure mechanical?",
                 record(HandoffKind::Llm, 2, Some(3000)),
                 &mut report,
@@ -5861,6 +5948,7 @@ mod tests {
             .route_handoff(
                 &mut queue,
                 "no-time",
+                "",
                 "is this build failure mechanical?",
                 record(HandoffKind::Llm, 1, Some(0)),
                 &mut report,
@@ -5870,6 +5958,7 @@ mod tests {
             .route_handoff(
                 &mut queue,
                 "no-tokens",
+                "",
                 "is this build failure mechanical?",
                 record(HandoffKind::Llm, 1, Some(3000)).with_tokens_remaining(Some(0)),
                 &mut report,
@@ -5879,6 +5968,7 @@ mod tests {
             .route_handoff(
                 &mut queue,
                 "human",
+                "",
                 "is this build failure mechanical?",
                 record(HandoffKind::Human, 1, Some(3000)),
                 &mut report,

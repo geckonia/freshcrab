@@ -225,7 +225,7 @@ fn run_direct_filings(
     // itself (see `Queue::set_status`), and this filter is the
     // second half — a stale filing on a non-pending entry is never
     // filed past human triage.
-    let pending: Vec<(String, PendingFiling)> = queue
+    let pending: Vec<(String, String, PendingFiling)> = queue
         .entries()
         .iter()
         .filter(|entry| entry.status == "pending")
@@ -233,10 +233,10 @@ fn run_direct_filings(
             entry
                 .pending_filing
                 .clone()
-                .map(|filing| (entry.package.clone(), filing))
+                .map(|filing| (entry.package.clone(), entry.instance.clone(), filing))
         })
         .collect();
-    for (package, filing) in pending {
+    for (package, instance, filing) in pending {
         // The retry backoff: a filing the server refused transiently
         // waits an hour before the submitter touches it again. An
         // unreadable backoff waits too (see `still_waiting`).
@@ -282,7 +282,7 @@ fn run_direct_filings(
         let Some(entry) = queue
             .entries()
             .iter()
-            .find(|entry| entry.package == package)
+            .find(|entry| entry.matches_identity(&package, &instance))
             .cloned()
         else {
             report.direct_skipped += 1;
@@ -313,9 +313,11 @@ fn run_direct_filings(
                 // (and the daily-cap count with it), so the run
                 // fails loudly instead of refiling next cycle. The
                 // open-SR dedup is the backstop, not the plan.
-                queue.mark_filed(&package, &id, dry_run).map_err(|err| {
-                    store_error(&format!("cannot mark {package} filed as {id}: {err}"))
-                })?;
+                queue
+                    .mark_filed_for(&package, &instance, &id, dry_run)
+                    .map_err(|err| {
+                        store_error(&format!("cannot mark {package} filed as {id}: {err}"))
+                    })?;
                 queue.record_decision(
                     DecisionRecord {
                         package: package.clone(),
@@ -342,7 +344,7 @@ fn run_direct_filings(
                 });
             }
             FileOutcome::Stale(reason) => {
-                queue.clear_pending_filing(&package, dry_run);
+                queue.clear_pending_filing_for(&package, &instance, dry_run);
                 // The leg-specific reason rides through as the
                 // message; the fixed message is the fallback for
                 // an empty reason.
@@ -362,9 +364,9 @@ fn run_direct_filings(
                 });
             }
             FileOutcome::Duplicate { reason } | FileOutcome::Fatal { reason } => {
-                queue.clear_pending_filing(&package, dry_run);
+                queue.clear_pending_filing_for(&package, &instance, dry_run);
                 queue
-                    .escalate(&package, &reason, dry_run)
+                    .escalate_for(&package, &instance, &reason, dry_run)
                     .map_err(|err| store_error(&format!("cannot escalate {package}: {err}")))?;
                 // An escalation is not a skip: the outcome row reads
                 // "escalated", so counting it in `direct_skipped`
@@ -385,7 +387,7 @@ fn run_direct_filings(
                 let mut filing = filing.clone();
                 filing.retry_after = Some(until);
                 queue
-                    .record_pending_filing(&package, filing, dry_run)
+                    .record_pending_filing_for(&package, &instance, filing, dry_run)
                     .map_err(|err| {
                         store_error(&format!(
                             "cannot record the retry backoff for {package}: {err}"

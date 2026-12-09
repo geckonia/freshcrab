@@ -99,7 +99,7 @@ flowchart TD
   devel project, bumps the version, cleans the spec, builds it in
   OBS, validates it, and files the update. Detail: the updater
   pipeline sections below.
-- State: one entry per package behind in the queue store (pending /
+- State: one entry per work item (package, review instance) behind in the queue store (pending /
   in_progress / done / blocked / escalated). Security-first
   ordering: CVE-driven entries before routine ones.
 - Factory and Leap are targets. Leap and CVE validation use

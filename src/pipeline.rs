@@ -173,7 +173,7 @@ fn fold_submitter_report(
 /// warn and move on, never fail the run.
 fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: &DryRun) {
     for package_coverage in &coverage.packages {
-        let Some(entry) = queue.find(&package_coverage.package) else {
+        let Some(entry) = queue.find_for(&package_coverage.package, "") else {
             continue;
         };
         if !matches!(entry.status.as_str(), "pending" | "in_progress") {
@@ -181,7 +181,7 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
         }
         for (source, state) in &package_coverage.sources {
             if let Err(e) =
-                queue.set_source_state(&package_coverage.package, source, *state, dry_run)
+                queue.set_source_state_for(&package_coverage.package, "", source, *state, dry_run)
             {
                 eprintln!(
                     "updater discovery: cannot record source {source} state for {}: {e}",
