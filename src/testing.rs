@@ -4,8 +4,8 @@
 //! dispatched entry is a testing entry. The worker executes every
 //! real step and hands a `PendingFiling` to the submitter; the
 //! submitter holds the filing instead of filing it. A held filing
-//! never files itself — only a human decision files it (see
-//! `src/submitter.rs`).
+//! never files itself — the mark clears only when the filing is
+//! dropped (see `src/submitter.rs`).
 //!
 //! The effective mode is resolved once at startup, in this precedence:
 //! CLI flag (`--testing` on, `--no-testing` off) > env var
