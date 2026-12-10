@@ -8955,12 +8955,20 @@ impl ActionBudget {
     /// never record an adoption while the kind's canary is
     /// pending, so the only way past it is a verified spend.
     pub fn canary_pending(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
-        if !self.canary_outstanding(kind, queue) {
+        // One history read, not two: the candidates are the
+        // canary exactly when `canary_size` of them landed
+        // today, so the outstanding check and the action list
+        // come from the same read.
+        if self.canary_size == 0 {
+            return false;
+        }
+        let candidates = self.canary_candidates(kind, queue);
+        if candidates.len() != self.canary_size {
             return false;
         }
         let verified = self.canary_verified_arms.borrow();
         let live = self.live_arms.borrow();
-        self.canary_actions(kind, queue).iter().any(|a| {
+        candidates.iter().any(|(_, _, _, a)| {
             // A canary action on an arm this run does not
             // enumerate never verifies and never blocks: the
             // instance left the config, so no arm runs for it.
@@ -9198,11 +9206,15 @@ impl ActionBudget {
 
     /// The reason another action of `kind` may not be spent, or
     /// None when the budget still has room: the kind's per-run
-    /// cap, then the kind's per-day cap, then the total per-run
-    /// and per-day caps, in that order — the kind is what the
-    /// stage acts on, so its bound is the actionable reason when
-    /// several bind at once. The stage records this reason with
-    /// the skip, so a cap-hit names the bound that stopped it.
+    /// cap, then the total per-run cap — both cheap in-run
+    /// counters, checked before the history read — then the
+    /// kind's per-day cap, then the total per-day cap. The kind
+    /// is what the stage acts on, so its bound is the actionable
+    /// reason when several bind at once, except the total run
+    /// cap: it precedes the day caps because it costs no scan,
+    /// so when it and a kind day cap bind together the run
+    /// reason wins. The stage records this reason with the skip,
+    /// so a cap-hit names the bound that stopped it.
     /// The canary is not a cap: a pending canary leaves the
     /// reason None while `can_spend` is false, so the stage
     /// skips the record as canary_stopped through the canary
@@ -9223,6 +9235,9 @@ impl ActionBudget {
                 ReviewActionKind::FollowUp => "follow-up cap reached (per run)",
             });
         }
+        if self.used_this_run.get() >= self.per_run_limit {
+            return Some("review action budget exhausted (per run)");
+        }
         let (today, by_kind) = self.today_counts(queue);
         if by_kind[kind.index()] >= self.per_kind_day_limits[kind.index()] {
             return Some(match kind {
@@ -9230,9 +9245,6 @@ impl ActionBudget {
                 ReviewActionKind::RequestChanges => "request-changes cap reached (per day)",
                 ReviewActionKind::FollowUp => "follow-up cap reached (per day)",
             });
-        }
-        if self.used_this_run.get() >= self.per_run_limit {
-            return Some("review action budget exhausted (per run)");
         }
         if today >= self.per_day_limit {
             return Some("review action budget exhausted (per day)");
@@ -32258,6 +32270,51 @@ mod tests {
             Some("review action budget exhausted (per day)")
         );
         assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_cap_hit_reason_checks_the_total_run_cap_before_the_day_scan() {
+        // The total per-run cap is a cheap in-run counter,
+        // checked before the day-window history read: when it
+        // and the kind day cap bind together, the run reason
+        // wins — the run is exhausted either way, and the check
+        // costs no history scan.
+        let path = tmp_path("budget-reason-run-before-day");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let budget = ActionBudget::for_tests();
+        for _ in 0..14 {
+            budget.spend(ReviewActionKind::Comment);
+        }
+        for _ in 0..9 {
+            budget.spend(ReviewActionKind::RequestChanges);
+        }
+        for _ in 0..2 {
+            budget.spend(ReviewActionKind::FollowUp);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut record = review_record("obs:123");
+        for i in 0..60 {
+            record.action_history.push(ReviewAction {
+                action: "comment".to_string(),
+                id: format!("c{i}"),
+                at: now.to_string(),
+                fingerprint: format!("fpc{i}"),
+            });
+        }
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::Comment, &queue),
+            Some("review action budget exhausted (per run)")
+        );
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
