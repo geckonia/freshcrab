@@ -145,8 +145,10 @@ fn main() -> ExitCode {
     // records one on a review item. `--packages` and
     // `--review-ruleset` do not apply to it; `--queue` names the
     // store the decision lands in, and `--live` / `--dry-run` set
-    // the mode like the one-shot path. The args are carried to the
-    // decide arm below (after the config load and dry-run resolve).
+    // the mode like the one-shot path. `--testing` / `--no-testing`
+    // do not apply either: the decision files nothing. The args are
+    // carried to the decide arm below (after the config load and
+    // dry-run resolve).
     let mut decide_args: Option<DecideArgs> = None;
     if let Some(freshcrab::cli::Commands::Decide {
         package,
@@ -167,6 +169,14 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         }
+        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--testing has no effect on decide: the decision files nothing");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--no-testing has no effect on decide: the decision files nothing");
+            return ExitCode::from(2);
+        }
         decide_args = Some((
             package.clone(),
             fingerprint.clone(),
@@ -180,7 +190,8 @@ fn main() -> ExitCode {
     // (which moves `cli.command`): status is live and read-only, so
     // `--live` changes nothing and the queue and ruleset are never
     // read — the view searches the forges, never the store.
-    // `--packages` scopes the view to those packages.
+    // `--testing` / `--no-testing` change nothing either: the view
+    // files nothing. `--packages` scopes the view to those packages.
     let mut status_config: Option<usize> = None;
     if let Some(freshcrab::cli::Commands::Status { limit }) = &cli.command {
         if matches.value_source("config") == Some(ValueSource::CommandLine) {
@@ -209,6 +220,14 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         }
+        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--testing has no effect on status: the view is read-only");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--no-testing has no effect on status: the view is read-only");
+            return ExitCode::from(2);
+        }
         status_config = Some(*limit);
     }
     // The clear-backoff subcommand is detected before the hygiene
@@ -232,6 +251,14 @@ fn main() -> ExitCode {
             eprintln!(
                 "--review-decide has no effect on clear-backoff: the command records no decision"
             );
+            return ExitCode::from(2);
+        }
+        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--testing has no effect on clear-backoff: the command files nothing");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--no-testing has no effect on clear-backoff: the command files nothing");
             return ExitCode::from(2);
         }
         clear_backoff_package = Some(package.clone());
@@ -270,6 +297,14 @@ fn main() -> ExitCode {
             eprintln!(
                 "--review-decide has no effect on record-verdict: record one verdict per run"
             );
+            return ExitCode::from(2);
+        }
+        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--testing has no effect on record-verdict: the grade files nothing");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--no-testing has no effect on record-verdict: the grade files nothing");
             return ExitCode::from(2);
         }
         record_verdict_args = Some((
@@ -313,6 +348,14 @@ fn main() -> ExitCode {
         }
         if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
             eprintln!("--review-decide has no effect on heartbeat: record one report per run");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--testing has no effect on heartbeat: the report files nothing");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--no-testing has no effect on heartbeat: the report files nothing");
             return ExitCode::from(2);
         }
         heartbeat_args = Some((
@@ -371,6 +414,14 @@ fn main() -> ExitCode {
             eprintln!(
                 "--review-decide has no effect on hygiene: the sweeps record no human decision"
             );
+            return ExitCode::from(2);
+        }
+        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--testing has no effect on hygiene: the sweeps file nothing");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--no-testing has no effect on hygiene: the sweeps file nothing");
             return ExitCode::from(2);
         }
         let config_path = config.unwrap_or(cli.config);
@@ -635,6 +686,14 @@ fn main() -> ExitCode {
             eprintln!(
                 "record-verdict has no effect with --review-decide: record one verdict per run"
             );
+            return ExitCode::from(2);
+        }
+        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--testing has no effect on --review-decide: the decision files nothing");
+            return ExitCode::from(2);
+        }
+        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
+            eprintln!("--no-testing has no effect on --review-decide: the decision files nothing");
             return ExitCode::from(2);
         }
         // A repeated flag keeps only the last triple (the clap
