@@ -299,9 +299,15 @@ impl ReviewerDiscovery {
 /// and the scmsync flag (whether a devel project is git-backed).
 /// Production passes geectl's `ObsClient`; tests inject a fake.
 pub trait ProjectMetaRead {
-    /// Logins holding role `maintainer` on `project`, from the
-    /// project meta's persons. A failed read is an error: the
-    /// caller fails closed, never "not a maintainer".
+    /// Logins holding role `maintainer` on `project`: the project
+    /// and its ancestor projects' owners filtered to the role, with
+    /// group grants expanded to
+    /// their member logins (geectl's
+    /// `ObsClient::project_maintainers` plus `group_list` /
+    /// `group_members`). Sorted, deduped. A failed read is an
+    /// error: the caller fails closed, never "not a maintainer".
+    /// The owner search behind the read needs OBS credentials;
+    /// without them the read fails loudly.
     fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError>;
     /// Whether the project meta carries a `<scmsync>` value.
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError>;
@@ -318,13 +324,12 @@ pub trait ProjectMetaRead {
 
 impl ProjectMetaRead for ObsClient<'_> {
     fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
-        let meta = self.project_meta(project)?;
-        Ok(meta
-            .persons
-            .into_iter()
-            .filter(|person| person.role == "maintainer")
-            .map(|person| person.name)
-            .collect())
+        // The geectl leaf flattens persons and groups into one
+        // `(name, role)` list; the group directory tells them
+        // apart, and each group expands to its member logins.
+        let roles = ObsClient::project_maintainers(self, project)?;
+        let groups: BTreeSet<String> = self.group_list()?.into_iter().collect();
+        expand_maintainer_logins(roles, &groups, |group| self.group_members(group))
     }
 
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError> {
@@ -359,6 +364,37 @@ impl ProjectMetaRead for ObsClient<'_> {
     }
 }
 
+/// Expand a flattened maintainer list (persons and groups, as
+/// geectl's `ObsClient::project_maintainers` returns it) to the
+/// logins holding the role: person names pass through, each group
+/// name expands through `members` to its member logins. Sorted,
+/// deduped — the leaf repeats a name maintaining both the project
+/// and an ancestor project, and a group named twice reads once.
+/// A name in the group directory reads as a group: the flattened
+/// list carries no person/group flag, so a person sharing a group
+/// id is not listed separately. A failed member read is an error:
+/// the caller fails closed, never "not a maintainer".
+fn expand_maintainer_logins(
+    roles: Vec<NamedRole>,
+    groups: &BTreeSet<String>,
+    members: impl Fn(&str) -> Result<Vec<String>, GeectlError>,
+) -> Result<Vec<String>, GeectlError> {
+    let mut logins = BTreeSet::new();
+    let mut expanded: BTreeSet<String> = BTreeSet::new();
+    for role in roles {
+        if groups.contains(&role.name) {
+            if expanded.insert(role.name.clone()) {
+                for member in members(&role.name)? {
+                    logins.insert(member);
+                }
+            }
+        } else {
+            logins.insert(role.name);
+        }
+    }
+    Ok(logins.into_iter().collect())
+}
+
 /// Run reviewer discovery: the OBS and Gitea legs in one list, via
 /// geectl's unified pull-request surface. Own items are dropped in
 /// both legs (`creator == user`, PR author == user).
@@ -369,7 +405,10 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// forge reads across both legs — `show`, maintainer, team and
 /// project-maintainer reads all draw from it: past it, items read
 /// UNKNOWN with reason "detail budget reached" while the leg still
-/// counts as known. Unscoped (`packages` None): the search covers
+/// counts as known. One budget unit is one logical read, not one
+/// HTTP request: a maintainer read fans out to an owner search plus
+/// a whois per distinct person plus the group directory and a member
+/// read per group. Unscoped (`packages` None): the search covers
 /// every open request, so the budgets are the only bound — on a
 /// busy instance they guarantee a truncated leg and UNKNOWN items,
 /// and the dispatch gate fails closed on them every run, forever.
@@ -813,9 +852,21 @@ fn user_maintains_package(
         return Err("detail budget reached".to_string());
     }
     match source.maintainers(project, package) {
-        Ok(roles) => Ok(roles
-            .iter()
-            .any(|role: &NamedRole| role.name == user && role.role == "maintainer")),
+        Ok(roles) => {
+            let groups: BTreeSet<String> = source
+                .group_list()
+                .map_err(|error| format!("group list read failed: {error}"))?
+                .into_iter()
+                .collect();
+            let maintainers: Vec<NamedRole> = roles
+                .into_iter()
+                .filter(|role| role.role == "maintainer")
+                .collect();
+            let logins =
+                expand_maintainer_logins(maintainers, &groups, |group| source.group_members(group))
+                    .map_err(|error| format!("maintainer read failed: {error}"))?;
+            Ok(logins.iter().any(|name| name == user))
+        }
         Err(error) => Err(format!("maintainer read failed: {error}")),
     }
 }
@@ -2483,6 +2534,7 @@ pub fn dispatch_gate(input: GateInput) -> Result<GateVerdict, GateError> {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use geectl::auth::Credentials;
     use geectl::gitea::GiteaUser;
     use geectl::obs::{BuildResults, DryRun as GeectlDryRun, Request};
     use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewComment, ReviewOpinion};
@@ -2569,6 +2621,8 @@ mod tests {
         maintainers: BTreeMap<String, Vec<NamedRole>>,
         pull_request_project_maintainers: BTreeMap<String, Vec<NamedRole>>,
         project_maintainers: BTreeMap<String, Vec<String>>,
+        group_list: Vec<String>,
+        group_members: BTreeMap<String, Vec<String>>,
         reviewers: BTreeMap<(String, String), Vec<String>>,
         team_members: BTreeMap<i64, Vec<String>>,
         obs_error: Option<String>,
@@ -2586,6 +2640,8 @@ mod tests {
                 maintainers: BTreeMap::new(),
                 pull_request_project_maintainers: BTreeMap::new(),
                 project_maintainers: BTreeMap::new(),
+                group_list: Vec::new(),
+                group_members: BTreeMap::new(),
                 reviewers: BTreeMap::new(),
                 team_members: BTreeMap::new(),
                 obs_error: None,
@@ -2700,8 +2756,16 @@ mod tests {
                 .unwrap_or(false))
         }
 
-        fn group_members(&self, _group: &str) -> Result<Vec<String>, GeectlError> {
-            unimplemented!()
+        fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+            Ok(self.group_list.clone())
+        }
+
+        fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+            self.group_members.get(group).cloned().ok_or_else(|| {
+                geectl_error(&format!(
+                    "fake source has no group members answer for {group}"
+                ))
+            })
         }
     }
 
@@ -2815,6 +2879,192 @@ mod tests {
         assert!(obs.reviewers("devel:foo", "foo").is_err());
     }
 
+    #[test]
+    fn project_maintainers_expands_group_grants_to_member_logins() {
+        // The leaf flattens persons and groups: alice maintains
+        // directly, factory-maintainers maintains as a group, and
+        // alice repeats as an ancestor-project maintainer. The
+        // group expands to carol and dave; the result is sorted
+        // and deduped.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/search/owner?project=devel%3Afoo",
+                "<collection matches=\"2\">\
+                <owner rootproject=\"\" project=\"devel:foo\">\
+                <person name=\"alice\" role=\"maintainer\"/>\
+                <group name=\"factory-maintainers\" role=\"maintainer\"/>\
+                <person name=\"mallory\" role=\"bugowner\"/>\
+                </owner>\
+                <owner rootproject=\"\" project=\"openSUSE\">\
+                <person name=\"alice\" role=\"maintainer\"/>\
+                </owner>\
+                </collection>",
+            )
+            .with(
+                "https://api.opensuse.org/person/alice",
+                "<person><login>alice</login><email>alice@example.com</email>\
+                <realname>Alice</realname><state>confirmed</state></person>",
+            )
+            .with(
+                "https://api.opensuse.org/person/mallory",
+                "<person><login>mallory</login><email>mallory@example.com</email>\
+                <state>confirmed</state></person>",
+            )
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory count=\"1\">\
+                <entry name=\"factory-maintainers\"/>\
+                </directory>",
+            )
+            .with(
+                "https://api.opensuse.org/group/factory-maintainers",
+                "<group><title>Factory Maintainers</title>\
+                <person userid=\"carol\"/><person userid=\"dave\"/></group>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ProjectMetaRead::project_maintainers(&obs, "devel:foo").unwrap(),
+            vec!["alice".to_string(), "carol".to_string(), "dave".to_string()]
+        );
+    }
+
+    #[test]
+    fn project_maintainers_group_read_failure_fails_closed() {
+        // The group directory lists the group but the member read
+        // fails: the whole read errors, never "not a maintainer".
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/search/owner?project=devel%3Afoo",
+                "<collection matches=\"1\">\
+                <owner rootproject=\"\" project=\"devel:foo\">\
+                <group name=\"factory-maintainers\" role=\"maintainer\"/>\
+                </owner>\
+                </collection>",
+            )
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory count=\"1\">\
+                <entry name=\"factory-maintainers\"/>\
+                </directory>",
+            )
+            .with_status(
+                "https://api.opensuse.org/group/factory-maintainers",
+                500,
+                "boom",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(ProjectMetaRead::project_maintainers(&obs, "devel:foo").is_err());
+    }
+
+    #[test]
+    fn project_maintainers_without_credentials_fails() {
+        // The owner search behind the read needs OBS credentials:
+        // without them the read fails before any request.
+        let http = FakeHttpClient::new();
+        let obs = ObsClient::new(&http);
+        assert!(ProjectMetaRead::project_maintainers(&obs, "devel:foo").is_err());
+    }
+
+    #[test]
+    fn expand_maintainer_logins_expands_groups_sorts_and_dedupes() {
+        let roles = vec![
+            NamedRole {
+                name: "bob".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+            NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+            NamedRole {
+                name: "bob".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+        ];
+        let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+        let logins = expand_maintainer_logins(roles, &groups, |group| {
+            assert_eq!(group, "team");
+            Ok(vec!["carol".to_string(), "dave".to_string()])
+        })
+        .unwrap();
+        assert_eq!(
+            logins,
+            vec!["bob".to_string(), "carol".to_string(), "dave".to_string()]
+        );
+    }
+
+    #[test]
+    fn expand_maintainer_logins_empty_group_expands_to_nothing() {
+        let roles = vec![NamedRole {
+            name: "team".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+        let logins = expand_maintainer_logins(roles, &groups, |_| Ok(Vec::new())).unwrap();
+        assert!(logins.is_empty());
+    }
+
+    #[test]
+    fn expand_maintainer_logins_member_failure_is_an_error() {
+        let roles = vec![NamedRole {
+            name: "team".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+        assert!(expand_maintainer_logins(roles, &groups, |_| Err(geectl_error("boom"))).is_err());
+    }
+
+    #[test]
+    fn expand_maintainer_logins_reads_each_group_once() {
+        let roles = vec![
+            NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+            NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+        ];
+        let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+        let calls = std::cell::Cell::new(0);
+        let logins = expand_maintainer_logins(roles, &groups, |_| {
+            calls.set(calls.get() + 1);
+            Ok(vec!["carol".to_string()])
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(logins, vec!["carol".to_string()]);
+    }
+
     // -- Reviewer discovery ------------------------------------------
 
     #[test]
@@ -2852,6 +3102,90 @@ mod tests {
         assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
         assert_eq!(discovery.bucket_b.len(), 1);
         assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(2));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_bucket_b_project_ask_matches_listed_maintainer() {
+        // A `project devel:foo` ask buckets the item when the
+        // project-maintainer list holds the user — the group
+        // expansion in the production impl feeds this list.
+        let mut source = FakeSource::new();
+        let obs_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        source.obs = vec![obs_b.clone()];
+        source.details.insert(
+            "obs:2".to_string(),
+            pull_request(
+                PullRequestRef::Obs(2),
+                "bob",
+                vec![opinion("project devel:foo", None, None)],
+                None,
+            ),
+        );
+        source
+            .project_maintainers
+            .insert("devel:foo".to_string(), vec!["carol".to_string()]);
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(2));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn user_maintains_package_through_a_group_grant() {
+        let mut source = FakeSource::new();
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        source.group_list = vec!["team".to_string()];
+        source
+            .group_members
+            .insert("team".to_string(), vec!["carol".to_string()]);
+        let mut lookups = 0;
+        assert!(
+            user_maintains_package(&source, "carol", "devel:foo", "foo", &mut lookups, 10).unwrap()
+        );
+        assert!(
+            !user_maintains_package(&source, "mallory", "devel:foo", "foo", &mut lookups, 10)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn reviewer_bucket_a_package_maintainer_through_a_group_grant() {
+        // Bucket A is a package maintainership: a group grant on
+        // the package counts when the user is a group member.
+        let mut source = FakeSource::new();
+        let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs_a.clone()];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        source.group_list = vec!["team".to_string()];
+        source
+            .group_members
+            .insert("team".to_string(), vec!["carol".to_string()]);
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
         assert!(discovery.unknown_items.is_empty());
     }
 
