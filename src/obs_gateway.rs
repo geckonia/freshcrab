@@ -1061,7 +1061,12 @@ impl ObsGateway for FakeObsGateway {
         _payload: &SrPayload,
         _dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, GeectlError> {
-        if let Some(hook) = self.file_submit_hook.borrow().as_ref() {
+        // Clone the hook out first: the borrow ends with this
+        // statement, so a hook that touches the hook cell itself
+        // (a one-shot hook clearing itself, say) does not panic
+        // on a borrow already held while it runs.
+        let hook = self.file_submit_hook.borrow().clone();
+        if let Some(hook) = hook {
             hook();
         }
         Self::canned_filed(&self.file_submit)

@@ -3486,6 +3486,40 @@ mod tests {
     }
 
     #[test]
+    fn submitter_hook_may_clear_itself() {
+        // A hook that touches its own cell must not panic: the
+        // borrow ends before the hook runs, so a one-shot hook
+        // clearing itself from inside does not hit a borrow
+        // already held while it runs.
+        use std::rc::Rc;
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let gateway = Rc::new(gateway);
+        let gateway_hook = gateway.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(Rc::new(move || {
+            *gateway_hook.file_submit_hook.borrow_mut() = None;
+        }) as Rc<dyn Fn()>);
+        let report = run_submitter(
+            &mut queue,
+            gateway.as_ref(),
+            &config(10),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+    }
+
+    #[test]
     fn submitter_persists_intent_clear_when_post_fails() {
         // The epilogue clears the intent with the outcome and
         // persists the clear: a crash after the POST failure must
