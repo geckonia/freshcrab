@@ -3222,24 +3222,11 @@ mod tests {
     }
 
     /// Temp queue path for the poll tests, unique per thread like
-    /// `queue::tests::tmp_path`: a pid-only name is one copy-paste
-    /// away from a collision when the poll tests run on parallel
-    /// threads, so the thread id, a process-wide counter and the
-    /// clock all go in alongside the pid.
+    /// Was the same construction as `queue::tests::tmp_path` (pid +
+    /// thread id + counter + clock); both now share
+    /// `queue::unique_tmp_path`, keeping the `poll-<name>` label.
     fn tmp_poll_path(name: &str) -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!(
-            "{}/freshcrab-test-poll-{name}-{}-{:?}-{n}-{nanos}.json",
-            std::env::temp_dir().display(),
-            std::process::id(),
-            std::thread::current().id()
-        )
+        crate::queue::unique_tmp_path(&format!("poll-{name}"))
     }
 
     #[test]

@@ -3803,14 +3803,34 @@ fn today_day() -> u64 {
         .unwrap_or(0)
 }
 
+/// Unique temp path for tests, built from pid + thread id + a
+/// process-wide counter + the clock, so parallel tests can never share
+/// a file: the counter (not just the clock) keeps paths unique even
+/// when two tests share a nanosecond. The `prefix` labels the file
+/// (`queue`, `poll-<name>`).
+#[cfg(test)]
+pub(crate) fn unique_tmp_path(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "{}/freshcrab-test-{prefix}-{}-{:?}-{n}-{nanos}.json",
+        std::env::temp_dir().display(),
+        std::process::id(),
+        std::thread::current().id()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
     use crate::worker::OcrVerdictKind;
-    use std::env;
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn live() -> DryRun {
         DryRun::new(false)
@@ -3821,24 +3841,9 @@ mod tests {
     }
 
     fn tmp_path() -> String {
-        // A process-wide counter (not just the clock) makes the path
-        // unique: parallel tests can otherwise share a nanosecond and
-        // collide on the same queue file. The thread id is in the name
-        // too, so two threads can never share a path even if their
-        // counter values ever coincided.
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!(
-            "{}/freshcrab-test-queue-{}-{:?}-{n}-{nanos}.json",
-            env::temp_dir().display(),
-            std::process::id(),
-            std::thread::current().id()
-        )
+        // Shares the construction with the daemon poll tests via
+        // `unique_tmp_path`; the `queue` prefix keeps the filenames.
+        super::unique_tmp_path("queue")
     }
 
     #[test]
