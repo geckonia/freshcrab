@@ -1831,6 +1831,7 @@ mod tests {
             handoff: None,
             handoff_decision: None,
             gate_stamp: None,
+            ocr_verdict: None,
             pending_filing: None,
             testing: false,
             created_at: "0".to_string(),

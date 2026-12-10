@@ -35,6 +35,7 @@ use crate::review_queue::{
 use crate::target::Target;
 use crate::version::{compare_evr, is_newer};
 use crate::waits::WaitState;
+use crate::worker::OcrVerdict;
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use serde::{Deserialize, Serialize};
@@ -828,6 +829,14 @@ pub struct QueueEntry {
     /// separate record the daemon core owns (see `src/gates.rs`).
     #[serde(default)]
     pub gate_stamp: Option<GateStamp>,
+    /// The OCR verdict recorded beside the filing (issue #238):
+    /// the independent verdict on the exact final diff, bound to
+    /// the gate-stamp tree key it judged. None until the dispatcher
+    /// records the worker's verdict with the filing; a tree move
+    /// clears it with the stamp it judged. Queue files without an
+    /// `ocr_verdict` field load with `None`.
+    #[serde(default)]
+    pub ocr_verdict: Option<OcrVerdict>,
     /// The filing the worker built and handed to the submitter queue
     /// (issue #43): the SR payload (or maintenance target) the
     /// submitter files, as plain data — geectl's payload types
@@ -1027,6 +1036,7 @@ impl QueueEntry {
             handoff: None,
             handoff_decision: None,
             gate_stamp: None,
+            ocr_verdict: None,
             pending_filing: None,
             testing: false,
             created_at: now.clone(),
@@ -1134,6 +1144,7 @@ impl QueueEntry {
                 stamp.files = files;
                 stamp.recorded_at = now;
                 self.gate_stamp = Some(stamp);
+                // The recorded verdict stays: it judged this tree.
             }
             Some(old) if changelog_only(&old.files, &files) => {
                 let carried: String = old.tree.chars().take(12).collect();
@@ -1153,6 +1164,9 @@ impl QueueEntry {
                     rpms,
                     recorded_at: now,
                 });
+                // The tree moved: the recorded verdict judged the
+                // old tree, so it no longer binds this filing.
+                self.ocr_verdict = None;
             }
             _ => {
                 self.gate_stamp = Some(GateStamp {
@@ -1163,6 +1177,7 @@ impl QueueEntry {
                     rpms: None,
                     recorded_at: now,
                 });
+                self.ocr_verdict = None;
             }
         }
         self.updated_at = now_iso();
@@ -2529,6 +2544,46 @@ impl Queue {
         Ok(())
     }
 
+    /// Record the OCR verdict for the (package, instance) pair,
+    /// bound to the gate-stamp tree key it judged (issue #238).
+    /// Matches strictly (see `QueueEntry::matches_identity`), so a
+    /// verdict lands on the entry that built the filing, never
+    /// another instance's entry for the same package. The verdict
+    /// is re-validated here — a hand-built or deserialized
+    /// contradictory verdict is refused — and refused when its
+    /// tree is not the passed `tree`: the caller passes the
+    /// filing's tree, so a verdict on another tree never binds to
+    /// this filing. In dry-run, logs the
+    /// would-do and changes nothing, like every other queue
+    /// mutator.
+    pub fn record_ocr_verdict(
+        &mut self,
+        package: &str,
+        instance: &str,
+        verdict: OcrVerdict,
+        tree: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record OCR verdict for {package}")) {
+            return Ok(());
+        }
+        verdict.validate().map_err(QueueError)?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if verdict.tree() != tree {
+            return Err(QueueError(format!(
+                "OCR verdict tree {} does not match stamped tree {tree} for {package}",
+                verdict.tree()
+            )));
+        }
+        entry.ocr_verdict = Some(verdict);
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
     /// Mark the entry as a testing entry: its pending filing was
     /// recorded (or held) in a testing run and stays held for human
     /// review until a decision files it. Idempotent. In dry-run,
@@ -3571,6 +3626,7 @@ fn today_day() -> u64 {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::worker::OcrVerdictKind;
     use std::env;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -7314,6 +7370,98 @@ mod tests {
         assert!(stamp.review.is_none());
         assert!(stamp.build.is_none());
         assert!(stamp.rpms.is_none());
+    }
+
+    fn go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+    }
+
+    fn stamped_entry_with_verdict() -> QueueEntry {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        entry.ocr_verdict = Some(go_verdict(&tree));
+        entry
+    }
+
+    #[test]
+    fn ocr_verdict_gate_green_same_tree_keeps() {
+        let mut entry = stamped_entry_with_verdict();
+        assert!(entry.record_gate_green(gate_files()));
+        let verdict = entry.ocr_verdict.as_ref().expect("verdict kept");
+        assert_eq!(verdict.kind(), OcrVerdictKind::Go);
+    }
+
+    #[test]
+    fn ocr_verdict_gate_green_changes_only_drops() {
+        let mut entry = stamped_entry_with_verdict();
+        let mut changed = gate_files();
+        changed.insert("foo.changes".to_string(), "d".repeat(32));
+        assert!(entry.record_gate_green(changed));
+        assert!(entry.ocr_verdict.is_none());
+    }
+
+    #[test]
+    fn ocr_verdict_gate_green_other_diff_drops() {
+        let mut entry = stamped_entry_with_verdict();
+        let mut changed = gate_files();
+        changed.insert("foo.spec".to_string(), "e".repeat(32));
+        assert!(entry.record_gate_green(changed));
+        assert!(entry.ocr_verdict.is_none());
+    }
+
+    #[test]
+    fn ocr_verdict_recorded_and_bound_to_tree() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let tree = "abc123def456";
+        q.record_ocr_verdict("foo", "", go_verdict(tree), tree, &live())
+            .expect("matching tree records");
+        let verdict = q
+            .find("foo")
+            .unwrap()
+            .ocr_verdict
+            .as_ref()
+            .expect("verdict recorded");
+        assert_eq!(verdict.kind(), OcrVerdictKind::Go);
+        assert_eq!(verdict.tree(), tree);
+        // A verdict on another tree is refused and leaves the
+        // recorded verdict untouched.
+        let err = q
+            .record_ocr_verdict("foo", "", go_verdict("deadbeef"), tree, &live())
+            .expect_err("mismatched tree refused");
+        assert!(err.0.contains("does not match"), "{err:?}");
+        assert_eq!(
+            q.find("foo").unwrap().ocr_verdict.as_ref().unwrap().tree(),
+            tree
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ocr_verdict_old_queue_file_loads_none() {
+        let legacy = tmp_path();
+        fs::write(
+            &legacy,
+            r#"{"entries":[{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"pending","created_at":"0","updated_at":"0"}]}"#,
+        )
+        .unwrap();
+        let q = Queue::open(&legacy).unwrap();
+        assert!(q.find("foo").unwrap().ocr_verdict.is_none());
+        let _ = fs::remove_file(&legacy);
     }
 
     #[test]

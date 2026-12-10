@@ -1529,11 +1529,59 @@ impl<'a> Dispatcher<'a> {
                             ),
                         }));
                     }
-                    WorkerOutcome::ReadyToFile { plan, filing, .. } => {
+                    WorkerOutcome::ReadyToFile {
+                        plan,
+                        filing,
+                        ocr_verdict,
+                    } => {
                         // The worker planned and gated the filing; the
                         // submitter queue files it (issues #42/#43).
                         // Record the pending filing now, so a crash
                         // after the worker returns cannot lose it.
+                        // The verdict binds to the filing's tree
+                        // (issue #238): the worker judged this exact
+                        // tree, so a verdict on another tree never
+                        // records beside this filing — the entry
+                        // escalates instead, and no cap is spent and
+                        // no filing is recorded.
+                        if let Some(verdict) = ocr_verdict
+                            .as_ref()
+                            .filter(|verdict| verdict.tree() != filing.tree)
+                        {
+                            let reason = format!(
+                                "OCR verdict tree {} does not match filing tree {}",
+                                verdict.tree(),
+                                filing.tree
+                            );
+                            queue.escalate_for(
+                                &entry.package,
+                                &entry.instance,
+                                &reason,
+                                self.dry_run,
+                            )?;
+                            report.escalated += 1;
+                            report.outcomes.push(DispatchEntryOutcome {
+                                package: entry.package.clone(),
+                                outcome: "escalated".to_string(),
+                                reason,
+                                sr_id: None,
+                                forward: false,
+                            });
+                            self.record_outcome(
+                                queue,
+                                report.outcomes.last().expect("outcome just pushed"),
+                            )?;
+                            return Ok(());
+                        }
+                        if let Some(verdict) = ocr_verdict {
+                            queue.record_ocr_verdict(
+                                &entry.package,
+                                &entry.instance,
+                                *verdict,
+                                &filing.tree,
+                                self.dry_run,
+                            )?;
+                        }
                         // The handoff spends one of the remaining cap:
                         // the submitter files it in the same pipeline
                         // run. A Gitea pull request is not an SR and
@@ -1691,7 +1739,10 @@ mod tests {
     use crate::queue::{DedupChecks, PendingFiling, QueueEntry, UpdateKind};
     use crate::sources::registry::{ForgePoll, PollOutcome};
     use crate::target::Target;
-    use crate::worker::{CompletedSteps, DryRunExecutor, Execution, UpdateExecutor, UpdatePlan};
+    use crate::worker::{
+        CompletedSteps, DryRunExecutor, Execution, OcrFinding, OcrGrade, OcrVerdict,
+        OcrVerdictKind, UpdateExecutor, UpdatePlan,
+    };
     use geectl::error::{ErrorKind, GeectlError};
     use geectl::gitea::PoolResolution;
     use geectl::obs::MaintainedInstance;
@@ -6483,7 +6534,11 @@ mod tests {
 
     /// A worker that hands back a filing ready to file: the seam
     /// the testing-mode cap/mark tests drive the dispatcher through.
-    struct ReadyWorker;
+    /// The verdict it carries (none by default) is the filing's
+    /// tree-bound OCR verdict (issue #238).
+    struct ReadyWorker {
+        verdict: Option<OcrVerdict>,
+    }
 
     impl WorkerRunner for ReadyWorker {
         fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
@@ -6520,7 +6575,7 @@ mod tests {
                     gitea_title: None,
                     retry_after: None,
                 },
-                ocr_verdict: None,
+                ocr_verdict: self.verdict.clone().map(Box::new),
             }
         }
     }
@@ -6541,7 +6596,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker;
+        let worker = ReadyWorker { verdict: None };
         // Daily cap 1: a live filing would spend it.
         let cfg = config(4, 1);
         let gate = allow_gate();
@@ -6555,6 +6610,97 @@ mod tests {
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_some());
         assert!(found.testing);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    fn go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+    }
+
+    fn dispatch_with_verdict(verdict: Option<OcrVerdict>) -> (DispatchReport, Queue, String) {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker { verdict };
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        (report, queue, path)
+    }
+
+    #[test]
+    fn dispatch_ready_to_file_records_matching_go_verdict() {
+        // The seam files tree "tree": a verdict on that tree binds.
+        let (report, queue, path) = dispatch_with_verdict(Some(go_verdict("tree")));
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_some());
+        let verdict = found.ocr_verdict.as_ref().expect("verdict recorded");
+        assert_eq!(verdict.kind(), OcrVerdictKind::Go);
+        assert_eq!(verdict.tree(), "tree");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_ready_to_file_records_matching_no_go_verdict() {
+        // The dispatcher binds the tree only: a NO-GO on the filing's
+        // tree records beside it, and the submitter gates the grade.
+        let verdict = OcrVerdict::no_go(
+            "tree".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 10,
+                evidence: "unresolved macro".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("a Low builds a NO-GO");
+        let (report, queue, path) = dispatch_with_verdict(Some(verdict));
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_some());
+        let verdict = found.ocr_verdict.as_ref().expect("verdict recorded");
+        assert_eq!(verdict.kind(), OcrVerdictKind::NoGo);
+        assert_eq!(verdict.findings().len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_ready_to_file_mismatched_verdict_escalates() {
+        let (report, queue, path) = dispatch_with_verdict(Some(go_verdict("other")));
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(report.outcomes[0].reason.contains("does not match"));
+        // No cap spent and no filing recorded: the filing never
+        // reached the submitter.
+        assert_eq!(report.cap_remaining, 1);
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "escalated");
+        assert!(found.pending_filing.is_none());
+        assert!(found.ocr_verdict.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -6575,7 +6721,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker;
+        let worker = ReadyWorker { verdict: None };
         let cfg = config(4, 1);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
@@ -6609,7 +6755,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker;
+        let worker = ReadyWorker { verdict: None };
         let cfg = config(4, 1);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
@@ -6648,7 +6794,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker;
+        let worker = ReadyWorker { verdict: None };
         // Daily cap 1, already spent by the filed entry: a live run
         // would skip foo, but a testing run files nothing, so the
         // worker must still run and hand the filing over to hold.
@@ -6691,7 +6837,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker;
+        let worker = ReadyWorker { verdict: None };
         let cfg = config(4, 1);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
@@ -6737,7 +6883,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker;
+        let worker = ReadyWorker { verdict: None };
         // Daily cap 1, already spent by the filed entry: an
         // unmarked live run would skip foo, but a marked entry's
         // filing spends no cap, so the worker still runs and hands

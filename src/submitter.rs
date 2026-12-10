@@ -49,7 +49,7 @@ use crate::obs_gateway::ObsGateway;
 use crate::queue::{now_iso, now_unix, DecisionRecord, PendingFiling, Queue, QueueEntry};
 use crate::review_queue::{classification_fingerprint, ReviewQueue, ReviewRecord, SignalSnapshot};
 use crate::version::is_newer;
-use crate::worker::MAINTENANCE_PROJECT;
+use crate::worker::{OcrVerdict, OcrVerdictKind, MAINTENANCE_PROJECT};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
@@ -531,11 +531,18 @@ fn file_pending_filing(
     // The exact-tree check: the entry's gate stamp exists, names
     // the filing's tree, and carries a GREEN build + PASS review —
     // and the branch tree as it stands now still hashes to the
-    // filing's tree.
+    // filing's tree, and the recorded OCR verdict is a clean GO for
+    // this tree (issue #238).
     match stamp_proves_tree(gateway, entry, filing) {
-        Ok(true) => {}
-        Ok(false) => {
-            return FileOutcome::Stale("the gate stamp no longer proves its tree".to_string());
+        Ok(StampProof::Proved) => {}
+        Ok(StampProof::Unproved(reason)) => {
+            return FileOutcome::Stale(reason);
+        }
+        Ok(StampProof::WaitNits(reason)) => {
+            return FileOutcome::Retryable { reason };
+        }
+        Ok(StampProof::NoGo(reason)) => {
+            return FileOutcome::Fatal { reason };
         }
         Err(err) => {
             if is_auth_error(&err) {
@@ -601,29 +608,53 @@ fn file_pending_filing(
     }
 }
 
+/// What the exact-tree check proved about a pending filing: the
+/// stamp and the branch tree agree and the verdict is a clean GO
+/// (file it), a leg failed (drop it), the verdict is GO-with-nits
+/// (wait for the fix loop), or the verdict is NO-GO (refuse and
+/// escalate with the findings).
+enum StampProof {
+    /// The stamp exists, names the filing's tree, carries a GREEN
+    /// build + PASS review, the branch tree still hashes to the
+    /// filing's tree, and the recorded OCR verdict is a clean GO.
+    Proved,
+    /// A leg failed: the filing drops as Stale, with the reason.
+    Unproved(String),
+    /// The recorded verdict is GO with nits: the filing waits for
+    /// the fix loop instead of filing.
+    WaitNits(String),
+    /// The recorded verdict is NO-GO: the filing is refused and
+    /// escalates with the findings.
+    NoGo(String),
+}
+
 /// The exact-tree check for a pending filing: the stored legs
 /// (`QueueEntry::stored_stamp_proves_tree`) plus the branch tree
-/// as it stands now still hashing to the filing's tree.
+/// as it stands now still hashing to the filing's tree, and the
+/// recorded OCR verdict is a clean GO for this tree (issue #238).
 ///
-/// A stale stamp returns `Ok(false)` (drop the filing); a failed
+/// A stale stamp returns `Unproved` (drop the filing); a failed
 /// branch listing returns `Err` — the caller reads NotFound (a
 /// deleted branch project or fork branch) as Stale and any other
-/// failure as retryable.
+/// failure as retryable. A GO with nits returns `WaitNits` (the
+/// filing waits for the fix loop); a NO-GO returns `NoGo` (refuse
+/// and escalate with the findings); no recorded verdict returns
+/// `Unproved`.
 fn stamp_proves_tree(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
-) -> Result<bool, GeectlError> {
+) -> Result<StampProof, GeectlError> {
     // The stored legs first: a stamp that does not prove the
     // filing's tree in the store cannot prove it live either.
     if !entry.stored_stamp_proves_tree(filing) {
-        return Ok(false);
+        return Ok(unproved());
     }
     // The branch tree as it stands now: a branch change after the
     // worker recorded the filing drops it, so the worker rebuilds it
     // next cycle instead of filing a tree nobody gated.
     let Some(package) = filing.source_packages.first() else {
-        return Ok(false);
+        return Ok(unproved());
     };
     // The Gitea arm has no OBS branch project: the tree is the
     // fork's fix branch, read through the gateway like the worker
@@ -635,20 +666,67 @@ fn stamp_proves_tree(
                 .as_deref()
                 .and_then(|head| head.split_once(':'))
             else {
-                return Ok(false);
+                return Ok(unproved());
             };
             // The fork owner is the login in the head label; the
             // `gitea_owner` field names the pool repo's owner and
             // is not the fork.
             let Some(repo) = filing.gitea_repo.as_deref() else {
-                return Ok(false);
+                return Ok(unproved());
             };
             gateway.gitea_branch_files(login, repo, branch)?
         }
         _ => gateway.source_files(&filing.source_project, package)?,
     };
     files.retain(|name, _| name != "_link" && !name.starts_with("_service:"));
-    Ok(QueueEntry::gate_tree_key(&files) == filing.tree)
+    if QueueEntry::gate_tree_key(&files) != filing.tree {
+        return Ok(unproved());
+    }
+    // The verdict leg (issue #238): the filing files only on a
+    // recorded verdict for this tree. A verdict on another tree
+    // never binds this filing — the worker rebuilds it next cycle.
+    Ok(match entry.ocr_verdict.as_ref() {
+        None => StampProof::Unproved(format!(
+            "no OCR verdict recorded for the filing for {}",
+            entry.package
+        )),
+        Some(verdict) if verdict.tree() != filing.tree => StampProof::Unproved(format!(
+            "the recorded OCR verdict judged tree {} but the filing is tree {}",
+            verdict.tree(),
+            filing.tree
+        )),
+        Some(verdict) if verdict.kind() == OcrVerdictKind::Go && verdict.findings().is_empty() => {
+            StampProof::Proved
+        }
+        Some(verdict) if verdict.kind() == OcrVerdictKind::Go => {
+            let nits = verdict.findings().len();
+            let reason = if nits == 1 {
+                format!("OCR GO carries 1 nit for {}", entry.package)
+            } else {
+                format!("OCR GO carries {nits} nits for {}", entry.package)
+            };
+            StampProof::WaitNits(reason)
+        }
+        Some(verdict) => StampProof::NoGo(ocr_nogo_reason(entry, verdict)),
+    })
+}
+
+/// The stale-stamp proof: the filing drops as Stale with the
+/// long-standing reason.
+fn unproved() -> StampProof {
+    StampProof::Unproved("the gate stamp no longer proves its tree".to_string())
+}
+
+/// The refusal reason for a NO-GO verdict: the findings, graded,
+/// so the human (and the escalation record) sees what blocks
+/// filing without re-reading the queue file.
+fn ocr_nogo_reason(entry: &QueueEntry, verdict: &OcrVerdict) -> String {
+    let findings: Vec<String> = verdict
+        .findings()
+        .iter()
+        .map(|finding| format!("{}:{} ({:?})", finding.file, finding.line, finding.grade))
+        .collect();
+    format!("OCR NO-GO for {}: {}", entry.package, findings.join("; "))
 }
 
 fn file_submit(
@@ -2318,6 +2396,7 @@ mod tests {
     use crate::obs_gateway::FakeObsGateway;
     use crate::queue::{DedupChecks, HandoffKind, HandoffProgress, HandoffRecord};
     use crate::target::Target;
+    use crate::worker::{OcrFinding, OcrGrade};
     use geectl::obs::parse_request;
 
     fn test_queue() -> Queue {
@@ -2456,7 +2535,50 @@ mod tests {
         entry
     }
 
+    fn go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+    }
+
+    fn record_verdict(
+        queue: &mut Queue,
+        package: &str,
+        verdict: OcrVerdict,
+        tree: &str,
+        dry: &DryRun,
+    ) {
+        queue
+            .record_ocr_verdict(package, "", verdict, tree, dry)
+            .expect("record verdict");
+    }
+
+    fn record_go_verdict(queue: &mut Queue, package: &str, tree: &str, dry: &DryRun) {
+        record_verdict(queue, package, go_verdict(tree), tree, dry);
+    }
+
     fn add_stamped_entry(queue: &mut Queue) -> String {
+        // A stamped entry carries the clean GO verdict the
+        // dispatcher records beside a filing (issue #238): the
+        // submitter's verdict leg passes, so tests that file a
+        // stamped filing exercise the filing, not the verdict.
+        // Tests that pin the verdict leg itself build the entry
+        // without the verdict (see `add_unjudged_entry`).
+        let entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue
+            .add(entry, DedupChecks::none(), &live())
+            .expect("add entry");
+        record_go_verdict(queue, "foo", &tree, &live());
+        tree
+    }
+
+    /// A stamped entry with no recorded verdict: the verdict leg
+    /// pins (absent, mismatched, GO-with-nits, NO-GO) start here.
+    fn add_unjudged_entry(queue: &mut Queue) -> String {
         let entry = stamped_entry();
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         queue
@@ -2488,6 +2610,225 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn direct_no_verdict_refuses_as_stale() {
+        // No verdict recorded beside the filing: the submitter
+        // refuses it as Stale — the worker rebuilds the filing
+        // next cycle, with a verdict.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("no OCR verdict"),
+            "the skip names the missing verdict: {}",
+            report.outcomes[0].reason
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn direct_no_go_refuses_and_escalates_with_findings() {
+        // A NO-GO is never Stale: the filing is refused and the
+        // entry escalates with the findings attached.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let verdict = OcrVerdict::no_go(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![
+                OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 10,
+                    evidence: "unresolved macro".to_string(),
+                    grade: OcrGrade::Low,
+                },
+                OcrFinding {
+                    file: "foo.changes".to_string(),
+                    line: 3,
+                    evidence: "trailing whitespace".to_string(),
+                    grade: OcrGrade::Nit,
+                },
+            ],
+        )
+        .expect("a Low builds a NO-GO");
+        record_verdict(&mut queue, "foo", verdict, &tree, &dry);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(
+            report.outcomes[0].reason.contains("OCR NO-GO for foo"),
+            "the escalation names the verdict: {}",
+            report.outcomes[0].reason
+        );
+        assert!(
+            report.outcomes[0].reason.contains("foo.spec:10 (Low)"),
+            "the escalation carries the findings: {}",
+            report.outcomes[0].reason
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "escalated");
+    }
+
+    #[test]
+    fn direct_go_with_nits_waits_with_backoff() {
+        // A GO with nits never files: the filing waits with a
+        // retry backoff for the fix loop.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let verdict = OcrVerdict::go_with_nits(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.changes".to_string(),
+                line: 3,
+                evidence: "trailing whitespace".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .expect("nits-only GO builds");
+        record_verdict(&mut queue, "foo", verdict, &tree, &dry);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("1 nit for foo"),
+            "the skip names the nits: {}",
+            report.outcomes[0].reason
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        let filing = entry.pending_filing.as_ref().expect("filing kept");
+        assert!(filing.retry_after.is_some());
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn direct_verdict_on_other_tree_refuses_as_stale() {
+        // The verdict judged another tree: it never binds this
+        // filing, so the filing drops as Stale.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        record_verdict(&mut queue, "foo", go_verdict("other"), "other", &dry);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("judged tree other"),
+            "the skip names the mismatch: {}",
+            report.outcomes[0].reason
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn direct_maintenance_obs_no_go_refuses_and_escalates() {
+        // The verdict leg applies to every filing kind: a NO-GO
+        // on a maintenance filing refuses and escalates the same
+        // way, before any maintenance call.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let verdict = OcrVerdict::no_go(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 10,
+                evidence: "unresolved macro".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("a Low builds a NO-GO");
+        record_verdict(&mut queue, "foo", verdict, &tree, &dry);
+        queue
+            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(
+            report.outcomes[0].reason.contains("OCR NO-GO for foo"),
+            "the escalation names the verdict: {}",
+            report.outcomes[0].reason
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "escalated");
     }
 
     #[test]
@@ -2961,8 +3302,9 @@ mod tests {
         let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
         queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
         queue
-            .record_pending_filing("bar", submit_filing_for("bar", bar_tree), &dry)
+            .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
             .expect("record bar filing");
+        record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
@@ -3172,8 +3514,9 @@ mod tests {
         let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
         queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
         queue
-            .record_pending_filing("bar", submit_filing_for("bar", bar_tree), &dry)
+            .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
             .expect("record bar filing");
+        record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
         let mut gateway = FakeObsGateway::new();
         gateway.gitea_branch_files = Ok(gate_files());
         gateway.source_files = Ok(gate_files());
@@ -3248,8 +3591,9 @@ mod tests {
         let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
         queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
         queue
-            .record_pending_filing("bar", maintenance_obs_filing(bar_tree), &dry)
+            .record_pending_filing("bar", maintenance_obs_filing(bar_tree.clone()), &dry)
             .expect("record bar filing");
+        record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
