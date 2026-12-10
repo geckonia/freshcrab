@@ -819,10 +819,6 @@ fn main() -> ExitCode {
     if let Some((target, step, branch_project, gate_stamp_tree, pending_filing, instance)) =
         heartbeat_args
     {
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!("--review-decide has no effect on heartbeat: record one report per run");
-            return ExitCode::from(2);
-        }
         let progress = HandoffProgress {
             branch_project,
             gate_stamp_tree,
