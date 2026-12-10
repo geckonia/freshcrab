@@ -463,6 +463,28 @@ pub fn run_status_on_with_search_deadline(
     Ok(out)
 }
 
+/// The target package a held filing files under: the name the
+/// live rows filter by once the filing lands (`target_package` of
+/// the filed request's target repository), derived from the store
+/// alone so the section stays store-read. A submit SR targets the
+/// devel project under the branch package name (the devel name
+/// for a renamed package — see `filing_for_submit`, and the
+/// submitter's open-SR pre-check, which names the same recorded
+/// package); a maintenance incident targets the maintenance
+/// project with no package, so its live row carries no target
+/// package and a packages filter drops it; a Gitea maintenance PR
+/// targets `owner/repo`, so the live filter reads the repo name.
+/// None when the filing names no target package: the row drops
+/// under a packages filter, like its live row would.
+fn held_target_package(filing: &PendingFiling) -> Option<&str> {
+    match filing.kind.as_str() {
+        "submit" => filing.source_packages.first().map(String::as_str),
+        "maintenance-obs" => None,
+        "maintenance-gitea" => filing.gitea_repo.as_deref(),
+        _ => None,
+    }
+}
+
 /// The held-filings section: testing-mode filings the submitter
 /// held for human review, read from the queue store (never the
 /// forges). A held filing is an entry whose `testing` mark is set
@@ -473,9 +495,10 @@ pub fn run_status_on_with_search_deadline(
 /// The section renders whenever the store reads, with its count,
 /// so an empty store reads as "none held" instead of a missing
 /// section.
-/// `--packages` scopes the rows to those packages, like the live
-/// rows; the row cap does not apply here — held filings are the
-/// review surface, and the queue bounds them. The gate verdict is
+/// `--packages` scopes the rows to those packages by target
+/// name, like the live rows (see `held_target_package`); the row
+/// cap does not apply here — held filings are the review surface,
+/// and the queue bounds them. The gate verdict is
 /// judged from the store alone (see `held_gate_verdict`): the
 /// submitter re-checks the live branch tree before filing, so a
 /// GREEN here is the stored verdict (stamp legs plus a clean GO),
@@ -503,8 +526,11 @@ fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String
         .iter()
         .filter(|entry| entry.testing)
         .filter_map(|entry| entry.pending_filing.as_ref().map(|filing| (entry, filing)))
-        .filter(|(entry, _)| {
-            packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package))
+        .filter(|(_, filing)| {
+            packages.is_none_or(|packages| {
+                held_target_package(filing)
+                    .is_some_and(|package| packages.iter().any(|p| p == package))
+            })
         })
         .collect();
     if held.is_empty() {
@@ -3370,6 +3396,145 @@ mod tests {
         );
         assert!(view.contains("bar submit"), "view was: {view}");
         assert!(!view.contains("foo submit"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_filters_by_target_package_for_renamed_package() {
+        // A renamed devel package (Factory `foo`, devel
+        // `foo-renamed`): the held row filters by the target name,
+        // like the live row — `--packages foo-renamed` shows it,
+        // `--packages foo` does not (issue #268).
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let mut filing = submit_filing(tree);
+        filing.source_packages = vec!["foo-renamed".to_string()];
+        add_held(&mut queue, entry, filing);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let renamed = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&["foo-renamed".to_string()]),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(renamed.contains("foo submit"), "view was: {renamed}");
+        let factory = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&["foo".to_string()]),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(!factory.contains("foo submit"), "view was: {factory}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_drops_maintenance_incident_under_packages_filter() {
+        // A maintenance incident targets the maintenance project
+        // with no package, so its live row carries no target
+        // package and a packages filter drops it; the held row
+        // matches (issue #268).
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let filing = PendingFiling {
+            kind: "maintenance-obs".to_string(),
+            source_project: "home:alice:branches:OBS_Maintained:foo".to_string(),
+            source_packages: vec!["foo.openSUSE_Leap_15.6_Update".to_string()],
+            target_project: "openSUSE:Maintenance".to_string(),
+            target_releaseproject: Some("openSUSE:Leap:15.6:Update".to_string()),
+            description: "Maintenance update for foo".to_string(),
+            changes_entry: String::new(),
+            cves: Vec::new(),
+            tree,
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+        };
+        add_held(&mut queue, entry, filing);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&["foo".to_string()]),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(!view.contains("foo maintenance-obs"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_filters_gitea_maintenance_by_repo() {
+        // A Gitea maintenance PR targets `owner/repo`, so the live
+        // filter reads the repo name; the held row matches (issue
+        // #268).
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let filing = PendingFiling {
+            kind: "maintenance-gitea".to_string(),
+            source_project: String::new(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "openSUSE".to_string(),
+            target_releaseproject: None,
+            description: "Maintenance update for foo".to_string(),
+            changes_entry: String::new(),
+            cves: Vec::new(),
+            tree,
+            gitea_owner: Some("openSUSE".to_string()),
+            gitea_repo: Some("pool-leap-16.0".to_string()),
+            gitea_head: Some("scarabeus_iv:foo-leap-16.0".to_string()),
+            gitea_base: Some("main".to_string()),
+            gitea_title: Some("Update foo".to_string()),
+            retry_after: None,
+        };
+        add_held(&mut queue, entry, filing);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let by_package = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&["foo".to_string()]),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            !by_package.contains("foo maintenance-gitea"),
+            "view was: {by_package}"
+        );
+        let by_repo = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&["pool-leap-16.0".to_string()]),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            by_repo.contains("foo maintenance-gitea"),
+            "view was: {by_repo}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
