@@ -443,27 +443,16 @@ impl DownSet {
     }
 
     /// The down entry matching (forge, instance), if any: an exact
-    /// match first; an entry with no instance ("", every entry the
-    /// fix-work router did not stamp, including all Routine
-    /// entries) matches any down entry for the forge — the same
-    /// wildcard `QueueEntry::matches_work_item` already applies to
-    /// entry identity, so an unstamped entry never misses a down
-    /// forge for want of a label. An exact match wins over the
-    /// wildcard when both exist.
+    /// match only. An entry with no instance ("") matches nothing
+    /// here — the dispatcher resolves it to the filing instance
+    /// first (#264): an unstamped entry's OBS work runs on the
+    /// filing instance, so matching any down entry for the forge
+    /// would skip work a healthy instance could do.
     pub fn matching(&self, forge: ForgeKind, instance: &str) -> Option<(ForgeKind, String)> {
-        if let Some((forge, instance)) = self
-            .entries
+        self.entries
             .iter()
             .find(|(f, i)| *f == forge && i == instance)
-        {
-            return Some((*forge, instance.clone()));
-        }
-        if instance.is_empty() {
-            if let Some((forge, instance)) = self.entries.iter().find(|(f, _)| *f == forge) {
-                return Some((*forge, instance.clone()));
-            }
-        }
-        None
+            .map(|(forge, instance)| (*forge, instance.clone()))
     }
 }
 
@@ -869,12 +858,10 @@ mod tests {
         // Polled and unconfigured forges are never in the set.
         assert_eq!(down.matching(ForgeKind::Obs, "default"), None);
         assert_eq!(down.matching(ForgeKind::Gitea, "other"), None);
-        // An entry with no instance matches any down entry for
-        // the forge — the matches_work_item wildcard.
-        assert_eq!(
-            down.matching(ForgeKind::Obs, ""),
-            Some((ForgeKind::Obs, "other".to_string()))
-        );
+        // An entry with no instance matches nothing here — the
+        // dispatcher resolves it to the filing instance first
+        // (#264); the set itself never wildcards.
+        assert_eq!(down.matching(ForgeKind::Obs, ""), None);
         assert_eq!(down.matching(ForgeKind::Gitea, ""), None);
         assert_eq!(down.matching(ForgeKind::GitHub, ""), None);
     }
