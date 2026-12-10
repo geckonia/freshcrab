@@ -6831,7 +6831,7 @@ impl ArmSummary<ReconcileInstanceReport> for ReconcileReport {
 /// action and clears the intent; provably absent clears the intent
 /// and requeues; inconclusive stays parked. A forge that answers
 /// nothing skips the item until it returns (a down-forge skip,
-/// not a park). Review side first; the updater side follows leaf 6.
+/// not a park). The pass reconciles review-side parks only.
 /// The pass runs in the cycle before dispatch, after the acting
 /// review stages, so a requeued record re-classifies next cycle.
 pub fn reconcile_parked(
