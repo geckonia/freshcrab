@@ -2721,6 +2721,61 @@ mod tests {
     }
 
     #[test]
+    fn direct_stamp_proves_tree_no_go_returns_no_go() {
+        // The verdict leg pins directly: a NO-GO returns NoGo out
+        // of stamp_proves_tree, with the graded findings in the
+        // reason — not just through the dispatcher.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let verdict = OcrVerdict::no_go(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![
+                OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 10,
+                    evidence: "unresolved macro".to_string(),
+                    grade: OcrGrade::Low,
+                },
+                OcrFinding {
+                    file: "foo.changes".to_string(),
+                    line: 3,
+                    evidence: "trailing whitespace".to_string(),
+                    grade: OcrGrade::Nit,
+                },
+            ],
+        )
+        .expect("a Low builds a NO-GO");
+        record_verdict(&mut queue, "foo", verdict, &tree, &dry);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        let filing = submit_filing(tree);
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        match stamp_proves_tree(&gateway, entry, &filing).expect("proof") {
+            StampProof::NoGo(reason) => {
+                assert!(
+                    reason.contains("OCR NO-GO for foo"),
+                    "the reason names the verdict: {reason}"
+                );
+                assert!(
+                    reason.contains("foo.spec:10 (Low)"),
+                    "the reason carries the findings: {reason}"
+                );
+            }
+            StampProof::Proved => panic!("a NO-GO must not prove the tree"),
+            StampProof::Unproved(_) => panic!("a NO-GO is not a failed leg"),
+            StampProof::WaitNits(_) => panic!("a NO-GO is not a GO with nits"),
+        }
+    }
+
+    #[test]
     fn direct_go_with_nits_waits_with_backoff() {
         // A GO with nits never files: the filing waits with a
         // retry backoff for the fix loop.
@@ -2765,6 +2820,46 @@ mod tests {
         let filing = entry.pending_filing.as_ref().expect("filing kept");
         assert!(filing.retry_after.is_some());
         assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn direct_stamp_proves_tree_go_with_nits_returns_wait_nits() {
+        // The verdict leg pins directly: a GO with nits returns
+        // WaitNits out of stamp_proves_tree, with the nit count in
+        // the reason — not just through the dispatcher.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let verdict = OcrVerdict::go_with_nits(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.changes".to_string(),
+                line: 3,
+                evidence: "trailing whitespace".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .expect("nits-only GO builds");
+        record_verdict(&mut queue, "foo", verdict, &tree, &dry);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        let filing = submit_filing(tree);
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        match stamp_proves_tree(&gateway, entry, &filing).expect("proof") {
+            StampProof::WaitNits(reason) => {
+                assert_eq!(reason, "OCR GO carries 1 nit for foo");
+            }
+            StampProof::Proved => panic!("a GO with nits must not prove the tree"),
+            StampProof::Unproved(_) => panic!("a GO with nits is not a failed leg"),
+            StampProof::NoGo(_) => panic!("a GO with nits is not a NO-GO"),
+        }
     }
 
     #[test]
