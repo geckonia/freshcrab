@@ -663,16 +663,16 @@ pub fn run_pipeline_once(
     let instance_scan = enumerate_instances();
     // The GitHub/GitLab sources for reviewer discovery, built
     // from the config's forges entries and the environment tokens
-    // (see `github_discovery_source`): the sources borrow the
-    // shared HTTP client, so they live in this scope and the
-    // discovery call below borrows them.
-    let github = github_discovery_source(http, config);
-    let gitlab = gitlab_discovery_source(http, config);
+    // (see `github_discovery_sources`): one source per configured
+    // host, so they live in this scope and the discovery call
+    // below borrows them.
+    let github = github_discovery_sources(http, config);
+    let gitlab = gitlab_discovery_sources(http, config);
     let (identities, fresh_discovery, discovery_save_failed) = match &instance_scan {
         Ok(scan) => run_reviewer_discovery(
             geectl_http,
-            github.as_ref(),
-            gitlab.as_ref(),
+            &github,
+            &gitlab,
             &mut *queue,
             dry_run,
             scan.clone(),
@@ -1575,15 +1575,16 @@ fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryIns
 /// dispatch gate: a dry run never persists it, so the gate reads
 /// it from here, not the store.
 /// `github` / `gitlab` are the direct sources the caller built
-/// from the config's forges entries (`None` when the forge is not
-/// configured: the leg stays at its default `Known`, it is not an
-/// arm of this deployment). A listed forge without a token still
-/// builds: its poll reads `NotConfigured` and the leg reads
-/// UNKNOWN, never "nothing pending".
+/// from the config's forges entries — one per configured host
+/// (empty when the forge is not configured: the legs stay at
+/// their default `Known`, it is not an arm of this deployment).
+/// A listed forge without a token still builds: its poll reads
+/// `NotConfigured` and the leg reads UNKNOWN, never "nothing
+/// pending".
 fn run_reviewer_discovery(
     geectl_http: &dyn geectl::http::HttpClient,
-    github: Option<&GitHubSource<'_>>,
-    gitlab: Option<&GitLabSource<'_>>,
+    github: &[GitHubSource<'_>],
+    gitlab: &[GitLabSource<'_>],
     queue: &mut Queue,
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
@@ -1784,21 +1785,22 @@ fn poll_forge_rows<S: ForgeSource>(
     Some(polled)
 }
 
-/// The GitHub source reviewer discovery polls, when the config
-/// lists a GitHub forge: the first `github` forges entry, on its
-/// instance host, over that host's `github_repos` list. `None` when
-/// no GitHub forge is configured: the leg stays at its default
-/// `Known`, it is not an arm of this deployment. A listed forge
-/// without a token still builds: its poll reads `NotConfigured`
-/// and the leg reads UNKNOWN, never "nothing pending".
-fn github_discovery_source<'a>(
+/// The GitHub sources reviewer discovery polls, when the config
+/// lists GitHub forges: one source per `github` forges entry, on
+/// its instance host, over that host's `github_repos` list. Empty
+/// when no GitHub forge is configured: the legs stay at their
+/// default `Known`, it is not an arm of this deployment. A listed
+/// forge without a token still builds: its poll reads
+/// `NotConfigured` and the leg reads UNKNOWN, never "nothing
+/// pending".
+fn github_discovery_sources<'a>(
     http: &'a dyn crate::http::HttpClient,
     config: &Config,
-) -> Option<GitHubSource<'a>> {
-    github_discovery_source_with(http, config, &env_token)
+) -> Vec<GitHubSource<'a>> {
+    github_discovery_sources_with(http, config, &env_token)
 }
 
-/// The injectable half of `github_discovery_source`: `read` is the
+/// The injectable half of `github_discovery_sources`: `read` is the
 /// token reader — production passes the process environment — so
 /// tests pin the per-host variable with a canned map instead of
 /// the process environment. The token is the host's own variable:
@@ -1806,57 +1808,69 @@ fn github_discovery_source<'a>(
 /// variable otherwise — the same variable the daemon poll and the
 /// credential reference read, so a second host never polls on the
 /// plain token.
-fn github_discovery_source_with<'a>(
+fn github_discovery_sources_with<'a>(
     http: &'a dyn crate::http::HttpClient,
     config: &Config,
     read: &dyn Fn(&str) -> Option<String>,
-) -> Option<GitHubSource<'a>> {
-    let entry = config.forges.iter().find(|entry| entry.forge == "github")?;
-    let host = crate::sources::github::normalize_host(&entry.instance);
-    let var = crate::sources::token_var_for_host(
-        "GITHUB_TOKEN",
-        crate::sources::github::DEFAULT_HOST,
-        &host,
-    );
-    let token = read(&var);
-    Some(GitHubSource::new(
-        http,
-        &entry.instance,
-        config.github_repos_for_host(&host),
-        token,
-    ))
+) -> Vec<GitHubSource<'a>> {
+    config
+        .forges
+        .iter()
+        .filter(|entry| entry.forge == "github")
+        .map(|entry| {
+            let host = crate::sources::github::normalize_host(&entry.instance);
+            let var = crate::sources::token_var_for_host(
+                "GITHUB_TOKEN",
+                crate::sources::github::DEFAULT_HOST,
+                &host,
+            );
+            let token = read(&var);
+            GitHubSource::new(
+                http,
+                &entry.instance,
+                config.github_repos_for_host(&host),
+                token,
+            )
+        })
+        .collect()
 }
 
-/// The GitLab source reviewer discovery polls, when the config
-/// lists a GitLab forge: the first `gitlab` forges entry, on its
-/// instance host. `None` when no GitLab forge is configured, and
-/// a listed forge without a token still builds, like GitHub.
-fn gitlab_discovery_source<'a>(
+/// The GitLab sources reviewer discovery polls, when the config
+/// lists GitLab forges: one source per `gitlab` forges entry, on
+/// its instance host. Empty when no GitLab forge is configured,
+/// and a listed forge without a token still builds, like GitHub.
+fn gitlab_discovery_sources<'a>(
     http: &'a dyn crate::http::HttpClient,
     config: &Config,
-) -> Option<GitLabSource<'a>> {
-    gitlab_discovery_source_with(http, config, &env_token)
+) -> Vec<GitLabSource<'a>> {
+    gitlab_discovery_sources_with(http, config, &env_token)
 }
 
-/// The injectable half of `gitlab_discovery_source`: `read` is the
+/// The injectable half of `gitlab_discovery_sources`: `read` is the
 /// token reader — production passes the process environment — so
 /// tests pin the per-host variable with a canned map instead of
 /// the process environment. The token is the host's own variable,
 /// as for GitHub above.
-fn gitlab_discovery_source_with<'a>(
+fn gitlab_discovery_sources_with<'a>(
     http: &'a dyn crate::http::HttpClient,
     config: &Config,
     read: &dyn Fn(&str) -> Option<String>,
-) -> Option<GitLabSource<'a>> {
-    let entry = config.forges.iter().find(|entry| entry.forge == "gitlab")?;
-    let host = crate::sources::gitlab::normalize_host(&entry.instance);
-    let var = crate::sources::token_var_for_host(
-        "GITLAB_TOKEN",
-        crate::sources::gitlab::DEFAULT_HOST,
-        &host,
-    );
-    let token = read(&var);
-    Some(GitLabSource::new(http, &entry.instance, token))
+) -> Vec<GitLabSource<'a>> {
+    config
+        .forges
+        .iter()
+        .filter(|entry| entry.forge == "gitlab")
+        .map(|entry| {
+            let host = crate::sources::gitlab::normalize_host(&entry.instance);
+            let var = crate::sources::token_var_for_host(
+                "GITLAB_TOKEN",
+                crate::sources::gitlab::DEFAULT_HOST,
+                &host,
+            );
+            let token = read(&var);
+            GitLabSource::new(http, &entry.instance, token)
+        })
+        .collect()
 }
 
 /// The repos a hoisted GitHub scope admits: the configured repos
@@ -1880,8 +1894,8 @@ fn github_scope_repositories(
 
 fn run_reviewer_discovery_with(
     geectl_http: &dyn geectl::http::HttpClient,
-    github: Option<&GitHubSource<'_>>,
-    gitlab: Option<&GitLabSource<'_>>,
+    github: &[GitHubSource<'_>],
+    gitlab: &[GitLabSource<'_>],
     queue: &mut Queue,
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
@@ -1942,12 +1956,11 @@ fn run_reviewer_discovery_with(
             None => groups.push((instance.alias.clone(), vec![instance])),
         }
     }
-    // The GitHub/GitLab arms poll once per run, not once per alias
-    // group: the sources are single-instance (one host per forge),
-    // so every group classifies the same rows, and the GitHub team
-    // membership cache is shared across groups. No poll when there
-    // is no group to classify for.
-    // The GitHub poll knows its repos before fetching, and the
+    // The GitHub/GitLab arms poll once per host per run, not once
+    // per alias group: every group classifies each host's rows,
+    // and the GitHub team membership cache is shared across
+    // groups. No poll when there is no group to classify for.
+    // Each host's poll knows its repos before fetching, and the
     // packages scope is computed before the poll: repos whose name
     // is outside the queued set are named out of the poll's scope,
     // so an out-of-scope repo is never read — its pages stay in
@@ -1958,28 +1971,63 @@ fn run_reviewer_discovery_with(
     // (a scope naming no repository admits every repository), so
     // a run with no queued package in any configured repo polls
     // as before and the legs drop the rows per item.
-    let github_scope = PollScope {
-        repositories: github
-            .map(|source| github_scope_repositories(source.repos(), &packages))
-            .unwrap_or_default(),
-        limit: Some(row_limit),
-    };
-    let github_rows = if groups.is_empty() {
-        None
+    // The row cap bounds each host's listing the way it bounds
+    // each leg today; the detail budget is the one shared budget
+    // — the `lookups` counter in the group loop below spans
+    // hosts, so a host cannot spend past it and leave a later
+    // host unproven.
+    let github_polls: Vec<(String, PolledForgeRows)> = if groups.is_empty() {
+        Vec::new()
     } else {
-        poll_forge_rows(github, github_scope)
+        github
+            .iter()
+            .map(|source| {
+                let scope = PollScope {
+                    repositories: github_scope_repositories(source.repos(), &packages),
+                    limit: Some(row_limit),
+                };
+                (
+                    source.host().to_string(),
+                    poll_forge_rows(Some(source), scope).expect("a built source always polls"),
+                )
+            })
+            .collect()
     };
-    let gitlab_rows = if groups.is_empty() {
-        None
+    let gitlab_polls: Vec<(String, PolledForgeRows)> = if groups.is_empty() {
+        Vec::new()
     } else {
-        poll_forge_rows(
-            gitlab,
-            PollScope {
-                repositories: Vec::new(),
-                limit: Some(row_limit),
-            },
-        )
+        gitlab
+            .iter()
+            .map(|source| {
+                (
+                    source.host().to_string(),
+                    poll_forge_rows(
+                        Some(source),
+                        PollScope {
+                            repositories: Vec::new(),
+                            limit: Some(row_limit),
+                        },
+                    )
+                    .expect("a built source always polls"),
+                )
+            })
+            .collect()
     };
+    // The single leg fields stay the primary host's legs: the
+    // default host when one is configured, else the first
+    // configured host — the host the first-entry-only source
+    // used to read. Existing consumers keep reading the same
+    // legs they read before per-host discovery.
+    let github_primary = github
+        .iter()
+        .find(|source| source.host() == crate::sources::github::DEFAULT_HOST)
+        .or_else(|| github.first())
+        .map(|source| source.host().to_string());
+    let gitlab_primary = gitlab
+        .iter()
+        .find(|source| source.host() == crate::sources::gitlab::DEFAULT_HOST)
+        .or_else(|| gitlab.first())
+        .map(|source| source.host().to_string());
     for (alias, members) in &groups {
         // One client per arm, and one acting login per arm: the
         // OBS leg drops the OBS identity's own items, the Gitea
@@ -2018,8 +2066,8 @@ fn run_reviewer_discovery_with(
             .iter()
             .find(|entry| entry.gitea_credentials.is_some())
             .and_then(|entry| acting_login(&gitea_client, PullRequestBackend::Gitea, entry));
-        let github_user = github.and_then(|source| source.identity_login());
-        let gitlab_user = gitlab.and_then(|source| source.identity_username());
+        let github_user = github.iter().find_map(|source| source.identity_login());
+        let gitlab_user = gitlab.iter().find_map(|source| source.identity_username());
         identities.insert(alias.clone(), (obs_user.clone(), gitea_user.clone()));
         let Some(user) = obs_user
             .clone()
@@ -2066,24 +2114,40 @@ fn run_reviewer_discovery_with(
         );
         // The GitHub/GitLab arms run alongside the OBS/Gitea arms
         // on the same shared budget, over the rows polled once
-        // for the run. A forge with no source is not an arm of
-        // this deployment: its leg stays at the default `Known`,
-        // it is never read as a failure. A listed forge whose
-        // poll failed has no identity, so its leg reads UNKNOWN
-        // from the driver, never an empty list — the poll failure
-        // itself was already logged loudly when it was polled.
-        // A truncated poll reads `Truncated`, never a complete
-        // list the poll never saw.
-        if let (Some(source), Some(polled)) = (github, &github_rows) {
-            discovery.github_leg = discover_leg(
+        // per host for the run. A forge with no source is not an
+        // arm of this deployment: its leg stays at the default
+        // `Known`, it is never read as a failure. A listed forge
+        // whose poll failed has no identity, so its leg reads
+        // UNKNOWN from the driver, never an empty list — the poll
+        // failure itself was already logged loudly when it was
+        // polled. A truncated poll reads `Truncated`, never a
+        // complete list the poll never saw.
+        // One arm per configured GitHub host: each host's rows
+        // classify against that host's repos and identity. The
+        // primary host's leg and buckets stay on the single
+        // fields so existing consumers do not move; every host's
+        // leg and buckets also land on the per-host maps below.
+        let mut github_legs: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut github_buckets: std::collections::BTreeMap<
+            String,
+            Vec<ReviewerDiscoveryBucketItem>,
+        > = std::collections::BTreeMap::new();
+        for (host, polled) in &github_polls {
+            let Some(source) = github.iter().find(|source| source.host() == host) else {
+                continue;
+            };
+            let host_user = source.identity_login();
+            let mut leg_discovery = ReviewerDiscovery::default();
+            let mut leg = discover_leg(
                 || polled.rows.clone(),
                 "github",
                 "GitHub",
-                github_user.as_deref(),
+                host_user.as_deref(),
                 row_limit,
                 Some(&packages),
                 in_scope_nested,
-                &mut discovery,
+                &mut leg_discovery,
                 &mut |acting_user, row, leg_discovery| {
                     classify_github(
                         source,
@@ -2096,37 +2160,74 @@ fn run_reviewer_discovery_with(
                     );
                 },
             );
-            if polled.truncated && matches!(discovery.github_leg, LegOutcome::Known) {
+            if polled.truncated && matches!(leg, LegOutcome::Known) {
                 let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
-                discovery.github_leg = LegOutcome::Truncated { shown };
-                discovery.warnings.push(
-                    "WARNING: github reviewer-discovery leg truncated: poll truncated: more items may exist"
-                        .to_string(),
-                );
+                leg = LegOutcome::Truncated { shown };
+                leg_discovery.warnings.push(format!(
+                    "WARNING: github reviewer-discovery leg truncated on {}: poll truncated: more items may exist",
+                    strip_newlines(host)
+                ));
             }
+            // The per-host unknown items and warnings join the
+            // group's own: completeness is judged on the run as a
+            // whole, and the daemon surfaces every host's warning.
+            discovery
+                .unknown_items
+                .append(&mut leg_discovery.unknown_items);
+            discovery.warnings.append(&mut leg_discovery.warnings);
+            let bucket_items = review_bucket_items(&leg_discovery.bucket_github);
+            if Some(host) == github_primary.as_ref() {
+                discovery.github_leg = leg.clone();
+                discovery.bucket_github = std::mem::take(&mut leg_discovery.bucket_github);
+            }
+            github_legs.insert(strip_newlines(host), strip_newlines(&leg_string(&leg)));
+            github_buckets.insert(strip_newlines(host), bucket_items);
         }
-        if let Some(polled) = &gitlab_rows {
-            discovery.gitlab_leg = discover_leg(
+        // One arm per configured GitLab host, as for GitHub above.
+        let mut gitlab_legs: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut gitlab_buckets: std::collections::BTreeMap<
+            String,
+            Vec<ReviewerDiscoveryBucketItem>,
+        > = std::collections::BTreeMap::new();
+        for (host, polled) in &gitlab_polls {
+            let Some(source) = gitlab.iter().find(|source| source.host() == host) else {
+                continue;
+            };
+            let host_user = source.identity_username();
+            let mut leg_discovery = ReviewerDiscovery::default();
+            let mut leg = discover_leg(
                 || polled.rows.clone(),
                 "gitlab",
                 "GitLab",
-                gitlab_user.as_deref(),
+                host_user.as_deref(),
                 row_limit,
                 Some(&packages),
                 in_scope_nested,
-                &mut discovery,
+                &mut leg_discovery,
                 &mut |acting_user, row, leg_discovery| {
                     classify_gitlab(acting_user, row, Some(&packages), leg_discovery);
                 },
             );
-            if polled.truncated && matches!(discovery.gitlab_leg, LegOutcome::Known) {
+            if polled.truncated && matches!(leg, LegOutcome::Known) {
                 let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
-                discovery.gitlab_leg = LegOutcome::Truncated { shown };
-                discovery.warnings.push(
-                    "WARNING: gitlab reviewer-discovery leg truncated: poll truncated: more items may exist"
-                        .to_string(),
-                );
+                leg = LegOutcome::Truncated { shown };
+                leg_discovery.warnings.push(format!(
+                    "WARNING: gitlab reviewer-discovery leg truncated on {}: poll truncated: more items may exist",
+                    strip_newlines(host)
+                ));
             }
+            discovery
+                .unknown_items
+                .append(&mut leg_discovery.unknown_items);
+            discovery.warnings.append(&mut leg_discovery.warnings);
+            let bucket_items = review_bucket_items(&leg_discovery.bucket_gitlab);
+            if Some(host) == gitlab_primary.as_ref() {
+                discovery.gitlab_leg = leg.clone();
+                discovery.bucket_gitlab = std::mem::take(&mut leg_discovery.bucket_gitlab);
+            }
+            gitlab_legs.insert(strip_newlines(host), strip_newlines(&leg_string(&leg)));
+            gitlab_buckets.insert(strip_newlines(host), bucket_items);
         }
         discovery.user = user.clone();
         let complete = discovery.is_complete();
@@ -2180,6 +2281,10 @@ fn run_reviewer_discovery_with(
             bucket_c: bucket_items(&discovery.bucket_c),
             bucket_github: review_bucket_items(&discovery.bucket_github),
             bucket_gitlab: review_bucket_items(&discovery.bucket_gitlab),
+            github_legs,
+            gitlab_legs,
+            bucket_github_by_host: github_buckets,
+            bucket_gitlab_by_host: gitlab_buckets,
             unknown_items: discovery
                 .unknown_items
                 .iter()
@@ -3262,7 +3367,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // first. When the filing instance is unknown (None)
         // there is nothing to scope to, so every instance reads
         // as before.
-        let contributor: Vec<String> = self
+        let mut contributor: Vec<String> = self
             .reviewer_discovery
             .as_ref()
             .map(|record| {
@@ -3278,6 +3383,25 @@ impl GateSource for PipelineGateSource<'_, '_> {
                             .chain(instance.bucket_c.iter())
                             .chain(instance.bucket_github.iter())
                             .chain(instance.bucket_gitlab.iter())
+                            // The per-host maps carry every host
+                            // including the primary, so a contributor
+                            // item bucketed solely on a secondary
+                            // host gates here too. The single fields
+                            // stay chained: a queue file written
+                            // before the maps existed loads with
+                            // empty maps, and its items still gate.
+                            .chain(
+                                instance
+                                    .bucket_github_by_host
+                                    .values()
+                                    .flat_map(|items| items.iter()),
+                            )
+                            .chain(
+                                instance
+                                    .bucket_gitlab_by_host
+                                    .values()
+                                    .flat_map(|items| items.iter()),
+                            )
                             // An empty package cannot be proven
                             // irrelevant: the target was unparsable,
                             // so the item matches (fails closed) —
@@ -3293,6 +3417,13 @@ impl GateSource for PipelineGateSource<'_, '_> {
                     .collect()
             })
             .unwrap_or_default();
+        // A primary-host item sits in both its single field and
+        // its per-host map entry: list each reference once, so
+        // the INCOMING reason names it a single time.
+        {
+            let mut seen = std::collections::HashSet::new();
+            contributor.retain(|reference| seen.insert(reference.clone()));
+        }
         // The open records for this package, partitioned by target
         // and author. Only the filing instance's records count:
         // a record on another instance is that instance's state,
@@ -4462,14 +4593,8 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new();
-        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
-            &http,
-            None,
-            None,
-            &mut queue,
-            &dry_run,
-            unscannable_scan(),
-        );
+        let (identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, unscannable_scan());
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // No acting identity on any arm: the map still names
         // the instance, with nothing resolved.
@@ -4644,7 +4769,7 @@ mod discovery_tests {
             )],
         };
         let (_identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, None, None, &mut queue, &dry_run, scan);
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, scan);
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
         // No production instance in the scan: the record also
@@ -4694,14 +4819,8 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
-            &http,
-            None,
-            None,
-            &mut queue,
-            &dry_run,
-            unscannable_scan(),
-        );
+        let (_identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, unscannable_scan());
         assert!(!save_failed, "dry-run discovery save succeeds");
         assert!(queue.reviewer_discovery().is_none());
         let fresh = fresh.expect("fresh discovery record returned");
@@ -4833,7 +4952,7 @@ mod discovery_tests {
             unscannable: Vec::new(),
         };
         let (identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, None, None, &mut queue, &dry_run, scan);
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, scan);
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // The staging OBS identity and the Gitea identity merge
         // under the default alias, as in the production config.
@@ -4930,7 +5049,7 @@ mod discovery_tests {
             unscannable: Vec::new(),
         };
         let (identities, fresh, save_failed) =
-            run_reviewer_discovery_with(&http, None, None, &mut queue, &dry_run, scan);
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, scan);
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // The OBS identity survives the merge: without it the
         // second entry overwrote the first and the map read
@@ -5094,7 +5213,9 @@ mod discovery_tests {
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| value.to_string())
         };
-        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        let sources = github_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
         assert!(source.is_configured());
         // Only the plain token set: the second host carries no
         // token, so the source builds unconfigured.
@@ -5104,7 +5225,9 @@ mod discovery_tests {
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| value.to_string())
         };
-        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        let sources = github_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
         assert!(!source.is_configured());
     }
 
@@ -5134,7 +5257,9 @@ mod discovery_tests {
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| value.to_string())
         };
-        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        let sources = github_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
         assert!(source.is_configured());
         assert_eq!(source.repos(), ["geckonia/other"]);
         let config = Config {
@@ -5145,7 +5270,9 @@ mod discovery_tests {
             github_repos: vec!["geckonia/freshcrab".to_string()],
             ..Config::default()
         };
-        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        let sources = github_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
         assert!(!source.is_configured());
     }
 
@@ -5166,7 +5293,9 @@ mod discovery_tests {
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| value.to_string())
         };
-        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        let sources = github_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
         assert!(source.is_configured());
     }
 
@@ -5186,7 +5315,9 @@ mod discovery_tests {
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| value.to_string())
         };
-        let source = gitlab_discovery_source_with(&http, &config, &read).unwrap();
+        let sources = gitlab_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
         assert!(source.is_configured());
         let read = |name: &str| {
             [("GITLAB_TOKEN", "plain-token")]
@@ -5194,7 +5325,9 @@ mod discovery_tests {
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| value.to_string())
         };
-        let source = gitlab_discovery_source_with(&http, &config, &read).unwrap();
+        let sources = gitlab_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
         assert!(!source.is_configured());
     }
 
@@ -5214,8 +5347,358 @@ mod discovery_tests {
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| value.to_string())
         };
-        let source = gitlab_discovery_source_with(&http, &config, &read).unwrap();
+        let sources = gitlab_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
         assert!(source.is_configured());
+    }
+
+    #[test]
+    fn github_discovery_sources_build_one_source_per_configured_host() {
+        // Two `github` forges entries build two sources, each on
+        // its own host's token and repo list — the first-entry-only
+        // source is gone.
+        let http = FakeHttpClient::new();
+        let config = Config {
+            forges: vec![
+                crate::config::ForgeEntry {
+                    forge: "github".to_string(),
+                    instance: "github.com".to_string(),
+                },
+                crate::config::ForgeEntry {
+                    forge: "github".to_string(),
+                    instance: "ghe.example.com".to_string(),
+                },
+            ],
+            github_repos: vec!["geckonia/freshcrab".to_string()],
+            github_repos_by_host: [(
+                "ghe.example.com".to_string(),
+                vec!["geckonia/other".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+            ..Config::default()
+        };
+        let read = |name: &str| match name {
+            "GITHUB_TOKEN" => Some("plain-token".to_string()),
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM" => Some("per-host-token".to_string()),
+            _ => None,
+        };
+        let sources = github_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 2);
+        assert!(sources[0].is_configured());
+        assert_eq!(sources[0].host(), "github.com");
+        assert_eq!(sources[0].repos(), ["geckonia/freshcrab"]);
+        assert!(sources[1].is_configured());
+        assert_eq!(sources[1].host(), "ghe.example.com");
+        assert_eq!(sources[1].repos(), ["geckonia/other"]);
+    }
+
+    #[test]
+    fn discovery_github_hosts_bucket_independently() {
+        // Two GitHub hosts, each with its own rows and identity:
+        // each host's rows bucket on that host only, the per-host
+        // maps carry both legs, and the single fields stay the
+        // default host's legs and buckets.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab", "other"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        let forge_http = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://ghe.example.com/api/v3/user",
+                "{\"login\": \"enterprise-user\"}",
+            )
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                r#"[
+                    {"number": 12, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "octocat"}], "requested_teams": []},
+                    {"number": 14, "state": "open", "user": {"login": "octocat"}, "assignees": [], "requested_reviewers": [{"login": "carol"}], "requested_teams": []}
+                ]"#,
+            )
+            .with(
+                "https://ghe.example.com/api/v3/repos/geckonia/other/pulls?state=open&per_page=51",
+                r#"[
+                    {"number": 5, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "enterprise-user"}], "requested_teams": []},
+                    {"number": 6, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "octocat"}], "requested_teams": []}
+                ]"#,
+            );
+        let github_default = GitHubSource::new(
+            &forge_http,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let github_enterprise = GitHubSource::new(
+            &forge_http,
+            "ghe.example.com",
+            &["geckonia/other".to_string()],
+            Some("test-token".to_string()),
+        );
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            &[github_default, github_enterprise],
+            &[],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert_eq!(fresh.instances.len(), 1);
+        let instance = &fresh.instances[0];
+        assert_eq!(instance.github_leg, "known");
+        assert!(instance.complete);
+        // The single fields stay the default host's: the direct
+        // ask on github.com buckets there, and the enterprise
+        // host's rows never land on them.
+        assert_eq!(instance.bucket_github.len(), 1);
+        assert_eq!(
+            instance.bucket_github[0].reference,
+            "github:geckonia/freshcrab#12"
+        );
+        // Each host's leg and buckets land on the per-host maps.
+        assert_eq!(
+            instance.github_legs.get("github.com").map(String::as_str),
+            Some("known")
+        );
+        assert_eq!(
+            instance
+                .github_legs
+                .get("ghe.example.com")
+                .map(String::as_str),
+            Some("known")
+        );
+        assert_eq!(
+            instance
+                .bucket_github_by_host
+                .get("github.com")
+                .map(|items| items.len()),
+            Some(1)
+        );
+        assert_eq!(
+            instance
+                .bucket_github_by_host
+                .get("ghe.example.com")
+                .map(|items| items
+                    .iter()
+                    .map(|item| item.reference.clone())
+                    .collect::<Vec<_>>()),
+            Some(vec!["github:geckonia/other#5".to_string()])
+        );
+        // The ask to the wrong identity for its host never
+        // buckets anywhere: the octocat ask on the enterprise
+        // host is not the enterprise identity's.
+        assert!(!instance
+            .bucket_github_by_host
+            .values()
+            .flatten()
+            .any(|item| item.reference == "github:geckonia/other#6"));
+        // The identity's own item drops on its own host.
+        assert!(!instance
+            .bucket_github_by_host
+            .values()
+            .flatten()
+            .any(|item| item.reference == "github:geckonia/freshcrab#14"));
+    }
+
+    #[test]
+    fn discovery_detail_budget_spans_github_hosts() {
+        // The detail budget is one budget for the deployment, not
+        // one per host: the first host's team re-verifications
+        // spend from the same counter the second host reads, so
+        // the second host's rows go UNKNOWN once the budget is
+        // gone instead of each host getting a fresh budget. Two
+        // queued packages set the floor budget at 400 lookups
+        // (50 rows x 8); the first host spends 201, the second
+        // host's 201st check lands past it.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab", "other"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        let teams_a: Vec<String> = (0..201)
+            .map(|i| format!("{{\"slug\": \"team-a-{i}\"}}"))
+            .collect();
+        let teams_b: Vec<String> = (0..201)
+            .map(|i| format!("{{\"slug\": \"team-b-{i}\"}}"))
+            .collect();
+        let rows_a = format!(
+            r#"[{{"number": 30, "state": "open", "user": {{"login": "alice"}}, "assignees": [], "requested_reviewers": [], "requested_teams": [{}]}}]"#,
+            teams_a.join(",")
+        );
+        let rows_b = format!(
+            r#"[{{"number": 31, "state": "open", "user": {{"login": "alice"}}, "assignees": [], "requested_reviewers": [], "requested_teams": [{}]}}]"#,
+            teams_b.join(",")
+        );
+        let mut forge_http = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://ghe.example.com/api/v3/user",
+                "{\"login\": \"octocat\"}",
+            )
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                &rows_a,
+            )
+            .with(
+                "https://ghe.example.com/api/v3/repos/geckonia/other/pulls?state=open&per_page=51",
+                &rows_b,
+            );
+        for i in 0..201 {
+            forge_http = forge_http.with(
+                &format!(
+                    "https://api.github.com/orgs/geckonia/teams/team-a-{i}/memberships/octocat"
+                ),
+                "{\"state\": \"pending\"}",
+            );
+            forge_http = forge_http.with(
+                &format!("https://ghe.example.com/api/v3/orgs/geckonia/teams/team-b-{i}/memberships/octocat"),
+                "{\"state\": \"pending\"}",
+            );
+        }
+        let github_default = GitHubSource::new(
+            &forge_http,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let github_enterprise = GitHubSource::new(
+            &forge_http,
+            "ghe.example.com",
+            &["geckonia/other".to_string()],
+            Some("test-token".to_string()),
+        );
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            &[github_default, github_enterprise],
+            &[],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        let instance = &fresh.instances[0];
+        // Both legs are known — the budget cut hits items, never
+        // the legs — but the run is incomplete: the second host's
+        // row went UNKNOWN on the shared budget.
+        assert_eq!(instance.github_leg, "known");
+        assert_eq!(
+            instance.github_legs.get("github.com").map(String::as_str),
+            Some("known")
+        );
+        assert_eq!(
+            instance
+                .github_legs
+                .get("ghe.example.com")
+                .map(String::as_str),
+            Some("known")
+        );
+        assert!(!instance.complete);
+        assert_eq!(instance.unknown_items.len(), 1);
+        assert!(instance.unknown_items[0]
+            .starts_with("github:ghe.example.com:geckonia/other#31: detail budget reached"));
+        // The first host's row spent its 201 checks inside the
+        // budget and reads no unknown item of its own.
+        assert!(!instance
+            .unknown_items
+            .iter()
+            .any(|item| item.starts_with("github:github.com:geckonia/freshcrab#30")));
+    }
+
+    #[test]
+    fn discovery_gitlab_hosts_bucket_independently() {
+        // Two GitLab hosts, each with its own identity: each
+        // host's rows bucket on that host only. The default
+        // host's leg and buckets stay on the single fields,
+        // while the per-host maps carry both legs.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["project"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        let forge_http = FakeHttpClient::new()
+            .with(
+                "https://gitlab.com/api/v4/user",
+                "{\"username\": \"alice\"}",
+            )
+            .with(
+                "https://gitlab.example.org/api/v4/user",
+                "{\"username\": \"bob\"}",
+            )
+            .with(
+                "https://gitlab.com/api/v4/merge_requests?state=opened&scope=all&per_page=51",
+                r#"[
+                    {"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "carol"}, "assignees": [], "reviewers": [{"username": "alice"}], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}},
+                    {"iid": 9, "project_id": 42, "title": "own item", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [{"username": "carol"}], "references": {"short": "!9", "relative": "!9", "full": "group/project!9"}}
+                ]"#,
+            )
+            .with(
+                "https://gitlab.example.org/api/v4/merge_requests?state=opened&scope=all&per_page=51",
+                r#"[
+                    {"iid": 8, "project_id": 42, "title": "another", "state": "opened", "author": {"username": "dave"}, "assignees": [{"username": "bob"}], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!8"}}
+                ]"#,
+            );
+        let gitlab_first =
+            GitLabSource::new(&forge_http, "gitlab.com", Some("test-token".to_string()));
+        let gitlab_second = GitLabSource::new(
+            &forge_http,
+            "gitlab.example.org",
+            Some("test-token".to_string()),
+        );
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            &[],
+            &[gitlab_first, gitlab_second],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        let instance = &fresh.instances[0];
+        assert_eq!(instance.gitlab_leg, "known");
+        assert!(instance.complete);
+        // The single fields stay the default host's buckets.
+        assert_eq!(instance.bucket_gitlab.len(), 1);
+        assert_eq!(
+            instance.bucket_gitlab[0].reference,
+            "gitlab:group/project!7"
+        );
+        assert_eq!(
+            instance.gitlab_legs.get("gitlab.com").map(String::as_str),
+            Some("known")
+        );
+        assert_eq!(
+            instance
+                .gitlab_legs
+                .get("gitlab.example.org")
+                .map(String::as_str),
+            Some("known")
+        );
+        assert_eq!(
+            instance
+                .bucket_gitlab_by_host
+                .get("gitlab.com")
+                .map(|items| items
+                    .iter()
+                    .map(|item| item.reference.clone())
+                    .collect::<Vec<_>>()),
+            Some(vec!["gitlab:group/project!7".to_string()])
+        );
+        assert_eq!(
+            instance
+                .bucket_gitlab_by_host
+                .get("gitlab.example.org")
+                .map(|items| items
+                    .iter()
+                    .map(|item| item.reference.clone())
+                    .collect::<Vec<_>>()),
+            Some(vec!["gitlab:group/project!8".to_string()])
+        );
     }
 
     #[test]
@@ -5246,8 +5729,8 @@ mod discovery_tests {
         );
         let (identities, fresh, save_failed) = run_reviewer_discovery_with(
             &http,
-            Some(&github),
-            Some(&gitlab),
+            &[github],
+            &[gitlab],
             &mut queue,
             &dry_run,
             default_dual_scan(),
@@ -5346,8 +5829,8 @@ mod discovery_tests {
         );
         let (identities, fresh, save_failed) = run_reviewer_discovery_with(
             &http,
-            Some(&github),
-            None,
+            &[github],
+            &[],
             &mut queue,
             &dry_run,
             default_dual_scan(),
@@ -5407,8 +5890,8 @@ mod discovery_tests {
         );
         let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
             &http,
-            Some(&github),
-            None,
+            &[github],
+            &[],
             &mut queue,
             &dry_run,
             default_dual_scan(),
@@ -5424,7 +5907,7 @@ mod discovery_tests {
         assert!(instance
             .warnings
             .iter()
-            .any(|warning| warning.contains("truncated")));
+            .any(|warning| warning.contains("truncated") && warning.contains("github.com")));
     }
 
     #[test]
@@ -5512,14 +5995,8 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
-            &http,
-            Some(&github),
-            Some(&gitlab),
-            &mut queue,
-            &dry_run,
-            scan,
-        );
+        let (_identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &[github], &[gitlab], &mut queue, &dry_run, scan);
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 2);
@@ -5924,14 +6401,8 @@ mod discovery_tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
-            &http,
-            None,
-            None,
-            &mut queue,
-            &dry_run,
-            unscannable_scan(),
-        );
+        let (_identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, unscannable_scan());
         assert!(save_failed, "failed discovery save is reported");
         assert!(
             fresh.is_some(),
@@ -5945,14 +6416,8 @@ mod discovery_tests {
         // reload keeps the record — the rescue save the flag
         // forces lands the mutation instead of dropping it.
         std::fs::remove_dir(&path).unwrap();
-        let (_identities, _fresh, save_failed) = run_reviewer_discovery_with(
-            &http,
-            None,
-            None,
-            &mut queue,
-            &dry_run,
-            unscannable_scan(),
-        );
+        let (_identities, _fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, unscannable_scan());
         assert!(!save_failed, "healed-path discovery save succeeds");
         queue.load().unwrap();
         assert!(
@@ -7045,6 +7510,26 @@ mod gate_tests {
         }
     }
 
+    fn discovery_record_buckets_by_host(
+        bucket_github_by_host: std::collections::BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
+        bucket_gitlab_by_host: std::collections::BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
+    ) -> ReviewerDiscoveryRecord {
+        ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
+            recorded_at: "2026-12-02T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "api".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: "known".to_string(),
+                gitea_leg: "known".to_string(),
+                bucket_github_by_host,
+                bucket_gitlab_by_host,
+                complete: true,
+                ..Default::default()
+            }],
+        }
+    }
+
     /// A credentialed OBS client over the `gate_obs` canned reads
     /// plus canned raw-request reads: `show_request` refuses
     /// unauthenticated calls before any request, so the record
@@ -7633,6 +8118,144 @@ mod gate_tests {
         assert_eq!(
             input.contributor_incoming,
             vec!["gitlab:group/sub/foo!7".to_string()]
+        );
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::Incoming);
+    }
+
+    #[test]
+    fn gate_input_includes_secondary_host_github_contributor_items() {
+        // A GitHub contributor item bucketed solely on a
+        // secondary host gates INCOMING: the per-host bucket
+        // maps chain into the gate, not only the primary
+        // host's single field.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let mut github_by_host: std::collections::BTreeMap<
+            String,
+            Vec<ReviewerDiscoveryBucketItem>,
+        > = std::collections::BTreeMap::new();
+        github_by_host.insert(
+            "ghe.example.com".to_string(),
+            vec![ReviewerDiscoveryBucketItem {
+                reference: "github:geckonia/other#5".to_string(),
+                package: "foo".to_string(),
+            }],
+        );
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(discovery_record_buckets_by_host(
+                github_by_host,
+                std::collections::BTreeMap::new(),
+            )),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert_eq!(
+            input.contributor_incoming,
+            vec!["github:geckonia/other#5".to_string()]
+        );
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::Incoming);
+    }
+
+    #[test]
+    fn gate_input_includes_secondary_host_gitlab_contributor_items() {
+        // A GitLab contributor item bucketed solely on a
+        // secondary host gates INCOMING, as for GitHub.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let mut gitlab_by_host: std::collections::BTreeMap<
+            String,
+            Vec<ReviewerDiscoveryBucketItem>,
+        > = std::collections::BTreeMap::new();
+        gitlab_by_host.insert(
+            "gitlab.example.org".to_string(),
+            vec![ReviewerDiscoveryBucketItem {
+                reference: "gitlab:group/other!8".to_string(),
+                package: "foo".to_string(),
+            }],
+        );
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(discovery_record_buckets_by_host(
+                std::collections::BTreeMap::new(),
+                gitlab_by_host,
+            )),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert_eq!(
+            input.contributor_incoming,
+            vec!["gitlab:group/other!8".to_string()]
+        );
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::Incoming);
+    }
+
+    #[test]
+    fn gate_input_dedupes_primary_host_contributor_items() {
+        // A primary-host item sits in both its single field
+        // and its per-host map entry: it gates INCOMING once,
+        // not twice in the reason.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let item = ReviewerDiscoveryBucketItem {
+            reference: "github:geckonia/freshcrab#7".to_string(),
+            package: "foo".to_string(),
+        };
+        let mut record = discovery_record_buckets(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![item.clone()],
+            Vec::new(),
+        );
+        record.instances[0]
+            .bucket_github_by_host
+            .insert("github.com".to_string(), vec![item]);
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert_eq!(
+            input.contributor_incoming,
+            vec!["github:geckonia/freshcrab#7".to_string()]
         );
         let verdict = dispatch_gate(input).unwrap();
         assert_eq!(verdict.kind, GateKind::Incoming);

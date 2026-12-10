@@ -219,6 +219,11 @@ impl<'a> GitHubSource<'a> {
         self.token.is_some() && !self.repos.is_empty()
     }
 
+    /// The normalized host this source polls.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
     /// The configured repos: the discovery pipeline hoists the
     /// packages scope to the poll by naming the in-scope repos,
     /// so an out-of-scope repo is never read.

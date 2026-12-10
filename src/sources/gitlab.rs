@@ -177,6 +177,11 @@ impl<'a> GitLabSource<'a> {
         self.token.is_some()
     }
 
+    /// The normalized host this source polls.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
     /// The acting username from `GET /user`, once read.
     pub fn identity_username(&self) -> Option<String> {
         self.identity.borrow().clone()

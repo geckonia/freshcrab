@@ -391,6 +391,22 @@ pub struct ReviewerDiscoveryInstance {
     pub bucket_github: Vec<ReviewerDiscoveryBucketItem>,
     #[serde(default)]
     pub bucket_gitlab: Vec<ReviewerDiscoveryBucketItem>,
+    /// Per-host GitHub legs (gap 6 leaf 4): host → leg string.
+    /// The single `github_leg` above stays the primary host's
+    /// leg (the default host when one is configured, else the
+    /// first configured host); queue files written before this
+    /// leaf load with an empty map here.
+    #[serde(default)]
+    pub github_legs: BTreeMap<String, String>,
+    /// Per-host GitLab legs, as above.
+    #[serde(default)]
+    pub gitlab_legs: BTreeMap<String, String>,
+    /// Per-host GitHub buckets: host → that host's bucket items.
+    #[serde(default)]
+    pub bucket_github_by_host: BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
+    /// Per-host GitLab buckets, as above.
+    #[serde(default)]
+    pub bucket_gitlab_by_host: BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
     /// `"<handle>: <reason>"` per unreadable item.
     #[serde(default)]
     pub unknown_items: Vec<String>,
@@ -4891,6 +4907,10 @@ mod tests {
                         package: "freshcrab".to_string(),
                     }],
                     bucket_gitlab: vec![],
+                    github_legs: BTreeMap::new(),
+                    gitlab_legs: BTreeMap::new(),
+                    bucket_github_by_host: BTreeMap::new(),
+                    bucket_gitlab_by_host: BTreeMap::new(),
                     unknown_items: vec!["obs:124: detail failed".to_string()],
                     warnings: vec!["gitea leg failed".to_string()],
                     complete: false,
@@ -4940,6 +4960,10 @@ mod tests {
                         package: "freshcrab".to_string(),
                     }],
                     bucket_gitlab: vec![],
+                    github_legs: BTreeMap::new(),
+                    gitlab_legs: BTreeMap::new(),
+                    bucket_github_by_host: BTreeMap::new(),
+                    bucket_gitlab_by_host: BTreeMap::new(),
                     unknown_items: vec![],
                     warnings: vec![],
                     complete: false,
@@ -4957,7 +4981,16 @@ mod tests {
             .as_array_mut()
             .expect("discovery instances array");
         for instance in instances.iter_mut() {
-            for key in ["github_leg", "gitlab_leg", "bucket_github", "bucket_gitlab"] {
+            for key in [
+                "github_leg",
+                "gitlab_leg",
+                "bucket_github",
+                "bucket_gitlab",
+                "github_legs",
+                "gitlab_legs",
+                "bucket_github_by_host",
+                "bucket_gitlab_by_host",
+            ] {
                 assert!(
                     instance.as_object_mut().unwrap().remove(key).is_some(),
                     "saved record carries {key}"
@@ -4975,6 +5008,10 @@ mod tests {
         assert!(instance.gitlab_leg.is_empty());
         assert!(instance.bucket_github.is_empty());
         assert!(instance.bucket_gitlab.is_empty());
+        assert!(instance.github_legs.is_empty());
+        assert!(instance.gitlab_legs.is_empty());
+        assert!(instance.bucket_github_by_host.is_empty());
+        assert!(instance.bucket_gitlab_by_host.is_empty());
         assert!(!instance.complete);
         let _ = fs::remove_file(&path);
     }
