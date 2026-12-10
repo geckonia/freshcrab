@@ -9067,8 +9067,11 @@ impl Default for ActionBudget {
 /// content fingerprint from the action's history entry: the
 /// record's snapshot moves after the write, so a fingerprint
 /// recomputed from it no longer matches the recorded action.
-/// Empty for actions recorded before fingerprints existed; the
-/// verifier recomputes the fingerprint for those.
+/// Empty only for actions recorded before fingerprints existed;
+/// the verifier fails closed on those: no recorded fingerprint
+/// means no content to match the history against, and a
+/// fingerprint recomputed from the record's current snapshot is
+/// the write-time content moved on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanaryAction {
     pub instance: String,
@@ -9159,7 +9162,7 @@ fn verify_canary_action(
     queue: &ReviewQueue,
     action: &CanaryAction,
     acting: &Option<String>,
-    ruleset: &Ruleset,
+    _ruleset: &Ruleset,
     freshness: Option<&str>,
 ) -> Option<String> {
     let Some(record) = queue.find(&action.instance, &action.reference) else {
@@ -9252,10 +9255,13 @@ fn verify_canary_action(
             // request content, so a fingerprint recomputed from
             // the record's current snapshot never matches the
             // recorded action again. An empty fingerprint is an
-            // action recorded before fingerprints existed: the
-            // fingerprint is recomputed, like before. A write
-            // reverted after it landed has no server-side trace
-            // through this source, so the check cannot see it.
+            // action recorded before fingerprints existed: it
+            // names no content, so the check fails closed rather
+            // than recomputing — the recomputed fingerprint could
+            // only match a later action's entry, never the
+            // recorded one. A write reverted after it landed has
+            // no server-side trace through this source, so the
+            // check cannot see it.
             let Some(stored) = &record.signal_snapshot else {
                 return Some("snapshot missing".to_string());
             };
@@ -9267,11 +9273,10 @@ fn verify_canary_action(
                     return Some("stale freshness".to_string());
                 }
             }
-            let fingerprint = if action.fingerprint.is_empty() {
-                content_fingerprint(&ruleset.version, &snapshot, &record.binding)
-            } else {
-                action.fingerprint.clone()
-            };
+            if action.fingerprint.is_empty() {
+                return Some("no fingerprint recorded".to_string());
+            }
+            let fingerprint = action.fingerprint.clone();
             if queue.action_recorded(
                 &action.instance,
                 &action.reference,
@@ -24306,13 +24311,16 @@ mod tests {
     }
 
     #[test]
-    fn verify_canary_follow_up_verifies_an_empty_fingerprint() {
-        // The empty-fingerprint fallback: an action recorded
-        // before fingerprints existed carries an empty
-        // fingerprint, so the verifier recomputes from the
-        // record's current snapshot — and verifies when the
-        // history carries an action under the recomputed
-        // fingerprint. Without a matching entry it stays paused.
+    fn verify_canary_follow_up_fails_closed_on_an_empty_fingerprint() {
+        // The legacy empty-fingerprint path is resolved by
+        // failing closed, not by recomputing: an action recorded
+        // before fingerprints existed carries no fingerprint to
+        // match against, and a fingerprint recomputed from the
+        // record's current snapshot is the write-time content
+        // moved on — it can only match a later action's entry,
+        // never the recorded one. The canary stays paused, and
+        // a later action under the recomputed fingerprint does
+        // not rescue it: the empty fingerprint names no content.
         let path = tmp_path("canary-verify-follow-up-empty-fingerprint");
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
@@ -24341,7 +24349,7 @@ mod tests {
                 None,
             )
             .as_deref(),
-            Some("follow-up not recorded")
+            Some("no fingerprint recorded")
         );
         assert!(queue.record_action(
             "default",
@@ -24360,8 +24368,9 @@ mod tests {
                 &acting,
                 &ruleset,
                 None,
-            ),
-            None
+            )
+            .as_deref(),
+            Some("no fingerprint recorded")
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
