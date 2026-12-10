@@ -359,6 +359,14 @@ pub struct Config {
     /// spellings). Empty (the default) leaves the GitHub source
     /// unconfigured: a GitHub entry with no repos polls nothing.
     pub github_repos: Vec<String>,
+    /// The per-host GitHub repo lists (`github_repos_<HOST>` keys),
+    /// keyed by normalized host. The default host reads
+    /// `github_repos`; any other host reads its own key, and a host
+    /// with no key polls nothing — the GitHub source's
+    /// `is_configured` already reads that way. The key spells the
+    /// host the way the per-host token variables spell it
+    /// (`github_repos_GHE_EXAMPLE_COM` for `ghe.example.com`).
+    pub github_repos_by_host: BTreeMap<String, Vec<String>>,
     /// The cleanup timer interval in hours (`src/cleanup.rs`): the
     /// planner runs a cleanup when this long has passed since the
     /// last run. 168 (the default) runs it weekly; 0 disables the
@@ -411,6 +419,7 @@ impl Default for Config {
             bugzilla_search: String::new(),
             bugzilla_assignees: Vec::new(),
             github_repos: Vec::new(),
+            github_repos_by_host: BTreeMap::new(),
             cleanup_interval_hours: 168,
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
@@ -434,6 +443,21 @@ impl Config {
     /// reorders the queue with no restart.
     pub fn effective_priority(&self, handle: &str, default: Priority) -> Priority {
         self.priority_override(handle).unwrap_or(default)
+    }
+
+    /// The GitHub repo list for `host` (normalized): the default
+    /// host reads `github_repos`; any other host reads its own
+    /// `github_repos_<HOST>` key, or nothing when the host carries
+    /// no key — a host with no list polls nothing, and a repo
+    /// listed for one host is never returned for another.
+    pub fn github_repos_for_host(&self, host: &str) -> &[String] {
+        if host == crate::sources::github::DEFAULT_HOST {
+            return &self.github_repos;
+        }
+        self.github_repos_by_host
+            .get(host)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// True if the package is in scope: watched and not excluded.
@@ -1011,10 +1035,13 @@ fn require_string(map: &serde_yaml::Mapping, name: &str) -> Result<String, Confi
 
 /// Validate a parsed mapping into a Config.
 fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
+    // Per-host `github_repos_<HOST>` keys pass this filter: they
+    // are validated against the configured GitHub hosts below, where
+    // a key for an unconfigured host fails.
     let unknown: Vec<String> = map
         .keys()
         .map(|k| key_as_str(k))
-        .filter(|k| !KNOWN_KEYS.contains(&k.as_str()))
+        .filter(|k| !KNOWN_KEYS.contains(&k.as_str()) && !k.starts_with("github_repos_"))
         .collect();
     if !unknown.is_empty() {
         return Err(ConfigError(format!(
@@ -1022,6 +1049,9 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
             unknown.join(", ")
         )));
     }
+
+    let forges = validate_forges(require_list(map, "forges")?)?;
+    let github_repos_by_host = validate_github_repos_by_host(map, &forges)?;
 
     Ok(Config {
         packages: validate_packages(require_list(map, "packages")?)?,
@@ -1092,10 +1122,11 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         hygiene_projects: validate_hygiene_projects(require_list(map, "hygiene_projects")?)?,
         observer: require_observer(map)?,
         planner: require_planner(map)?,
-        forges: validate_forges(require_list(map, "forges")?)?,
+        forges,
         bugzilla_search: require_string(map, "bugzilla_search")?,
         bugzilla_assignees: validate_bugzilla_assignees(require_list(map, "bugzilla_assignees")?)?,
-        github_repos: validate_github_repos(require_list(map, "github_repos")?)?,
+        github_repos: validate_github_repos("github_repos", require_list(map, "github_repos")?)?,
+        github_repos_by_host,
         cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0, u32::MAX as i64)?
             as u32,
         cleanup_usage_items_threshold: require_int(
@@ -1667,13 +1698,14 @@ fn validate_bugzilla_assignees(assignees: Vec<String>) -> Result<Vec<String>, Co
     Ok(entries)
 }
 
-/// Validate the `github_repos` value at config load: every entry
-/// is an `owner/repo` spelling the GitHub source polls. An entry
-/// that is not `owner/repo` can never match a pull request target,
-/// so it fails here, not as a poll that silently selects nothing.
-/// Entries are trimmed, and duplicates are dropped, first-seen
-/// wins (like `forges`).
-fn validate_github_repos(repos: Vec<String>) -> Result<Vec<String>, ConfigError> {
+/// Validate a `github_repos` value at config load (`key` names the
+/// key being validated, so a per-host failure names its key): every
+/// entry is an `owner/repo` spelling the GitHub source polls. An
+/// entry that is not `owner/repo` can never match a pull request
+/// target, so it fails here, not as a poll that silently selects
+/// nothing. Entries are trimmed, and duplicates are dropped,
+/// first-seen wins (like `forges`).
+fn validate_github_repos(key: &str, repos: Vec<String>) -> Result<Vec<String>, ConfigError> {
     let mut entries = Vec::new();
     for repo in &repos {
         let trimmed = repo.trim();
@@ -1688,7 +1720,7 @@ fn validate_github_repos(repos: Vec<String>) -> Result<Vec<String>, ConfigError>
         };
         if !valid {
             return Err(ConfigError(format!(
-                "invalid github_repos entry {repo:?}: expected owner/repo"
+                "invalid {key} entry {repo:?}: expected owner/repo"
             )));
         }
         let entry = trimmed.to_string();
@@ -1697,6 +1729,62 @@ fn validate_github_repos(repos: Vec<String>) -> Result<Vec<String>, ConfigError>
         }
     }
     Ok(entries)
+}
+
+/// Validate the per-host `github_repos_<HOST>` keys at config load:
+/// one key per configured GitHub host, the host spelled the way the
+/// per-host token variables spell it. The default host reads
+/// `github_repos`, never a suffixed key; a key for a host the
+/// `forges` list does not configure fails here, not as a list that
+/// silently polls nothing; two hosts spelling to one key fail here
+/// too. Each list validates exactly as `validate_github_repos`
+/// validates the single list.
+fn validate_github_repos_by_host(
+    map: &serde_yaml::Mapping,
+    forges: &[ForgeEntry],
+) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
+    // The expected key per configured non-default GitHub host.
+    let mut expected: BTreeMap<String, String> = BTreeMap::new();
+    for entry in forges {
+        if entry.forge != "github" {
+            continue;
+        }
+        let host = crate::sources::github::normalize_host(&entry.instance);
+        if host == crate::sources::github::DEFAULT_HOST {
+            continue;
+        }
+        let key = format!("github_repos_{}", crate::sources::host_suffix(&host));
+        if let Some(first) = expected.insert(key.clone(), host.clone()) {
+            return Err(ConfigError(format!(
+                "hosts {first:?} and {host:?} spell the same github_repos key {key:?}"
+            )));
+        }
+    }
+    // A suffixed key for the default host is a mistake: the default
+    // host reads `github_repos`.
+    let default_key = format!(
+        "github_repos_{}",
+        crate::sources::host_suffix(crate::sources::github::DEFAULT_HOST)
+    );
+    if map.get(default_key.as_str()).is_some() {
+        return Err(ConfigError(format!(
+            "key {default_key:?} is unused: the default host reads github_repos, never a suffixed key"
+        )));
+    }
+    let mut by_host = BTreeMap::new();
+    for key in map.keys().map(|k| key_as_str(k)) {
+        if !key.starts_with("github_repos_") {
+            continue;
+        }
+        let Some(host) = expected.get(&key) else {
+            return Err(ConfigError(format!(
+                "key {key:?} names no configured GitHub host; add a github:<host> forges entry or drop the key"
+            )));
+        };
+        let repos = validate_github_repos(&key, require_list(map, &key)?)?;
+        by_host.insert(host.clone(), repos);
+    }
+    Ok(by_host)
 }
 
 /// Validate the `forges` value at config load: every entry must
@@ -2324,6 +2412,75 @@ mod tests {
         assert!(load_config_text("github_repos:\n  - a/b/c\n").is_err());
         assert!(load_config_text("github_repos:\n  - 'a b/c'\n").is_err());
         assert!(load_config_text("github_repos: geckonia/freshcrab\n").is_err());
+    }
+
+    #[test]
+    fn github_repos_per_host() {
+        // A second host reads its own suffixed list; the default
+        // host still reads `github_repos`; a host with no list
+        // polls nothing.
+        let cfg = load_config_text(
+            "forges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - geckonia/freshcrab\ngithub_repos_GHE_EXAMPLE_COM:\n  - geckonia/other\n  - ' geckonia/geectl '\n  - geckonia/other\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.github_repos_for_host("github.com"),
+            vec!["geckonia/freshcrab".to_string()]
+        );
+        // A padded entry is stored trimmed, and a duplicate is
+        // dropped, first-seen wins — the same rule as the single
+        // list.
+        assert_eq!(
+            cfg.github_repos_for_host("ghe.example.com"),
+            vec!["geckonia/other".to_string(), "geckonia/geectl".to_string()]
+        );
+        // A repo listed for host A is never returned for host B.
+        assert!(!cfg
+            .github_repos_for_host("ghe.example.com")
+            .contains(&"geckonia/freshcrab".to_string()));
+        // A host with no list polls nothing, even when the default
+        // list is set: the default list never leaks to a second host.
+        let cfg = load_config_text(
+            "forges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - geckonia/freshcrab\n",
+        )
+        .unwrap();
+        assert!(cfg.github_repos_for_host("ghe.example.com").is_empty());
+    }
+
+    #[test]
+    fn github_repos_per_host_rejects() {
+        // A suffixed key for a host the forges list does not
+        // configure fails: the list would silently poll nothing.
+        assert!(load_config_text(
+            "forges:\n  - github\ngithub_repos_GHE_EXAMPLE_COM:\n  - geckonia/other\n"
+        )
+        .is_err());
+        // A suffixed key for the default host fails: the default
+        // host reads `github_repos`.
+        assert!(load_config_text(
+            "forges:\n  - github\ngithub_repos_GITHUB_COM:\n  - geckonia/other\n"
+        )
+        .is_err());
+        // An invalid entry in a per-host list fails, naming the key.
+        let err = load_config_text(
+            "forges:\n  - github:ghe.example.com\ngithub_repos_GHE_EXAMPLE_COM:\n  - not-a-repo\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.0.contains("github_repos_GHE_EXAMPLE_COM"),
+            "unexpected error: {}",
+            err.0
+        );
+        // Two hosts spelling to one key fail: the key could not
+        // serve both lists.
+        assert!(
+            load_config_text(
+                "forges:\n  - github:a-b.example.com\n  - github:a.b-example.com\ngithub_repos_A_B_EXAMPLE_COM:\n  - geckonia/other\n"
+            )
+            .is_err()
+        );
+        // Any other unknown key still fails.
+        assert!(load_config_text("github_repos_FOO: geckonia/other\n").is_err());
     }
 
     #[test]

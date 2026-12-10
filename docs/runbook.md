@@ -142,6 +142,13 @@ bugzilla_assignees:
 github_repos:
   - geckonia/freshcrab
 
+# A second GitHub host reads its own list from a suffixed key
+# (`github_repos_<HOST>`, the host spelled the way the per-host
+# token variables spell it); a host with no list polls nothing,
+# and a repo listed for one host never polls on another.
+# github_repos_GHE_EXAMPLE_COM:
+#   - geckonia/other-repo
+
 # Maintenance writes go through one Gitea instance, and no config
 # key picks it: pool-host selection is not implemented. The
 # maintenance client uses the single buildable Gitea instance and
