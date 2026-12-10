@@ -796,16 +796,26 @@ pub struct ReviewRecord {
 /// naming follows geectl's scope rule: within one scope (alias, else
 /// plain) a token wins over a Basic pair, and a Basic pair names its
 /// username only when the username and a password source are both
-/// supplied. A half-configured pair names nothing and never falls
-/// through to the plain scope: load resolves a set alias scope
-/// strictly and rejects the half pair. A scope whose token source or
+/// supplied. With no token set, a half-configured pair names nothing
+/// and never falls through to the plain scope: load resolves a set
+/// alias scope strictly and rejects the half pair, and a scope whose
 /// password source is ambiguous — the variable and its file both set —
-/// names nothing too: load rejects the pair instead of resolving it.
-/// The alias scope applies only to a real configured alias: `default`
+/// names nothing too. A set token short-circuits before Basic
+/// validation runs, so with a token set the scope names the token
+/// whatever the Basic pair looks like. A scope whose token source is
+/// ambiguous — the variable and its file both set — names nothing:
+/// load rejects the pair instead of resolving it. The alias scope
+/// applies only to a real configured alias: `default` (in any case)
 /// is the synthesized name for the effective default URL, and a blank
 /// alias names no instance, so geectl reads no `<ALIAS>` variables for
-/// either and only the plain variables apply. Empty when no variable
-/// supplied the credentials: never a guess.
+/// either and only the plain variables apply. A configured alias
+/// spelled `default` shares the synthesized treatment: the alias
+/// string alone cannot tell it apart, so its `..._DEFAULT` variables
+/// are never named by the reference. The plain variables named for a
+/// non-default alias are approximate: at load they apply only when
+/// the alias's URL is the default URL, and the reference cannot know
+/// the URL from the alias alone. Empty when no variable supplied the
+/// credentials: never a guess.
 pub fn credential_ref_for(forge: &str, instance: &str, is_set: &dyn Fn(&str) -> bool) -> String {
     let source = match forge {
         "obs" => obs_credential_source(instance, is_set),
@@ -851,9 +861,12 @@ enum ObsScopeSource {
 /// password source (password or password file) are both supplied.
 /// A username without either is a half-configured pair, a
 /// misconfiguration at load, never a source; a password source
-/// without a username is the same. A token source or a password
-/// source with both its variable and its file set is ambiguous,
-/// a misconfiguration at load too, never a source.
+/// without a username is the same — both only when no token is
+/// set, since a set token short-circuits before Basic validation
+/// runs and the scope names the token. A token source with both
+/// its variable and its file set is ambiguous, a misconfiguration
+/// at load, never a source; a password source with both set is
+/// the same, again only when no token is set.
 fn obs_scope_source(
     apikey_var: &str,
     apikey_file_var: &str,
@@ -884,17 +897,38 @@ fn obs_scope_source(
     }
 }
 
+/// The alias scope that applies for one alias, if any: the alias
+/// trimmed, when it names a real configured alias. `default` — in
+/// any case — is the synthesized name for the effective default
+/// URL, not a configured alias, so geectl reads no `<ALIAS>`
+/// variables for it and only the plain variables apply; a blank
+/// alias names no instance either. Aliases are case-insensitive
+/// for variable purposes (geectl uppercases them, and refuses two
+/// that differ only by case), so `Default` is `default` here.
+/// A configured alias spelled `default` shares the synthesized
+/// treatment: the alias string alone cannot tell it apart, and
+/// its `..._DEFAULT` variables are never named by the reference.
+fn alias_scope(alias: &str) -> Option<&str> {
+    let alias = alias.trim();
+    if alias.is_empty() || alias.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(alias)
+    }
+}
+
 /// The environment-variable name that supplied the OBS credentials
 /// for one instance, in geectl's precedence: the alias scope (token,
 /// else a complete Basic pair), then the plain variables in the same
 /// order — the plain scope applies only when the alias scope carries
-/// nothing at all. The alias scope exists only for a real configured
-/// alias: `default` is the synthesized name for the effective default
-/// URL and a blank alias names no instance, so geectl reads no
-/// `<ALIAS>` variables for either and only the plain variables apply.
+/// nothing at all. The alias scope is `alias_scope` above: only a
+/// real configured alias reads `<ALIAS>` variables. Naming a plain
+/// variable for a non-default alias is approximate: at load the
+/// plain variables apply only when the alias's URL is the default
+/// URL, and this function cannot know the URL from the alias alone.
 /// Empty when none supplied them.
 fn obs_credential_source(alias: &str, is_set: &dyn Fn(&str) -> bool) -> String {
-    if !alias.trim().is_empty() && alias != "default" {
+    if let Some(alias) = alias_scope(alias) {
         let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
             obs_alias_vars(alias);
         match obs_scope_source(
@@ -929,12 +963,15 @@ fn obs_credential_source(alias: &str, is_set: &dyn Fn(&str) -> bool) -> String {
 /// a misconfiguration at load, so the scope names nothing instead of
 /// one of them — and the plain token never applies, since load fails
 /// rather than falling back. The alias token exists only for a real
-/// configured alias: `default` is the synthesized name for the
-/// effective default URL and a blank alias names no instance, so
-/// geectl reads no `<ALIAS>` token variable for either. Empty when
-/// none supplied it.
+/// configured alias (`alias_scope` above): `default` is the
+/// synthesized name for the effective default URL and a blank alias
+/// names no instance, so geectl reads no `<ALIAS>` token variable
+/// for either. Naming a plain token for a non-default alias is
+/// approximate, as for OBS: at load the plain variables apply only
+/// when the alias's URL is the default URL. Empty when none
+/// supplied it.
 fn gitea_credential_source(alias: &str, is_set: &dyn Fn(&str) -> bool) -> String {
-    if !alias.trim().is_empty() && alias != "default" {
+    if let Some(alias) = alias_scope(alias) {
         let (token_var, token_file_var) = gitea_alias_vars(alias);
         if is_set(&token_var) && is_set(&token_file_var) {
             return String::new();
@@ -18490,6 +18527,105 @@ mod tests {
         assert_eq!(
             credential_ref_for("gitea", "", &is_set),
             "gitea::GEECTL_GITEA_TOKEN"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_default_alias_case_is_insignificant() {
+        // Aliases are case-insensitive for variable purposes:
+        // geectl uppercases them into variable names and refuses
+        // two that differ only by case — so `Default` names the
+        // same `..._DEFAULT` variables as `default`, and the alias
+        // scope is skipped for either spelling.
+        let set = [
+            "GEECTL_OBS_USERNAME_DEFAULT",
+            "GEECTL_OBS_USERNAME",
+            "GEECTL_OBS_PASSWORD",
+        ];
+        let is_set = |name: &str| set.contains(&name);
+        for alias in ["Default", "DEFAULT"] {
+            assert_eq!(
+                credential_ref_for("obs", alias, &is_set),
+                format!("obs:{alias}:GEECTL_OBS_USERNAME")
+            );
+        }
+        let set = ["GEECTL_GITEA_TOKEN_DEFAULT", "GEECTL_GITEA_TOKEN"];
+        let is_set = |name: &str| set.contains(&name);
+        for alias in ["Default", "DEFAULT"] {
+            assert_eq!(
+                credential_ref_for("gitea", alias, &is_set),
+                format!("gitea:{alias}:GEECTL_GITEA_TOKEN")
+            );
+        }
+    }
+
+    #[test]
+    fn credential_ref_for_whitespace_padded_alias_is_trimmed() {
+        // The alias scope is decided on the trimmed alias: a
+        // padded `default` is the synthesized default, and a
+        // padded real alias reads its own variables, not
+        // space-padded names that can never be set.
+        let set = ["GEECTL_OBS_USERNAME", "GEECTL_OBS_PASSWORD"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", " default ", &is_set),
+            "obs: default :GEECTL_OBS_USERNAME"
+        );
+        let set = ["GEECTL_OBS_USERNAME_STAGING", "GEECTL_OBS_PASSWORD_STAGING"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", " staging ", &is_set),
+            "obs: staging :GEECTL_OBS_USERNAME_STAGING"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_obs_token_set_names_token_despite_ambiguous_password() {
+        // A set token short-circuits before Basic validation
+        // runs, so an ambiguous password source alongside it is
+        // never a misconfiguration: the scope names the token.
+        let set = [
+            "GEECTL_OBS_APIKEY_STAGING",
+            "GEECTL_OBS_USERNAME_STAGING",
+            "GEECTL_OBS_PASSWORD_STAGING",
+            "GEECTL_OBS_PASSWORD_FILE_STAGING",
+        ];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "staging", &is_set),
+            "obs:staging:GEECTL_OBS_APIKEY_STAGING"
+        );
+        // The same for a half-configured Basic pair: the token
+        // wins and the half pair is never validated.
+        let set = ["GEECTL_OBS_APIKEY_STAGING", "GEECTL_OBS_USERNAME_STAGING"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "staging", &is_set),
+            "obs:staging:GEECTL_OBS_APIKEY_STAGING"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_non_default_alias_plain_var_naming_is_approximate() {
+        // A non-default alias with no alias variables falls
+        // through to the plain variables and names one — but at
+        // load the plain variables apply only when the alias's
+        // URL is the default URL, so for any other URL this names
+        // a variable that never supplied the credentials. The
+        // reference cannot know the URL from the alias alone, so
+        // the naming stays approximate; this pins it as the
+        // current behaviour, not as an exact attribution.
+        let set = ["GEECTL_OBS_USERNAME", "GEECTL_OBS_PASSWORD"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "staging", &is_set),
+            "obs:staging:GEECTL_OBS_USERNAME"
+        );
+        let set = ["GEECTL_GITEA_TOKEN"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("gitea", "staging", &is_set),
+            "gitea:staging:GEECTL_GITEA_TOKEN"
         );
     }
 
