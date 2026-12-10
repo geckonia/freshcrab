@@ -693,7 +693,9 @@ fn stamp_proves_tree(
             let nits = entry
                 .ocr_verdict
                 .as_ref()
-                .map_or(0, |verdict| verdict.findings().len());
+                .expect("a GO-with-nits proof implies a recorded verdict")
+                .findings()
+                .len();
             let reason = if nits == 1 {
                 format!("OCR GO carries 1 nit for {}", entry.package)
             } else {
