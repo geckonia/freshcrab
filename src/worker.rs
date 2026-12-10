@@ -694,6 +694,31 @@ impl<'a> Worker<'a> {
 
     /// Drive one queue entry through the pipeline. See the module docs
     /// for the steps and the dry-run / live boundary.
+    /// Build the per-step progress reporter for `entry`: the
+    /// report is wired to the entry's lock, so a long step keeps
+    /// the lock alive and a re-spawned worker re-verifies the refs
+    /// instead of redoing them. A failed report fails the execution
+    /// (see `UpdateExecutor::execute`); the reporter is dropped
+    /// before the outcome is handled, so the queue borrow ends
+    /// with the call.
+    fn progress_reporter<'b>(
+        &'b self,
+        entry: &'b QueueEntry,
+        queue: &'b mut Queue,
+    ) -> impl FnMut(&str, HandoffProgress) -> Result<(), String> + 'b {
+        move |step: &str, progress: HandoffProgress| {
+            queue
+                .heartbeat_entry(
+                    &entry.package,
+                    Some(step.to_string()),
+                    progress,
+                    now_unix(),
+                    self.dry_run,
+                )
+                .map_err(|e| e.to_string())
+        }
+    }
+
     pub fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
         // Leap entries file maintenance updates, not submit
         // requests: a different lookup, payload, and filing path.
@@ -805,24 +830,7 @@ impl<'a> Worker<'a> {
             }
         };
         // 7. Execute the update steps.
-        // The executor reports progress per step through the store:
-        // the report is wired to the entry's lock, so a long step
-        // keeps the lock alive and a re-spawned worker re-verifies
-        // the refs instead of redoing them. A failed report fails
-        // the execution (see `UpdateExecutor::execute`); the
-        // reporter is dropped before the outcome is handled, so the
-        // queue borrow ends with the call.
-        let mut report = |step: &str, progress: HandoffProgress| {
-            queue
-                .heartbeat_entry(
-                    &entry.package,
-                    Some(step.to_string()),
-                    progress,
-                    now_unix(),
-                    self.dry_run,
-                )
-                .map_err(|e| e.to_string())
-        };
+        let mut report = self.progress_reporter(entry, queue);
         let execution = self
             .executor
             .execute(&plan, self.gateway, self.dry_run, &mut report);
@@ -1089,24 +1097,7 @@ impl<'a> Worker<'a> {
             }
         };
         // 5. Execute the update steps.
-        // The executor reports progress per step through the store:
-        // the report is wired to the entry's lock, so a long step
-        // keeps the lock alive and a re-spawned worker re-verifies
-        // the refs instead of redoing them. A failed report fails
-        // the execution (see `UpdateExecutor::execute`); the
-        // reporter is dropped before the outcome is handled, so the
-        // queue borrow ends with the call.
-        let mut report = |step: &str, progress: HandoffProgress| {
-            queue
-                .heartbeat_entry(
-                    &entry.package,
-                    Some(step.to_string()),
-                    progress,
-                    now_unix(),
-                    self.dry_run,
-                )
-                .map_err(|e| e.to_string())
-        };
+        let mut report = self.progress_reporter(entry, queue);
         let execution = self
             .executor
             .execute(&plan, self.gateway, self.dry_run, &mut report);
