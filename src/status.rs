@@ -208,14 +208,14 @@ pub fn run_status_on_with_search_deadline(
     config_path: &str,
 ) -> Result<String, String> {
     // The review records the per-instance credential-source rows
-    // read: one store read here, so the live loop never re-reads
-    // per instance. A store that cannot be read leaves no
-    // records: the source rows read unknown, and the orphaned
-    // section below carries the store warning.
-    let records: Vec<ReviewRecord> = match Queue::open_read(queue_path) {
-        Ok(queue) => queue.reviews().to_vec(),
-        Err(_) => Vec::new(),
-    };
+    // read: one store read here, held for the live loop, so the
+    // loop never re-reads per instance — and the rows borrow the
+    // held queue's records instead of cloning them into a second
+    // vec. A store that cannot be read leaves no records: the
+    // source rows read unknown, and the orphaned section below
+    // carries the store warning.
+    let queue = Queue::open_read(queue_path).ok();
+    let records: &[ReviewRecord] = queue.as_ref().map_or(&[], |queue| queue.reviews());
     for (alias, reason) in &scan.unscannable {
         eprintln!(
             "status: instance {} unscannable: {}",
