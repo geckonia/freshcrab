@@ -368,6 +368,24 @@ the unknown step with the handoff record attached).
 The daily SR cap counts SRs filed in the local queue file only;
 filings from another host fall outside the cap.
 
+## Report progress with `freshcrab heartbeat`
+
+The live executor reports progress on the item it holds while it
+works it: `freshcrab heartbeat <package-or-reference>` with
+`--step` (one of `branch`, `bump`, `build`, `validate`, `file`,
+`comment`, `request-changes`, `accept`, `follow-up`),
+`--branch-project`, `--gate-stamp-tree`, `--pending-filing`, and
+`--instance`. Report at every step boundary and at least every 10
+minutes inside a long step; a bare heartbeat with no flags is a
+keep-alive that refreshes the progress timestamp only. Heartbeat
+writes are dry-run by default — pass `--live` before `heartbeat`
+to write. The daemon judges liveness on the heartbeat (no
+heartbeat for 30 minutes means stale) and the takeover on the
+content: a lock whose heartbeat continues but whose content is
+unchanged for an hour escalates for human judgment with the frozen
+step and refs in the reason, and is never auto-reclaimed. See the
+progress-signal section in `docs/architecture.md`.
+
 ## Pause via the kill switch
 
 Set `kill_switch: true` in `config.yaml` and restart the container.
