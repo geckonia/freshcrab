@@ -100,10 +100,12 @@ forge and run no timed or threshold cleanup.
 # `gitlab` take an instance; the GitHub label is the host
 # (`github.com` by default, an Enterprise host otherwise) and the
 # GitLab label is the host (`gitlab.com` by default). Any number
-# of GitHub and GitLab hosts per deployment: each host has its own
-# token (`GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`), and
-# discovery reads one source per forge, from the first configured
-# entry for it. A label never contains a colon, so an
+# of GitHub and GitLab hosts per deployment: each host polls with
+# its own token (`GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`),
+# and discovery reads every configured host, one arm per host.
+# The single leg fields carry the primary host's leg: the default
+# host when one is configured, else the first configured host. A
+# label never contains a colon, so an
 # instance whose URL carries a port is addressed by its geectl
 # alias, or by a bare entry. Empty (the default) polls no forge; a
 # newly listed forge or instance is picked up on the next poll
