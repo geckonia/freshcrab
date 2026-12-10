@@ -7763,6 +7763,12 @@ pub struct ActionBudget {
     used_this_run: std::cell::Cell<usize>,
     used_this_run_by_kind: [std::cell::Cell<usize>; 3],
     consecutive_failures: std::cell::Cell<usize>,
+    /// Whether this run already verified the canary of each kind:
+    /// set by the acting stage after its verification re-read, so
+    /// the kind continues to its cap for the rest of the run. A
+    /// fresh budget starts unverified; a kind whose canary never
+    /// verifies stays paused.
+    canary_verified: [std::cell::Cell<bool>; 3],
 }
 
 /// The pacing delay between two posted actions.
@@ -7843,6 +7849,109 @@ impl ActionBudget {
         self.canary_size
     }
 
+    /// Today's action counts from the queue's history: the total
+    /// and the per-kind counts, this UTC day. An unparsable
+    /// timestamp counts as today's, so the cap fails closed, like
+    /// the retention rule keeps unparsable `updated_at`.
+    fn today_counts(&self, queue: &ReviewQueue) -> (usize, [usize; 3]) {
+        let now = now_unix();
+        let day_start = now - (now % 86_400);
+        let mut today = 0;
+        let mut by_kind = [0; 3];
+        for action in queue
+            .entries()
+            .iter()
+            .flat_map(|r| r.action_history.iter())
+            .filter(|a| a.at.parse::<u64>().map_or(true, |ts| ts >= day_start))
+        {
+            today += 1;
+            for kind in [
+                ReviewActionKind::Comment,
+                ReviewActionKind::RequestChanges,
+                ReviewActionKind::FollowUp,
+            ] {
+                if action.action == kind.name() {
+                    by_kind[kind.index()] += 1;
+                }
+            }
+        }
+        (today, by_kind)
+    }
+
+    /// True when the kind's canary is outstanding this UTC day:
+    /// the first `canary_size` actions of the kind already landed
+    /// today, so the kind pauses until a run verifies them. A
+    /// canary size of zero means no canary: the kind never pauses
+    /// on it. The count comes from the queue's action history,
+    /// like the per-day cap.
+    pub fn canary_outstanding(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
+        if self.canary_size == 0 {
+            return false;
+        }
+        let (_, by_kind) = self.today_counts(queue);
+        by_kind[kind.index()] >= self.canary_size
+    }
+
+    /// True when the kind's canary is outstanding and this run
+    /// has not verified it yet: the kind spends nothing further
+    /// until the acting stage's verification re-read marks it
+    /// verified.
+    pub fn canary_pending(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
+        self.canary_outstanding(kind, queue) && !self.canary_verified[kind.index()].get()
+    }
+
+    /// Record this run's verdict on the kind's canary: true when
+    /// the acting stage's verification re-read found every
+    /// canary action landed cleanly, false when any failed. The
+    /// stage sets it from its own verification pass; a fresh
+    /// budget starts unverified.
+    pub fn set_canary_verified(&self, kind: ReviewActionKind, verified: bool) {
+        self.canary_verified[kind.index()].set(verified);
+    }
+
+    /// The kind's canary this UTC day: the first `canary_size`
+    /// actions of the kind in the queue's history, earliest
+    /// first. An unparsable timestamp sorts earliest, so an
+    /// action with no usable time is in the canary rather than
+    /// past it. Empty when the canary size is zero or no action
+    /// of the kind landed today.
+    pub fn canary_actions(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> Vec<CanaryAction> {
+        if self.canary_size == 0 {
+            return Vec::new();
+        }
+        let now = now_unix();
+        let day_start = now - (now % 86_400);
+        let mut actions: Vec<(u64, usize, CanaryAction)> = Vec::new();
+        for record in queue.entries() {
+            for (i, action) in record.action_history.iter().enumerate() {
+                if action.action != kind.name() {
+                    continue;
+                }
+                let at = action.at.parse::<u64>().ok();
+                if at.map_or(true, |ts| ts >= day_start) {
+                    actions.push((
+                        at.unwrap_or(0),
+                        i,
+                        CanaryAction {
+                            instance: record.instance.clone(),
+                            reference: record.reference.clone(),
+                            backend: record.backend.clone(),
+                            id: action.id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        actions.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.2.instance.cmp(&b.2.instance))
+                .then_with(|| a.2.reference.cmp(&b.2.reference))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        actions.truncate(self.canary_size);
+        actions.into_iter().map(|(_, _, action)| action).collect()
+    }
+
     fn from_config_with_delay(config: &Config, delay_ms: u64) -> Self {
         ActionBudget {
             per_run_limit: config.max_review_actions_per_run as usize,
@@ -7866,16 +7975,23 @@ impl ActionBudget {
                 std::cell::Cell::new(0),
             ],
             consecutive_failures: std::cell::Cell::new(0),
+            canary_verified: [
+                std::cell::Cell::new(false),
+                std::cell::Cell::new(false),
+                std::cell::Cell::new(false),
+            ],
         }
     }
 
     /// True when another action of `kind` may be spent: the
     /// kind's per-run and per-day caps and the total per-run
-    /// and per-day caps all still have room. The per-day counts
-    /// come from the queue's action history, this UTC day; an
-    /// unparsable timestamp counts as today's, so the cap fails
-    /// closed, like the retention rule keeps unparsable
-    /// `updated_at`.
+    /// and per-day caps all still have room, and the kind's
+    /// canary — the first `canary_size` actions of the kind per
+    /// UTC day — already verified this run (see
+    /// `canary_pending`). The per-day counts come from the
+    /// queue's action history, this UTC day; an unparsable
+    /// timestamp counts as today's, so the cap fails closed,
+    /// like the retention rule keeps unparsable `updated_at`.
     pub fn can_spend(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
         if self.used_this_run.get() >= self.per_run_limit {
             return false;
@@ -7884,22 +8000,13 @@ impl ActionBudget {
         {
             return false;
         }
-        let now = now_unix();
-        let day_start = now - (now % 86_400);
-        let mut today = 0;
-        let mut today_kind = 0;
-        for action in queue
-            .entries()
-            .iter()
-            .flat_map(|r| r.action_history.iter())
-            .filter(|a| a.at.parse::<u64>().map_or(true, |ts| ts >= day_start))
+        let (today, by_kind) = self.today_counts(queue);
+        if today >= self.per_day_limit
+            || by_kind[kind.index()] >= self.per_kind_day_limits[kind.index()]
         {
-            today += 1;
-            if action.action == kind.name() {
-                today_kind += 1;
-            }
+            return false;
         }
-        today < self.per_day_limit && today_kind < self.per_kind_day_limits[kind.index()]
+        !self.canary_pending(kind, queue)
     }
 
     /// Record a spent action of `kind` (a posted comment,
@@ -7934,6 +8041,132 @@ impl ActionBudget {
 impl Default for ActionBudget {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One canary action: the instance and reference the action
+/// landed on, the backend it landed through, and the server id
+/// the landing recorded — the inputs the verification re-read
+/// checks against the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanaryAction {
+    pub instance: String,
+    pub reference: String,
+    pub backend: String,
+    pub id: String,
+}
+
+/// Verify the kind's canary on one arm (gap 9 leaf 3): while the
+/// canary is outstanding, re-read this arm's canary actions
+/// before the arm acts, and record the verdict on the budget, so
+/// the kind continues to its cap when the canary verifies and
+/// stays paused when it does not. An arm with no canary action
+/// of the kind verifies vacuously: nothing on this arm can hold
+/// the kind back. The check is per arm because the forge reads
+/// are per arm; a failure on one arm never blocks — or unblocks
+/// — another. The pass runs at the start of every arm while the
+/// canary is outstanding, and its outcome overwrites the
+/// budget's verdict for the run, so each arm's spends are gated
+/// by its own verification, not by an earlier arm's.
+#[allow(clippy::too_many_arguments)]
+fn verify_canary(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &Instance,
+    queue: &ReviewQueue,
+    budget: &ActionBudget,
+    kind: ReviewActionKind,
+    acting: &Option<String>,
+) {
+    if !budget.canary_outstanding(kind, queue) {
+        return;
+    }
+    let alias = &instance.alias;
+    let mut verified = true;
+    for action in budget
+        .canary_actions(kind, queue)
+        .into_iter()
+        .filter(|a| a.instance == *alias && a.backend == backend.as_str())
+    {
+        if !verify_canary_action(source, kind, queue, &action, acting) {
+            verified = false;
+            break;
+        }
+    }
+    budget.set_canary_verified(kind, verified);
+    if !verified {
+        eprintln!(
+            "warning: {} canary on {alias} did not verify; pausing {} actions until it does",
+            kind.name(),
+            kind.name()
+        );
+    }
+}
+
+/// True when one canary action verifies against the server: the
+/// record is not escalated, the pull request still reads, and
+/// the server shows the action. A failed read fails closed. A
+/// closed or merged request still verifies: the action landed,
+/// and the close is lifecycle, not a failed landing. A record
+/// that reached terminal verifies without a server read: its
+/// lifecycle is done, and the action in its history landed.
+fn verify_canary_action(
+    source: &dyn PullRequestSource,
+    kind: ReviewActionKind,
+    queue: &ReviewQueue,
+    action: &CanaryAction,
+    acting: &Option<String>,
+) -> bool {
+    let Some(record) = queue.find(&action.instance, &action.reference) else {
+        return false;
+    };
+    if record.status == "escalated" {
+        return false;
+    }
+    if record.status == "terminal" {
+        return true;
+    }
+    let Ok(reference) = action.reference.parse::<PullRequestRef>() else {
+        return false;
+    };
+    let Ok(fresh) = source.show(&reference) else {
+        return false;
+    };
+    match kind {
+        ReviewActionKind::Comment => {
+            let Some(login) = acting.as_deref() else {
+                return false;
+            };
+            match source.comments(&reference) {
+                Ok(comments) => comments
+                    .iter()
+                    .any(|c| c.id.to_string() == action.id && c.author == login),
+                Err(_) => false,
+            }
+        }
+        ReviewActionKind::RequestChanges => {
+            // The recorded id is the reviewer's server-side name
+            // plus the head it was pinned to (`review_action_id`):
+            // no server review id is carried on a review. The
+            // head is not re-checked — reviews carry no revision
+            // of their own, so a push after the review cannot be
+            // told apart from a review that never landed on it.
+            let reviewer = action
+                .id
+                .split_once('@')
+                .map_or(action.id.as_str(), |(reviewer, _)| reviewer);
+            fresh.reviews.iter().any(|r| {
+                r.state == OpinionState::ChangesRequested && reviewer_names(&r.reviewer, reviewer)
+            })
+        }
+        ReviewActionKind::FollowUp => {
+            // No server-side proof of the landed write through
+            // the pull-request source: the successful re-read
+            // above plus the recorded action is the verification.
+            // The write's own intent/reconcile machinery, not
+            // the canary, owns whether the commit landed.
+            true
+        }
     }
 }
 
@@ -8495,6 +8728,19 @@ pub fn comment_on(
     // record, so a flaky `whoami` cannot change the adoption
     // decision mid-arm.
     let acting = acting_login(source, backend, instance);
+    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+    // canary is outstanding, re-read this arm's canary actions
+    // before the loop acts — the kind pauses until they verify
+    // landed cleanly.
+    verify_canary(
+        source,
+        backend,
+        instance,
+        queue,
+        budget,
+        ReviewActionKind::Comment,
+        &acting,
+    );
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
     // takes its targets in that order — effective priority,
@@ -9064,6 +9310,19 @@ pub fn request_changes_on(
     // record, so a flaky `whoami` cannot change the adoption or
     // authority decision mid-arm.
     let acting = acting_login(source, backend, instance);
+    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+    // canary is outstanding, re-read this arm's canary actions
+    // before the loop acts — the kind pauses until they verify
+    // landed cleanly.
+    verify_canary(
+        source,
+        backend,
+        instance,
+        queue,
+        budget,
+        ReviewActionKind::RequestChanges,
+        &acting,
+    );
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
     // takes its targets in that order — effective priority,
@@ -9852,6 +10111,19 @@ pub fn accept_trivial_on(
     // record, so a flaky `whoami` cannot change the adoption
     // decision mid-arm.
     let acting = acting_login(source, backend, instance);
+    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+    // canary is outstanding, re-read this arm's canary actions
+    // before the loop acts — the kind pauses until they verify
+    // landed cleanly.
+    verify_canary(
+        source,
+        backend,
+        instance,
+        queue,
+        budget,
+        ReviewActionKind::Comment,
+        &acting,
+    );
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
     // takes its targets in that order — effective priority,
@@ -10452,6 +10724,19 @@ pub fn follow_up_trivial_on(
     // record, so a flaky `whoami` cannot change the approval
     // decision mid-arm.
     let acting = acting_login(source, backend, instance);
+    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+    // canary is outstanding, re-read this arm's canary actions
+    // before the loop acts — the kind pauses until they verify
+    // landed cleanly.
+    verify_canary(
+        source,
+        backend,
+        instance,
+        queue,
+        budget,
+        ReviewActionKind::FollowUp,
+        &acting,
+    );
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
     // takes its targets in that order — effective priority,
@@ -20758,6 +21043,363 @@ mod tests {
         }
     }
 
+    /// A queue file with three clean records (obs:123/124/125),
+    /// snapshots recorded and classified, for the canary tests.
+    /// Every record carries the binding the comment re-check
+    /// requires: it matches the PR `obs_pr_with_reviews`
+    /// returns.
+    fn comment_queue_three(path: &str) {
+        let live_run = live();
+        {
+            let mut store = Queue::open(path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            for reference in ["obs:123", "obs:124", "obs:125"] {
+                queue.upsert(ReviewRecord::new(
+                    reference,
+                    "default",
+                    "obs",
+                    "bump foo",
+                    "someone",
+                    Some(ReviewBinding {
+                        source_repository: "home:alice/foo".to_string(),
+                        source_commit: Some("srcmd5".to_string()),
+                        target_repository: "devel:foo/foo".to_string(),
+                        target_commit: Some("targetmd5".to_string()),
+                    }),
+                ));
+                queue.set_signal_snapshot(
+                    "default",
+                    reference,
+                    serde_json::to_value(base_snapshot()).unwrap(),
+                );
+            }
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+    }
+
+    /// The comment stage over three clean records, with a canary
+    /// of two: the shared setup for the canary tests below.
+    fn comment_canary_source() -> FakeSource {
+        FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_show("obs:124", Ok(obs_pr_with_reviews(vec![])))
+            .with_show("obs:125", Ok(obs_pr_with_reviews(vec![])))
+    }
+
+    #[test]
+    fn comment_on_pauses_kind_at_canary() {
+        // The canary (gap 9 leaf 3): with K = 2, the first run
+        // posts the two canary comments and pauses the kind —
+        // the third record waits, unposted, until a later run
+        // verifies the canary landed.
+        let path = tmp_path("comment-canary-pause");
+        let live_run = live();
+        comment_queue_three(&path);
+        let ruleset = shipped_ruleset();
+        let source = comment_canary_source();
+        let config = Config {
+            review_canary_size: 2,
+            ..test_config()
+        };
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(report.posted, 2);
+        assert_eq!(source.posted().len(), 2);
+        assert_eq!(report.skipped_other, 1);
+        let actioned = queue
+            .entries()
+            .iter()
+            .filter(|r| r.status == "actioned")
+            .count();
+        assert_eq!(actioned, 2);
+        assert_eq!(
+            queue
+                .entries()
+                .iter()
+                .filter(|r| r.status == "triaged")
+                .count(),
+            1
+        );
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_resumes_kind_after_canary_verifies() {
+        // A later run re-reads the canary: both comments are on
+        // the server, so the kind verifies and the third record
+        // posts.
+        let path = tmp_path("comment-canary-resume");
+        let live_run = live();
+        comment_queue_three(&path);
+        let ruleset = shipped_ruleset();
+        let source = comment_canary_source();
+        let config = Config {
+            review_canary_size: 2,
+            ..test_config()
+        };
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(report.posted, 2);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.skipped_unchanged, 2);
+        assert_eq!(source.posted().len(), 3);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_stays_paused_when_canary_never_verifies() {
+        // A human escalates one canary record: the canary can
+        // never verify cleanly, so the kind stays paused and the
+        // third record still waits on the next run.
+        let path = tmp_path("comment-canary-never");
+        let live_run = live();
+        comment_queue_three(&path);
+        let ruleset = shipped_ruleset();
+        let source = comment_canary_source();
+        let config = Config {
+            review_canary_size: 2,
+            ..test_config()
+        };
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(report.posted, 2);
+        queue.escalate("default", "obs:123", "human look", None, "fp");
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(source.posted().len(), 2);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_request_changes_checks_the_review() {
+        // The canary verification for request-changes (gap 9 leaf
+        // 3): the recorded review — reviewer plus pinned head —
+        // must be visible on the server as changes-requested, or
+        // the kind stays paused.
+        let path = tmp_path("canary-verify-request-changes");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "request-changes",
+            "user freshcrab@srcmd5",
+            "fp0"
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::ChangesRequested,
+            )])),
+        );
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::RequestChanges,
+            &acting,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_request_changes_stays_paused_without_the_review() {
+        // The same canary, but the server shows no
+        // changes-requested review by the recorded reviewer: the
+        // kind stays paused.
+        let path = tmp_path("canary-verify-request-changes-missing");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "request-changes",
+            "user freshcrab@srcmd5",
+            "fp0"
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::RequestChanges,
+            &acting,
+        );
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_reads_the_request() {
+        // The canary verification for follow-up: no server-side
+        // proof of the landed write exists through the
+        // pull-request source, so the successful re-read plus the
+        // recorded action is the verification.
+        let path = tmp_path("canary-verify-follow-up");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        assert!(queue.record_action("default", "obs:123", "follow-up", "r123", "fp0"));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::FollowUp,
+            &acting,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_stays_paused_on_a_failed_read() {
+        // The same canary, but the re-read fails: the kind stays
+        // paused — a failed read fails closed, never verified.
+        let path = tmp_path("canary-verify-follow-up-unread");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        assert!(queue.record_action("default", "obs:123", "follow-up", "r123", "fp0"));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_fail_show_on_call(1);
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::FollowUp,
+            &acting,
+        );
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
     #[test]
     fn comment_on_posts_once_then_skips() {
         let path = tmp_path("comment-once");
@@ -26520,6 +27162,9 @@ mod tests {
         queue.upsert(record);
         queue.save(&live_run).unwrap();
         let budget = ActionBudget::for_tests();
+        // The canary is verified in this scenario: the test pins
+        // the day cap, not the canary pause.
+        budget.set_canary_verified(ReviewActionKind::Comment, true);
         assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
         // One more today reaches the cap.
         queue.record_action("default", "obs:123", "comment", "100", "fp100");
@@ -26576,6 +27221,9 @@ mod tests {
         queue.upsert(record);
         queue.save(&live_run).unwrap();
         let budget = ActionBudget::for_tests();
+        // The canary is verified in this scenario, so the refusal
+        // below must come from the cap, not the canary pause.
+        budget.set_canary_verified(ReviewActionKind::Comment, true);
         assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -26608,6 +27256,10 @@ mod tests {
         queue.upsert(record);
         queue.save(&live_run).unwrap();
         let budget = ActionBudget::for_tests();
+        // The canary is verified in this scenario, so the refusal
+        // below must come from the per-kind day cap, not the
+        // canary pause.
+        budget.set_canary_verified(ReviewActionKind::Comment, true);
         assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
         assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
         assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
@@ -26704,6 +27356,134 @@ mod tests {
         // The default budget carries the current constants.
         let budget = ActionBudget::for_tests();
         assert_eq!(budget.canary_size(), 3);
+    }
+
+    #[test]
+    fn action_budget_canary_pauses_until_verified() {
+        // The canary (gap 9 leaf 3): with K = 2, two comments
+        // today pause the kind until the run verifies them; the
+        // other kinds keep their room, and the kind resumes once
+        // the stage marks the canary verified.
+        let config = Config {
+            review_canary_size: 2,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let path = tmp_path("budget-canary-pause");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.save(&live_run).unwrap();
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(queue.record_action("default", "obs:123", "comment", "c0", "fp0"));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(queue.record_action("default", "obs:123", "comment", "c1", "fp1"));
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        budget.set_canary_verified(ReviewActionKind::Comment, true);
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_canary_zero_size_never_pauses() {
+        // A canary size of zero means no canary: the kind never
+        // pauses on it, however many actions of the kind landed
+        // today.
+        let config = Config {
+            review_canary_size: 0,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let path = tmp_path("budget-canary-zero");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.save(&live_run).unwrap();
+        for i in 0..5 {
+            assert!(queue.record_action(
+                "default",
+                "obs:123",
+                "comment",
+                &format!("c{i}"),
+                &format!("fp{i}")
+            ));
+        }
+        assert!(!budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_canary_actions_are_the_first_of_the_kind_today() {
+        // The canary is the first K actions of the kind this UTC
+        // day, earliest first: yesterday's actions and later
+        // kinds never join it, and an unparsable timestamp sorts
+        // earliest, so an action with no usable time is in the
+        // canary rather than past it.
+        let config = Config {
+            review_canary_size: 2,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let path = tmp_path("budget-canary-first");
+        let live_run = live();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let day_start = now - (now % 86_400);
+        let mut record = review_record("obs:123");
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "old".to_string(),
+            at: (day_start - 1).to_string(),
+            fingerprint: "fp-old".to_string(),
+        });
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "bad-time".to_string(),
+            at: "not-a-timestamp".to_string(),
+            fingerprint: "fp-bad".to_string(),
+        });
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "c0".to_string(),
+            at: now.to_string(),
+            fingerprint: "fp0".to_string(),
+        });
+        record.action_history.push(ReviewAction {
+            action: "request-changes".to_string(),
+            id: "r0".to_string(),
+            at: now.to_string(),
+            fingerprint: "req0".to_string(),
+        });
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "c1".to_string(),
+            at: now.to_string(),
+            fingerprint: "fp1".to_string(),
+        });
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let canary = budget.canary_actions(ReviewActionKind::Comment, &queue);
+        assert_eq!(canary.len(), 2);
+        assert_eq!(canary[0].id, "bad-time");
+        assert_eq!(canary[1].id, "c0");
+        let request_canary = budget.canary_actions(ReviewActionKind::RequestChanges, &queue);
+        assert_eq!(request_canary.len(), 1);
+        assert_eq!(request_canary[0].id, "r0");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     fn review_record(reference: &str) -> ReviewRecord {
