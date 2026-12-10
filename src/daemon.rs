@@ -344,13 +344,14 @@ pub fn ingest_poll_items(
         config,
         complete_polls,
         dry_run,
-        &|name: &str| std::env::var_os(name).is_some(),
+        &|name: &str| crate::sources::env_token(name).is_some(),
     )
 }
 
 /// The injectable half of `ingest_poll_items`: `vars` reports
-/// whether a variable is set, so tests pin the credential
-/// reference with a canned map instead of the process environment.
+/// whether a variable supplies a credential value (non-blank after
+/// trimming), so tests pin the credential reference with a canned
+/// map instead of the process environment.
 fn ingest_poll_items_with_vars(
     review: &mut ReviewQueue,
     items: &[SourceItem],

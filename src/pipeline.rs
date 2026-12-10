@@ -1703,8 +1703,30 @@ fn github_discovery_source<'a>(
     http: &'a dyn crate::http::HttpClient,
     config: &Config,
 ) -> Option<GitHubSource<'a>> {
+    github_discovery_source_with(http, config, &env_token)
+}
+
+/// The injectable half of `github_discovery_source`: `read` is the
+/// token reader — production passes the process environment — so
+/// tests pin the per-host variable with a canned map instead of
+/// the process environment. The token is the host's own variable:
+/// the plain variable on the default host, the host-suffixed
+/// variable otherwise — the same variable the daemon poll and the
+/// credential reference read, so a second host never polls on the
+/// plain token.
+fn github_discovery_source_with<'a>(
+    http: &'a dyn crate::http::HttpClient,
+    config: &Config,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<GitHubSource<'a>> {
     let entry = config.forges.iter().find(|entry| entry.forge == "github")?;
-    let token = env_token("GITHUB_TOKEN");
+    let host = crate::sources::github::normalize_host(&entry.instance);
+    let var = crate::sources::token_var_for_host(
+        "GITHUB_TOKEN",
+        crate::sources::github::DEFAULT_HOST,
+        &host,
+    );
+    let token = read(&var);
     Some(GitHubSource::new(
         http,
         &entry.instance,
@@ -1721,8 +1743,27 @@ fn gitlab_discovery_source<'a>(
     http: &'a dyn crate::http::HttpClient,
     config: &Config,
 ) -> Option<GitLabSource<'a>> {
+    gitlab_discovery_source_with(http, config, &env_token)
+}
+
+/// The injectable half of `gitlab_discovery_source`: `read` is the
+/// token reader — production passes the process environment — so
+/// tests pin the per-host variable with a canned map instead of
+/// the process environment. The token is the host's own variable,
+/// as for GitHub above.
+fn gitlab_discovery_source_with<'a>(
+    http: &'a dyn crate::http::HttpClient,
+    config: &Config,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<GitLabSource<'a>> {
     let entry = config.forges.iter().find(|entry| entry.forge == "gitlab")?;
-    let token = env_token("GITLAB_TOKEN");
+    let host = crate::sources::gitlab::normalize_host(&entry.instance);
+    let var = crate::sources::token_var_for_host(
+        "GITLAB_TOKEN",
+        crate::sources::gitlab::DEFAULT_HOST,
+        &host,
+    );
+    let token = read(&var);
     Some(GitLabSource::new(http, &entry.instance, token))
 }
 
@@ -4767,6 +4808,88 @@ mod discovery_tests {
                     {"iid": 9, "project_id": 42, "title": "third", "state": "opened", "author": {"username": "octocat"}, "assignees": [], "reviewers": [{"username": "carol"}], "references": {"short": "!9", "relative": "!9", "full": "group/project!9"}}
                 ]"#,
             )
+    }
+
+    #[test]
+    fn github_discovery_source_reads_the_per_host_token() {
+        // A second host reads its own variable, never the plain
+        // token — the plain token serves the default host only.
+        let http = FakeHttpClient::new();
+        let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "github".to_string(),
+                instance: "ghe.example.com".to_string(),
+            }],
+            github_repos: vec!["geckonia/freshcrab".to_string()],
+            ..Config::default()
+        };
+        let read = |name: &str| {
+            [("GITHUB_TOKEN_GHE_EXAMPLE_COM", "per-host-token")]
+                .iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        };
+        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        assert!(source.is_configured());
+        // Only the plain token set: the second host carries no
+        // token, so the source builds unconfigured.
+        let read = |name: &str| {
+            [("GITHUB_TOKEN", "plain-token")]
+                .iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        };
+        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        assert!(!source.is_configured());
+    }
+
+    #[test]
+    fn github_discovery_source_reads_the_plain_token_on_the_default_host() {
+        let http = FakeHttpClient::new();
+        let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "github".to_string(),
+                instance: "github.com".to_string(),
+            }],
+            github_repos: vec!["geckonia/freshcrab".to_string()],
+            ..Config::default()
+        };
+        let read = |name: &str| {
+            [("GITHUB_TOKEN", "plain-token")]
+                .iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        };
+        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        assert!(source.is_configured());
+    }
+
+    #[test]
+    fn gitlab_discovery_source_reads_the_per_host_token() {
+        let http = FakeHttpClient::new();
+        let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "gitlab".to_string(),
+                instance: "gitlab.example.org".to_string(),
+            }],
+            ..Config::default()
+        };
+        let read = |name: &str| {
+            [("GITLAB_TOKEN_GITLAB_EXAMPLE_ORG", "per-host-token")]
+                .iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        };
+        let source = gitlab_discovery_source_with(&http, &config, &read).unwrap();
+        assert!(source.is_configured());
+        let read = |name: &str| {
+            [("GITLAB_TOKEN", "plain-token")]
+                .iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        };
+        let source = gitlab_discovery_source_with(&http, &config, &read).unwrap();
+        assert!(!source.is_configured());
     }
 
     #[test]

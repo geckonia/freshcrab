@@ -265,7 +265,8 @@ use crate::sources::ForgeKind;
 use crate::target::Target;
 use geectl::auth::{
     gitea_alias_vars, obs_alias_vars, same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth,
-    GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR, OBS_APIKEY_FILE_VAR, OBS_APIKEY_VAR, OBS_USERNAME_VAR,
+    GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR, OBS_APIKEY_FILE_VAR, OBS_APIKEY_VAR,
+    OBS_PASSWORD_FILE_VAR, OBS_PASSWORD_VAR, OBS_USERNAME_VAR,
 };
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
@@ -787,12 +788,18 @@ pub struct ReviewRecord {
 /// `gitea` | `github` | `gitlab` — any other forge names no source;
 /// `instance` is the geectl alias
 /// (OBS/Gitea) or the normalized host (GitHub/GitLab). `is_set`
-/// reports whether a variable is set — production passes the process
-/// environment, tests pass a canned map — so the source names the
-/// variable that supplied the credentials, never the value. The
-/// naming follows geectl's precedence: alias variables win when set,
-/// else the plain variables; a token wins over a Basic pair. Empty
-/// when no variable supplied the credentials: never a guess.
+/// reports whether a variable supplies a credential value — non-blank
+/// after trimming, the way `env_token` reads tokens and geectl
+/// validates Basic fields — production passes that predicate over the
+/// process environment, tests pass a canned map — so the source names
+/// the variable that supplied the credentials, never the value. The
+/// naming follows geectl's scope rule: within one scope (alias, else
+/// plain) a token wins over a Basic pair, and a Basic pair names its
+/// username only when the username and a password source are both
+/// supplied. A half-configured pair names nothing and never falls
+/// through to the plain scope: load resolves a set alias scope
+/// strictly and rejects the half pair. Empty when no variable
+/// supplied the credentials: never a guess.
 pub fn credential_ref_for(forge: &str, instance: &str, is_set: &dyn Fn(&str) -> bool) -> String {
     let source = match forge {
         "obs" => obs_credential_source(instance, is_set),
@@ -818,27 +825,80 @@ pub fn credential_ref_for(forge: &str, instance: &str, is_set: &dyn Fn(&str) -> 
     }
 }
 
-/// The environment-variable name that supplied the OBS credentials
-/// for one instance, in geectl's precedence: the alias token
-/// (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`), then the alias username
-/// (`GEECTL_OBS_USERNAME_<ALIAS>`), then the plain variables in
-/// the same order. Empty when none supplied them.
-fn obs_credential_source(alias: &str, is_set: &dyn Fn(&str) -> bool) -> String {
-    let (username_var, _password_var, _password_file_var, apikey_var, apikey_file_var) =
-        obs_alias_vars(alias);
-    for var in [
-        apikey_var,
-        apikey_file_var,
-        username_var,
-        OBS_APIKEY_VAR.to_string(),
-        OBS_APIKEY_FILE_VAR.to_string(),
-        OBS_USERNAME_VAR.to_string(),
-    ] {
-        if is_set(&var) {
-            return var;
-        }
+/// What one OBS credential scope (one alias's variables, or the
+/// plain variables) supplies: the variable that supplied the
+/// credentials, or nothing when the scope carries no usable
+/// variable — or carries a half-configured Basic pair, which load
+/// rejects instead of resolving, so the scope names nothing and the
+/// plain scope never applies (geectl resolves a set alias scope
+/// strictly; the plain variables are not a fallback for it).
+enum ObsScopeSource {
+    Named(String),
+    Misconfigured,
+    Unset,
+}
+
+/// The source one OBS credential scope supplies, in geectl's
+/// within-scope precedence: a token wins over a Basic pair, and a
+/// Basic pair names its username only when the username and a
+/// password source (password or password file) are both supplied.
+/// A username without either is a half-configured pair, a
+/// misconfiguration at load, never a source; a password source
+/// without a username is the same.
+fn obs_scope_source(
+    apikey_var: &str,
+    apikey_file_var: &str,
+    username_var: &str,
+    password_var: &str,
+    password_file_var: &str,
+    is_set: &dyn Fn(&str) -> bool,
+) -> ObsScopeSource {
+    if is_set(apikey_var) {
+        return ObsScopeSource::Named(apikey_var.to_string());
     }
-    String::new()
+    if is_set(apikey_file_var) {
+        return ObsScopeSource::Named(apikey_file_var.to_string());
+    }
+    match (
+        is_set(username_var),
+        is_set(password_var) || is_set(password_file_var),
+    ) {
+        (true, true) => ObsScopeSource::Named(username_var.to_string()),
+        (false, false) => ObsScopeSource::Unset,
+        _ => ObsScopeSource::Misconfigured,
+    }
+}
+
+/// The environment-variable name that supplied the OBS credentials
+/// for one instance, in geectl's precedence: the alias scope (token,
+/// else a complete Basic pair), then the plain variables in the same
+/// order — the plain scope applies only when the alias scope carries
+/// nothing at all. Empty when none supplied them.
+fn obs_credential_source(alias: &str, is_set: &dyn Fn(&str) -> bool) -> String {
+    let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+        obs_alias_vars(alias);
+    match obs_scope_source(
+        &apikey_var,
+        &apikey_file_var,
+        &username_var,
+        &password_var,
+        &password_file_var,
+        is_set,
+    ) {
+        ObsScopeSource::Named(source) => source,
+        ObsScopeSource::Misconfigured => String::new(),
+        ObsScopeSource::Unset => match obs_scope_source(
+            OBS_APIKEY_VAR,
+            OBS_APIKEY_FILE_VAR,
+            OBS_USERNAME_VAR,
+            OBS_PASSWORD_VAR,
+            OBS_PASSWORD_FILE_VAR,
+            is_set,
+        ) {
+            ObsScopeSource::Named(source) => source,
+            _ => String::new(),
+        },
+    }
 }
 
 /// The environment-variable name that supplied the Gitea token for
@@ -4517,13 +4577,14 @@ pub fn discover_on(
         own_filings,
         queue,
         dry_run,
-        &|name: &str| std::env::var_os(name).is_some(),
+        &|name: &str| crate::sources::env_token(name).is_some(),
     )
 }
 
 /// The injectable half of `discover_on`: `vars` reports whether a
-/// variable is set, so tests pin the credential reference with a
-/// canned map instead of the process environment.
+/// variable supplies a credential value (non-blank after trimming),
+/// so tests pin the credential reference with a canned map instead
+/// of the process environment.
 // The function takes its inputs flat; the injected variable lookup
 // pushes this one past clippy's argument count.
 #[allow(clippy::too_many_arguments)]
@@ -18214,8 +18275,12 @@ mod tests {
     #[test]
     fn credential_ref_for_obs_alias_username_beats_plain_apikey() {
         // The alias variables form the set geectl resolves from: a
-        // set alias username wins over a plain token.
-        let set = ["GEECTL_OBS_USERNAME_STAGING", "GEECTL_OBS_APIKEY"];
+        // complete alias Basic pair wins over a plain token.
+        let set = [
+            "GEECTL_OBS_USERNAME_STAGING",
+            "GEECTL_OBS_PASSWORD_STAGING",
+            "GEECTL_OBS_APIKEY",
+        ];
         let is_set = |name: &str| set.contains(&name);
         assert_eq!(
             credential_ref_for("obs", "staging", &is_set),
@@ -18237,12 +18302,59 @@ mod tests {
             credential_ref_for("obs", "default", &is_set),
             "obs:default:GEECTL_OBS_APIKEY_FILE"
         );
-        let set = ["GEECTL_OBS_USERNAME"];
+        let set = ["GEECTL_OBS_USERNAME", "GEECTL_OBS_PASSWORD"];
         let is_set = |name: &str| set.contains(&name);
         assert_eq!(
             credential_ref_for("obs", "default", &is_set),
             "obs:default:GEECTL_OBS_USERNAME"
         );
+    }
+
+    #[test]
+    fn credential_ref_for_obs_half_configured_pair_names_nothing() {
+        // A username without a password source is a
+        // misconfiguration at load, never a source; a password
+        // source without a username is the same.
+        let set = ["GEECTL_OBS_USERNAME_STAGING"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(credential_ref_for("obs", "staging", &is_set), "");
+        let set = ["GEECTL_OBS_PASSWORD_STAGING"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(credential_ref_for("obs", "staging", &is_set), "");
+        // A password file is a password source too: the pair is
+        // complete and names the username.
+        let set = ["GEECTL_OBS_USERNAME", "GEECTL_OBS_PASSWORD_FILE"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "default", &is_set),
+            "obs:default:GEECTL_OBS_USERNAME"
+        );
+    }
+
+    #[test]
+    fn credential_ref_for_obs_alias_half_pair_does_not_fall_back_to_plain() {
+        // The alias scope resolves strictly: a half-configured
+        // alias pair is a load error, so the plain token never
+        // applies and the reference is empty, never a guess.
+        let set = ["GEECTL_OBS_USERNAME_STAGING", "GEECTL_OBS_APIKEY"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(credential_ref_for("obs", "staging", &is_set), "");
+    }
+
+    #[test]
+    fn credential_ref_for_blank_var_supplies_nothing() {
+        // A variable present but blank supplies no credentials:
+        // the predicate mirrors `env_token`, which trims and
+        // rejects empty values.
+        let values = [("GITHUB_TOKEN", "   "), ("GEECTL_OBS_USERNAME", "")];
+        let is_set = |name: &str| {
+            values
+                .iter()
+                .find(|(var, _)| *var == name)
+                .is_some_and(|(_, value)| !value.trim().is_empty())
+        };
+        assert_eq!(credential_ref_for("github", "github.com", &is_set), "");
+        assert_eq!(credential_ref_for("obs", "default", &is_set), "");
     }
 
     #[test]
@@ -18385,7 +18497,7 @@ mod tests {
             "bump foo",
             "devel:foo/foo",
         )]);
-        let set = ["GEECTL_OBS_USERNAME"];
+        let set = ["GEECTL_OBS_USERNAME", "GEECTL_OBS_PASSWORD"];
         let is_set = |name: &str| set.contains(&name);
         let report = discover_on_with_vars(
             &source,
@@ -18429,7 +18541,7 @@ mod tests {
                 None,
             )),
         );
-        let set = ["GEECTL_OBS_USERNAME"];
+        let set = ["GEECTL_OBS_USERNAME", "GEECTL_OBS_PASSWORD"];
         let is_set = |name: &str| set.contains(&name);
         let report = discover_on_with_vars(
             &source,
