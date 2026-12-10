@@ -121,6 +121,11 @@ pub struct SubmitterReport {
     /// deferrals in `forwards_skipped`, so cap exhaustion is
     /// visible in the counts.
     pub forwards_cap_stopped: usize,
+    /// Forward evaluations held in testing mode (work is real,
+    /// nothing filed): counted apart from `forwards_skipped`, so
+    /// a held forward is visible in the counts instead of
+    /// vanishing into a silent return.
+    pub forwards_held: usize,
     /// Per-entry outcomes, for the pipeline report: the dispatcher
     /// records every handed-off entry as `pending-filing`, so
     /// without these the stdout JSON would keep reporting filed
@@ -1250,19 +1255,34 @@ fn run_forward_evaluations(
         // cannot judge maintainership, so no forward is evaluated.
         return Ok(());
     };
-    // Testing mode holds the forwards too: a testing run files
-    // nothing, and a forward is a filing. The records stay DUE for
-    // the next cycle — evaluation itself waits with them. Dry-run
-    // plans, never holds: in dry-run nothing files, so the hold has
-    // nothing to withhold.
-    if dry_run.live() && testing {
-        eprintln!("submitter: forward evaluations held in testing mode");
-        return Ok(());
-    }
     // Collect the candidates first: evaluation mutates the queue,
-    // so the iteration cannot borrow it.
+    // so the iteration cannot borrow it — and the testing hold
+    // below counts them without evaluating any.
     let now = now_unix();
     let candidates = forward_candidates(queue, instance, now);
+    // Testing mode holds the forwards too: a testing run files
+    // nothing, and a forward is a filing. The records stay DUE for
+    // the next cycle — evaluation itself waits with them, so each
+    // held candidate is counted and recorded per record instead of
+    // vanishing into a silent return. Dry-run plans, never holds:
+    // in dry-run nothing files, so the hold has nothing to withhold.
+    if dry_run.live() && testing {
+        for candidate in &candidates {
+            report.forwards_held += 1;
+            report.outcomes.push(SubmitterEntryOutcome {
+                package: candidate.package.clone(),
+                outcome: "held".to_string(),
+                reason: "testing mode: forward held for human review".to_string(),
+                sr_id: None,
+                forward: true,
+            });
+        }
+        eprintln!(
+            "submitter: {} forward evaluation(s) held in testing mode",
+            report.forwards_held
+        );
+        return Ok(());
+    }
     for candidate in candidates {
         report.forwards_evaluated += 1;
         match evaluate_forward_for_record(
@@ -2827,7 +2847,11 @@ mod tests {
     fn testing_run_holds_forward_evaluations() {
         let dry = live();
         let mut queue = test_queue();
-        queue.reviews_mut().push(forward_record());
+        // A DUE record: the hold must leave the verdict and the
+        // retry untouched — the record is re-evaluated live.
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        queue.reviews_mut().push(record);
         let mut gateway = forward_gateway();
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
@@ -2842,6 +2866,17 @@ mod tests {
         .expect("submitter run");
         assert_eq!(report.forwards_evaluated, 0);
         assert_eq!(report.forwards_filed, 0);
+        // The held evaluation is counted and recorded per record:
+        // a testing run must not swallow it into a silent return.
+        assert_eq!(report.forwards_held, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "held");
+        assert_eq!(
+            report.outcomes[0].reason,
+            "testing mode: forward held for human review"
+        );
+        assert!(report.outcomes[0].forward);
         let record = queue
             .reviews()
             .iter()
@@ -2851,6 +2886,11 @@ mod tests {
         // with it instead of filing in testing mode.
         assert_eq!(record.status, "open");
         assert!(!record.self_filed);
+        // The verdict and the retry survive the hold untouched:
+        // stamping or deferring here would break the live run's
+        // held-then-live path.
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+        assert!(record.submitter_retry_after.is_none());
     }
 
     #[test]

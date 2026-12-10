@@ -115,7 +115,7 @@ fn fold_submitter_report(
     // submitter counts them apart from `forwards_skipped`: the
     // totals show cap exhaustion instead of folding it into skips.
     report.cap_stopped += submitter.forwards_cap_stopped;
-    report.held += submitter.direct_held;
+    report.held += submitter.direct_held + submitter.forwards_held;
     report.escalated += submitter.escalated;
     for outcome in &submitter.outcomes {
         let mapped = crate::dispatcher::DispatchEntryOutcome {
@@ -1252,7 +1252,7 @@ pub fn run_pipeline_once(
         submitter_report.direct_planned + submitter_report.forwards_planned,
         submitter_report.direct_skipped + submitter_report.forwards_skipped,
         submitter_report.forwards_cap_stopped,
-        submitter_report.direct_held
+        submitter_report.direct_held + submitter_report.forwards_held
     );
     // The one-shot path prints this report and fails the run
     // on a save failure: the flag rides the stdout JSON so a
@@ -5510,6 +5510,7 @@ mod gate_tests {
             forwards_planned: 0,
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
+            forwards_held: 0,
             outcomes: vec![
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
@@ -5612,6 +5613,7 @@ mod gate_tests {
             forwards_planned: 0,
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
+            forwards_held: 0,
             outcomes: vec![crate::submitter::SubmitterEntryOutcome {
                 package: "foo".to_string(),
                 outcome: "held".to_string(),
@@ -5633,6 +5635,73 @@ mod gate_tests {
             .expect("foo outcome");
         assert_eq!(foo.outcome, "held");
         assert_eq!(foo.sr_id, None);
+    }
+
+    #[test]
+    fn fold_submitter_report_counts_held_forwards() {
+        // A held forward is appended as a forward row (never
+        // replacing a dispatch row for the package) and counts in
+        // held alongside the held direct filings.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 1,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            held: 0,
+            cap_remaining: 10,
+            outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
+                package: "foo".to_string(),
+                outcome: "pending-filing".to_string(),
+                reason: "submit request ready to file".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 0,
+            direct_planned: 0,
+            direct_skipped: 0,
+            direct_held: 0,
+            forwards_evaluated: 0,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            forwards_cap_stopped: 0,
+            forwards_held: 1,
+            outcomes: vec![crate::submitter::SubmitterEntryOutcome {
+                package: "bar".to_string(),
+                outcome: "held".to_string(),
+                reason: "testing mode: forward held for human review".to_string(),
+                sr_id: None,
+                forward: true,
+            }],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 10);
+        assert_eq!(report.held, 1);
+        assert_eq!(report.outcomes.len(), 2);
+        let bar = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "bar")
+            .expect("bar outcome");
+        assert_eq!(bar.outcome, "held");
+        assert!(
+            bar.forward,
+            "the held forward keeps its marker through the fold"
+        );
+        // The direct row is untouched: a forward never replaces it.
+        let foo = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "foo")
+            .expect("foo outcome");
+        assert_eq!(foo.outcome, "pending-filing");
+        assert!(!foo.forward);
     }
 
     #[test]
@@ -5691,6 +5760,7 @@ mod gate_tests {
             forwards_planned: 0,
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
+            forwards_held: 0,
             outcomes: vec![crate::submitter::SubmitterEntryOutcome {
                 package: "foo".to_string(),
                 outcome: "skipped".to_string(),
@@ -5740,6 +5810,7 @@ mod gate_tests {
             forwards_planned: 0,
             forwards_skipped: 0,
             forwards_cap_stopped: 2,
+            forwards_held: 0,
             outcomes: vec![
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
@@ -5810,6 +5881,7 @@ mod gate_tests {
             forwards_planned: 0,
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
+            forwards_held: 0,
             outcomes: vec![
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
