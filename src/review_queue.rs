@@ -4916,11 +4916,179 @@ fn discover_on_with_vars(
     report
 }
 
+/// Re-check the Bugzilla records the poll no longer lists, by id:
+/// the retirement leg the sweep cannot run. The sweep retires a bug
+/// only when its poll ran completely; a truncated poll (over the
+/// poll limit, or a page cap) never sweeps, so a closed or
+/// reassigned bug would sit open until the set shrinks below the
+/// limit. This arm reads each open bug record directly through the
+/// Bugzilla by-id read and retires it on fresh server state —
+/// closed, reassigned away from every watched assignee, or out of
+/// the watch scope — and refreshes the Bugzilla status of a bug
+/// still open. It never retires on a failed read (a failed read
+/// counts unresolved and leaves the record as it is), and it never
+/// touches a human-decided record (a human decision is final, the
+/// same defense in depth as the sweep) or a record already
+/// terminal (the poll upsert re-opens one the server lists again).
+/// Out-of-quicksearch alone does not retire here: the by-id read
+/// cannot tell whether the quicksearch still matches the bug, so
+/// that case stays with the sweep on complete polls. A bug the
+/// caller cannot see reads 404 under the poll's visibility (the
+/// same key), so it retires like any other absence.
+/// Returns `None` when bugwarden is not configured: the arm does
+/// not run, and there is no report to fold in. The queue is saved
+/// after the re-check (DryRun-guarded); on a failed save the
+/// pending notifications are discarded and the error is returned,
+/// like the arms driver.
+pub(crate) fn discover_bugwarden(
+    http: &dyn crate::http::HttpClient,
+    config: &Config,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    api_key: Option<String>,
+) -> Result<Option<InstanceReport>, ReviewQueueError> {
+    use crate::sources::bugwarden::{is_open_status, BugwardenSource, BUGZILLA_HOST};
+    let mut report = InstanceReport {
+        alias: BUGZILLA_HOST.to_string(),
+        url: format!("https://{BUGZILLA_HOST}"),
+        backend: "bugwarden".to_string(),
+        ..InstanceReport::default()
+    };
+    if config.bugzilla_search.trim().is_empty() || config.bugzilla_assignees.is_empty() {
+        return Ok(None);
+    }
+    let source = BugwardenSource::new(
+        http,
+        &config.bugzilla_search,
+        &config.bugzilla_assignees,
+        api_key,
+    );
+    // The records to re-check: open bug records on this host. The
+    // list is collected up front: the re-check mutates the queue
+    // as it goes, and iterating the live entries would borrow
+    // against those mutations.
+    let recheck: Vec<(String, String)> = queue
+        .entries()
+        .iter()
+        .filter(|r| {
+            r.backend == "bugwarden"
+                && r.instance == BUGZILLA_HOST
+                && r.status != "terminal"
+                && r.human_decision.is_none()
+        })
+        .map(|r| (r.instance.clone(), r.reference.clone()))
+        .collect();
+    report.searched = recheck.len();
+    for (instance, reference) in recheck {
+        let id = match reference
+            .strip_prefix("bugzilla:")
+            .and_then(|text| text.parse::<u64>().ok())
+        {
+            Some(id) => id,
+            None => {
+                report.unresolved += 1;
+                eprintln!(
+                    "warning: cannot parse stored bug ref {reference:?} on {instance}: no bug id; leaving it as is"
+                );
+                continue;
+            }
+        };
+        match source.fetch_bug(id) {
+            Ok(None) => {
+                // The bug left the server: mark terminal, keeping
+                // the stored title and status (the server no longer
+                // serves them).
+                if queue.mark_terminal(&instance, &reference) {
+                    report.terminal_marked += 1;
+                    eprintln!("discover: {reference} on {instance} is gone: marked terminal");
+                }
+            }
+            Ok(Some(bug)) => {
+                // The target is built the way the poll builds it:
+                // a bug with no product names no target, so the
+                // poll cannot key it and reports truncated — the
+                // re-check leaves it open too instead of retiring
+                // it on an undecidable target.
+                let target = match (bug.product.as_str(), bug.component.as_str()) {
+                    ("", _) => String::new(),
+                    (product, "") => product.to_string(),
+                    (product, component) => format!("{product}/{component}"),
+                };
+                if target.is_empty() {
+                    report.unresolved += 1;
+                    eprintln!(
+                        "warning: bug {id} on {instance} names no product; leaving its record as is"
+                    );
+                    continue;
+                }
+                if !is_open_status(&bug.status) {
+                    if queue.mark_terminal(&instance, &reference) {
+                        report.terminal_marked += 1;
+                        eprintln!(
+                            "discover: {reference} on {instance} is {}: marked terminal",
+                            bug.status
+                        );
+                    }
+                } else if !config
+                    .bugzilla_assignees
+                    .iter()
+                    .any(|email| email.eq_ignore_ascii_case(&bug.assigned_to))
+                {
+                    if queue.mark_terminal(&instance, &reference) {
+                        report.terminal_marked += 1;
+                        eprintln!(
+                            "discover: {reference} on {instance} is assigned to {}, outside the watched assignees: marked terminal",
+                            bug.assigned_to
+                        );
+                    }
+                } else if !config.watched_bug(&target) {
+                    if queue.mark_terminal(&instance, &reference) {
+                        report.terminal_marked += 1;
+                        eprintln!(
+                            "discover: {reference} on {instance} targets {target}, outside the watch scope: marked terminal"
+                        );
+                    }
+                } else {
+                    // Still open, still watched: refresh the
+                    // Bugzilla status, like the poll carries it.
+                    // The upsert refreshes only the server-derived
+                    // status (and the check stamps): the stored
+                    // record rides through unchanged, so the title,
+                    // author, binding, and classification never move.
+                    report.in_scope += 1;
+                    if let Some(stored) = queue.record(&instance, &reference) {
+                        if stored.bugzilla_status != bug.status {
+                            let mut refreshed = stored.clone();
+                            refreshed.bugzilla_status = bug.status.clone();
+                            queue.upsert(refreshed);
+                            report.updated_records += 1;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                report.unresolved += 1;
+                eprintln!(
+                    "warning: cannot re-check {reference} on {instance}: {e}; leaving it as is"
+                );
+            }
+        }
+    }
+    if let Err(e) = queue.save(dry_run) {
+        queue.notifier().discard_pending();
+        return Err(e);
+    }
+    queue.notifier().flush(dry_run);
+    Ok(Some(report))
+}
+
 /// Run discovery across all configured instances: enumerate, search
 /// each scannable instance on each backend it has credentials for,
 /// filter to the watch scope, upsert records, re-check records the
 /// searches did not return, and save the review queue
-/// (DryRun-guarded). Report-only: no posts, no review-state
+/// (DryRun-guarded). After the instance arms, the Bugzilla re-check
+/// retires bug records the poll no longer lists (see
+/// [`discover_bugwarden`]). Report-only: no posts, no review-state
 /// changes, no filings. A failed search on one instance is recorded
 /// on that instance and the run continues with the rest; a failure
 /// to enumerate instances or to open/save the queue is returned to
@@ -4930,6 +5098,7 @@ pub fn discover(
     config: &Config,
     own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
+    forge_http: &dyn crate::http::HttpClient,
     queue: &mut Queue,
     dry_run: &DryRun,
 ) -> Result<DiscoveryReport, ReviewQueueError> {
@@ -4947,7 +5116,23 @@ pub fn discover(
     let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    discover_with_scan(config, own_filings, http, &mut queue, dry_run, scan)
+    let mut summary = discover_with_scan(config, own_filings, http, &mut queue, dry_run, scan)?;
+    // The Bugzilla re-check runs after the OBS/Gitea arms: it
+    // retires bug records the poll no longer lists, on a fresh
+    // by-id read, even when the poll truncated and the sweep never
+    // ran. An unconfigured bugwarden runs no arm and folds in no
+    // report.
+    if let Some(bugwarden) = discover_bugwarden(
+        forge_http,
+        config,
+        &mut queue,
+        dry_run,
+        crate::sources::env_token("BUGZILLA_API_KEY"),
+    )? {
+        summary.accumulate(&bugwarden);
+        summary.push_instance(bugwarden);
+    }
+    Ok(summary)
 }
 
 /// Run discovery over an already-enumerated scan, so tests drive
@@ -19165,6 +19350,421 @@ mod tests {
         assert_eq!(
             queue.find("default", "obs:58").unwrap().credential_ref,
             "obs:default:GEECTL_OBS_USERNAME"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A bug record on the bugwarden arm, carrying `bugzilla_status`.
+    fn bug_record(reference: &str, bugzilla_status: &str) -> ReviewRecord {
+        let mut record = ReviewRecord::new(
+            reference,
+            "bugzilla.opensuse.org",
+            "bugwarden",
+            "a bug",
+            "reporter",
+            None,
+        );
+        record.bugzilla_status = bugzilla_status.to_string();
+        record
+    }
+
+    /// A config with bugwarden configured: the quicksearch and the
+    /// watched assignees the re-check compares a fresh bug against.
+    fn bugwarden_config() -> Config {
+        let mut config = test_config();
+        config.bugzilla_search = "product:openSUSE Tumbleweed".to_string();
+        config.bugzilla_assignees = vec![
+            "alice@example.com".to_string(),
+            "bob@example.com".to_string(),
+        ];
+        config
+    }
+
+    /// One bug as the by-id read answers it.
+    fn bug_json(id: u64, status: &str, assignee: &str, product: &str, component: &str) -> String {
+        format!(
+            r#"{{"bugs": [{{"id": {id}, "summary": "a bug", "status": "{status}", "creator": "reporter@example.com", "assigned_to": "{assignee}", "product": "{product}", "component": "{component}"}}]}}"#
+        )
+    }
+
+    #[test]
+    fn discover_bugwarden_marks_a_closed_bug_terminal() {
+        // The poll pins open statuses server-side, so a closed bug
+        // never arrives — the re-check reads it by id and retires
+        // it, even when the poll truncated and the sweep never ran.
+        let path = tmp_path("bug-recheck-closed");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new().with(
+            &crate::sources::bugwarden::bug_url(1234567),
+            &bug_json(
+                1234567,
+                "RESOLVED",
+                "alice@example.com",
+                "openSUSE Tumbleweed",
+                "foo",
+            ),
+        );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.searched, 1);
+        assert_eq!(report.terminal_marked, 1);
+        assert_eq!(report.unresolved, 0);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_marks_a_reassigned_bug_terminal() {
+        // Reassigned away from every watched assignee: the poll's
+        // server-side assignee filter drops it, so the re-check is
+        // the leg that retires it when the poll truncated.
+        let path = tmp_path("bug-recheck-reassigned");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new().with(
+            &crate::sources::bugwarden::bug_url(1234567),
+            &bug_json(
+                1234567,
+                "CONFIRMED",
+                "carol@example.com",
+                "openSUSE Tumbleweed",
+                "foo",
+            ),
+        );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.terminal_marked, 1);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_marks_an_excluded_bug_terminal() {
+        // The component left the watch scope (an exclusion): the
+        // ingest would skip it, so the re-check retires it.
+        let path = tmp_path("bug-recheck-excluded");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new().with(
+            &crate::sources::bugwarden::bug_url(1234567),
+            &bug_json(
+                1234567,
+                "CONFIRMED",
+                "alice@example.com",
+                "openSUSE Tumbleweed",
+                "gcc",
+            ),
+        );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.terminal_marked, 1);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_refreshes_the_status_of_a_still_open_bug() {
+        // Still open, still assigned to a watched assignee, still
+        // in scope: the record stays open and carries the fresh
+        // Bugzilla status.
+        let path = tmp_path("bug-recheck-open");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new().with(
+            &crate::sources::bugwarden::bug_url(1234567),
+            &bug_json(
+                1234567,
+                "IN_PROGRESS",
+                "alice@example.com",
+                "openSUSE Tumbleweed",
+                "foo",
+            ),
+        );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.searched, 1);
+        assert_eq!(report.in_scope, 1);
+        assert_eq!(report.updated_records, 1);
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(report.unresolved, 0);
+        let stored = queue
+            .find("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.status, "open");
+        assert_eq!(stored.bugzilla_status, "IN_PROGRESS");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_marks_a_deleted_bug_terminal() {
+        // A 404 names a bug that left the server: the re-check reads
+        // it as gone, never as a failed read.
+        let path = tmp_path("bug-recheck-deleted");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new().with_status(
+            &crate::sources::bugwarden::bug_url(1234567),
+            404,
+            "not found",
+        );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.terminal_marked, 1);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_leaves_a_bug_open_when_the_read_fails() {
+        // No canned response: the read fails, so the record stays
+        // open — a failed read never marks anything terminal.
+        let path = tmp_path("bug-recheck-failed-read");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new();
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.searched, 1);
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(report.unresolved, 1);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "open"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_skips_a_human_decided_record() {
+        // A human decision is final: the re-check never retires
+        // one, even when the server shows the bug resolved — the
+        // same defense in depth as the sweep.
+        let path = tmp_path("bug-recheck-decided");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = bug_record("bugzilla:1234567", "CONFIRMED");
+        record.human_decision = Some("dismissed".to_string());
+        queue.upsert(record);
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new().with(
+            &crate::sources::bugwarden::bug_url(1234567),
+            &bug_json(
+                1234567,
+                "RESOLVED",
+                "alice@example.com",
+                "openSUSE Tumbleweed",
+                "foo",
+            ),
+        );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "open"
+        );
+        // The bug was never read: the decision short-circuits the
+        // re-check before any server call.
+        assert!(http.gets().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_leaves_terminal_records_alone() {
+        // Already retired: the re-check never re-reads it.
+        let path = tmp_path("bug-recheck-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        queue.mark_terminal("bugzilla.opensuse.org", "bugzilla:1234567");
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new();
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.searched, 0);
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(report.unresolved, 0);
+        assert!(http.gets().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_skips_an_unconfigured_deployment() {
+        // No search and no assignees: the arm does not run, so
+        // there is no report to fold in — and the bug is never read.
+        let path = tmp_path("bug-recheck-unconfigured");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = test_config();
+        let http = FakeHttpClient::new();
+        assert!(discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .is_none());
+        assert!(http.gets().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_leaves_an_unparsable_reference_alone() {
+        // A stored ref that names no bug id cannot be re-checked:
+        // it stays open and counts unresolved, like the OBS/Gitea
+        // re-check's unparsable-ref arm.
+        let path = tmp_path("bug-recheck-unparsable");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:not-a-number", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new();
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(report.unresolved, 1);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:not-a-number")
+                .unwrap()
+                .status,
+            "open"
+        );
+        assert!(http.gets().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_leaves_a_bug_with_no_target_alone() {
+        // A bug naming no product cannot be keyed or scoped: the
+        // poll reports truncated on it, so the re-check leaves it
+        // open too instead of retiring it on an undecidable target.
+        let path = tmp_path("bug-recheck-no-target");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new().with(
+            &crate::sources::bugwarden::bug_url(1234567),
+            &bug_json(1234567, "CONFIRMED", "alice@example.com", "", "foo"),
+        );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(report.unresolved, 1);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "open"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_sends_the_api_key() {
+        // The key travels as the Bugzilla_api_key query parameter,
+        // the same as the poll: the fake only answers the exact URL
+        // carrying it, so a re-check that dropped the key would fail
+        // here — and a private bug would read 404 without it.
+        let path = tmp_path("bug-recheck-key");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let url = format!(
+            "{}&Bugzilla_api_key=secret-key-9",
+            crate::sources::bugwarden::bug_url(1234567)
+        );
+        let http = FakeHttpClient::new().with(
+            &url,
+            &bug_json(
+                1234567,
+                "IN_PROGRESS",
+                "alice@example.com",
+                "openSUSE Tumbleweed",
+                "foo",
+            ),
+        );
+        let report = discover_bugwarden(
+            &http,
+            &config,
+            &mut queue,
+            &dry(),
+            Some("secret-key-9".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.in_scope, 1);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .bugzilla_status,
+            "IN_PROGRESS"
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

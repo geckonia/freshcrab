@@ -605,7 +605,14 @@ pub fn run_pipeline_once(
     // both stages together, with pacing between posts. The caps
     // come from config, not constants (gap 9 leaf 2).
     let action_budget = ActionBudget::from_config(config);
-    match discover(config, &own_filings, geectl_http, &mut *queue, dry_run) {
+    match discover(
+        config,
+        &own_filings,
+        geectl_http,
+        http,
+        &mut *queue,
+        dry_run,
+    ) {
         Ok(report) => {
             let scanned = report.instances.iter().filter(|i| !i.skipped).count();
             eprintln!(

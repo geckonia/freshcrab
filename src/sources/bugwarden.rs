@@ -104,23 +104,33 @@ fn search_url(search: &str, assignees: &[String], limit: u32) -> String {
     url
 }
 
+/// The by-id read URL for `id`, without any API key. One
+/// spelling, shared by the re-check and its tests, so a read that
+/// drifted from the tested URL would fail here instead of against
+/// the server.
+pub(crate) fn bug_url(id: u64) -> String {
+    format!("https://{BUGZILLA_HOST}/rest/bug/{id}?include_fields={INCLUDE_FIELDS}")
+}
+
 /// One bug from the search answer. Unknown fields are ignored; the
-/// answer shape is Bugzilla's, not freshcrab's.
+/// answer shape is Bugzilla's, not freshcrab's. The re-check
+/// reads a fetched bug's state from another module, so the struct
+/// and the fields it reads are crate-visible.
 #[derive(Debug, Clone, Deserialize)]
-struct BugzillaBug {
-    id: u64,
+pub(crate) struct BugzillaBug {
+    pub(crate) id: u64,
     #[serde(default)]
-    summary: String,
+    pub(crate) summary: String,
     #[serde(default)]
-    status: String,
+    pub(crate) status: String,
     #[serde(default)]
-    creator: String,
+    pub(crate) creator: String,
     #[serde(default)]
-    assigned_to: String,
+    pub(crate) assigned_to: String,
     #[serde(default)]
-    product: String,
+    pub(crate) product: String,
     #[serde(default)]
-    component: String,
+    pub(crate) component: String,
 }
 
 /// The search answer: the bugs found. `bugs` is required: a
@@ -220,6 +230,56 @@ impl<'a> BugwardenSource<'a> {
             SourceError::WrongResponse(parse_failure_description(&e, "bugzilla search response"))
         })?;
         Ok(response.bugs)
+    }
+
+    /// Read one bug by id, for the re-check: a record the poll no
+    /// longer lists is read directly, so a closed or reassigned bug
+    /// retires even when the poll truncated and the sweep never ran.
+    /// `Ok(None)` is a 404: the bug left the server, or this caller
+    /// cannot see it — under the poll's visibility (the same key)
+    /// that is the same absence the sweep retires on. Any other
+    /// failure is an error, never a silent absence: a failed read
+    /// leaves the record as it is. A 200 naming no single bug is
+    /// malformed, never an empty answer.
+    /// The key, when configured, travels in the request URL, so with
+    /// a key the request failure is a fixed string — the error text
+    /// may echo the URL, and the key with it. Without a key there is
+    /// nothing to leak, so the diagnostic text is kept.
+    pub(crate) fn fetch_bug(&self, id: u64) -> Result<Option<BugzillaBug>, SourceError> {
+        let mut url = bug_url(id);
+        // The key travels as a query parameter (the header route is
+        // not honoured on this instance); the URL with the key is
+        // built here and never logged or carried into an error.
+        if let Some(key) = &self.api_key {
+            url.push_str("&Bugzilla_api_key=");
+            url.push_str(&percent_encode(key));
+        }
+        let body = match self.http.get(&url) {
+            Ok(body) => body,
+            Err(HttpError::NotFound(_)) => return Ok(None),
+            Err(e) => {
+                return Err(match e {
+                    HttpError::Other(msg) if self.api_key.is_none() => SourceError::Down(msg),
+                    error => map_keyed_error(
+                        error,
+                        "bugzilla request failed",
+                        "bugzilla rejected the API key",
+                        "bugzilla request failed",
+                    ),
+                });
+            }
+        };
+        let response: BugzillaSearchResponse = serde_json::from_str(&body).map_err(|e| {
+            SourceError::WrongResponse(parse_failure_description(&e, "bugzilla bug response"))
+        })?;
+        let mut bugs = response.bugs;
+        if bugs.len() == 1 {
+            Ok(Some(bugs.remove(0)))
+        } else {
+            Err(SourceError::WrongResponse(
+                "bugzilla bug response names no single bug".to_string(),
+            ))
+        }
     }
 }
 
@@ -426,6 +486,71 @@ mod tests {
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 2);
         assert!(!page.truncated);
+    }
+
+    #[test]
+    fn fetch_bug_returns_the_bug() {
+        let http = FakeHttpClient::new().with(
+            &bug_url(1285892),
+            r#"{"bugs": [{"id": 1285892, "summary": "package fails to build", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"}]}"#,
+        );
+        let source = BugwardenSource::new(&http, "foo", &assignees(), None);
+        let bug = source.fetch_bug(1285892).unwrap().unwrap();
+        assert_eq!(bug.id, 1285892);
+        assert_eq!(bug.status, "CONFIRMED");
+        assert_eq!(bug.assigned_to, "alice@example.com");
+        assert_eq!(bug.product, "openSUSE Tumbleweed");
+        assert_eq!(bug.component, "foo");
+    }
+
+    #[test]
+    fn fetch_bug_returns_none_on_404() {
+        // A 404 names a bug that left the server (deleted, or not
+        // visible to this caller): the re-check reads it as gone,
+        // never as a failed read.
+        let http = FakeHttpClient::new().with_status(&bug_url(1285892), 404, "not found");
+        let source = BugwardenSource::new(&http, "foo", &assignees(), None);
+        assert!(source.fetch_bug(1285892).unwrap().is_none());
+    }
+
+    #[test]
+    fn fetch_bug_with_an_api_key_sends_the_key() {
+        // The key travels as the Bugzilla_api_key query parameter,
+        // the same as the poll: the fake only answers the exact URL
+        // carrying it, so a read that dropped the key would fail here.
+        let key = "secret-key-9";
+        let url = format!(
+            "{}&Bugzilla_api_key={}",
+            bug_url(1285892),
+            percent_encode(key)
+        );
+        let http = FakeHttpClient::new().with(
+            &url,
+            r#"{"bugs": [{"id": 1285892, "summary": "package fails to build", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"}]}"#,
+        );
+        let source = BugwardenSource::new(&http, "foo", &assignees(), Some(key.to_string()));
+        assert!(source.fetch_bug(1285892).unwrap().is_some());
+    }
+
+    #[test]
+    fn fetch_bug_maps_a_malformed_body_to_wrong_response() {
+        let http = FakeHttpClient::new().with(&bug_url(1285892), "{not json");
+        let source = BugwardenSource::new(&http, "foo", &assignees(), None);
+        let err = source.fetch_bug(1285892).unwrap_err();
+        assert!(matches!(err, SourceError::WrongResponse(_)));
+        // The error carries only a fixed description of the
+        // parse failure, never the body.
+        assert!(!err.to_string().contains("{not json"));
+    }
+
+    #[test]
+    fn fetch_bug_maps_an_empty_answer_to_wrong_response() {
+        // A 200 naming no bug answers nothing: the re-check must
+        // never retire a record on an answer that names no bug.
+        let http = FakeHttpClient::new().with(&bug_url(1285892), r#"{"bugs": []}"#);
+        let source = BugwardenSource::new(&http, "foo", &assignees(), None);
+        let err = source.fetch_bug(1285892).unwrap_err();
+        assert!(matches!(err, SourceError::WrongResponse(_)));
     }
 
     #[test]

@@ -3606,6 +3606,66 @@ mod tests {
     }
 
     #[test]
+    fn poll_and_ingest_retires_bug_a_complete_bugwarden_poll_no_longer_lists() {
+        // End-to-end retirement: cycle 1 delivers the bug, cycle 2
+        // delivers a complete bugwarden poll without it (the bug
+        // closed, so the open-statuses poll never lists it) -- the
+        // sweep marks its record terminal.
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-bug-retire-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = live();
+        let config = load_config_text(
+            "forges:\n  - bugwarden\nbugzilla_search: product:openSUSE Tumbleweed\nbugzilla_assignees:\n  - alice@example.com\n",
+        )
+        .unwrap();
+        let url = "https://bugzilla.opensuse.org/rest/bug?quicksearch=product%3AopenSUSE%20Tumbleweed&include_fields=id,summary,status,creator,assigned_to,product,component&bug_status=UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED&limit=101&assigned_to=alice%40example.com";
+        let http = FakeHttpClient::new().with(
+            url,
+            r#"{"bugs": [{"id": 1234567, "summary": "crash in foo", "status": "CONFIRMED", "creator": "reporter@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"}]}"#,
+        );
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            &HostTokens::new(),
+            &HostTokens::new(),
+        )
+        .unwrap();
+        assert_eq!(summary.upserted, 1);
+        assert_eq!(summary.marked_terminal, 0);
+        // Cycle 2: the bug closed, so the complete poll no longer lists it.
+        let http = FakeHttpClient::new().with(url, r#"{"bugs": []}"#);
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            &HostTokens::new(),
+            &HostTokens::new(),
+        )
+        .unwrap();
+        assert_eq!(summary.marked_terminal, 1);
+        let review = ReviewQueue::new(&mut queue);
+        assert_eq!(
+            review
+                .record("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn poll_and_ingest_with_tokens_skips_unconfigured_forges() {
         // Without tokens both forges read unconfigured and poll
         // nothing.
