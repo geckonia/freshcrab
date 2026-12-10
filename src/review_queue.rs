@@ -9415,7 +9415,9 @@ fn verify_canary(
 /// the short cause it failed on: the record is not escalated,
 /// the pull request still reads with the recorded binding, and
 /// the server shows the action with the identity the acting arm
-/// recorded. A failed read fails closed. A merged request
+/// recorded. An unresolvable acting identity never verifies a
+/// comment: the id alone is not proof the comment is ours. A
+/// failed read fails closed. A merged request
 /// verifies: the write landed and the item completed, so a merge
 /// never pauses the kind. A request withdrawn or superseded
 /// verifies too: the write landed and the presence checks below
@@ -9471,7 +9473,7 @@ fn verify_canary_action(
             Ok(comments) => {
                 if comments.iter().any(|c| {
                     c.id.to_string() == action.id
-                        && acting.as_deref().is_none_or(|login| c.author == login)
+                        && acting.as_deref().is_some_and(|login| c.author == login)
                 }) {
                     None
                 } else {
@@ -26133,6 +26135,75 @@ mod tests {
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(format!("{path}.lock"));
         }
+    }
+
+    #[test]
+    fn verify_canary_comment_stays_paused_when_acting_unresolvable() {
+        // The comment canary (issue #285): the server shows the
+        // comment under the recorded id, but the acting identity
+        // is unresolvable this run, so the id alone must not
+        // verify it — an id-only match would let the kind act on
+        // without ever proving the comment is ours. The kind
+        // stays paused; with the identity resolved, the same
+        // comment verifies.
+        let path = tmp_path("canary-verify-comment-unresolved-acting");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        request_queue(&path);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "comment", "200", "fp0"));
+        queue.save(&live_run).unwrap();
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        assert!(budget.canary_pending(ReviewActionKind::Comment, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &None,
+            &ruleset,
+            None,
+        );
+        assert!(budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        // The same comment verifies once the acting identity
+        // resolves to its author.
+        let acting = Some("freshcrab".to_string());
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
