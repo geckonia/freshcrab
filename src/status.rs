@@ -411,7 +411,13 @@ pub fn run_status_on_with_search_deadline(
         if sources.is_empty() {
             out.push_str("credential source: unknown\n");
         } else {
-            out.push_str(&format!("credential source: {}\n", sources.join(", ")));
+            // The joined sources render stripped, like the
+            // orphaned row: a newline in a source name must not
+            // forge a row in the view.
+            out.push_str(&format!(
+                "credential source: {}\n",
+                strip_newlines(&sources.join(", "))
+            ));
         }
         for row in &view.rows {
             // Fresh rows carry no STALE text: the stale segment is
@@ -2955,6 +2961,45 @@ mod tests {
             view.contains("credential source: unknown"),
             "unknown credential source row missing; view was: {view}"
         );
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn status_strips_newlines_from_the_live_credential_source_row() {
+        // A newline in a credential source name must not forge a
+        // row in the view: the live row renders stripped, like
+        // the orphaned row.
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut records = ReviewQueue::new(&mut queue);
+        let mut obs = ReviewRecord::new("obs:42", "default", "obs", "Some title", "author", None);
+        obs.credential_ref = "obs:default:GEECTL_OBS_USER\nFORGED-ROW".to_string();
+        records.upsert(obs);
+        records.save(&live()).unwrap();
+        drop(records);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, "").unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan_with_default(),
+            &path,
+            &config_path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("credential source: obs GEECTL_OBS_USERFORGED-ROW"),
+            "stripped credential source row missing; view was: {view}"
+        );
+        assert!(
+            !view.lines().any(|line| line.trim() == "FORGED-ROW"),
+            "a newline in the source forged a row; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
         let _ = std::fs::remove_file(&config_path);
     }
 
