@@ -2106,6 +2106,55 @@ mod tests {
     }
 
     #[test]
+    fn ingest_refreshes_bugzilla_status_for_human_decided_record() {
+        // A human decision freezes the triage state, never the
+        // server-derived Bugzilla status: a bug decided while
+        // CONFIRMED still carries its current status when a
+        // re-poll finds it IN_PROGRESS. The decision, the
+        // classification, and the terminal queue status never
+        // move; only the Bugzilla status refreshes.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
+        ingest_poll_items(
+            &mut review,
+            &[item],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert!(review
+            .record_human_decision("bugzilla.opensuse.org", "bugzilla:1234567", "dismissed",)
+            .unwrap());
+        let stored = review
+            .record("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.bugzilla_status, "CONFIRMED");
+        assert_eq!(stored.status, "terminal");
+        let mut item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
+        item.status = "IN_PROGRESS".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[item],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.bugzilla_status, "IN_PROGRESS");
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+        assert_eq!(stored.status, "terminal");
+    }
+
+    #[test]
     fn ingest_preserves_binding_and_classification() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut queue = tmp_queue(dir.path());
