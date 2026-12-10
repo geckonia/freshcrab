@@ -4,10 +4,13 @@
 .SH NAME
 freshcrab\-status \- print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the store\-read sections from the queue store (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps)
 .SH SYNOPSIS
-\fBfreshcrab status\fR [\fB\-\-limit\fR] [\fB\-\-packages\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBfreshcrab status\fR [\fB\-\-config\fR] [\fB\-\-limit\fR] [\fB\-\-packages\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the store\-read sections from the queue store (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps)
 .SH OPTIONS
+.TP
+\fB\-\-config\fR \fI<path>\fR
+path to config.yaml (default: config.yaml, or the top\-level \-\-config when given before status)
 .TP
 \fB\-\-limit\fR \fI<n>\fR [default: 40]
 rows shown per instance (default 40; 0 = uncapped). Declines take at most half the rows so open rows always get a share; when open rows are short, the leftover slots backfill from declines. The cut is announced

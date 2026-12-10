@@ -51,6 +51,7 @@ complete -c freshcrab -n "__fish_freshcrab_using_subcommand hygiene" -s h -l hel
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand daemon" -l config -d 'path to config.yaml (default: config.yaml, or the top-level --config when given before daemon)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand daemon" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand daemon" -s h -l help -d 'Print help'
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand status" -l config -d 'path to config.yaml (default: config.yaml, or the top-level --config when given before status)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand status" -l limit -d 'rows shown per instance (default 40; 0 = uncapped). Declines take at most half the rows so open rows always get a share; when open rows are short, the leftover slots backfill from declines. The cut is announced' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand status" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand status" -s h -l help -d 'Print help'

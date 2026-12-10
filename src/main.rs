@@ -195,12 +195,12 @@ fn main() -> ExitCode {
     // store-read, beside the live view.
     // `--testing` / `--no-testing` change nothing either: the view
     // files nothing. `--packages` scopes the view to those packages.
-    let mut status_config: Option<usize> = None;
-    if let Some(freshcrab::cli::Commands::Status { limit }) = &cli.command {
-        if matches.value_source("config") == Some(ValueSource::CommandLine) {
-            eprintln!("--config has no effect on status: the view reads no freshcrab config file (instances and credentials come from the geectl config and GEECTL_* environment)");
-            return ExitCode::from(2);
-        }
+    // The status --config wins over the top-level one, like
+    // hygiene and daemon: the caps section reads the named
+    // config, so a custom deployment sees its own caps instead
+    // of the defaults.
+    let mut status_config: Option<(usize, String)> = None;
+    if let Some(freshcrab::cli::Commands::Status { limit, config }) = &cli.command {
         if cli.live {
             eprintln!("--live has no effect on status: the view is read-only");
             return ExitCode::from(2);
@@ -227,7 +227,7 @@ fn main() -> ExitCode {
             eprintln!("--no-testing has no effect on status: the view is read-only");
             return ExitCode::from(2);
         }
-        status_config = Some(*limit);
+        status_config = Some((*limit, config.clone().unwrap_or_else(|| cli.config.clone())));
     }
     // The clear-backoff subcommand is detected before the hygiene
     // branch (which moves `cli.command`): it is an operator action
@@ -469,7 +469,7 @@ fn main() -> ExitCode {
         None
     };
 
-    if let Some(limit) = status_config {
+    if let Some((limit, status_config_path)) = status_config {
         // The status view is live and read-only: it searches the
         // forges and prints the view, touching no state — so it runs
         // here, before the config load and the rest of the pipeline
@@ -500,7 +500,7 @@ fn main() -> ExitCode {
             packages.as_deref(),
             limit,
             &queue_path,
-            &config_path,
+            &status_config_path,
         ) {
             Ok(view) => {
                 print!("{view}");
