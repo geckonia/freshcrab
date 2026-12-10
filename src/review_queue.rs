@@ -2960,7 +2960,7 @@ impl<'a> ReviewQueue<'a> {
                         self.escalate(
                             &instance,
                             &reference,
-                            &format!("reclaimed with unreconciled action intent: {intent}"),
+                            &format!("{RECLAIMED_INTENT_PREFIX}{intent}"),
                             None,
                             &fingerprint,
                         );
@@ -6708,6 +6708,347 @@ fn snapshot_value<'a>(
         current = current.get(part)?;
     }
     Some(current)
+}
+
+/// The outcome of a reconcile pass over the parked records.
+#[derive(Debug, Default)]
+pub struct ReconcileReport {
+    pub instances: Vec<ReconcileInstanceReport>,
+    pub unscannable: Vec<(String, String)>,
+    /// Parked records whose follow-up write the re-read proved
+    /// landed: the action is recorded and the intent cleared.
+    pub landed: usize,
+    /// Parked records whose follow-up write the re-read proved
+    /// absent: the intent is cleared and the record requeues.
+    pub requeued: usize,
+    /// Parked records the re-read could not prove landed or
+    /// absent: they stay parked for a human.
+    pub inconclusive: usize,
+    /// Parked records skipped because the forge answered nothing
+    /// (a connection-level read failure): not a park, retried
+    /// next cycle.
+    pub skipped_down: usize,
+    /// Records whose outcome was planned in dry-run, not applied.
+    pub planned: usize,
+}
+
+/// The outcome of reconciling one instance on one backend.
+#[derive(Debug, Default)]
+pub struct ReconcileInstanceReport {
+    pub alias: String,
+    pub url: String,
+    pub backend: String,
+    pub landed: usize,
+    pub requeued: usize,
+    pub inconclusive: usize,
+    pub skipped_down: usize,
+    pub planned: usize,
+    /// The reconcile itself failed (no records reconciled on this arm).
+    pub error: Option<String>,
+    /// The arm was skipped before any reconcile ran (a misconfigured
+    /// credential set).
+    pub skipped: bool,
+}
+
+impl ArmReport for ReconcileInstanceReport {
+    fn failed(alias: String, url: String, backend: String, error: String, skipped: bool) -> Self {
+        ReconcileInstanceReport {
+            alias,
+            url,
+            backend,
+            error: Some(error),
+            skipped,
+            ..ReconcileInstanceReport::default()
+        }
+    }
+
+    fn set_url(&mut self, url: String) {
+        self.url = url;
+    }
+}
+
+impl ArmSummary<ReconcileInstanceReport> for ReconcileReport {
+    fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
+        self.unscannable = unscannable;
+    }
+
+    fn push_instance(&mut self, report: ReconcileInstanceReport) {
+        self.instances.push(report);
+    }
+
+    fn accumulate(&mut self, report: &ReconcileInstanceReport) {
+        self.landed += report.landed;
+        self.requeued += report.requeued;
+        self.inconclusive += report.inconclusive;
+        self.skipped_down += report.skipped_down;
+        self.planned += report.planned;
+    }
+}
+
+/// Reconcile the parked records whose follow-up intent is
+/// unreconciled (gap 8, leaf 5): a daemon-cycle pass over parked
+/// records whose forge is readable, re-reading the server for the
+/// intent's refs and applying the three outcomes. The pass only
+/// reads; it writes nothing to the forge. Landed records the
+/// action and clears the intent; provably absent clears the intent
+/// and requeues; inconclusive stays parked. A forge that answers
+/// nothing skips the item until it returns (a down-forge skip,
+/// not a park). Review side first; the updater side follows leaf 6.
+/// The pass runs in the cycle before dispatch, after the acting
+/// review stages, so a requeued record re-classifies next cycle.
+pub fn reconcile_parked(
+    config: &Config,
+    own_filings: &[OwnFiling],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut Queue,
+    dry_run: &DryRun,
+) -> Result<ReconcileReport, ReviewQueueError> {
+    // The pass continues the follow-up stage: it runs only when
+    // that stage is ready — stage off or `report_only` skips it,
+    // a misordered stage errors — so it never records reviewer
+    // actions while the stage it continues is suppressed.
+    if !review_stage_ready(config, ReviewStage::FollowUp)? {
+        return Ok(ReconcileReport::default());
+    }
+    let mut queue = ReviewQueue::new(queue);
+    let scan = enumerate_instances()
+        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    reconcile_with_scan(config, own_filings, http, &mut queue, dry_run, scan)
+}
+
+/// Run the reconcile pass over an already-enumerated scan, so tests
+/// drive the per-arm report construction without touching the real
+/// geectl config or environment.
+fn reconcile_with_scan(
+    config: &Config,
+    own_filings: &[OwnFiling],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    scan: InstanceScan,
+) -> Result<ReconcileReport, ReviewQueueError> {
+    run_arms(
+        http,
+        scan,
+        config,
+        own_filings,
+        queue,
+        dry_run,
+        |source, backend, instance, config, own_filings, queue, dry_run| {
+            reconcile_on(
+                source,
+                backend,
+                instance,
+                config,
+                own_filings,
+                queue,
+                dry_run,
+            )
+        },
+    )
+}
+
+/// Reconcile the parked records on one instance arm. Only records
+/// parked over a follow-up intent are candidates: the intent
+/// survives only in the escalation reason (`escalate` consumes it),
+/// so the reason is parsed for the two known follow-up markers.
+/// A deterministic pre-write failure (`follow-up write invalid:`)
+/// is never a candidate: it would fail identically on retry, so it
+/// stays parked for human repair. Any other parked record stays
+/// parked untouched.
+///
+/// The re-read is the follow-up stage's own check (`source.diff`
+/// parsed by `parse_diff`): an empty diff proves the fix content
+/// is in the target (landed); a still trivial-only, changelog-only
+/// diff proves the fix still waits in the source (absent); anything
+/// else means the submission moved on and the refs prove neither
+/// (inconclusive). A connection-level read failure
+/// (`NetworkError`, `Timeout`) means the forge answers nothing:
+/// the record is skipped, not parked, and retried next cycle; any
+/// other read failure is inconclusive.
+fn reconcile_on(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &Instance,
+    _config: &Config,
+    _own_filings: &[OwnFiling],
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+) -> ReconcileInstanceReport {
+    let instance_alias = &instance.alias;
+    let mut report = ReconcileInstanceReport {
+        alias: instance_alias.to_string(),
+        backend: backend.as_str().to_string(),
+        ..ReconcileInstanceReport::default()
+    };
+    let targets: Vec<ReviewRecord> = queue
+        .entries()
+        .iter()
+        .filter(|r| {
+            r.instance == *instance_alias
+                && r.backend == backend.as_str()
+                && r.status == "escalated"
+        })
+        .cloned()
+        .collect();
+    for record in targets {
+        if parked_follow_up_intent(&record).is_none() {
+            continue;
+        }
+        let reference: PullRequestRef = match record.reference.parse() {
+            Ok(reference) => reference,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot reconcile {} on {instance_alias}: cannot parse stored review ref {:?}: {e}; staying parked",
+                    record.reference, record.reference
+                );
+                report.inconclusive += 1;
+                continue;
+            }
+        };
+        match source.diff(&reference) {
+            Err(e) if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) => {
+                eprintln!(
+                    "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
+                    record.reference
+                );
+                report.skipped_down += 1;
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot reconcile {} on {instance_alias}: cannot re-read the diff: {e}; staying parked",
+                    record.reference
+                );
+                report.inconclusive += 1;
+            }
+            Ok(text) => {
+                let signal = parse_diff(&text);
+                if signal.files.is_empty() {
+                    // Landed: the fix content is in the target, so
+                    // the follow-up records as done under the grace
+                    // fingerprint the stage's dedup uses, and the
+                    // intent clears with it. `record_action` leaves
+                    // the escalation fields behind (in the stage it
+                    // acts on a record that was never escalated),
+                    // so the pass clears them: a landed record
+                    // carries no stale park.
+                    let Some(fingerprint) = record.grace_fingerprint.clone() else {
+                        eprintln!(
+                            "warning: cannot reconcile {} on {instance_alias}: no grace fingerprint to record the landing under; staying parked",
+                            record.reference
+                        );
+                        report.inconclusive += 1;
+                        continue;
+                    };
+                    if dry_run.allow(&format!(
+                        "reconcile {}: record follow-up landed",
+                        record.reference
+                    )) {
+                        // The pass never performed the write, so no
+                        // commit revision exists to cite: the
+                        // history entry identifies the landed work
+                        // by the reference it reconciled.
+                        queue.record_action(
+                            instance_alias,
+                            &record.reference,
+                            "follow-up",
+                            &record.reference,
+                            &fingerprint,
+                        );
+                        queue.clear_grace(instance_alias, &record.reference);
+                        queue.clear_escalation(instance_alias, &record.reference);
+                        report.landed += 1;
+                    } else {
+                        report.planned += 1;
+                    }
+                } else if signal.trivial_only {
+                    // Provably absent: the fix still waits in the
+                    // source, so the intent clears and the record
+                    // requeues for a fresh attempt.
+                    if dry_run.allow(&format!(
+                        "reconcile {}: clear intent and requeue",
+                        record.reference
+                    )) {
+                        queue.clear_escalation(instance_alias, &record.reference);
+                        report.requeued += 1;
+                    } else {
+                        report.planned += 1;
+                    }
+                } else {
+                    // Inconclusive: the submission moved past the
+                    // trivial fix the grace was seeded for, so the
+                    // refs prove neither landing nor absence.
+                    eprintln!(
+                        "warning: cannot reconcile {} on {instance_alias}: fresh diff is no longer the trivial fix; staying parked",
+                        record.reference
+                    );
+                    report.inconclusive += 1;
+                }
+            }
+        }
+    }
+    report
+}
+
+/// The escalation reason prefix a reclaim park uses for a record
+/// carrying an unreconciled action intent: the intent follows it
+/// verbatim. Shared with the reconcile pass, which parses the intent
+/// back out of the reason — one spelling, so a rewording cannot
+/// silently stop the match.
+const RECLAIMED_INTENT_PREFIX: &str = "reclaimed with unreconciled action intent: ";
+
+/// The escalation reason the follow-up stage writes when the write
+/// fails ambiguously: the prefix and suffix around the failure
+/// detail. Shared with the reconcile pass, which parses the marker
+/// back out of the reason.
+const FOLLOW_UP_FAILED_PREFIX: &str = "follow-up write failed: ";
+const FOLLOW_UP_FAILED_SUFFIX: &str = " (may have landed; check before retrying)";
+
+/// The escalation reason prefix the follow-up stage uses when it
+/// finds a pending intent on the next run: the intent follows it
+/// verbatim. This is the crash-window park — the next run
+/// re-locks the record and hits the intent check long before the
+/// lock ages to reclaimable — so it is the primary parked shape
+/// the pass reconciles, not the reclaim fallback. Shared with the
+/// stage, which writes it, and the parser, which reads it back.
+const UNRECONCILED_INTENT_PREFIX: &str = "unreconciled action intent: ";
+
+/// The durable intent the follow-up stage records before writing:
+/// `follow-up write on <reference>`. Shared by the stage (writer)
+/// and the reconcile pass (parser) — one spelling, so a rewording
+/// cannot silently stop the match.
+fn follow_up_intent(reference: &str) -> String {
+    format!("follow-up write on {reference}")
+}
+
+/// The follow-up intent a parked record carries, if it carries one.
+/// The intent survives only in the escalation reason: `escalate`
+/// consumes `pending_action_intent`, and the parks embed the
+/// intent in the reason. Three markers name a follow-up intent:
+/// the reclaim park and the crash-window park embed it verbatim
+/// (the crash-window park is the primary shape — the next run
+/// finds the pending intent before the lock ages to reclaimable),
+/// and the ambiguous failed write names the record whose write
+/// may have landed (its intent is `follow-up write on
+/// <reference>`). Any other intent shape stays parked: the pass
+/// only reconciles intents it can name. The deterministic
+/// pre-write failure (`follow-up write invalid:`) is not a
+/// marker: it would fail identically on retry.
+fn parked_follow_up_intent(record: &ReviewRecord) -> Option<String> {
+    let reason = record.escalation_reason.as_deref()?;
+    for prefix in [RECLAIMED_INTENT_PREFIX, UNRECONCILED_INTENT_PREFIX] {
+        if let Some(intent) = reason.strip_prefix(prefix) {
+            let expected = follow_up_intent(&record.reference);
+            if intent == expected {
+                return Some(intent.to_string());
+            }
+            return None;
+        }
+    }
+    if reason.starts_with(FOLLOW_UP_FAILED_PREFIX) && reason.ends_with(FOLLOW_UP_FAILED_SUFFIX) {
+        return Some(follow_up_intent(&record.reference));
+    }
+    None
 }
 
 /// The outcome of a classification run over the queue file.
@@ -11420,7 +11761,7 @@ pub fn follow_up_trivial_on(
             queue.escalate(
                 instance_alias,
                 &record.reference,
-                &format!("unreconciled action intent: {intent}"),
+                &format!("{UNRECONCILED_INTENT_PREFIX}{intent}"),
                 verdict.question.as_deref(),
                 &fingerprint,
             );
@@ -11521,7 +11862,7 @@ pub fn follow_up_trivial_on(
         if !queue.record_action_intent(
             instance_alias,
             &record.reference,
-            &format!("follow-up write on {}", record.reference),
+            &follow_up_intent(&record.reference),
             dry_run,
         ) {
             eprintln!(
@@ -11641,9 +11982,7 @@ pub fn follow_up_trivial_on(
                 queue.escalate(
                     instance_alias,
                     &record.reference,
-                    &format!(
-                        "follow-up write failed: {reason} (may have landed; check before retrying)"
-                    ),
+                    &format!("{FOLLOW_UP_FAILED_PREFIX}{reason}{FOLLOW_UP_FAILED_SUFFIX}"),
                     verdict.question.as_deref(),
                     &fingerprint,
                 );
@@ -19662,6 +20001,451 @@ mod tests {
         assert!(record.signal_snapshot.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A changelog-only diff: the trivial fix the follow-up stage
+    /// writes, still pending in the source (the `parse_diff`
+    /// trivial-only fixture, reused as the reconcile absent case).
+    const CHANGES_ONLY_DIFF: &str = "diff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Fix a typo in the description.\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
+
+    /// Park a record over a follow-up intent in the test queue: the
+    /// grace fingerprint the stage's dedup uses, parked under
+    /// `reason` with the escalation fingerprint.
+    fn park_follow_up(queue: &mut ReviewQueue, reference: &str, reason: &str) {
+        let mut record =
+            ReviewRecord::new(reference, "default", "obs", "bump foo", "someone", None);
+        record.grace_fingerprint = Some("grace-fp".to_string());
+        queue.upsert(record);
+        assert!(queue.escalate("default", reference, reason, None, "esc-fp"));
+    }
+
+    #[test]
+    fn reconcile_on_records_landed_follow_up() {
+        // The reclaimed park: the diff came back empty, so the fix
+        // content is in the target and the follow-up records landed.
+        let source = FakeSource::new(vec![]).with_diff("obs:123", Ok("".to_string()));
+        let path = tmp_path("reconcile-landed");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "reclaimed with unreconciled action intent: follow-up write on obs:123",
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.landed, 1);
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.inconclusive, 0);
+        assert_eq!(report.skipped_down, 0);
+        assert_eq!(report.planned, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        assert!(record.pending_action_intent.is_none());
+        assert!(record.escalation_reason.is_none());
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].action, "follow-up");
+        assert_eq!(record.action_history[0].id, "obs:123");
+        assert_eq!(record.action_history[0].fingerprint, "grace-fp");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_requeues_absent_follow_up() {
+        // The ambiguous failed write: the diff still shows the
+        // trivial fix, so the write provably did not land and the
+        // record requeues for a fresh attempt.
+        let source =
+            FakeSource::new(vec![]).with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()));
+        let path = tmp_path("reconcile-absent");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "follow-up write failed: commit refused (may have landed; check before retrying)",
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.requeued, 1);
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.inconclusive, 0);
+        assert_eq!(report.skipped_down, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "open");
+        assert!(record.escalation_reason.is_none());
+        assert!(record.pending_action_intent.is_none());
+        assert!(record.action_history.is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_leaves_inconclusive_parked() {
+        // The submission moved past the trivial fix (a version bump
+        // now), and a failed read is inconclusive too: both stay
+        // parked, with no history written.
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_diff(
+                "obs:124",
+                Err(GeectlError::new(ErrorKind::ServerError, "forge error")),
+            );
+        let path = tmp_path("reconcile-inconclusive");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "reclaimed with unreconciled action intent: follow-up write on obs:123",
+        );
+        park_follow_up(
+            &mut queue,
+            "obs:124",
+            "follow-up write failed: commit refused (may have landed; check before retrying)",
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.inconclusive, 2);
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.skipped_down, 0);
+        for reference in ["obs:123", "obs:124"] {
+            let record = queue.find("default", reference).unwrap();
+            assert_eq!(record.status, "escalated");
+            assert!(record.action_history.is_empty());
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_skips_down_forge() {
+        // A connection-level read failure skips the item until the
+        // forge returns: not a park, retried next cycle.
+        let source = FakeSource::new(vec![])
+            .with_diff(
+                "obs:123",
+                Err(GeectlError::new(
+                    ErrorKind::NetworkError,
+                    "connection refused",
+                )),
+            )
+            .with_diff(
+                "obs:124",
+                Err(GeectlError::new(ErrorKind::Timeout, "read timed out")),
+            );
+        let path = tmp_path("reconcile-down");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "reclaimed with unreconciled action intent: follow-up write on obs:123",
+        );
+        park_follow_up(
+            &mut queue,
+            "obs:124",
+            "follow-up write failed: commit refused (may have landed; check before retrying)",
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.skipped_down, 2);
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.inconclusive, 0);
+        for reference in ["obs:123", "obs:124"] {
+            let record = queue.find("default", reference).unwrap();
+            assert_eq!(record.status, "escalated");
+            assert!(record.action_history.is_empty());
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_ignores_other_parked_records() {
+        // Only follow-up intents reconcile: a deterministic
+        // pre-write failure and an unrelated park stay parked, and
+        // a non-escalated record is never visited — even when the
+        // diff would prove a landing.
+        let source = FakeSource::new(vec![]).with_diff("obs:123", Ok("".to_string()));
+        let path = tmp_path("reconcile-ignored");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "follow-up write invalid: no binding recorded",
+        );
+        park_follow_up(&mut queue, "obs:124", "human review requested");
+        queue.upsert(ReviewRecord::new(
+            "obs:125", "default", "obs", "bump foo", "someone", None,
+        ));
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.inconclusive, 0);
+        assert_eq!(report.skipped_down, 0);
+        assert_eq!(
+            queue.find("default", "obs:123").unwrap().status,
+            "escalated"
+        );
+        assert_eq!(
+            queue.find("default", "obs:124").unwrap().status,
+            "escalated"
+        );
+        assert_eq!(queue.find("default", "obs:125").unwrap().status, "open");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_reconciles_crash_window_park() {
+        // The crash-window park is the primary shape: the next run
+        // finds the pending intent and escalates before the lock
+        // ages to reclaimable, so the pass is the way out of park.
+        let source = FakeSource::new(vec![]).with_diff("obs:123", Ok("".to_string()));
+        let path = tmp_path("reconcile-crash-window");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "unreconciled action intent: follow-up write on obs:123",
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.landed, 1);
+        assert_eq!(report.inconclusive, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "actioned");
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].fingerprint, "grace-fp");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_leaves_graceless_landing_parked() {
+        // A landed write with no grace fingerprint to record under
+        // fails closed: the dedup keys on the grace fingerprint, so
+        // an empty one would never match, and the record stays
+        // parked for a human.
+        let source = FakeSource::new(vec![]).with_diff("obs:123", Ok("".to_string()));
+        let path = tmp_path("reconcile-graceless");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        assert!(queue.escalate(
+            "default",
+            "obs:123",
+            "reclaimed with unreconciled action intent: follow-up write on obs:123",
+            None,
+            "esc-fp"
+        ));
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.inconclusive, 1);
+        assert_eq!(report.landed, 0);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record.action_history.is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_plans_in_dry_run() {
+        // Dry-run plans both outcomes without mutating the records.
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok("".to_string()))
+            .with_diff("obs:124", Ok(CHANGES_ONLY_DIFF.to_string()));
+        let path = tmp_path("reconcile-dry");
+        let dry_run = dry();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "reclaimed with unreconciled action intent: follow-up write on obs:123",
+        );
+        park_follow_up(
+            &mut queue,
+            "obs:124",
+            "follow-up write failed: commit refused (may have landed; check before retrying)",
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &dry_run,
+        );
+        assert_eq!(report.planned, 2);
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.requeued, 0);
+        for reference in ["obs:123", "obs:124"] {
+            let record = queue.find("default", reference).unwrap();
+            assert_eq!(record.status, "escalated");
+            assert!(record.action_history.is_empty());
+        }
+        let plan = dry_run.plan();
+        assert!(plan.iter().any(|line| line.contains("reconcile obs:123")));
+        assert!(plan.iter().any(|line| line.contains("reconcile obs:124")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_parked_follows_follow_up_stage_readiness() {
+        // The pass continues the follow-up stage: it runs only when
+        // that stage is ready — stage off or `report_only` skips it,
+        // a misordered stage errors — so it never records reviewer
+        // actions while the stage it continues is suppressed. The
+        // gate returns before any enumeration, so no forge is read.
+        let path = tmp_path("reconcile-gate");
+        let live_run = live();
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut config = Config {
+            report_only: false,
+            ..Config::default()
+        };
+        let report = reconcile_parked(&config, &[], &http, &mut store, &live_run).unwrap();
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.requeued, 0);
+        assert!(report.instances.is_empty());
+        config.report_only = true;
+        config.review_comment_stage = true;
+        config.review_request_changes_stage = true;
+        config.review_accept_stage = true;
+        config.review_follow_up_stage = true;
+        let report = reconcile_parked(&config, &[], &http, &mut store, &live_run).unwrap();
+        assert!(report.instances.is_empty());
+        config.report_only = false;
+        config.review_accept_stage = false;
+        let err = reconcile_parked(&config, &[], &http, &mut store, &live_run).unwrap_err();
+        assert!(err.0.contains("accept stage is off"), "{}", err.0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn parked_follow_up_intent_names_both_markers() {
+        let mut reclaimed =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        reclaimed.escalation_reason = Some(
+            "reclaimed with unreconciled action intent: follow-up write on obs:123".to_string(),
+        );
+        assert_eq!(
+            parked_follow_up_intent(&reclaimed).as_deref(),
+            Some("follow-up write on obs:123")
+        );
+        let mut failed =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        failed.escalation_reason = Some(
+            "follow-up write failed: commit refused (may have landed; check before retrying)"
+                .to_string(),
+        );
+        assert_eq!(
+            parked_follow_up_intent(&failed).as_deref(),
+            Some("follow-up write on obs:123")
+        );
+        // A reclaimed intent for another ref, a deterministic
+        // failure, an unrelated park, and no reason at all: none.
+        let mut other = ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        other.escalation_reason = Some(
+            "reclaimed with unreconciled action intent: follow-up write on obs:999".to_string(),
+        );
+        assert!(parked_follow_up_intent(&other).is_none());
+        let mut invalid =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        invalid.escalation_reason =
+            Some("follow-up write invalid: no binding recorded".to_string());
+        assert!(parked_follow_up_intent(&invalid).is_none());
+        let mut unrelated =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        unrelated.escalation_reason = Some("human review requested".to_string());
+        assert!(parked_follow_up_intent(&unrelated).is_none());
+        // The crash-window park: the next run finds the pending
+        // intent and escalates before the lock ages to reclaimable.
+        let mut crash_window =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        crash_window.escalation_reason =
+            Some("unreconciled action intent: follow-up write on obs:123".to_string());
+        assert_eq!(
+            parked_follow_up_intent(&crash_window).as_deref(),
+            Some("follow-up write on obs:123")
+        );
+        // The intent body spelling, pinned literally: the writer
+        // and the parser share the function, the test pins the wire
+        // format.
+        assert_eq!(follow_up_intent("obs:123"), "follow-up write on obs:123");
+        let plain = ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        assert!(parked_follow_up_intent(&plain).is_none());
     }
 
     #[test]
