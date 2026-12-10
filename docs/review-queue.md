@@ -647,12 +647,105 @@ reviewers decline.
 - Each action (comment, request-changes, trivial-fix follow-up)
   has its own enable flag, default off. A stage going live enables
   only its own actions.
-- Each run caps its actions (per-action caps and canaries). The
-  daily SR cap does not throttle comments, rejects, or follow-up
-  commits — those carry their own caps.
+- Each run caps its actions (per-action caps and canary — see
+  Per-action caps and canary). The daily SR cap does not throttle
+  comments, rejects, or follow-up commits — those carry their own
+  caps.
 - The acting stages dispatch from the actionable list with the run's
   real config: a priority override reorders which records the stage
   acts on first, like it reorders the update dispatch.
+
+## Per-action caps and canary
+
+The acting stages share one action budget (`ActionBudget`): the
+totals bound every kind together, the per-kind caps bound each
+kind inside them.
+
+| Kind | Per run | Per day |
+|---|---|---|
+| comment | 15 | 60 |
+| request-changes | 10 | 40 |
+| trivial-fix follow-up | 5 | 20 |
+| total, all kinds | 25 | 100 |
+
+The kind caps sum to 30 per run, above the 25 total, so a mixed
+run is still bound by the total and a kind cap bites exactly
+when one kind dominates. Request-changes is tightest because it
+blocks a human's submission; follow-up writes commits to other
+people's branches, so it is tight too; comments are the common
+triage action, so loosest. The day is 4x the run, matching the
+25 to 100 ratio of the totals.
+
+Two windows: per run (in-memory, reset every run — a daemon
+restart resets it) and per UTC day (durable, read from the
+records' `action_history`). An unparsable timestamp counts as
+today's, so the cap fails closed.
+
+Home: `config.yaml`, next to `daily_sr_cap` — the caps are
+deployment tuning, not policy. The keys, with their defaults:
+
+```yaml
+max_review_actions_per_run: 25
+max_review_actions_per_day: 100
+max_comment_actions_per_run: 15
+max_comment_actions_per_day: 60
+max_request_changes_actions_per_run: 10
+max_request_changes_actions_per_day: 40
+max_follow_up_actions_per_run: 5
+max_follow_up_actions_per_day: 20
+review_canary_size: 3
+```
+
+They validate like `daily_sr_cap` (a non-negative int; a bad
+value refuses the run) and default to the values above when
+absent. The ruleset carries no cap fields: it is signal to
+action only, so a tuning change never forces a ruleset version
+bump.
+
+Canary: the first `review_canary_size` actions of a kind per
+UTC day (3 by default) are the canary. The kind pauses until
+every arm holding a canary record verifies it, and only then
+continues to its cap. Verification is a re-read of each canary
+action's record: the record is not escalated, the pull request
+still reads with the recorded binding, and the server shows the
+action with the identity the acting arm recorded. A merged,
+withdrawn, superseded, or closed request verifies — the write
+landed; a declined request does not, because the decline is new
+review state since the action landed, and a deleted request
+does not, because its id no longer exists. A failed read fails
+closed. The gate is global per kind: a failure on one arm pauses
+the kind on every arm until that arm verifies. A canary that
+never verifies stays paused for the day, and the pause is
+reported as a warning naming the arm and the cause; a human
+decides. Verification is once per day: once the kind acts past
+the canary the gate stays open for the rest of the day, and a
+canary record's later lifecycle (merge, close) never re-pauses
+it. A canary action on an arm that left the config is noted
+once per run and no longer pauses the kind. A canary size of 0
+disables the canary: the kind never pauses on it. The canary
+is not a cap: a pending canary skips the record as
+skipped_other, not a cap-hit. The 3-consecutive-failures arm
+stop stays as the failure tripwire underneath it, and the
+250 ms pacing between posts is unchanged.
+
+Cap-hit: when a kind's cap is hit, further items of that kind
+skip with the reason recorded — "comment cap reached (per
+run)", "comment cap reached (per day)", and so on, or "review
+action budget exhausted (per run/day)" when a total binds —
+the stage continues with the other kinds, and the skip counts
+in the stage report's `cap_stopped`. Nothing escalates on a
+cap-hit: a cap is the bound working, not a failure. The next
+run resumes, and the next UTC day resets the day caps. Only
+landed actions consume a cap: a held, declined, or dry-run
+planned action does not — a dry-run plan never writes
+`action_history`, so it never consumes the day cap.
+
+Disclosure: `freshcrab status` shows today's per-kind usage
+against the day cap — `comment 3/60, request-changes 1/40,
+follow-up 0/20, total 4/100` — with "(cap reached)" on a kind
+at its cap. A config that cannot be read shows the default
+caps with a warning saying so, so a broken config never
+blocks the read-only view.
 
 ## Reviewer capabilities and geectl dependencies
 
