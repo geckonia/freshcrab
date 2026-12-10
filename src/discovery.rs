@@ -511,6 +511,9 @@ pub fn reviewer_discovery_split(
         user: obs_user.or(gitea_user).unwrap_or_default().to_string(),
         ..ReviewerDiscovery::default()
     };
+    // The group directory, read once on first need and shared by
+    // every package-maintainer check in the run (issue #274).
+    let mut directory = GroupDirectory::new(obs_source);
     discovery.obs_leg = discover_leg(
         || {
             obs_source
@@ -538,6 +541,7 @@ pub fn reviewer_discovery_split(
                 max_detail_lookups,
                 packages,
                 leg_discovery,
+                &mut directory,
             );
         },
     );
@@ -865,16 +869,54 @@ pub(crate) fn last_segment_package(repository: &str) -> &str {
         .unwrap_or("")
 }
 
+/// The OBS group directory for one discovery run, read once on
+/// first need and shared by every package-maintainer check in the
+/// run (issue #274): the per-call read behind
+/// `user_maintains_package` cost one `GET /group` per package ask.
+/// The first check that needs it reads it; later checks reuse the
+/// outcome, including a failure — a failed directory read still
+/// reads UNKNOWN per item, never a run failure, and items that
+/// never need the directory (a proven direct Yes answers first)
+/// never pay for it.
+struct GroupDirectory<'a> {
+    source: &'a dyn PullRequestSource,
+    cached: Option<Result<BTreeSet<String>, String>>,
+}
+
+impl<'a> GroupDirectory<'a> {
+    fn new(source: &'a dyn PullRequestSource) -> Self {
+        GroupDirectory {
+            source,
+            cached: None,
+        }
+    }
+
+    /// The directory, reading it on first need. The error text is
+    /// the per-item UNKNOWN reason, formatted once here.
+    fn get(&mut self) -> &Result<BTreeSet<String>, String> {
+        self.cached.get_or_insert_with(|| {
+            self.source
+                .group_list()
+                .map(|names| names.into_iter().collect())
+                .map_err(|error| format!("group list read failed: {error}"))
+        })
+    }
+}
+
 /// True when `user` is an explicit person `maintainer` of
 /// `project/package`, from the package maintainers. The read draws
 /// from the detail budget: past it the read is not attempted and
 /// errs "detail budget reached". A failed read errs with its
 /// reason. Either error reads UNKNOWN, never "not a maintainer".
+/// The group directory comes from the run's shared read
+/// (`GroupDirectory`): the first check that needs it reads it,
+/// later checks reuse it.
 fn user_maintains_package(
     source: &dyn PullRequestSource,
     user: &str,
     project: &str,
     package: &str,
+    directory: &mut GroupDirectory<'_>,
     lookups: &mut usize,
     max_detail_lookups: usize,
 ) -> Result<bool, String> {
@@ -900,11 +942,10 @@ fn user_maintains_package(
             {
                 return Ok(true);
             }
-            let groups: BTreeSet<String> = source
-                .group_list()
-                .map_err(|error| format!("group list read failed: {error}"))?
-                .into_iter()
-                .collect();
+            let groups = match directory.get() {
+                Ok(groups) => groups,
+                Err(reason) => return Err(reason.clone()),
+            };
             if maintainers
                 .iter()
                 .any(|role| role.name == user && !groups.contains(&role.name))
@@ -912,7 +953,7 @@ fn user_maintains_package(
                 return Ok(true);
             }
             let logins =
-                expand_maintainer_logins(maintainers, &groups, |group| source.group_members(group))
+                expand_maintainer_logins(maintainers, groups, |group| source.group_members(group))
                     .map_err(|error| format!("maintainer read failed: {error}"))?;
             Ok(logins.iter().any(|name| name == user))
         }
@@ -931,6 +972,7 @@ fn classify_obs(
     max_detail_lookups: usize,
     packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
+    directory: &mut GroupDirectory<'_>,
 ) {
     let handle = summary.reference.to_string();
     let Some(pull_request) = detail(lookups, max_detail_lookups, &handle, discovery, || {
@@ -966,7 +1008,15 @@ fn classify_obs(
             });
             return;
         };
-        match user_maintains_package(source, user, project, package, lookups, max_detail_lookups) {
+        match user_maintains_package(
+            source,
+            user,
+            project,
+            package,
+            directory,
+            lookups,
+            max_detail_lookups,
+        ) {
             Ok(true) => {
                 discovery.bucket_a.push(summary.clone());
             }
@@ -990,7 +1040,15 @@ fn classify_obs(
         if review.state != OpinionState::Asked {
             continue;
         }
-        match review_asked_of_user(source, meta, user, review, lookups, max_detail_lookups) {
+        match review_asked_of_user(
+            source,
+            meta,
+            user,
+            review,
+            directory,
+            lookups,
+            max_detail_lookups,
+        ) {
             AskOutcome::Yes => {
                 matched = true;
                 break;
@@ -1036,6 +1094,7 @@ fn review_asked_of_user(
     meta: &dyn ProjectMetaRead,
     user: &str,
     review: &geectl::pull_request::ReviewOpinion,
+    directory: &mut GroupDirectory<'_>,
     lookups: &mut usize,
     max_detail_lookups: usize,
 ) -> AskOutcome {
@@ -1068,6 +1127,7 @@ fn review_asked_of_user(
                     user,
                     project,
                     package,
+                    directory,
                     lookups,
                     max_detail_lookups,
                 ) {
@@ -2671,6 +2731,10 @@ mod tests {
         pull_request_project_maintainers: BTreeMap<String, Vec<NamedRole>>,
         project_maintainers: BTreeMap<String, Vec<String>>,
         group_list: Vec<String>,
+        /// How many times `group_list` was read: the record that
+        /// proves the directory is read once per run, not once
+        /// per package ask.
+        group_list_calls: std::cell::Cell<usize>,
         group_members: BTreeMap<String, Vec<String>>,
         reviewers: BTreeMap<(String, String), Vec<String>>,
         team_members: BTreeMap<i64, Vec<String>>,
@@ -2690,6 +2754,7 @@ mod tests {
                 pull_request_project_maintainers: BTreeMap::new(),
                 project_maintainers: BTreeMap::new(),
                 group_list: Vec::new(),
+                group_list_calls: std::cell::Cell::new(0),
                 group_members: BTreeMap::new(),
                 reviewers: BTreeMap::new(),
                 team_members: BTreeMap::new(),
@@ -2815,6 +2880,7 @@ mod tests {
         }
 
         fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+            self.group_list_calls.set(self.group_list_calls.get() + 1);
             Ok(self.group_list.clone())
         }
 
@@ -3282,13 +3348,27 @@ mod tests {
             .group_members
             .insert("team".to_string(), vec!["carol".to_string()]);
         let mut lookups = 0;
-        assert!(
-            user_maintains_package(&source, "carol", "devel:foo", "foo", &mut lookups, 10).unwrap()
-        );
-        assert!(
-            !user_maintains_package(&source, "mallory", "devel:foo", "foo", &mut lookups, 10)
-                .unwrap()
-        );
+        let mut directory = GroupDirectory::new(&source);
+        assert!(user_maintains_package(
+            &source,
+            "carol",
+            "devel:foo",
+            "foo",
+            &mut directory,
+            &mut lookups,
+            10
+        )
+        .unwrap());
+        assert!(!user_maintains_package(
+            &source,
+            "mallory",
+            "devel:foo",
+            "foo",
+            &mut directory,
+            &mut lookups,
+            10
+        )
+        .unwrap());
     }
 
     #[test]
@@ -3319,9 +3399,17 @@ mod tests {
         // No group_members answer for `team`: any expansion of it
         // fails, so reaching the expansion fails the test.
         let mut lookups = 0;
-        assert!(
-            user_maintains_package(&source, "carol", "devel:foo", "foo", &mut lookups, 10).unwrap()
-        );
+        let mut directory = GroupDirectory::new(&source);
+        assert!(user_maintains_package(
+            &source,
+            "carol",
+            "devel:foo",
+            "foo",
+            &mut directory,
+            &mut lookups,
+            10
+        )
+        .unwrap());
     }
 
     #[test]
@@ -3353,6 +3441,72 @@ mod tests {
         assert_eq!(discovery.bucket_a.len(), 1);
         assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(1));
         assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_discovery_reads_the_group_directory_once_per_run() {
+        // The group directory is read once per run, on first need,
+        // and shared by every package-maintainer check (issue
+        // #274): two items for the same package cost one directory
+        // read, not one per item.
+        let mut source = FakeSource::new();
+        let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        let obs_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        source.obs = vec![obs_a.clone(), obs_b.clone()];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.details.insert(
+            "obs:2".to_string(),
+            pull_request(PullRequestRef::Obs(2), "bob", vec![], None),
+        );
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        source.group_list = vec!["team".to_string()];
+        source
+            .group_members
+            .insert("team".to_string(), vec!["carol".to_string()]);
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_a.len(), 2);
+        assert!(discovery.unknown_items.is_empty());
+        assert_eq!(source.group_list_calls.get(), 1);
+    }
+
+    #[test]
+    fn reviewer_discovery_skips_the_group_directory_on_a_proven_direct_yes() {
+        // A whois-proven direct grant needs no directory read at
+        // all (issue #274): the short-circuit answers before the
+        // directory is ever consulted.
+        let mut source = FakeSource::new();
+        let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs_a.clone()];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: Some("carol@example.com".to_string()),
+                realname: None,
+            }],
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert!(discovery.unknown_items.is_empty());
+        assert_eq!(source.group_list_calls.get(), 0);
     }
 
     #[test]
