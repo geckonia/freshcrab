@@ -1319,11 +1319,12 @@ pub fn run_pipeline_once(
         discovery_for_gate(fresh_discovery),
         obs_user_fallback,
         gate_instance_obs,
-        filing_alias,
+        filing_alias.clone(),
     );
     let dispatcher = Dispatcher::new(&worker, config, dry_run, testing.enabled(), &gate_source)
         .with_down_set(down_set)
-        .with_maintenance_gitea_alias(maintenance_gitea_alias);
+        .with_maintenance_gitea_alias(maintenance_gitea_alias)
+        .with_filing_alias(filing_alias);
     let mut report = dispatcher
         .dispatch(&mut *queue, observer)
         .map_err(|e| format!("error: dispatch failed: {e}"))?;

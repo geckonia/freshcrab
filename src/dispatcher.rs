@@ -338,6 +338,11 @@ pub struct Dispatcher<'a> {
     /// maintenance Gitea client is configured; then no entry skips
     /// on Gitea.
     maintenance_gitea_alias: Option<String>,
+    /// The filing instance's alias (#264): unstamped entries run
+    /// their OBS work on it, so their down lookup uses it. None
+    /// when the pipeline could not name a filing instance; then
+    /// an unstamped entry matches nothing and runs (fail-safe).
+    filing_alias: Option<String>,
 }
 
 impl<'a> Dispatcher<'a> {
@@ -356,6 +361,7 @@ impl<'a> Dispatcher<'a> {
             gate_source,
             down_set: DownSet::default(),
             maintenance_gitea_alias: None,
+            filing_alias: None,
         }
     }
 
@@ -373,6 +379,14 @@ impl<'a> Dispatcher<'a> {
     /// Gitea-routed entries match their down check against it.
     pub fn with_maintenance_gitea_alias(mut self, alias: Option<String>) -> Self {
         self.maintenance_gitea_alias = alias;
+        self
+    }
+
+    /// Set the filing instance's alias for this run (#264): the
+    /// instance the pipeline files OBS work to. Unstamped entries
+    /// match their OBS down check against it.
+    pub fn with_filing_alias(mut self, alias: Option<String>) -> Self {
+        self.filing_alias = alias;
         self
     }
 
@@ -1035,10 +1049,28 @@ impl<'a> Dispatcher<'a> {
             // never as a persisted decision. Every entry checks
             // OBS (the gate reads it first); a Gitea-routed entry
             // also checks the maintenance Gitea instance, whose
-            // pool its worker reads (#264).
+            // pool its worker reads (#264). An unstamped entry's
+            // OBS work runs on the filing instance, so its lookup
+            // uses the filing alias; a stamped entry checks its
+            // own instance first, then the filing one, since the
+            // gate's devel lookup always reads the filing
+            // instance's client.
+            let obs_instance = if entry.instance.is_empty() {
+                self.filing_alias.as_deref().unwrap_or("")
+            } else {
+                &entry.instance
+            };
+            let filing_instance = self.filing_alias.as_deref().unwrap_or("");
             let down = self
                 .down_set
-                .matching(ForgeKind::Obs, &entry.instance)
+                .matching(ForgeKind::Obs, obs_instance)
+                .or_else(|| {
+                    if !filing_instance.is_empty() && filing_instance != obs_instance {
+                        self.down_set.matching(ForgeKind::Obs, filing_instance)
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| {
                     if matches!(entry.target.maintenance_route(), MaintenanceRoute::Gitea) {
                         self.maintenance_gitea_alias
@@ -2477,12 +2509,14 @@ mod tests {
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Obs,
-            instance: "obs".to_string(),
+            instance: "default".to_string(),
             outcome: PollOutcome::SkippedDown {
                 reason: "down".to_string(),
             },
         }]);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate).with_down_set(down);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+            .with_down_set(down)
+            .with_filing_alias(Some("default".to_string()));
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.skipped, 1);
@@ -2540,7 +2574,12 @@ mod tests {
                 reason: "down".to_string(),
             },
         }]);
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate).with_down_set(down);
+        // The unstamped entry's OBS lookup resolves through the
+        // filing alias (#264): without it the entry matches no
+        // down instance and runs instead of skipping.
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .with_down_set(down)
+            .with_filing_alias(Some("obs".to_string()));
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
@@ -2549,6 +2588,106 @@ mod tests {
             "a down-skipped entry keeps no pending filing for the submitter"
         );
         assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_unstamped_entry_runs_when_only_another_obs_instance_is_down() {
+        // The empty-instance wildcard is narrowed to the filing
+        // instance (#264): an unstamped entry's OBS work runs on
+        // the filing instance, so another instance down does not
+        // skip it — its work runs on a healthy instance.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Obs,
+            instance: "staging".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+            .with_down_set(down)
+            .with_filing_alias(Some("default".to_string()));
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(*gate_calls.lock().unwrap(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_stamped_entry_skips_when_the_filing_instance_is_down() {
+        // A stamped entry checks its own instance first, then the
+        // filing one (#264): the gate's devel lookup always reads
+        // the filing instance's client, so a down filing instance
+        // skips the entry even when its own instance is up.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut stamped = entry("foo", UpdateKind::Routine);
+        stamped.instance = "staging".to_string();
+        queue.add(stamped, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(false);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Obs,
+            instance: "default".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+            .with_down_set(down)
+            .with_filing_alias(Some("default".to_string()));
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(
+            report.outcomes[0].reason,
+            "skipped (forge down): obs on default is down"
+        );
+        assert_eq!(*gate_calls.lock().unwrap(), 0);
+        assert!(queue.decisions().is_empty());
+        assert_eq!(queue.find_for("foo", "staging").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
