@@ -357,6 +357,16 @@ fn main() -> ExitCode {
             eprintln!("--no-testing has no effect on heartbeat: the report files nothing");
             return ExitCode::from(2);
         }
+        match step {
+            Some(step) if !freshcrab::cli::HEARTBEAT_STEPS.contains(&step.as_str()) => {
+                eprintln!(
+                    "--step {step:?} is not a known heartbeat step ({}); the step names are fixed",
+                    freshcrab::cli::HEARTBEAT_STEPS.join(", ")
+                );
+                return ExitCode::from(2);
+            }
+            _ => {}
+        }
         heartbeat_args = Some((
             target.clone(),
             step.clone(),

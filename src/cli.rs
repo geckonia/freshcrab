@@ -71,6 +71,23 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+/// The known `heartbeat --step` names, in pipeline order: the
+/// updater steps (branch, bump, build, validate, file — see
+/// `worker/brief.md`, "The step names are fixed") then the review
+/// stage names (see `ReviewStage::name`). Anything else is refused
+/// before the report runs.
+pub const HEARTBEAT_STEPS: &[&str] = &[
+    "branch",
+    "bump",
+    "build",
+    "validate",
+    "file",
+    "comment",
+    "request-changes",
+    "accept",
+    "follow-up",
+];
+
 /// Subcommands.
 #[derive(Debug, clap::Subcommand)]
 pub enum Commands {
@@ -209,7 +226,7 @@ pub enum Commands {
         #[arg(value_name = "target")]
         target: String,
 
-        /// the pipeline step reached (branch, bump, build, validate, file; review stages use their stage names)
+        /// the pipeline step reached: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records
         #[arg(long, value_name = "step")]
         step: Option<String>,
 
@@ -317,6 +334,28 @@ mod tests {
             }
             _ => panic!("expected the heartbeat subcommand"),
         }
+    }
+
+    #[test]
+    fn heartbeat_steps_are_the_exact_known_set() {
+        // Exact set, in pipeline order: a renamed, added or
+        // dropped name breaks this test instead of silently
+        // passing validation. The tail stays the review stage
+        // names (see `ReviewStage::name`).
+        assert_eq!(
+            HEARTBEAT_STEPS,
+            &[
+                "branch",
+                "bump",
+                "build",
+                "validate",
+                "file",
+                "comment",
+                "request-changes",
+                "accept",
+                "follow-up",
+            ]
+        );
     }
 
     #[test]
