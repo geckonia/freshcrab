@@ -9250,6 +9250,16 @@ impl ActionBudget {
         self.per_kind_day_limits[kind.index()]
     }
 
+    /// The total per-run cap for all kinds together (from config).
+    pub fn per_run_limit(&self) -> usize {
+        self.per_run_limit
+    }
+
+    /// The total per-day cap for all kinds together (from config).
+    pub fn per_day_limit(&self) -> usize {
+        self.per_day_limit
+    }
+
     /// Record a spent action of `kind` (a posted comment,
     /// request-changes review, or follow-up write): the per-run
     /// total and the kind's per-run count grow, and the failure
@@ -32129,6 +32139,15 @@ mod tests {
         assert_eq!(usage.count(ReviewActionKind::Comment), 4);
         assert_eq!(usage.count(ReviewActionKind::RequestChanges), 1);
         assert_eq!(usage.count(ReviewActionKind::FollowUp), 0);
+    }
+
+    #[test]
+    fn action_budget_total_limits_come_from_config() {
+        // The totals the stage summaries print beside the kind
+        // caps: the default run/day budget from the config.
+        let budget = ActionBudget::for_tests();
+        assert_eq!(budget.per_run_limit(), 25);
+        assert_eq!(budget.per_day_limit(), 100);
     }
 
     #[test]
