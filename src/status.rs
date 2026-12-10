@@ -715,6 +715,12 @@ fn budget_section(queue_path: &str, config_path: &str) -> String {
                 strip_newlines(&e.to_string()),
                 strip_newlines(&ledger_path.display().to_string())
             ));
+            // The config warning rides along too: the caps the
+            // section would have shown come from the defaults, and
+            // the ledger warning alone would hide that.
+            if let Some(warning) = config_warning {
+                out.push_str(&format!("warning: {warning}\n"));
+            }
             return out;
         }
     };
@@ -1502,15 +1508,16 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Eleven lines: the live header, its credential-source
+        // Twelve lines: the live header, its credential-source
         // row (unknown: the missing store names no source), the
         // held-filings, escalated-entries, in-progress, parked,
         // and orphaned sections (all store-read sections render
         // even for a missing store), the caps usage line, the
         // last-cycle dispatch line, the budget warning line (no
         // ledger beside the missing store), and the config warning
-        // (no config file, so the default caps show).
-        assert_eq!(view.lines().count(), 11, "view was: {view}");
+        // twice — once for the default caps, once for the default
+        // budget (no config file, so both sections warn).
+        assert_eq!(view.lines().count(), 12, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -3885,6 +3892,37 @@ mod tests {
         assert!(
             view.contains("month 1200000/unlimited tokens, $1.60/unlimited"),
             "default month line missing; view was: {view}"
+        );
+        assert!(
+            view.contains("warning: config unreadable:"),
+            "config warning missing; view was: {view}"
+        );
+        assert!(
+            view.contains("(showing default budget)"),
+            "default-budget disclosure missing; view was: {view}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+    }
+
+    #[test]
+    fn budget_section_warns_on_both_when_the_ledger_and_config_are_unreadable() {
+        // Neither the ledger nor the config reads: the view warns
+        // about both — the ledger warning alone would hide that
+        // the caps shown (none: no section renders) come from the
+        // defaults, never the lab's tuned values.
+        let (queue_path, _) = budget_paths();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("warning: budget unreadable:"),
+            "budget warning missing; view was: {view}"
         );
         assert!(
             view.contains("warning: config unreadable:"),
