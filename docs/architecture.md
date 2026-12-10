@@ -405,15 +405,14 @@ flowchart TD
   dedup: the same logical change on two forges is two items, one per
   forge — there might be a reason it exists in two places (an OBS
   submission copied to an internal SUSE instance for security
-  patching). Discovery runs across ALL configured OBS and Gitea
-  instances in the config, not just the default. GitHub and GitLab
-  take any number of hosts, one token per host (`GITHUB_TOKEN_<HOST>`
-  / `GITLAB_TOKEN_<HOST>`, the plain token serving the default host
-  only), but discovery reads one source per forge — the first
-  configured entry for it — into the single `github_leg` /
-  `gitlab_leg` and `bucket_github` / `bucket_gitlab`, sharing one
-  row cap and detail budget. A host with no token registers inert,
-  never Down, and never silently skipped.
+  patching). Discovery runs across ALL configured instances — every
+  OBS and every Gitea instance in the config, not just the default —
+  and every configured GitHub and GitLab host, one source per host.
+  GitHub and GitLab poll any number of hosts, one token per host;
+  discovery reads every host of each, classifying each host's rows
+  against that host's repos and identity on one shared detail
+  budget, with per-host legs and buckets on the record. A host with
+  no token registers inert, never Down, and never silently skipped.
   Bugs are a source of queue items too: the daemon polls bugwarden
   (Bugzilla) for bugs into the queue, like a forge; bugwarden pushes
   nothing. A bug becomes a review record like any other submission:
