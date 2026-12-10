@@ -336,7 +336,8 @@ pub struct Config {
     /// forge name. Only `obs`, `gitea`, `github`, and `gitlab`
     /// entries take an instance: `obs` and `gitea` are the
     /// multi-instance forges, `github` and `gitlab` take one host
-    /// label each; the others poll one fixed host or are inert, so
+    /// label per entry, and any number of entries; the others poll
+    /// one fixed host or are inert, so
     /// an instance there is a config error. Duplicate entries (same
     /// forge, same instance) are
     /// dropped at load, so a doubled entry never double-polls.
@@ -1705,17 +1706,11 @@ fn validate_github_repos(repos: Vec<String>) -> Result<Vec<String>, ConfigError>
 /// `gitea`, `github`, and `gitlab` take an instance; the label must
 /// be non-empty with no colon or whitespace. Duplicate entries
 /// (same forge, same instance) are dropped, first-seen order kept.
-/// `github` and `gitlab` take one host each: a second distinct
-/// host fails here, so a host discovery would never read cannot
-/// load. An unknown name fails here, not at the first poll cycle.
+/// `github` and `gitlab` take one host per entry, and any number of
+/// entries: each host polls with its own token, so a second host
+/// loads. An unknown name fails here, not at the first poll cycle.
 fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> {
     let mut entries = Vec::new();
-    // One host per forge for github and gitlab, by normalized
-    // label: the registry polls every distinct host while
-    // discovery reads only the first, and one token is shared
-    // across hosts, so a second host loads items that never
-    // bucket. `github` and `github:github.com` are one host.
-    let mut hosts: Vec<(String, String)> = Vec::new();
     for forge in &forges {
         let (name, instance) = match forge.split_once(':') {
             Some((name, instance)) => (name, Some(instance)),
@@ -1756,22 +1751,6 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
             }
             None => name.to_string(),
         };
-        if matches!(name, "github" | "gitlab") {
-            let host = if name == "github" {
-                crate::sources::github::normalize_host(&instance)
-            } else {
-                crate::sources::gitlab::normalize_host(&instance)
-            };
-            if let Some((_, seen)) = hosts.iter().find(|(forge, _)| forge == name) {
-                if seen != &host {
-                    return Err(ConfigError(format!(
-                        "invalid forges entry {forge:?}: {name} takes one host; {host} is a second one"
-                    )));
-                }
-            } else {
-                hosts.push((name.to_string(), host));
-            }
-        }
         let entry = ForgeEntry {
             forge: name.to_string(),
             instance,
@@ -2183,17 +2162,14 @@ mod tests {
     }
 
     #[test]
-    fn forges_reject_a_second_github_or_gitlab_host() {
-        // One host per forge: a second distinct host loads items
-        // discovery never reads, so it fails at load.
-        assert!(
-            load_config_text("forges:\n  - github:github.com\n  - github:ghe.example.com\n")
-                .is_err()
-        );
-        assert!(load_config_text(
-            "forges:\n  - gitlab:gitlab.com\n  - gitlab:gitlab.example.com\n"
-        )
-        .is_err());
+    fn forges_accept_a_second_github_or_gitlab_host() {
+        // One host per entry, any number of entries: each host
+        // polls with its own token, so a second host loads.
+        let cfg = load_config_text("forges:\n  - github:github.com\n  - github:ghe.example.com\n")
+            .unwrap();
+        assert_eq!(cfg.forges.len(), 2);
+        load_config_text("forges:\n  - gitlab:gitlab.com\n  - gitlab:gitlab.example.com\n")
+            .unwrap();
         // The same host under two spellings is one host, not two.
         let cfg = load_config_text("forges:\n  - github\n  - github:github.com\n").unwrap();
         assert_eq!(cfg.forges.len(), 2);
@@ -2208,11 +2184,10 @@ mod tests {
             err.to_string().contains("http:// labels are not accepted"),
             "unexpected error: {err}"
         );
-        // A respelled second host is still a second host.
-        assert!(load_config_text(
-            "forges:\n  - github:ghe.example.com/\n  - github:other.example.com\n"
-        )
-        .is_err());
+        // A respelled second host loads too: it is a second host,
+        // not a second spelling of the first.
+        load_config_text("forges:\n  - github:ghe.example.com/\n  - github:other.example.com\n")
+            .unwrap();
         // One host per forge each is fine.
         load_config_text("forges:\n  - github:ghe.example.com\n  - gitlab:gitlab.example.com\n")
             .unwrap();

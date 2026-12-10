@@ -787,8 +787,18 @@ pub fn credential_ref_for(forge: &str, instance: &str, is_set: &dyn Fn(&str) -> 
     let source = match forge {
         "obs" => obs_credential_source(instance, is_set),
         "gitea" => gitea_credential_source(instance, is_set),
-        "github" => forge_token_source("GITHUB_TOKEN", is_set),
-        "gitlab" => forge_token_source("GITLAB_TOKEN", is_set),
+        "github" => forge_token_source(
+            "GITHUB_TOKEN",
+            crate::sources::github::DEFAULT_HOST,
+            instance,
+            is_set,
+        ),
+        "gitlab" => forge_token_source(
+            "GITLAB_TOKEN",
+            crate::sources::gitlab::DEFAULT_HOST,
+            instance,
+            is_set,
+        ),
         _ => String::new(),
     };
     if source.is_empty() {
@@ -840,14 +850,21 @@ fn gitea_credential_source(alias: &str, is_set: &dyn Fn(&str) -> bool) -> String
 }
 
 /// The environment-variable name that supplied the GitHub/GitLab
-/// token: the plain variable only. Production reads no per-host
-/// token variable — the daemon and the pipeline read
-/// `GITHUB_TOKEN` / `GITLAB_TOKEN` once and pass the one token to
-/// every host — so a per-host variable names no source even when
-/// set. Empty when the plain variable is not set.
-fn forge_token_source(plain_var: &str, is_set: &dyn Fn(&str) -> bool) -> String {
-    if is_set(plain_var) {
-        return plain_var.to_string();
+/// token for one host: the plain variable on the default host, the
+/// host-suffixed variable otherwise — the same variable the daemon
+/// reads the host's token from, so the reference names the source
+/// that supplied the credentials, never the value. Empty when no
+/// variable supplied them: the plain variable never serves a second
+/// host, so a set plain variable names no source for one.
+fn forge_token_source(
+    plain_var: &str,
+    default_host: &str,
+    instance: &str,
+    is_set: &dyn Fn(&str) -> bool,
+) -> String {
+    let var = crate::sources::token_var_for_host(plain_var, default_host, instance);
+    if is_set(&var) {
+        return var;
     }
     String::new()
 }
@@ -17906,35 +17923,44 @@ mod tests {
     }
 
     #[test]
-    fn credential_ref_for_github_plain_only() {
+    fn credential_ref_for_github_per_host() {
         let set = ["GITHUB_TOKEN"];
         let is_set = |name: &str| set.contains(&name);
         assert_eq!(
             credential_ref_for("github", "github.com", &is_set),
             "github:github.com:GITHUB_TOKEN"
         );
-        // A per-host variable names no source: production reads
-        // only the plain token, so a set per-host variable never
-        // supplied the credentials.
+        // The plain variable serves the default host only: a second
+        // host with only the plain variable set carries no source.
+        assert_eq!(credential_ref_for("github", "ghe.example.com", &is_set), "");
+        // A set per-host variable names the source for that host.
         let set = ["GITHUB_TOKEN_GHE_EXAMPLE_COM"];
         let is_set = |name: &str| set.contains(&name);
-        assert_eq!(credential_ref_for("github", "ghe.example.com", &is_set), "");
+        assert_eq!(
+            credential_ref_for("github", "ghe.example.com", &is_set),
+            "github:ghe.example.com:GITHUB_TOKEN_GHE_EXAMPLE_COM"
+        );
     }
 
     #[test]
-    fn credential_ref_for_gitlab_plain_only() {
+    fn credential_ref_for_gitlab_per_host() {
         let set = ["GITLAB_TOKEN"];
         let is_set = |name: &str| set.contains(&name);
         assert_eq!(
-            credential_ref_for("gitlab", "gitlab.example.org", &is_set),
-            "gitlab:gitlab.example.org:GITLAB_TOKEN"
+            credential_ref_for("gitlab", "gitlab.com", &is_set),
+            "gitlab:gitlab.com:GITLAB_TOKEN"
         );
-        // A per-host variable names no source, as for GitHub.
+        // The plain variable serves the default host only.
+        assert_eq!(
+            credential_ref_for("gitlab", "gitlab.example.org", &is_set),
+            ""
+        );
+        // A set per-host variable names the source for that host.
         let set = ["GITLAB_TOKEN_GITLAB_EXAMPLE_ORG"];
         let is_set = |name: &str| set.contains(&name);
         assert_eq!(
             credential_ref_for("gitlab", "gitlab.example.org", &is_set),
-            ""
+            "gitlab:gitlab.example.org:GITLAB_TOKEN_GITLAB_EXAMPLE_ORG"
         );
     }
 

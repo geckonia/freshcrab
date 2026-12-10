@@ -81,9 +81,10 @@ forge and run no timed or threshold cleanup.
 # entry keys on the forge name. `obs`, `gitea`, `github`, and
 # `gitlab` take an instance; the GitHub label is the host
 # (`github.com` by default, an Enterprise host otherwise) and the
-# GitLab label is the host (`gitlab.com` by default). One GitHub
-# host and one GitLab host per deployment: a single instance per
-# forge, one token each. A label never contains a colon, so an
+# GitLab label is the host (`gitlab.com` by default). Any number
+# of GitHub and GitLab hosts per deployment: each host polls with
+# its own token. Discovery reads the first GitHub host and the first
+# GitLab host only. A label never contains a colon, so an
 # instance whose URL carries a port is addressed by its geectl
 # alias, or by a bare entry. Empty (the default) polls no forge; a
 # newly listed forge is picked up on the next poll cycle, no
@@ -138,11 +139,17 @@ planner:
 The Bugzilla API key is not a config key: it comes from
 `BUGZILLA_API_KEY` in the environment or a mounted secret, and
 public reads work without one. The GitHub and GitLab tokens are
-the same: `GITHUB_TOKEN` and `GITLAB_TOKEN` in the environment or
-a mounted secret, read once per cycle. Empty or unset reads the
-forge unconfigured: the poll report names the gap and nothing is
-polled. The tokens are never logged, never stored in the queue,
-and never appear in an error.
+the same, one per host: `GITHUB_TOKEN` and `GITLAB_TOKEN` serve
+the default host, and `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`
+serve a non-default host (host uppercased, dots and dashes to
+underscores, e.g. `GITHUB_TOKEN_GHE_EXAMPLE_COM`), read once per
+cycle. Empty or unset reads that host unconfigured: the poll report
+names the gap and nothing is polled for it. A deployment with a
+single non-default host (only `github:ghe.example.com`) must set
+`GITHUB_TOKEN_GHE_EXAMPLE_COM`: the plain token serves the default
+host only, so the plain token alone leaves that host unconfigured.
+The tokens are never logged, never stored in the queue, and never
+appear in an error.
 
 ## GitHub and GitLab discovery
 
@@ -496,7 +503,7 @@ Logging excludes the values. Without them the dedup check fails
 closed as above, and any live filing attempt fails loudly instead of
 filing anonymously.
 
-The GitHub and GitLab tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN`) are
+The GitHub and GitLab tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN` for the default host, `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` per host) are
 passed the same way (`-e GITHUB_TOKEN=...`). Without a token the
 forge registers inert and polls nothing; without the repo list the
 GitHub source does the same. A rejected token fails the poll for

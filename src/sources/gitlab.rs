@@ -93,6 +93,9 @@ fn project_path(mr: &GitLabMergeRequest) -> String {
         .to_string()
 }
 
+/// The default host: the cloud host, served by the plain `GITLAB_TOKEN`.
+pub(crate) const DEFAULT_HOST: &str = "gitlab.com";
+
 /// The host for a forges-entry instance label: a bare host, the
 /// `gitlab.com` default, or a full base URL
 /// (`https://<host>/api/v4`), reduced to the host so the instance
@@ -153,6 +156,18 @@ impl<'a> GitLabSource<'a> {
     /// The REST base for this host: `https://<host>/api/v4`.
     fn api_base(&self) -> String {
         format!("https://{}/api/v4", self.host)
+    }
+
+    /// The reason a token-less source is unconfigured: the
+    /// variable that would serve this host — the plain variable on
+    /// the default host, the host-suffixed variable otherwise — so
+    /// the report names the variable to set, never a variable that
+    /// is set but serves another host.
+    fn no_token_reason(&self) -> String {
+        format!(
+            "no {} configured",
+            crate::sources::token_var_for_host("GITLAB_TOKEN", DEFAULT_HOST, &self.host)
+        )
     }
 
     /// True when the source is configured to poll: a token. A
@@ -249,7 +264,7 @@ impl ForgeSource for GitLabSource<'_> {
     fn health(&self) -> SourceHealth {
         if self.token.is_none() {
             SourceHealth::NotConfigured {
-                reason: "no GITLAB_TOKEN configured".to_string(),
+                reason: self.no_token_reason(),
             }
         } else {
             SourceHealth::Up
@@ -258,9 +273,7 @@ impl ForgeSource for GitLabSource<'_> {
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
         let Some(token) = self.token.as_deref() else {
-            return Err(SourceError::NotConfigured(
-                "no GITLAB_TOKEN configured".to_string(),
-            ));
+            return Err(SourceError::NotConfigured(self.no_token_reason()));
         };
         // An `http://` label is rejected, never silently upgraded
         // to https: the normalizer strips `https://` only, so a
