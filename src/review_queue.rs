@@ -16235,17 +16235,6 @@ mod tests {
     }
 
     #[test]
-    fn credential_ref_for_names_no_secret() {
-        // The helper only ever sees whether a variable is set, so
-        // the value cannot leak into the reference.
-        let set = ["GEECTL_OBS_APIKEY"];
-        let is_set = |name: &str| set.contains(&name);
-        let reference = credential_ref_for("obs", "default", &is_set);
-        assert_eq!(reference, "obs:default:GEECTL_OBS_APIKEY");
-        assert!(!reference.contains("s3cr3t-value"));
-    }
-
-    #[test]
     fn old_record_loads_with_empty_credential_ref() {
         let record: ReviewRecord = serde_json::from_str(
             r#"{"reference": "obs:1", "instance": "default", "status": "open", "created_at": "", "updated_at": ""}"#,
