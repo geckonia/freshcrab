@@ -88,6 +88,15 @@ fn int_values_above_u32_max_are_rejected_not_wrapped() {
     // (4294967296 became 0). The upper bound fails the load.
     assert!(load_config_text("concurrency: 4294967296\n").is_err());
     assert!(load_config_text("daily_sr_cap: 4294967296\n").is_err());
+    assert!(load_config_text("max_review_actions_per_run: 4294967296\n").is_err());
+    assert!(load_config_text("max_review_actions_per_day: 4294967296\n").is_err());
+    assert!(load_config_text("max_comment_actions_per_run: 4294967296\n").is_err());
+    assert!(load_config_text("max_comment_actions_per_day: 4294967296\n").is_err());
+    assert!(load_config_text("max_request_changes_actions_per_run: 4294967296\n").is_err());
+    assert!(load_config_text("max_request_changes_actions_per_day: 4294967296\n").is_err());
+    assert!(load_config_text("max_follow_up_actions_per_run: 4294967296\n").is_err());
+    assert!(load_config_text("max_follow_up_actions_per_day: 4294967296\n").is_err());
+    assert!(load_config_text("review_canary_size: 4294967296\n").is_err());
     assert!(load_config_text("cleanup_interval_hours: 4294967296\n").is_err());
     assert!(load_config_text("cleanup_usage_items_threshold: 4294967296\n").is_err());
     // u32::MAX itself still loads, at the full width.

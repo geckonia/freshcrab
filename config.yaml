@@ -36,6 +36,23 @@ concurrency: 4
 # this many SRs were filed today).
 daily_sr_cap: 20
 
+# The review-action caps (gap 9): how many reviewer actions
+# (comments, request-changes, trivial-fix follow-ups) the daemon
+# may post per run and per UTC day, in total and per kind — the
+# per-kind caps sit inside the totals, so one kind cannot spend
+# the whole budget. The canary size is how many first actions of
+# a kind per day are the canary, verified before the kind
+# continues to its cap. Values below are the defaults.
+max_review_actions_per_run: 25
+max_review_actions_per_day: 100
+max_comment_actions_per_run: 15
+max_comment_actions_per_day: 60
+max_request_changes_actions_per_run: 10
+max_request_changes_actions_per_day: 40
+max_follow_up_actions_per_run: 5
+max_follow_up_actions_per_day: 20
+review_canary_size: 3
+
 # Kill switch: when true, the pipeline pauses entirely.
 kill_switch: false
 

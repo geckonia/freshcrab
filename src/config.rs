@@ -52,6 +52,15 @@ const KNOWN_KEYS: &[&str] = &[
     "targets",
     "concurrency",
     "daily_sr_cap",
+    "max_review_actions_per_run",
+    "max_review_actions_per_day",
+    "max_comment_actions_per_run",
+    "max_comment_actions_per_day",
+    "max_request_changes_actions_per_run",
+    "max_request_changes_actions_per_day",
+    "max_follow_up_actions_per_run",
+    "max_follow_up_actions_per_day",
+    "review_canary_size",
     "handoff_max_respawns",
     "llm_outage_packages",
     "kill_switch",
@@ -203,6 +212,21 @@ pub struct ObserverSettings {
     pub action_unit_estimate_output_tokens: u64,
 }
 
+/// The default review-action caps (gap 9): the totals, the
+/// per-kind caps, and the canary size, as the budget used them
+/// before config carried them. One home for the numbers: the
+/// `Config::default` values and the `require_int` absent-key
+/// defaults below both read these.
+pub const DEFAULT_MAX_REVIEW_ACTIONS_PER_RUN: u32 = 25;
+pub const DEFAULT_MAX_REVIEW_ACTIONS_PER_DAY: u32 = 100;
+pub const DEFAULT_MAX_COMMENT_ACTIONS_PER_RUN: u32 = 15;
+pub const DEFAULT_MAX_COMMENT_ACTIONS_PER_DAY: u32 = 60;
+pub const DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_RUN: u32 = 10;
+pub const DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_DAY: u32 = 40;
+pub const DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_RUN: u32 = 5;
+pub const DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_DAY: u32 = 20;
+pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
+
 /// Validated configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -215,6 +239,34 @@ pub struct Config {
     pub targets: Vec<Target>,
     pub concurrency: u32,
     pub daily_sr_cap: u32,
+    /// The most review actions one run may post, across both
+    /// stages (gap 9): the total bound the per-kind caps sit
+    /// inside. Default: 25.
+    pub max_review_actions_per_run: u32,
+    /// The most review actions one day may post, across all runs.
+    /// Default: 100.
+    pub max_review_actions_per_day: u32,
+    /// The most comments one run may post. Default: 15.
+    pub max_comment_actions_per_run: u32,
+    /// The most comments one day may post, across all runs.
+    /// Default: 60.
+    pub max_comment_actions_per_day: u32,
+    /// The most request-changes reviews one run may post.
+    /// Default: 10.
+    pub max_request_changes_actions_per_run: u32,
+    /// The most request-changes reviews one day may post, across
+    /// all runs. Default: 40.
+    pub max_request_changes_actions_per_day: u32,
+    /// The most trivial-fix follow-ups one run may post.
+    /// Default: 5.
+    pub max_follow_up_actions_per_run: u32,
+    /// The most trivial-fix follow-ups one day may post, across
+    /// all runs. Default: 20.
+    pub max_follow_up_actions_per_day: u32,
+    /// The canary size (gap 9): the first that many actions of a
+    /// kind per UTC day are the canary, verified before the kind
+    /// continues to its cap. Default: 3.
+    pub review_canary_size: u32,
     /// Re-spawns allowed per handoff fingerprint (a stuck worker
     /// hitting the same unknown again): 1 by default, two attempts
     /// per unknown, then the entry escalates with the record. A new
@@ -331,6 +383,15 @@ impl Default for Config {
             targets: vec![Target::Factory],
             concurrency: 3,
             daily_sr_cap: 10,
+            max_review_actions_per_run: DEFAULT_MAX_REVIEW_ACTIONS_PER_RUN,
+            max_review_actions_per_day: DEFAULT_MAX_REVIEW_ACTIONS_PER_DAY,
+            max_comment_actions_per_run: DEFAULT_MAX_COMMENT_ACTIONS_PER_RUN,
+            max_comment_actions_per_day: DEFAULT_MAX_COMMENT_ACTIONS_PER_DAY,
+            max_request_changes_actions_per_run: DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_RUN,
+            max_request_changes_actions_per_day: DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_DAY,
+            max_follow_up_actions_per_run: DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_RUN,
+            max_follow_up_actions_per_day: DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_DAY,
+            review_canary_size: DEFAULT_REVIEW_CANARY_SIZE,
             handoff_max_respawns: 1,
             llm_outage_packages: crate::dispatcher::LLM_OUTAGE_PACKAGES,
             kill_switch: false,
@@ -880,6 +941,19 @@ fn require_int(
         None => Ok(match name {
             "concurrency" => 3,
             "daily_sr_cap" => 10,
+            "max_review_actions_per_run" => DEFAULT_MAX_REVIEW_ACTIONS_PER_RUN as i64,
+            "max_review_actions_per_day" => DEFAULT_MAX_REVIEW_ACTIONS_PER_DAY as i64,
+            "max_comment_actions_per_run" => DEFAULT_MAX_COMMENT_ACTIONS_PER_RUN as i64,
+            "max_comment_actions_per_day" => DEFAULT_MAX_COMMENT_ACTIONS_PER_DAY as i64,
+            "max_request_changes_actions_per_run" => {
+                DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_RUN as i64
+            }
+            "max_request_changes_actions_per_day" => {
+                DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_DAY as i64
+            }
+            "max_follow_up_actions_per_run" => DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_RUN as i64,
+            "max_follow_up_actions_per_day" => DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_DAY as i64,
+            "review_canary_size" => DEFAULT_REVIEW_CANARY_SIZE as i64,
             "handoff_max_respawns" => 1,
             "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
             "cleanup_interval_hours" => 168,
@@ -941,6 +1015,55 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         targets: require_targets(map)?,
         concurrency: require_int(map, "concurrency", 1, u32::MAX as i64)? as u32,
         daily_sr_cap: require_int(map, "daily_sr_cap", 0, u32::MAX as i64)? as u32,
+        max_review_actions_per_run: require_int(
+            map,
+            "max_review_actions_per_run",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_review_actions_per_day: require_int(
+            map,
+            "max_review_actions_per_day",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_comment_actions_per_run: require_int(
+            map,
+            "max_comment_actions_per_run",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_comment_actions_per_day: require_int(
+            map,
+            "max_comment_actions_per_day",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_request_changes_actions_per_run: require_int(
+            map,
+            "max_request_changes_actions_per_run",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_request_changes_actions_per_day: require_int(
+            map,
+            "max_request_changes_actions_per_day",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_follow_up_actions_per_run: require_int(
+            map,
+            "max_follow_up_actions_per_run",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_follow_up_actions_per_day: require_int(
+            map,
+            "max_follow_up_actions_per_day",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        review_canary_size: require_int(map, "review_canary_size", 0, u32::MAX as i64)? as u32,
         handoff_max_respawns: require_int(map, "handoff_max_respawns", 0, u32::MAX as i64)? as u32,
         llm_outage_packages: require_int(map, "llm_outage_packages", 1, u32::MAX as i64)? as usize,
         kill_switch: require_bool(map, "kill_switch", false)?,
@@ -1792,6 +1915,90 @@ mod tests {
         assert!(load_config_text("daily_sr_cap: -1\n").is_err());
         let cfg = load_config_text("daily_sr_cap: 0\n").unwrap();
         assert_eq!(cfg.daily_sr_cap, 0);
+    }
+
+    #[test]
+    fn review_action_caps_default_to_current_constants() {
+        // The totals, per-kind caps and canary size default to
+        // the constants the budget used before config carried
+        // them (gap 9 leaf 2).
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.max_review_actions_per_run, 25);
+        assert_eq!(cfg.max_review_actions_per_day, 100);
+        assert_eq!(cfg.max_comment_actions_per_run, 15);
+        assert_eq!(cfg.max_comment_actions_per_day, 60);
+        assert_eq!(cfg.max_request_changes_actions_per_run, 10);
+        assert_eq!(cfg.max_request_changes_actions_per_day, 40);
+        assert_eq!(cfg.max_follow_up_actions_per_run, 5);
+        assert_eq!(cfg.max_follow_up_actions_per_day, 20);
+        assert_eq!(cfg.review_canary_size, 3);
+    }
+
+    #[test]
+    fn review_action_caps_parse() {
+        let cfg = load_config_text(
+            "max_review_actions_per_run: 1\nmax_review_actions_per_day: 2\nmax_comment_actions_per_run: 3\nmax_comment_actions_per_day: 4\nmax_request_changes_actions_per_run: 5\nmax_request_changes_actions_per_day: 6\nmax_follow_up_actions_per_run: 7\nmax_follow_up_actions_per_day: 8\nreview_canary_size: 9\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.max_review_actions_per_run, 1);
+        assert_eq!(cfg.max_review_actions_per_day, 2);
+        assert_eq!(cfg.max_comment_actions_per_run, 3);
+        assert_eq!(cfg.max_comment_actions_per_day, 4);
+        assert_eq!(cfg.max_request_changes_actions_per_run, 5);
+        assert_eq!(cfg.max_request_changes_actions_per_day, 6);
+        assert_eq!(cfg.max_follow_up_actions_per_run, 7);
+        assert_eq!(cfg.max_follow_up_actions_per_day, 8);
+        assert_eq!(cfg.review_canary_size, 9);
+    }
+
+    #[test]
+    fn review_action_caps_must_be_non_negative_int() {
+        // Mirror `daily_sr_cap_must_be_non_negative_int`: a
+        // negative value refuses the run, zero loads.
+        for key in [
+            "max_review_actions_per_run",
+            "max_review_actions_per_day",
+            "max_comment_actions_per_run",
+            "max_comment_actions_per_day",
+            "max_request_changes_actions_per_run",
+            "max_request_changes_actions_per_day",
+            "max_follow_up_actions_per_run",
+            "max_follow_up_actions_per_day",
+            "review_canary_size",
+        ] {
+            assert!(
+                load_config_text(&format!("{key}: -1\n")).is_err(),
+                "{key} must reject -1"
+            );
+            assert!(
+                load_config_text(&format!("{key}: 0\n")).is_ok(),
+                "{key} must accept 0"
+            );
+        }
+    }
+
+    #[test]
+    fn review_action_caps_overflow_rejected() {
+        // Above u32::MAX refuses the load instead of wrapping
+        // through the `as u32` cast; u32::MAX itself loads.
+        for key in [
+            "max_review_actions_per_run",
+            "max_review_actions_per_day",
+            "max_comment_actions_per_run",
+            "max_comment_actions_per_day",
+            "max_request_changes_actions_per_run",
+            "max_request_changes_actions_per_day",
+            "max_follow_up_actions_per_run",
+            "max_follow_up_actions_per_day",
+            "review_canary_size",
+        ] {
+            assert!(
+                load_config_text(&format!("{key}: 4294967296\n")).is_err(),
+                "{key} must reject 4294967296"
+            );
+        }
+        let cfg = load_config_text("max_review_actions_per_run: 4294967295\n").unwrap();
+        assert_eq!(cfg.max_review_actions_per_run, u32::MAX);
     }
 
     #[test]
