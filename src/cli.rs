@@ -127,6 +127,10 @@ pub enum Commands {
     // if the root ever drops it.
     #[command(args_override_self = true)]
     Status {
+        /// path to config.yaml (default: config.yaml, or the top-level --config when given before status)
+        #[arg(long, value_name = "path")]
+        config: Option<String>,
+
         /// rows shown per instance (default 40; 0 = uncapped). Declines take at most half the rows so open rows always get a share; when open rows are short, the leftover slots backfill from declines. The cut is announced.
         #[arg(long, value_name = "n", default_value_t = 40)]
         limit: usize,
@@ -735,19 +739,48 @@ mod tests {
     }
 
     #[test]
-    fn status_config_is_rejected() {
-        // Status takes no --config of its own: the view reads no
-        // config file, so the flag is unknown to the subcommand.
-        let err = Cli::try_parse_from(["freshcrab", "status", "--config", "c.yaml"]).unwrap_err();
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    fn status_config_parses() {
+        // Status takes a --config of its own, like Hygiene and
+        // Daemon: the caps section reads the named config.
+        let cli = Cli::try_parse_from(["freshcrab", "status", "--config", "c.yaml"]).unwrap();
+        match cli.command {
+            Some(Commands::Status { limit, config }) => {
+                assert_eq!(limit, 40);
+                assert_eq!(config.as_deref(), Some("c.yaml"));
+            }
+            _ => panic!("expected the status subcommand"),
+        }
+    }
+
+    #[test]
+    fn status_repeated_config_last_wins() {
+        // `args_override_self` on Status, like Hygiene and Daemon:
+        // a repeated --config is last-wins, never a duplicate error.
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "status",
+            "--config",
+            "a.yaml",
+            "--config",
+            "b.yaml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Status { limit, config }) => {
+                assert_eq!(limit, 40);
+                assert_eq!(config.as_deref(), Some("b.yaml"));
+            }
+            _ => panic!("expected the status subcommand"),
+        }
     }
 
     #[test]
     fn status_subcommand_args_parse() {
         let cli = Cli::try_parse_from(["freshcrab", "status", "--limit", "5"]).unwrap();
         match cli.command {
-            Some(Commands::Status { limit }) => {
+            Some(Commands::Status { limit, config }) => {
                 assert_eq!(limit, 5);
+                assert_eq!(config, None);
             }
             _ => panic!("expected the status subcommand"),
         }
@@ -760,8 +793,9 @@ mod tests {
         let cli =
             Cli::try_parse_from(["freshcrab", "status", "--limit", "5", "--limit", "20"]).unwrap();
         match cli.command {
-            Some(Commands::Status { limit }) => {
+            Some(Commands::Status { limit, config }) => {
                 assert_eq!(limit, 20);
+                assert_eq!(config, None);
             }
             _ => panic!("expected the status subcommand"),
         }

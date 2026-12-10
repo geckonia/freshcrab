@@ -399,12 +399,16 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__status)
-            opts="-h --limit --packages --help"
+            opts="-h --config --limit --packages --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --limit)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

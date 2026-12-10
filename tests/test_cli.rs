@@ -498,9 +498,9 @@ fn status_ignores_missing_config() {
     // Status is live and read-only: it runs before the config
     // load, so a missing config file must not block the view.
     // (Before the move, the load failed first with exit 1.)
-    // The run is cwd-based: a top-level --config before status is
-    // refused, so the missing file is the default config.yaml in
-    // an empty directory.
+    // The run is cwd-based: no --config is passed, so the
+    // missing file is the default config.yaml in an empty
+    // directory.
     let dir = std::env::temp_dir().join(format!(
         "freshcrab-test-cli-status-missing-{}.d",
         std::process::id()
@@ -536,48 +536,116 @@ fn status_ignores_missing_config() {
     );
 }
 
-#[test]
-fn status_own_config_is_refused() {
-    // Status takes no --config of its own: the view reads no
-    // config file, so the flag is unknown to the subcommand
-    // (a clap usage error, exit 2).
+/// Caps that differ from the defaults (100/60/40/20) in every
+/// slot, so the caps line proves which config the view read.
+const STATUS_CAPS_CONFIG: &str = "max_review_actions_per_day: 11\nmax_comment_actions_per_day: 7\nmax_request_changes_actions_per_day: 5\nmax_follow_up_actions_per_day: 3\n";
+const STATUS_CAPS_LINE: &str = "comment 0/7, request-changes 0/5, follow-up 0/3, total 0/11";
+
+/// A status run pointed at a config and a missing queue store: the
+/// store reads as empty, so the caps line shows 0 usage against
+/// the config's caps. The tag keeps the temp names unique across
+/// the caps tests, which run in parallel in one process.
+fn status_with_config(
+    tag: &str,
+    args: &[&str],
+    config_path: &std::path::Path,
+) -> std::process::Output {
+    let queue_path = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-status-caps-queue-{tag}-{}.json",
+        std::process::id()
+    ));
+    assert!(!queue_path.exists());
+    let mut cmd_args: Vec<&str> = vec!["--queue", queue_path.to_str().unwrap()];
+    cmd_args.extend_from_slice(args);
     let out = freshcrab()
-        .args(["status", "--config", "c.yaml"])
+        .args(&cmd_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        stderr.contains("unexpected argument '--config'"),
-        "stderr was: {stderr}"
-    );
+    let _ = std::fs::remove_file(&queue_path);
+    let _ = std::fs::remove_file(config_path);
+    out
+}
+
+fn status_caps_config(tag: &str) -> std::path::PathBuf {
+    let config_path = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-status-caps-{tag}-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&config_path, STATUS_CAPS_CONFIG).unwrap();
+    config_path
 }
 
 #[test]
-fn status_top_level_config_is_refused() {
-    // The top-level --config is refused the same way: status
-    // reads no config file, so silently accepting the flag
-    // would mislead — the file the user named is never read.
-    let config_path = std::env::temp_dir().join(format!(
-        "freshcrab-test-cli-status-top-config-{}.yaml",
+fn status_own_config_renders_its_caps() {
+    // Status takes a --config of its own: the caps section reads
+    // the named config, so a custom deployment sees its own caps
+    // instead of the defaults.
+    let config_path = status_caps_config("own");
+    let out = status_with_config(
+        "own",
+        &["status", "--config", config_path.to_str().unwrap()],
+        &config_path,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(stdout.contains(STATUS_CAPS_LINE), "stdout was: {stdout}");
+}
+
+#[test]
+fn status_top_level_config_renders_its_caps() {
+    // A top-level --config before status names the config the
+    // caps section reads, like every other subcommand.
+    let config_path = status_caps_config("top");
+    let out = status_with_config(
+        "top",
+        &["--config", config_path.to_str().unwrap(), "status"],
+        &config_path,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(stdout.contains(STATUS_CAPS_LINE), "stdout was: {stdout}");
+}
+
+#[test]
+fn status_own_config_wins_over_top_level() {
+    // The status --config wins over the top-level one, like
+    // hygiene and daemon: the caps shown are the subcommand
+    // config's, not the top-level config's.
+    let config_path = status_caps_config("wins");
+    let top_path = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-status-caps-top-wins-{}.yaml",
         std::process::id()
     ));
-    std::fs::write(&config_path, "").unwrap();
-    let out = freshcrab()
-        .args(["--config", config_path.to_str().unwrap(), "status"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
-    let _ = std::fs::remove_file(&config_path);
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        stderr.contains("--config has no effect on status"),
-        "stderr was: {stderr}"
+    std::fs::write(&top_path, "").unwrap();
+    let out = status_with_config(
+        "wins",
+        &[
+            "--config",
+            top_path.to_str().unwrap(),
+            "status",
+            "--config",
+            config_path.to_str().unwrap(),
+        ],
+        &config_path,
     );
+    let _ = std::fs::remove_file(&top_path);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(stdout.contains(STATUS_CAPS_LINE), "stdout was: {stdout}");
 }
 
 #[test]
@@ -621,9 +689,9 @@ fn no_testing_before_status_is_rejected() {
 #[test]
 fn status_ignores_kill_switch() {
     // Status runs before the kill switch: a paused pipeline must
-    // not block the read-only view. The run is cwd-based: a
-    // top-level --config before status is refused, so the paused
-    // config is the default config.yaml in the run directory.
+    // not block the read-only view. The run is cwd-based: no
+    // --config is passed, so the paused config is the default
+    // config.yaml in the run directory.
     let dir = std::env::temp_dir().join(format!(
         "freshcrab-test-cli-status-kill-switch-{}.d",
         std::process::id()
@@ -681,8 +749,8 @@ fn status_ignores_unimplemented_leap_target() {
     // Leap target (which the pipeline refuses) still renders the
     // read-only view. (Before the move, the gate failed first
     // with exit 1.) The run is cwd-based: a top-level --config
-    // before status is refused, so the Leap config is the default
-    // config.yaml in the run directory.
+    // before status is passed, so the Leap config is the
+    // default config.yaml in the run directory.
     let dir = std::env::temp_dir().join(format!(
         "freshcrab-test-cli-status-leap-{}.d",
         std::process::id()
