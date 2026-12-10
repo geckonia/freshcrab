@@ -193,22 +193,28 @@ impl CompletedSteps {
 /// verdict, bound to the gate-stamp tree key it judged. The executor
 /// reports it with its [`CompletedSteps`] through the executor return
 /// (see [`Execution::Completed`]); the worker carries it in
-/// [`WorkerOutcome::ReadyToFile`]. A GO verdict carries zero findings
-/// by construction (see [`OcrVerdict::go`]).
+/// [`WorkerOutcome::ReadyToFile`]. The construction invariant
+/// (Tom, option A): a GO verdict carries zero lows — nits allowed
+/// (see [`OcrVerdict::go_with_nits`]) — and a NO-GO verdict
+/// carries at least one low (see [`OcrVerdict::no_go`]). The
+/// fields are private so a verdict is only ever built through the
+/// validated constructors or validated deserialization; a
+/// contradictory verdict fails to load instead of failing later.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "OcrVerdictShape")]
 pub struct OcrVerdict {
     /// GO / NO-GO.
-    pub verdict: OcrVerdictKind,
-    /// Graded lows and nits; empty on GO.
-    pub findings: Vec<OcrFinding>,
+    verdict: OcrVerdictKind,
+    /// Graded lows and nits; zero lows on GO, at least one low on NO-GO.
+    findings: Vec<OcrFinding>,
     /// The gate-stamp tree key the verdict judged.
-    pub tree: String,
+    tree: String,
     /// The grader identity (OCR run id / reviewer).
-    pub grader: String,
+    grader: String,
     /// The model that graded, when the grader is a model.
-    pub model: Option<String>,
+    model: Option<String>,
     /// Timestamp of the verdict (RFC 3339).
-    pub at: String,
+    at: String,
 }
 
 /// The OCR verdict: GO (file) or NO-GO (refuse).
@@ -251,25 +257,133 @@ impl OcrVerdict {
         }
     }
 
+    /// A GO verdict for `tree` carrying only nits: the Q4/Q6
+    /// GO-with-nits shape — a GO carries zero lows, so a finding
+    /// graded Low is refused.
+    pub fn go_with_nits(
+        tree: String,
+        grader: String,
+        model: Option<String>,
+        at: String,
+        findings: Vec<OcrFinding>,
+    ) -> Result<Self, String> {
+        let verdict = Self {
+            verdict: OcrVerdictKind::Go,
+            findings,
+            tree,
+            grader,
+            model,
+            at,
+        };
+        verdict.validate()?;
+        Ok(verdict)
+    }
+
     /// A NO-GO verdict for `tree` with the graded `findings`: the
     /// findings are what blocks filing, so a NO-GO carries the ones
     /// that do — an empty NO-GO gives the fix loop and the human
-    /// nothing to act on.
+    /// nothing to act on. A NO-GO carries at least one Low: nits
+    /// alone never block filing, so a NO-GO on nits alone is
+    /// incoherent and refused.
     pub fn no_go(
         tree: String,
         grader: String,
         model: Option<String>,
         at: String,
         findings: Vec<OcrFinding>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, String> {
+        let verdict = Self {
             verdict: OcrVerdictKind::NoGo,
             findings,
             tree,
             grader,
             model,
             at,
+        };
+        verdict.validate()?;
+        Ok(verdict)
+    }
+
+    /// The construction invariant (Tom, option A): a GO carries
+    /// zero Lows (nits allowed); a NO-GO carries at least one Low
+    /// (nits may ride along). The single enforcement point — the
+    /// constructors, deserialization, and `record_ocr_verdict` all
+    /// route through it.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.verdict {
+            OcrVerdictKind::Go => {
+                if self.findings.iter().any(|f| f.grade == OcrGrade::Low) {
+                    return Err("a GO verdict carries no lows".to_string());
+                }
+            }
+            OcrVerdictKind::NoGo => {
+                if !self.findings.iter().any(|f| f.grade == OcrGrade::Low) {
+                    return Err("a NO-GO verdict carries at least one low".to_string());
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// The verdict kind: GO or NO-GO.
+    pub fn kind(&self) -> OcrVerdictKind {
+        self.verdict
+    }
+
+    /// The graded findings: zero lows on GO, at least one low on NO-GO.
+    pub fn findings(&self) -> &[OcrFinding] {
+        &self.findings
+    }
+
+    /// The gate-stamp tree key the verdict judged.
+    pub fn tree(&self) -> &str {
+        &self.tree
+    }
+
+    /// The grader identity (OCR run id / reviewer).
+    pub fn grader(&self) -> &str {
+        &self.grader
+    }
+
+    /// The model that graded, when the grader is a model.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// Timestamp of the verdict (RFC 3339).
+    pub fn at(&self) -> &str {
+        &self.at
+    }
+}
+
+/// The deserialized shape of [`OcrVerdict`]: the same fields, with
+/// no invariant — [`TryFrom`] validates it into a verdict, so a
+/// hand-built or deserialized contradictory verdict fails to load
+/// instead of failing later.
+#[derive(Debug, Deserialize)]
+struct OcrVerdictShape {
+    verdict: OcrVerdictKind,
+    findings: Vec<OcrFinding>,
+    tree: String,
+    grader: String,
+    model: Option<String>,
+    at: String,
+}
+
+impl TryFrom<OcrVerdictShape> for OcrVerdict {
+    type Error = String;
+
+    fn try_from(shape: OcrVerdictShape) -> Result<Self, Self::Error> {
+        let verdict = Self {
+            verdict: shape.verdict,
+            findings: shape.findings,
+            tree: shape.tree,
+            grader: shape.grader,
+            model: shape.model,
+            at: shape.at,
+        };
+        verdict.validate()?;
+        Ok(verdict)
     }
 }
 
@@ -4510,12 +4624,11 @@ mod tests {
 
     #[test]
     fn ocr_verdict_go_carries_no_findings() {
-        // A GO verdict carries zero findings by construction: the
-        // `go` constructor takes no findings, so a GO can never
-        // carry a low or a nit.
+        // The `go` constructor takes no findings, so a clean GO
+        // carries none; nits ride on `go_with_nits` instead.
         let verdict = test_verdict();
-        assert_eq!(verdict.verdict, OcrVerdictKind::Go);
-        assert!(verdict.findings.is_empty());
+        assert_eq!(verdict.kind(), OcrVerdictKind::Go);
+        assert!(verdict.findings().is_empty());
     }
 
     #[test]
@@ -4526,11 +4639,12 @@ mod tests {
             Some("ocr-model".to_string()),
             "2026-12-09T17:30:00Z".to_string(),
             vec![test_finding()],
-        );
-        assert_eq!(verdict.verdict, OcrVerdictKind::NoGo);
-        assert_eq!(verdict.findings.len(), 1);
-        assert_eq!(verdict.findings[0].grade, OcrGrade::Low);
-        assert_eq!(verdict.findings[0].file, "foo.spec");
+        )
+        .expect("a Low builds a NO-GO");
+        assert_eq!(verdict.kind(), OcrVerdictKind::NoGo);
+        assert_eq!(verdict.findings().len(), 1);
+        assert_eq!(verdict.findings()[0].grade, OcrGrade::Low);
+        assert_eq!(verdict.findings()[0].file, "foo.spec");
     }
 
     #[test]
@@ -4543,7 +4657,8 @@ mod tests {
             None,
             "2026-12-09T17:30:00Z".to_string(),
             vec![test_finding()],
-        );
+        )
+        .expect("a Low builds a NO-GO");
         let text = serde_json::to_string(&verdict).expect("verdict serializes");
         let back: OcrVerdict = serde_json::from_str(&text).expect("verdict deserializes");
         assert_eq!(back, verdict);
@@ -4551,6 +4666,134 @@ mod tests {
         let text = serde_json::to_string(&go).expect("go verdict serializes");
         let back: OcrVerdict = serde_json::from_str(&text).expect("go verdict deserializes");
         assert_eq!(back, go);
+    }
+
+    fn test_nit() -> OcrFinding {
+        OcrFinding {
+            file: "foo.spec".to_string(),
+            line: 20,
+            evidence: "trailing whitespace".to_string(),
+            grade: OcrGrade::Nit,
+        }
+    }
+
+    #[test]
+    fn ocr_verdict_go_with_nits_permits_nits_only() {
+        let verdict = OcrVerdict::go_with_nits(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![test_nit(), test_nit()],
+        )
+        .expect("nits-only GO builds");
+        assert_eq!(verdict.kind(), OcrVerdictKind::Go);
+        assert_eq!(verdict.findings().len(), 2);
+    }
+
+    #[test]
+    fn ocr_verdict_go_with_nits_rejects_a_low() {
+        let err = OcrVerdict::go_with_nits(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![test_finding()],
+        )
+        .expect_err("a Low on GO is refused");
+        assert!(err.contains("no lows"), "{err}");
+    }
+
+    #[test]
+    fn ocr_verdict_no_go_empty_is_rejected() {
+        let err = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            Vec::new(),
+        )
+        .expect_err("an empty NO-GO is refused");
+        assert!(err.contains("at least one low"), "{err}");
+    }
+
+    #[test]
+    fn ocr_verdict_no_go_nits_only_is_rejected() {
+        let err = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![test_nit()],
+        )
+        .expect_err("a nits-only NO-GO is refused");
+        assert!(err.contains("at least one low"), "{err}");
+    }
+
+    #[test]
+    fn ocr_verdict_no_go_with_low_and_nit_builds() {
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![test_finding(), test_nit()],
+        )
+        .expect("a Low with a riding nit builds");
+        assert_eq!(verdict.kind(), OcrVerdictKind::NoGo);
+        assert_eq!(verdict.findings().len(), 2);
+    }
+
+    #[test]
+    fn ocr_verdict_contradictions_fail_deserialization() {
+        // A contradictory verdict fails to load instead of failing
+        // later: the queue file is hand-editable, so deserialization
+        // is a real input surface.
+        let go_with_low = serde_json::json!({
+            "verdict": "Go",
+            "findings": [test_finding()],
+            "tree": "abc123",
+            "grader": "ocr-run-1",
+            "model": null,
+            "at": "2026-12-09T17:30:00Z",
+        });
+        let err = serde_json::from_value::<OcrVerdict>(go_with_low)
+            .expect_err("GO with a Low fails to load");
+        assert!(err.to_string().contains("no lows"), "{err}");
+        let empty_no_go = serde_json::json!({
+            "verdict": "NoGo",
+            "findings": [],
+            "tree": "abc123",
+            "grader": "ocr-run-1",
+            "model": null,
+            "at": "2026-12-09T17:30:00Z",
+        });
+        let err = serde_json::from_value::<OcrVerdict>(empty_no_go)
+            .expect_err("empty NO-GO fails to load");
+        assert!(err.to_string().contains("at least one low"), "{err}");
+        let nits_no_go = serde_json::json!({
+            "verdict": "NoGo",
+            "findings": [test_nit()],
+            "tree": "abc123",
+            "grader": "ocr-run-1",
+            "model": null,
+            "at": "2026-12-09T17:30:00Z",
+        });
+        let err = serde_json::from_value::<OcrVerdict>(nits_no_go)
+            .expect_err("nits-only NO-GO fails to load");
+        assert!(err.to_string().contains("at least one low"), "{err}");
+        // A GO with nits round-trips: it is a valid verdict.
+        let go_nits = OcrVerdict::go_with_nits(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![test_nit()],
+        )
+        .expect("nits-only GO builds");
+        let text = serde_json::to_string(&go_nits).expect("GO with nits serializes");
+        let back: OcrVerdict = serde_json::from_str(&text).expect("GO with nits deserializes");
+        assert_eq!(back, go_nits);
     }
 
     #[test]
