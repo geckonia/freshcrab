@@ -599,6 +599,31 @@ fn file_pending_filing(
             reason: format!("cannot take the filing lock for {}: {err}", entry.package),
         };
     }
+    // A residue intent means a previous run may already have
+    // filed: the lock was re-acquired by heartbeat on this run
+    // (same owner — `lock_entry_for` heartbeats instead of
+    // replacing it), and the intent survived with it, so the POST
+    // may have landed before the crash. Overwriting the intent
+    // and filing again would duplicate the request, and the
+    // `has_open_sr` guard cannot be relied on: it checks one
+    // name, and the renamed-package fallback misses. Park it
+    // like the review follow-up stage does (see `act_follow_up`
+    // in review_queue.rs): return Duplicate, so the caller drops
+    // the filing and escalates with the unreconciled intent
+    // instead of re-filing, and a human checks whether the write
+    // landed. Live runs only: in dry-run nothing files, so the
+    // check is moot and the filing plans as usual.
+    if dry_run.live() {
+        if let Some(intent) = entry
+            .lock
+            .as_ref()
+            .and_then(|lock| lock.action_intent.clone())
+        {
+            return FileOutcome::Duplicate {
+                reason: format!("unreconciled action intent: {intent}"),
+            };
+        }
+    }
     // The exact-tree check: the entry's gate stamp exists, names
     // the filing's tree, and carries a GREEN build + PASS review —
     // and the branch tree as it stands now still hashes to the
@@ -3304,6 +3329,125 @@ mod tests {
         assert!(filing.retry_after.is_some());
         drop(queue);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitter_parks_residue_intent_instead_of_refiling() {
+        // A previous run took the lock, recorded the intent, and
+        // persisted it, then crashed after the POST: the next run
+        // re-acquires the lock by heartbeat (same owner) and must
+        // park the residue intent instead of filing again. The
+        // has_open_sr guard sees nothing, and the POST is canned
+        // to succeed, so without the up-front check the run would
+        // re-file. The park happens before the re-checks: the
+        // gateway is never consulted at all.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue
+            .lock_entry_for("foo", "", SUBMITTER_LOCK_OWNER, now_unix(), &dry)
+            .expect("lock entry");
+        queue
+            .record_action_intent_for("foo", "", "file SR for foo", &dry)
+            .expect("record residue intent");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "must not be consulted",
+        ));
+        gateway.has_open_sr = Ok(false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let posted = Rc::new(Cell::new(false));
+        let posted_hook = posted.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(Rc::new(move || {
+            posted_hook.set(true);
+        }) as Rc<dyn Fn()>);
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert_eq!(
+            report.outcomes[0].reason,
+            "unreconciled action intent: file SR for foo"
+        );
+        assert!(!posted.get(), "the POST never ran");
+        assert!(
+            gateway.has_open_sr_calls().is_empty(),
+            "the open-SR guard was never consulted: the park is up front"
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
+    }
+
+    #[test]
+    fn submitter_parks_residue_intent_when_open_sr_check_misses_renamed_package() {
+        // The renamed-package case: the filing names the devel
+        // package `foo-renamed` while the entry is `foo`, and the
+        // open-SR guard — asked about the renamed name — reports
+        // nothing, so the duplicate SR the crashed run filed is
+        // invisible to it. The residue intent is the only guard,
+        // and it parks the entry before the guard is even asked.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing_for("foo-renamed", tree), &dry)
+            .expect("record filing");
+        queue
+            .lock_entry_for("foo", "", SUBMITTER_LOCK_OWNER, now_unix(), &dry)
+            .expect("lock entry");
+        queue
+            .record_action_intent_for("foo", "", "file SR for foo-renamed", &dry)
+            .expect("record residue intent");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "must not be consulted",
+        ));
+        gateway.has_open_sr = Ok(false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let posted = Rc::new(Cell::new(false));
+        let posted_hook = posted.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(Rc::new(move || {
+            posted_hook.set(true);
+        }) as Rc<dyn Fn()>);
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert_eq!(
+            report.outcomes[0].reason,
+            "unreconciled action intent: file SR for foo-renamed"
+        );
+        assert!(!posted.get(), "the POST never ran");
+        assert!(
+            gateway.has_open_sr_calls().is_empty(),
+            "the open-SR guard was never consulted: the park is up front"
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
     }
 
     #[test]
