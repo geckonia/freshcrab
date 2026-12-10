@@ -69,7 +69,7 @@ regex = "1"
 # check, and SR filing all come from geectl. Taken from crates.io.
 # Dependabot's weekly cargo updates propose each new geectl release
 # as its own PR — bump by changing the version in a reviewed PR.
-geectl = "0.3.5"
+geectl = "0.3.6"
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
