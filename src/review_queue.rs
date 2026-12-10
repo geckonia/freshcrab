@@ -6889,7 +6889,7 @@ fn reconcile_with_scan(
 /// Reconcile the parked records on one instance arm. Only records
 /// parked over a follow-up intent are candidates: the intent
 /// survives only in the escalation reason (`escalate` consumes it),
-/// so the reason is parsed for the two known follow-up markers.
+/// so the reason is parsed for the three known follow-up markers.
 /// A deterministic pre-write failure (`follow-up write invalid:`)
 /// is never a candidate: it would fail identically on retry, so it
 /// stays parked for human repair. Any other parked record stays
