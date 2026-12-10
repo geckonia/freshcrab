@@ -15,6 +15,10 @@
 //! holding a live assignment lock with the lock's step and refs,
 //! and a parked section lists the escalated review records with
 //! their reconciliation state.
+//! Below it, a budget section shows the money control from the
+//! budget ledger: month spend against the month caps, today
+//! against the day's allowances, and the live reservations the
+//! observer holds.
 //!
 //! The live section is live, never store-read: it searches the forges on
 //! every run, so a stale store cannot present an old request as
@@ -39,6 +43,7 @@ use crate::discovery::{
     status_view, SourceHead, SourceListing, StaleState, StatusOpts, STATUS_DETAIL_DEADLINE_SECS,
 };
 use crate::notify::strip_newlines;
+use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
     enumerate_instances, instance_clients, parked_follow_up_intent, target_package,
@@ -421,6 +426,7 @@ pub fn run_status_on_with_search_deadline(
     out.push_str(&parked_section(queue_path));
     out.push_str(&review_action_caps_section(queue_path, config_path));
     out.push_str(&last_cycle_dispatch_section(queue_path));
+    out.push_str(&budget_section(queue_path, config_path));
     Ok(out)
 }
 
@@ -573,6 +579,115 @@ fn review_action_caps_section(queue_path: &str, config_path: &str) -> String {
     out.push_str(&format!(
         "== review action caps today (store-read from {}): {kinds}, {total}\n",
         strip_newlines(queue_path)
+    ));
+    if let Some(warning) = config_warning {
+        out.push_str(&format!("warning: {warning}\n"));
+    }
+    out
+}
+
+/// Format micro-dollars as dollars with two decimals: the money
+/// figures the budget section prints. Sub-cent fractions
+/// truncate: the ledger holds whole micros, and the display
+/// resolution is cents.
+fn format_micros(micros: u64) -> String {
+    format!(
+        "${}.{:02}",
+        micros / 1_000_000,
+        (micros % 1_000_000) / 10_000
+    )
+}
+
+/// Render the budget section from a snapshot: the money control
+/// for the snapshot's month — month spend against the month caps,
+/// today against the day's allowances, and the live reservations
+/// the observer holds. Caps and allowances read `unlimited` when
+/// unset; live reservations read `none` when the observer holds
+/// none. Pure rendering, so tests pin the displayed values
+/// against a constructed snapshot without a ledger on disk.
+fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String {
+    let mut out = String::new();
+    let (spent_tokens, spent_micros) = snapshot.spent_month;
+    let (token_cap, money_cap) = snapshot.month_caps;
+    let cap_tokens = token_cap.map_or("unlimited".to_string(), |cap| cap.to_string());
+    let cap_money = money_cap.map_or("unlimited".to_string(), format_micros);
+    out.push_str(&format!(
+        "== budget (ledger-read from {}): {}\n",
+        strip_newlines(ledger_path),
+        strip_newlines(&snapshot.month)
+    ));
+    out.push_str(&format!(
+        "month {spent_tokens}/{cap_tokens} tokens, {}/{cap_money}\n",
+        format_micros(spent_micros)
+    ));
+    let (today_tokens, today_micros) = snapshot.spent_today;
+    let (allowance_tokens, allowance_micros) = snapshot.daily_allowances;
+    let allowance_tokens =
+        allowance_tokens.map_or("unlimited".to_string(), |allowance| allowance.to_string());
+    let allowance_money = allowance_micros.map_or("unlimited".to_string(), format_micros);
+    out.push_str(&format!(
+        "today {today_tokens}/{allowance_tokens} tokens, {}/{allowance_money}\n",
+        format_micros(today_micros)
+    ));
+    let (reserved_tokens, reserved_micros) = snapshot.reserved;
+    if reserved_tokens == 0 && reserved_micros == 0 {
+        out.push_str("live reservations: none\n");
+    } else {
+        out.push_str(&format!(
+            "live reservations: {reserved_tokens} tokens ({})\n",
+            format_micros(reserved_micros)
+        ));
+    }
+    out
+}
+
+/// The budget section: the money control in the status view, read
+/// from the budget ledger (never the forges). The section renders
+/// whenever the ledger reads, with the current month, so an empty
+/// ledger reads as zero spend instead of a missing section. A
+/// ledger that cannot be read warns in the view (and on stderr)
+/// and the live view still renders, like the held-filings section
+/// — a missing ledger is never silently treated as zero spend. A
+/// config that cannot be read warns and the default (unlimited)
+/// budget shows, so a broken config never blocks the read-only
+/// view — but the caps shown are then the defaults, never the
+/// lab's tuned values, and the warning says so (the review
+/// action caps section above carries the same config warning for
+/// the caps). The section is not scoped by `--packages`: the
+/// budget is one global control, not per package. The read never
+/// writes: a stale-month rollover stays in memory, so a status
+/// run never persists a ledger change.
+fn budget_section(queue_path: &str, config_path: &str) -> String {
+    let mut out = String::new();
+    let (config, config_warning) = match load_config(config_path) {
+        Ok(config) => (config, None),
+        Err(e) => (
+            Config::default(),
+            Some(format!(
+                "config unreadable: {} (showing default budget)",
+                strip_newlines(&e.to_string())
+            )),
+        ),
+    };
+    let ledger_path = Observer::ledger_path(&config.observer, queue_path);
+    let observer = match Observer::load_readonly(&config.observer, queue_path) {
+        Ok(observer) => observer,
+        Err(e) => {
+            eprintln!(
+                "status: cannot read budget ledger {}: {e}",
+                ledger_path.display()
+            );
+            out.push_str(&format!(
+                "warning: budget unreadable: {} (ledger-read from {})\n",
+                strip_newlines(&e.to_string()),
+                strip_newlines(&ledger_path.display().to_string())
+            ));
+            return out;
+        }
+    };
+    out.push_str(&render_budget_section(
+        &observer.snapshot(),
+        &ledger_path.display().to_string(),
     ));
     if let Some(warning) = config_warning {
         out.push_str(&format!("warning: {warning}\n"));
@@ -1172,13 +1287,14 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Eight lines: the live header, the held-filings,
+        // Nine lines: the live header, the held-filings,
         // escalated-entries, in-progress, and parked sections (all
         // store-read sections render even for a missing store),
-        // the caps usage line, the last-cycle dispatch line, and
-        // the config warning (no config file, so the default caps
-        // show).
-        assert_eq!(view.lines().count(), 8, "view was: {view}");
+        // the caps usage line, the last-cycle dispatch line, the
+        // budget warning line (no ledger beside the missing store),
+        // and the config warning (no config file, so the default
+        // caps show).
+        assert_eq!(view.lines().count(), 9, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -1283,14 +1399,18 @@ mod tests {
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
         // A real empty store and a real (empty) config, so the
         // store-read sections render instead of warning: the
-        // test pins that the single arm itself warns nothing.
-        let queue_path = missing_queue_path();
+        // test pins that the single arm itself warns nothing. An
+        // empty budget ledger sits beside the store, so the budget
+        // section renders instead of warning too.
+        let (queue_path, _) = budget_paths();
         let config_path = missing_config_path();
         {
             let queue = Queue::open(&queue_path).unwrap();
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
+        let (year, month, _) = crate::observer::today_utc();
+        write_budget_ledger(&queue_path, &format!("{year:04}-{month:02}"), &[]);
         let view = run_status_on(
             Arc::new(http),
             None,
@@ -1302,7 +1422,7 @@ mod tests {
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(!view.contains("warning:"), "view was: {view}");
-        let _ = std::fs::remove_file(&queue_path);
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }
 
@@ -1488,10 +1608,14 @@ mod tests {
         let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
         let http =
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
-        // A real (empty) config, so the only warning line in the
-        // view is the arm error the test pins.
+        // A real (empty) config and an empty budget ledger, so
+        // the only warning line in the view is the arm error the
+        // test pins.
         let config_path = missing_config_path();
         std::fs::write(&config_path, "").unwrap();
+        let (queue_path, _) = budget_paths();
+        let (year, month, _) = crate::observer::today_utc();
+        write_budget_ledger(&queue_path, &format!("{year:04}-{month:02}"), &[]);
         let view = run_status_on(
             Arc::new(http),
             None,
@@ -1500,7 +1624,7 @@ mod tests {
                 None,
                 Some("gitea credentials half-configured\ninjected line"),
             ),
-            &missing_queue_path(),
+            &queue_path,
             &config_path,
         )
         .unwrap();
@@ -1518,6 +1642,7 @@ mod tests {
             1,
             "view was: {view}"
         );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }
 
@@ -2720,8 +2845,13 @@ mod tests {
 
     #[test]
     fn review_action_caps_section_shows_today_usage_against_the_day_cap() {
-        let queue_path = missing_queue_path();
+        // An empty budget ledger beside the store, so the budget
+        // section renders instead of warning: the test pins the
+        // caps line with no warnings anywhere in the view.
+        let (queue_path, _) = budget_paths();
         let config_path = caps_store(&queue_path, CAPS_CONFIG);
+        let (year, month, _) = crate::observer::today_utc();
+        write_budget_ledger(&queue_path, &format!("{year:04}-{month:02}"), &[]);
         let view = run_status_on(
             Arc::new(FakeHttpClient::new()),
             None,
@@ -2738,7 +2868,7 @@ mod tests {
             "view was: {view}"
         );
         assert!(!view.contains("warning:"), "view was: {view}");
-        let _ = std::fs::remove_file(&queue_path);
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }
 
@@ -2848,5 +2978,343 @@ mod tests {
             "view was: {view}"
         );
         let _ = std::fs::remove_file(&queue_path);
+    }
+
+    /// A queue path and a config path in their own fresh temp dir,
+    /// so the budget ledger beside the queue file is unique per
+    /// test and no test can see another's ledger.
+    fn budget_paths() -> (String, String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = format!(
+            "{}/freshcrab-status-test-budget-{}-{n}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        (format!("{dir}/queue.json"), format!("{dir}/config.yaml"))
+    }
+
+    /// A config with the observer budget: token cap, money cap in
+    /// micros, and the `cheap` model priced at 1.00 in / 2.00 out
+    /// per million tokens.
+    fn write_budget_config(path: &str, token_cap: u64, money_cap_micros: u64) {
+        std::fs::write(
+            path,
+            format!(
+                "observer:\n  token_cap: {token_cap}\n  money_cap_micros: {money_cap_micros}\n  prices:\n    - cheap=1.00:2.00\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A budget ledger beside `queue_path` for `month`, with the
+    /// given day entries: (day key, input tokens, output tokens,
+    /// cost micros), all for the `obs` client at the config price.
+    fn write_budget_ledger(queue_path: &str, month: &str, days: &[(&str, u64, u64, u64)]) {
+        let mut days_json = serde_json::Map::new();
+        for (key, input, output, micros) in days {
+            days_json.insert(
+                (*key).to_string(),
+                serde_json::json!({
+                    "clients": { "obs": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cost_micros": micros,
+                    } },
+                }),
+            );
+        }
+        let ledger = serde_json::json!({
+            "version": crate::observer::BUDGET_LEDGER_VERSION,
+            "month": month,
+            "days": days_json,
+            "carries": {},
+        });
+        let dir = std::path::Path::new(queue_path)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::write(
+            dir.join("budget.json"),
+            serde_json::to_string_pretty(&ledger).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The temp dir of a budget test's queue path, for cleanup.
+    fn budget_dir(queue_path: &str) -> std::path::PathBuf {
+        std::path::Path::new(queue_path)
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    #[test]
+    fn format_micros_renders_dollars_and_cents() {
+        assert_eq!(format_micros(0), "$0.00");
+        assert_eq!(format_micros(1_500_000), "$1.50");
+        assert_eq!(format_micros(2_000_000), "$2.00");
+        assert_eq!(format_micros(50_000_000), "$50.00");
+        // Sub-cent fractions truncate: the display resolution
+        // is cents.
+        assert_eq!(format_micros(1_999_999), "$1.99");
+    }
+
+    #[test]
+    fn budget_section_shows_month_spend_against_caps() {
+        // The money control as the view renders it: month spend
+        // against the month caps (tokens and money), today against
+        // the day's allowance, and live reservations. The ledger
+        // carries today's spend plus, except on the 1st, an
+        // earlier day in the same month, so the month line is the
+        // sum of the days and the today line is today only.
+        let (queue_path, config_path) = budget_paths();
+        write_budget_config(&config_path, 10_000_000, 50_000_000);
+        let (year, month, day) = crate::observer::today_utc();
+        let today_key = format!("{year:04}-{month:02}-{day:02}");
+        let month_key = format!("{year:04}-{month:02}");
+        // Today: 800_000 in + 400_000 out at 1.00/2.00 per
+        // million = 1_200_000 tokens, 1_600_000 micros ($1.60).
+        let mut days: Vec<(&str, u64, u64, u64)> = vec![(&today_key, 800_000, 400_000, 1_600_000)];
+        let mut month_tokens = 1_200_000u64;
+        let mut month_micros = 1_600_000u64;
+        let prior_key;
+        if day > 1 {
+            // An earlier day: 200_000 in + 100_000 out =
+            // 300_000 tokens, 400_000 micros ($0.40).
+            prior_key = format!("{year:04}-{month:02}-{:02}", day - 1);
+            days.push((&prior_key, 200_000, 100_000, 400_000));
+            month_tokens += 300_000;
+            month_micros += 400_000;
+        }
+        write_budget_ledger(&queue_path, &month_key, &days);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &config_path,
+        )
+        .unwrap();
+        let ledger_path = format!("{}/budget.json", budget_dir(&queue_path).display());
+        assert!(
+            view.contains(&format!(
+                "== budget (ledger-read from {ledger_path}): {month_key}"
+            )),
+            "budget header missing; view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "month {month_tokens}/10000000 tokens, {}/$50.00",
+                format_micros(month_micros)
+            )),
+            "month line missing; view was: {view}"
+        );
+        // The today line carries the observer's own allowances:
+        // the view renders the gate's numbers, never a second
+        // computation of them.
+        let config = crate::config::load_config(&config_path).unwrap();
+        let observer =
+            crate::observer::Observer::load_readonly(&config.observer, &queue_path).unwrap();
+        let (allowance_tokens, allowance_micros) = observer.snapshot().daily_allowances;
+        let allowance_tokens = allowance_tokens.unwrap();
+        let allowance_micros = allowance_micros.unwrap();
+        assert!(
+            view.contains(&format!(
+                "today 1200000/{allowance_tokens} tokens, $1.60/{}",
+                format_micros(allowance_micros)
+            )),
+            "today line missing; view was: {view}"
+        );
+        assert!(
+            view.contains("live reservations: none"),
+            "reservations line missing; view was: {view}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+    }
+
+    #[test]
+    fn budget_section_renders_live_reservations() {
+        // The reserved line reads the observer's live holds: a
+        // reservation granted in this process renders with its
+        // tokens and micros, not "none". A status process loads a
+        // fresh observer, so in production this reads none — the
+        // render is pinned here against an observer that holds
+        // one.
+        let (queue_path, _) = budget_paths();
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "cheap".to_string(),
+            crate::config::ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        let settings = crate::config::ObserverSettings {
+            token_cap: Some(10_000_000),
+            money_cap_micros: Some(50_000_000),
+            model_prices: prices,
+            budget_file: String::new(),
+            action_unit_model: "cheap".to_string(),
+            action_unit_estimate_input_tokens: 100_000,
+            action_unit_estimate_output_tokens: 50_000,
+        };
+        let mut observer =
+            crate::observer::Observer::initialize(&settings, &queue_path, &live()).unwrap();
+        assert!(matches!(
+            observer.check_action_unit().unwrap(),
+            crate::observer::BudgetDecision::Proceed(_)
+        ));
+        let rendered = render_budget_section(&observer.snapshot(), "budget.json");
+        assert!(
+            rendered.contains("live reservations: 150000 tokens ($0.20)"),
+            "reservations line missing; rendered was: {rendered}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+    }
+
+    #[test]
+    fn budget_section_renders_unlimited_caps() {
+        // A config with no observer section: the budget is
+        // unlimited, and the section says so instead of showing
+        // a zero cap.
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&config_path, "observer:\n").unwrap();
+        let (year, month, _) = crate::observer::today_utc();
+        let month_key = format!("{year:04}-{month:02}");
+        write_budget_ledger(&queue_path, &month_key, &[]);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &config_path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("month 0/unlimited tokens, $0.00/unlimited"),
+            "unlimited month line missing; view was: {view}"
+        );
+        assert!(
+            view.contains("today 0/unlimited tokens, $0.00/unlimited"),
+            "unlimited today line missing; view was: {view}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+    }
+
+    #[test]
+    fn budget_section_warns_on_a_missing_ledger() {
+        // No budget file beside the queue: the section warns in
+        // the view and the live view still renders — a missing
+        // ledger is never silently treated as zero spend.
+        let (queue_path, config_path) = budget_paths();
+        write_budget_config(&config_path, 10_000_000, 50_000_000);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &config_path,
+        )
+        .unwrap();
+        assert!(view.contains("no scannable instances"), "view was: {view}");
+        assert!(
+            view.contains("warning: budget unreadable:"),
+            "budget warning missing; view was: {view}"
+        );
+        assert!(
+            !view.contains("== budget (ledger-read from"),
+            "budget section rendered without a ledger; view was: {view}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+    }
+
+    #[test]
+    fn budget_section_warns_and_shows_defaults_on_an_unreadable_config() {
+        // A ledger that reads and a config that does not: the
+        // section renders against the default (unlimited) budget
+        // with a warning that says so.
+        let (queue_path, _) = budget_paths();
+        let (year, month, day) = crate::observer::today_utc();
+        let today_key = format!("{year:04}-{month:02}-{day:02}");
+        let month_key = format!("{year:04}-{month:02}");
+        write_budget_ledger(
+            &queue_path,
+            &month_key,
+            &[(&today_key, 800_000, 400_000, 1_600_000)],
+        );
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("month 1200000/unlimited tokens, $1.60/unlimited"),
+            "default month line missing; view was: {view}"
+        );
+        assert!(
+            view.contains("warning: config unreadable:"),
+            "config warning missing; view was: {view}"
+        );
+        assert!(
+            view.contains("(showing default budget)"),
+            "default-budget disclosure missing; view was: {view}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+    }
+
+    #[test]
+    fn budget_section_reads_zero_for_a_stale_month() {
+        // A ledger from a past month: the month line reads zero
+        // for the current month, and the read leaves the file on
+        // disk untouched — a status run never persists a rollover.
+        let (queue_path, config_path) = budget_paths();
+        write_budget_config(&config_path, 10_000_000, 50_000_000);
+        let (year, month, _) = crate::observer::today_utc();
+        let (past_year, past_month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        let past_key = format!("{past_year:04}-{past_month:02}");
+        let month_key = format!("{year:04}-{month:02}");
+        write_budget_ledger(
+            &queue_path,
+            &past_key,
+            &[("2000-01-01", 800_000, 400_000, 1_600_000)],
+        );
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &config_path,
+        )
+        .unwrap();
+        let ledger_path = format!("{}/budget.json", budget_dir(&queue_path).display());
+        assert!(
+            view.contains(&format!(
+                "== budget (ledger-read from {ledger_path}): {month_key}"
+            )),
+            "budget header missing; view was: {view}"
+        );
+        assert!(
+            view.contains("month 0/10000000 tokens, $0.00/$50.00"),
+            "stale month line missing; view was: {view}"
+        );
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger_path).unwrap()).unwrap();
+        assert_eq!(on_disk["month"], past_key);
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
     }
 }
