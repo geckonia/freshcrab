@@ -394,6 +394,13 @@ pub(crate) fn env_token(var: &str) -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+/// Whether `var` supplies a token from the environment: non-blank
+/// after trimming. The presence half of `env_token`, for call
+/// sites that only need to know a credential value exists.
+pub(crate) fn env_token_set(var: &str) -> bool {
+    env_token(var).is_some()
+}
+
 /// Per-host tokens for one forge, keyed by normalized host: the
 /// token for a host, or `None` when the host carries no token. The
 /// plain token serves the default host only; a host without its own

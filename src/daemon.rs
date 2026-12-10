@@ -344,7 +344,7 @@ pub fn ingest_poll_items(
         config,
         complete_polls,
         dry_run,
-        &|name: &str| crate::sources::env_token(name).is_some(),
+        &crate::sources::env_token_set,
     )
 }
 
