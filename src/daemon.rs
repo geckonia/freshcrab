@@ -30,6 +30,7 @@
 //! sweep on the first cycle.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::str::FromStr;
 use std::time::Duration;
 
 use crate::cleanup::{
@@ -285,12 +286,13 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// anything else (`merged`, …) is terminal — `discover()` re-opens a record
 /// the server still shows open, and the upsert re-opens a
 /// terminal record the same way, so either order converges. A
-/// GitHub or GitLab record the cycle's complete poll did not list
-/// is marked terminal: the polls list open items only, so a
-/// record absent from a complete, untruncated poll left the
-/// server (closed or merged) or the poll-level watch (its repo
-/// left the configured repos, or the poll-level packages
-/// narrowed). The delivered set holds every polled item the
+/// GitHub, GitLab, or Bugwarden record the cycle's complete poll
+/// did not list is marked terminal: the polls list open items only,
+/// so a record absent from a complete, untruncated poll left the
+/// server (closed or merged) or the poll-level watch (its repo left
+/// the configured repos, or the poll-level packages narrowed; a bug
+/// record is absent once its status leaves the open set or the
+/// quicksearch no longer matches it). The delivered set holds every polled item the
 /// ingest can key, before the ingest-side filters, so a
 /// listed-but-skipped item still counts as delivered and its
 /// record stays open. A GitLab row with no derivable project
@@ -300,7 +302,7 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// names the (forge, instance alias) pairs that polled
 /// completely; a truncated, down, or unconfigured forge is never
 /// in it, so an absent record is never marked terminal on an
-/// incomplete read. The sweep covers GitHub and GitLab only:
+/// incomplete read. The sweep covers GitHub, GitLab, and Bugwarden:
 /// the OBS/Gitea arms re-check their records through
 /// `discover()`. An
 /// existing record keeps its binding (and with it its
@@ -309,8 +311,11 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// (`bugzilla:<id>` on `bugzilla.opensuse.org`, backend
 /// `bugwarden`): binding-less and triage-only — the acting stages
 /// refuse binding-less records, so a bug record is visible for
-/// overview and triage and never acted on. Its status follows the
-/// Bugzilla status through the shared open set. Items whose target
+/// overview and triage and never acted on. A bug record is marked
+/// terminal by the sweep when a complete bugwarden poll no longer
+/// lists it — the poll asks only for open statuses, so a resolved
+/// bug is not delivered, and the sweep is the leg that retires it.
+/// Items whose target
 /// repository is outside the watch scope are skipped the same way:
 /// the pipeline's discovery applies the same predicate before
 /// acting (and re-discovers in-scope records on its own search,
@@ -417,8 +422,8 @@ fn ingest_poll_items_with_vars(
             report.updated += 1;
         }
     }
-    // The terminal sweep: a GitHub or GitLab record a complete
-    // poll did not list left the server or the poll-level watch.
+    // The terminal sweep: a GitHub, GitLab, or Bugwarden record a
+    // complete poll did not list left the server or the poll-level watch.
     // The delivered set keys on (instance, reference), the record
     // key, and holds every polled item the ingest can key,
     // including ones the ingest-side filters skipped, so a GitLab
@@ -441,9 +446,8 @@ fn ingest_poll_items_with_vars(
             if record.human_decision.is_some() {
                 return None;
             }
-            let forge = match record.backend.as_str() {
-                "github" => ForgeKind::GitHub,
-                "gitlab" => ForgeKind::GitLab,
+            let forge = match ForgeKind::from_str(record.backend.as_str()) {
+                Ok(forge) if forge.is_swept_on_absence() => forge,
                 _ => return None,
             };
             if !complete_polls
@@ -746,7 +750,7 @@ fn poll_and_ingest_with_tokens(
             scope.clone()
         }
     });
-    // The GitHub/GitLab polls that ran completely this cycle: a
+    // The GitHub, GitLab, and Bugwarden polls that ran completely this cycle: a
     // complete poll lists every open item on the instance, so a
     // record it did not list left the server or the watch. A
     // truncated, down, or unconfigured forge is never in the set.
@@ -757,7 +761,7 @@ fn poll_and_ingest_with_tokens(
             PollOutcome::Polled {
                 truncated: false, ..
             } => {
-                if !matches!(outcome.forge, ForgeKind::GitHub | ForgeKind::GitLab) {
+                if !outcome.forge.is_swept_on_absence() {
                     return None;
                 }
                 let alias = label_to_alias.get(outcome.instance.as_str())?;
@@ -2269,6 +2273,124 @@ mod tests {
         );
         assert_eq!(
             review.record("default", "obs:1400001").unwrap().status,
+            "open"
+        );
+    }
+
+    #[test]
+    fn ingest_sweep_marks_unlisted_bug_terminal_on_complete_bugwarden_poll() {
+        // A resolved bug is never delivered — the poll asks only
+        // for open statuses — so the sweep is the leg that retires
+        // it: a complete bugwarden poll that did not list the bug
+        // marks its record terminal.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let report = ingest_poll_items(
+            &mut review,
+            &[bug(bugzilla_handle("bugzilla.opensuse.org", 1234567))],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let complete = [(ForgeKind::Bugwarden, "bugzilla.opensuse.org".to_string())];
+        let report = ingest_poll_items(
+            &mut review,
+            &[],
+            &labels(),
+            &Config::default(),
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.marked_terminal, 1);
+        assert_eq!(
+            review
+                .record("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "terminal"
+        );
+    }
+
+    #[test]
+    fn ingest_sweep_leaves_bug_open_without_complete_bugwarden_poll() {
+        // A truncated or down bugwarden poll is absent from
+        // `complete_polls`, so an unlisted bug stays open: the
+        // sweep never runs on a poll that could not enumerate
+        // identities completely.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let report = ingest_poll_items(
+            &mut review,
+            &[bug(bugzilla_handle("bugzilla.opensuse.org", 1234567))],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let report = ingest_poll_items(
+            &mut review,
+            &[],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.marked_terminal, 0);
+        assert_eq!(
+            review
+                .record("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "open"
+        );
+    }
+
+    #[test]
+    fn ingest_sweep_leaves_listed_but_excluded_bug_open() {
+        // The delivered set keys on the polled item before the
+        // ingest-side filters: a bug the poll listed but the
+        // exclusions skip still counts as delivered, so the sweep
+        // leaves its record open.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let report = ingest_poll_items(
+            &mut review,
+            &[bug(bugzilla_handle("bugzilla.opensuse.org", 1234567))],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let config = load_config_text("exclusions:\n  - foo\n").unwrap();
+        let complete = [(ForgeKind::Bugwarden, "bugzilla.opensuse.org".to_string())];
+        let report = ingest_poll_items(
+            &mut review,
+            &[bug(bugzilla_handle("bugzilla.opensuse.org", 1234567))],
+            &labels(),
+            &config,
+            &complete,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.skipped_out_of_scope, 1);
+        assert_eq!(report.marked_terminal, 0);
+        assert_eq!(
+            review
+                .record("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
             "open"
         );
     }
