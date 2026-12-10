@@ -7194,9 +7194,12 @@ pub struct FixWorkRouteReport {
     pub already_routed: usize,
     /// FIXABLE records with no fix work to route: terminal
     /// records (the submission is gone, so there is nothing to
-    /// fix), records with no readable package, and records with
-    /// no stamp key (the verdict cannot match the routed marker
-    /// until a key is recorded).
+    /// fix), records with no readable package, records with no
+    /// stamp key (the verdict cannot match the routed marker
+    /// until a key is recorded), and OBS records whose stamp key
+    /// the snapshot's held inputs do not re-derive (no inputs
+    /// held, or the re-derived key differs — the graded content
+    /// moved since the grade).
     pub deferred: usize,
     /// FIXABLE records the queue refused to enqueue (an
     /// in-flight race between the pre-check and the add).
@@ -7245,6 +7248,43 @@ pub struct FixWorkRouteReport {
 /// and the stamp key that pins the reviewed content; the worker
 /// re-derives which finding was graded by re-reviewing the
 /// pinned content.
+/// Whether the record's stamp key re-validates against the
+/// snapshot's held inputs (issue #210 item 1): true for a
+/// non-OBS record — the check is the OBS stamp-key
+/// re-validation, and a Gitea record holds no inputs (the daemon
+/// lists no trees) while its binding already covers the key's
+/// moving parts — and for an OBS record only when the snapshot
+/// holds inputs and the key they re-derive equals the recorded
+/// key. No held inputs, or a key that differs, is a deferral,
+/// never a route: the request's actions or the target files
+/// moved since the grade without moving the binding, so the
+/// graded content is no longer what the server holds.
+fn stamp_key_revalidates(record: &ReviewRecord) -> bool {
+    if record.backend != "obs" {
+        return true;
+    }
+    let Some(inputs) = record
+        .signal_snapshot
+        .as_ref()
+        .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
+        .and_then(|snapshot| snapshot.stamp_inputs)
+    else {
+        return false;
+    };
+    let Some(key) = &record.stamp_key else {
+        return false;
+    };
+    obs_stamp_key(
+        &inputs.id,
+        &inputs.creator,
+        &inputs.actions,
+        &inputs.source_srcmd5,
+        &inputs.source_files,
+        inputs.target_exists,
+        &inputs.target_files,
+    ) == *key
+}
+
 pub fn route_hotfix_fix_work(
     queue: &mut Queue,
     dry_run: &DryRun,
@@ -7308,6 +7348,17 @@ pub fn route_hotfix_fix_work(
                 report.deferred += 1;
                 return None;
             };
+            // The stamp-key re-validation: an OBS record's fix
+            // work routes only when the key re-derived from the
+            // snapshot's held inputs still matches the recorded
+            // key (see `stamp_key_revalidates`). A record with no
+            // held inputs, or a key that differs, defers — the
+            // grade is re-derived by a re-grade, never routed
+            // stale.
+            if !stamp_key_revalidates(record) {
+                report.deferred += 1;
+                return None;
+            }
             Some(Candidate {
                 reference: record.reference.clone(),
                 instance: record.instance.clone(),
@@ -13064,16 +13115,61 @@ mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
+    /// The held OBS stamp-key inputs a fixable record routes on,
+    /// with the key they re-derive: the graded content is what
+    /// the snapshot holds.
+    fn fixable_stamp_inputs(reference: &str) -> (ObsStampInputs, String) {
+        let id = reference.strip_prefix("obs:").unwrap_or(reference);
+        let inputs = ObsStampInputs {
+            id: id.to_string(),
+            creator: "someone".to_string(),
+            actions: vec![obs_stamp_action(&submit_action()).unwrap()],
+            source_srcmd5: "a".repeat(32),
+            source_files: BTreeMap::from([("foo.spec".to_string(), "b".repeat(32))]),
+            target_exists: true,
+            target_files: BTreeMap::from([("foo.spec".to_string(), "d".repeat(32))]),
+        };
+        let key = obs_stamp_key(
+            &inputs.id,
+            &inputs.creator,
+            &inputs.actions,
+            &inputs.source_srcmd5,
+            &inputs.source_files,
+            inputs.target_exists,
+            &inputs.target_files,
+        );
+        (inputs, key)
+    }
+
     fn fixable_record(reference: &str, package: &str) -> ReviewRecord {
         let mut record = review_record(reference);
         record.verdict = Some("FIXABLE".to_string());
         record.verdict_role = "contributor".to_string();
         record.verdict_grader = "ocr".to_string();
-        record.stamp_key = Some("a".repeat(64));
         record.hold = true;
         record.hotfix = true;
         let mut snapshot = SignalSnapshot::unknown(Vec::new());
         snapshot.package.package = package.to_string();
+        let (inputs, key) = fixable_stamp_inputs(reference);
+        record.stamp_key = Some(key);
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        record
+    }
+
+    /// The record's held stamp inputs, as the router reads them:
+    /// a test edits the held inputs to move the key.
+    fn held_stamp_inputs(record: &ReviewRecord) -> ObsStampInputs {
+        let snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.stamp_inputs.expect("fixable record holds inputs")
+    }
+
+    /// The record with its held stamp inputs replaced.
+    fn with_held_stamp_inputs(mut record: ReviewRecord, inputs: ObsStampInputs) -> ReviewRecord {
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.stamp_inputs = Some(inputs);
         record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
         record
     }
@@ -13263,7 +13359,7 @@ mod tests {
             .iter()
             .find(|record| record.reference == "obs:42")
             .unwrap();
-        assert_eq!(record.fix_work_routed_key, Some("a".repeat(64)));
+        assert_eq!(record.fix_work_routed_key, record.stamp_key.clone());
         // Once the Hotfix entry completes, the record is not
         // routed again for the same reviewed content.
         store
@@ -13329,7 +13425,7 @@ mod tests {
             .iter()
             .find(|record| record.reference == "obs:42")
             .unwrap();
-        assert_eq!(record.fix_work_routed_key, Some("a".repeat(64)));
+        assert_eq!(record.fix_work_routed_key, record.stamp_key.clone());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -13361,6 +13457,90 @@ mod tests {
         assert_eq!(report.routed, 0);
         assert_eq!(report.deferred, 1);
         assert!(store.find("foo").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_defers_an_obs_record_whose_key_moved() {
+        // The graded action carried sourceupdate cleanup; the
+        // request now carries update — the key moved without
+        // moving the binding, so the fix work defers instead of
+        // routing on graded content the server no longer holds.
+        let path = tmp_path("fix-work-defers-moved-key");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut inputs = held_stamp_inputs(&fixable_record("obs:42", "foo"));
+        inputs.actions[0].options = vec![("sourceupdate".to_string(), "update".to_string())];
+        let record = with_held_stamp_inputs(fixable_record("obs:42", "foo"), inputs);
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(store.find("foo").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_defers_an_obs_record_with_no_held_inputs() {
+        // A legacy OBS record, or one whose inputs the refresh
+        // could not hold: no re-derivation is possible, so the
+        // fix work defers rather than routing on a trusted key.
+        let path = tmp_path("fix-work-defers-no-held-inputs");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = fixable_record("obs:42", "foo");
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.stamp_inputs = None;
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(store.find("foo").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_routes_a_gitea_record_without_held_inputs() {
+        // The check is the OBS stamp-key re-validation: a Gitea
+        // record holds no inputs and routes on the recorded key.
+        let path = tmp_path("fix-work-routes-gitea-no-held-inputs");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = fixable_record("obs:42", "foo");
+        record.reference = "gitea:alice/foo#7".to_string();
+        record.backend = "gitea".to_string();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.stamp_inputs = None;
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 1);
+        assert_eq!(report.already_routed, 0);
+        assert_eq!(report.deferred, 0);
+        assert_eq!(report.skipped, 0);
+        assert!(store.find_for("foo", "default").is_some());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -13416,6 +13596,7 @@ mod tests {
             .unwrap();
         let mut record = fixable_record("obs:42", "foo");
         record.fix_work_routed_key = Some("b".repeat(64));
+        let key = record.stamp_key.clone().unwrap();
         store.reviews_mut().push(record);
         store.save(&live).unwrap();
         drop(store);
@@ -13431,14 +13612,14 @@ mod tests {
         assert_eq!(entry.escalated_at, None);
         let handoff = entry.handoff.as_ref().unwrap();
         assert_eq!(handoff.attempt, 0);
-        assert!(handoff.evidence.contains(&"a".repeat(64)));
+        assert!(handoff.evidence.contains(&key));
         assert!(!handoff.evidence.contains(&"b".repeat(64)));
         let record = store
             .reviews()
             .iter()
             .find(|record| record.reference == "obs:42")
             .unwrap();
-        assert_eq!(record.fix_work_routed_key, Some("a".repeat(64)));
+        assert_eq!(record.fix_work_routed_key, record.stamp_key.clone());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
