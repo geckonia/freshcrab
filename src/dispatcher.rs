@@ -332,6 +332,12 @@ pub struct Dispatcher<'a> {
     /// read, no save, recorded in the report only. Empty when the
     /// poll saw every forge answer.
     down_set: DownSet,
+    /// The maintenance Gitea instance's alias (#264): Gitea-routed
+    /// entries skip when this instance is down — their worker reads
+    /// the Gitea pool through the maintenance client. None when no
+    /// maintenance Gitea client is configured; then no entry skips
+    /// on Gitea.
+    maintenance_gitea_alias: Option<String>,
 }
 
 impl<'a> Dispatcher<'a> {
@@ -349,6 +355,7 @@ impl<'a> Dispatcher<'a> {
             testing,
             gate_source,
             down_set: DownSet::default(),
+            maintenance_gitea_alias: None,
         }
     }
 
@@ -358,6 +365,14 @@ impl<'a> Dispatcher<'a> {
     /// run, so the set is the snapshot for this run.
     pub fn with_down_set(mut self, down_set: DownSet) -> Self {
         self.down_set = down_set;
+        self
+    }
+
+    /// Set the maintenance Gitea instance's alias for this run
+    /// (#264): the pool host the maintenance Gitea arm files to.
+    /// Gitea-routed entries match their down check against it.
+    pub fn with_maintenance_gitea_alias(mut self, alias: Option<String>) -> Self {
+        self.maintenance_gitea_alias = alias;
         self
     }
 
@@ -1017,9 +1032,23 @@ impl<'a> Dispatcher<'a> {
             // next cycle re-evaluates anyway. The entry stays
             // pending; the cursor already advanced, so rotation
             // moves on. The skip is recorded in the report only —
-            // never as a persisted decision.
-            if let Some((forge, instance)) = self.down_set.matching(ForgeKind::Obs, &entry.instance)
-            {
+            // never as a persisted decision. Every entry checks
+            // OBS (the gate reads it first); a Gitea-routed entry
+            // also checks the maintenance Gitea instance, whose
+            // pool its worker reads (#264).
+            let down = self
+                .down_set
+                .matching(ForgeKind::Obs, &entry.instance)
+                .or_else(|| {
+                    if matches!(entry.target.maintenance_route(), MaintenanceRoute::Gitea) {
+                        self.maintenance_gitea_alias
+                            .as_ref()
+                            .and_then(|alias| self.down_set.matching(ForgeKind::Gitea, alias))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((forge, instance)) = down {
                 // An unstamped entry names no instance: the matched
                 // down entry is the forge's own label or a placeholder
                 // alias, so the reason names the forge only. A stamped
@@ -2642,6 +2671,152 @@ mod tests {
             },
         }]);
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate).with_down_set(down);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(*gate_calls.lock().unwrap(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_skips_gitea_routed_entry_when_maintenance_gitea_is_down() {
+        // A Gitea-routed entry skips when the maintenance Gitea
+        // instance is down (#264): its worker reads the Gitea pool
+        // through the maintenance client, so running it would fail
+        // the pool read. The gate never runs.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut foo = leap_entry("foo");
+        foo.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        queue.add(foo, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Gitea,
+            instance: "gitea-pool".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+            .with_down_set(down)
+            .with_maintenance_gitea_alias(Some("gitea-pool".to_string()));
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(
+            report.outcomes[0].reason,
+            "skipped (forge down): gitea is down"
+        );
+        assert_eq!(*gate_calls.lock().unwrap(), 0);
+        assert!(queue.decisions().is_empty());
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_dispatches_gitea_routed_entry_when_another_gitea_is_down() {
+        // Only the maintenance instance matters: another Gitea
+        // instance down does not skip the entry (#264).
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut foo = leap_entry("foo");
+        foo.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        queue.add(foo, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Gitea,
+            instance: "other".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+            .with_down_set(down)
+            .with_maintenance_gitea_alias(Some("gitea-pool".to_string()));
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(*gate_calls.lock().unwrap(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_dispatches_obs_routed_entry_when_gitea_is_down() {
+        // The Gitea check applies to Gitea-routed entries only: an
+        // OBS-routed entry runs when Gitea is down (#264).
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let cfg = config(4, 20);
+        let gate_calls = Arc::new(Mutex::new(0usize));
+        let gate = CountingGateSource {
+            inner: allow_gate(),
+            gate_calls: Arc::clone(&gate_calls),
+        };
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Gitea,
+            instance: "gitea-pool".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+            .with_down_set(down)
+            .with_maintenance_gitea_alias(Some("gitea-pool".to_string()));
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.planned, 1);

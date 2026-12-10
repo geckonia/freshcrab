@@ -267,11 +267,13 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
 /// also None, logged loudly: picking the first would silently file
 /// to whichever instance happens to sort first, and the pool host
 /// is the selection that matters — until pool-host selection
-/// lands, refuse rather than guess.
+/// lands, refuse rather than guess. Returns the instance alias
+/// with the client: the down-skip matches Gitea-routed entries
+/// against it (#264).
 fn select_maintenance_gitea_client<'a>(
     scan: &InstanceScan,
     geectl_http: &'a dyn geectl::http::HttpClient,
-) -> Option<geectl::gitea::GiteaClient<'a>> {
+) -> Option<(String, geectl::gitea::GiteaClient<'a>)> {
     let mut buildable: Vec<(&Instance, geectl::gitea::GiteaClient<'a>)> = Vec::new();
     let mut failed = 0usize;
     for instance in &scan.instances {
@@ -317,7 +319,7 @@ fn select_maintenance_gitea_client<'a>(
                 strip_newlines(&instance.alias),
                 strip_newlines(&instance.url)
             );
-            Some(gitea)
+            Some((instance.alias.clone(), gitea))
         }
         n => {
             eprintln!(
@@ -339,11 +341,13 @@ fn select_maintenance_gitea_client<'a>(
 
 /// The Gitea client for the maintenance Gitea arm: from the same
 /// instance scan the review queue uses (see
-/// [`select_maintenance_gitea_client`]). None when the scan fails —
-/// the gateway then stays OBS-only and the Gitea arm fails closed.
+/// [`select_maintenance_gitea_client`]). Returns the instance alias
+/// with the client, for the down-skip's Gitea match (#264). None
+/// when the scan fails — the gateway then stays OBS-only and the
+/// Gitea arm fails closed.
 fn maintenance_gitea_client<'a>(
     geectl_http: &'a dyn geectl::http::HttpClient,
-) -> Option<geectl::gitea::GiteaClient<'a>> {
+) -> Option<(String, geectl::gitea::GiteaClient<'a>)> {
     let scan = match enumerate_instances() {
         Ok(scan) => scan,
         Err(e) => {
@@ -562,7 +566,10 @@ pub fn run_pipeline_once(
     // filings are computed. "" when no client is configured — the
     // Gitea arm then stays unavailable, and an own Gitea filing
     // keyed to "" matches nothing.
-    let gitea_client = maintenance_gitea_client(geectl_http);
+    let (maintenance_gitea_alias, gitea_client) = match maintenance_gitea_client(geectl_http) {
+        Some((alias, client)) => (Some(alias), Some(client)),
+        None => (None, None),
+    };
     let gitea_url = gitea_client
         .as_ref()
         .map(|c| c.base_url().to_string())
@@ -1315,7 +1322,8 @@ pub fn run_pipeline_once(
         filing_alias,
     );
     let dispatcher = Dispatcher::new(&worker, config, dry_run, testing.enabled(), &gate_source)
-        .with_down_set(down_set);
+        .with_down_set(down_set)
+        .with_maintenance_gitea_alias(maintenance_gitea_alias);
     let mut report = dispatcher
         .dispatch(&mut *queue, observer)
         .map_err(|e| format!("error: dispatch failed: {e}"))?;
@@ -4707,8 +4715,9 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let client =
+        let (alias, client) =
             select_maintenance_gitea_client(&scan, &http).expect("one buildable Gitea instance");
+        assert_eq!(alias, "default");
         assert_eq!(client.base_url(), "https://src.opensuse.org");
     }
 
