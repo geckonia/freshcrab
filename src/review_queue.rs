@@ -774,7 +774,8 @@ pub struct ReviewRecord {
 
 /// The credential reference for one ingest: "<forge>:<instance>:<source>",
 /// computed from the variables the resolution read. `forge` is `obs` |
-/// `gitea` | `github` | `gitlab`; `instance` is the geectl alias
+/// `gitea` | `github` | `gitlab` — any other forge names no source;
+/// `instance` is the geectl alias
 /// (OBS/Gitea) or the normalized host (GitHub/GitLab). `is_set`
 /// reports whether a variable is set — production passes the process
 /// environment, tests pass a canned map — so the source names the
@@ -16230,7 +16231,9 @@ mod tests {
         for forge in ["obs", "gitea", "github", "gitlab"] {
             assert_eq!(credential_ref_for(forge, "default", &is_set), "");
         }
-        // An unknown forge names no source either.
+        // A forge outside the four named ones names no source
+        // either: Bugwarden is a supported forge, but this helper
+        // covers the token and alias forges only.
         assert_eq!(credential_ref_for("bugwarden", "default", &is_set), "");
     }
 
