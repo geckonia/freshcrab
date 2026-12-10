@@ -8759,7 +8759,14 @@ impl ActionBudget {
             ReviewActionKind::RequestChanges,
             ReviewActionKind::FollowUp,
         ] {
-            for action in self.canary_actions(kind, queue) {
+            // The note reads the canary without the live-arm
+            // filter: the filtered window hides an action on an
+            // arm in neither the old nor the new live set, so on
+            // a repeat call it would miss its one-per-run note.
+            // The gate never reads this window: its canary stays
+            // live-only, so a retired arm's action never consumes
+            // the canary slot.
+            for action in self.canary_actions_unfiltered(kind, queue) {
                 let key = (
                     kind.index(),
                     action.instance.clone(),
@@ -8802,6 +8809,31 @@ impl ActionBudget {
             .collect()
     }
 
+    /// The kind's canary this UTC day without the live-arm
+    /// filter: the first `canary_size` actions of the kind,
+    /// earliest first, whatever arm holds them. The retired-note
+    /// loop in `set_live_arms` reads this, not `canary_actions`:
+    /// the filtered window hides an action on an arm in neither
+    /// the old nor the new live set, so on a repeat call it would
+    /// miss its one-per-run note. The gate never reads this: its
+    /// window stays live-only, so a retired arm's action never
+    /// consumes the canary slot.
+    fn canary_actions_unfiltered(
+        &self,
+        kind: ReviewActionKind,
+        queue: &ReviewQueue,
+    ) -> Vec<CanaryAction> {
+        if self.canary_size == 0 {
+            return Vec::new();
+        }
+        let mut actions = self.canary_candidates_filtered(kind, queue, false);
+        actions.truncate(self.canary_size);
+        actions
+            .into_iter()
+            .map(|(_, _, _, action)| action)
+            .collect()
+    }
+
     /// The kind's canary candidates this UTC day: its actions on
     /// arms this run enumerates, earliest first, before the
     /// canary size truncates them. A retired arm's action never
@@ -8814,14 +8846,30 @@ impl ActionBudget {
         kind: ReviewActionKind,
         queue: &ReviewQueue,
     ) -> Vec<(u64, usize, usize, CanaryAction)> {
+        self.canary_candidates_filtered(kind, queue, true)
+    }
+
+    /// The kind's canary candidates this UTC day, with or without
+    /// the live-arm filter: the gate reads them filtered, so a
+    /// retired arm's action never consumes the canary slot; the
+    /// retired-note loop reads them unfiltered, so an action on an
+    /// arm in neither live set still gets its one-per-run note.
+    fn canary_candidates_filtered(
+        &self,
+        kind: ReviewActionKind,
+        queue: &ReviewQueue,
+        filter_live: bool,
+    ) -> Vec<(u64, usize, usize, CanaryAction)> {
         let mut actions: Vec<(u64, usize, usize, CanaryAction)> = Vec::new();
         for (position, index, record, action) in self.today_actions(queue) {
             if action.action != kind.name() {
                 continue;
             }
-            if let Some(live) = self.live_arms.borrow().as_ref() {
-                if !live.contains(&(record.instance.clone(), record.backend.clone())) {
-                    continue;
+            if filter_live {
+                if let Some(live) = self.live_arms.borrow().as_ref() {
+                    if !live.contains(&(record.instance.clone(), record.backend.clone())) {
+                        continue;
+                    }
                 }
             }
             actions.push((
@@ -24195,6 +24243,71 @@ mod tests {
         assert_eq!(actions[0].reference, "obs:124");
         assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
         assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn set_live_arms_notes_a_canary_on_an_arm_in_neither_live_set() {
+        // The retired-note loop must not read the canary through
+        // the previously installed live set: a canary action
+        // recorded after the first call, on an arm in neither the
+        // old nor the new live set, still gets its one-per-run
+        // note. The gate is unaffected: the retired action never
+        // pauses the kind.
+        let path = tmp_path("canary-retired-note-repeat-call");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // The first install names only another instance: nothing
+        // to note yet, no action recorded.
+        let mut other = test_instance();
+        other.alias = "other".to_string();
+        let retired_scan = InstanceScan {
+            instances: vec![other],
+            unscannable: vec![],
+        };
+        budget.set_live_arms(&retired_scan, &queue);
+        // The action lands after the first call, on an arm in
+        // neither the old live set nor the next one.
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let mut third = test_instance();
+        third.alias = "third".to_string();
+        let third_scan = InstanceScan {
+            instances: vec![third],
+            unscannable: vec![],
+        };
+        budget.set_live_arms(&third_scan, &queue);
+        let key = (
+            ReviewActionKind::FollowUp.index(),
+            "default".to_string(),
+            "obs".to_string(),
+        );
+        assert!(
+            budget.retired_arms_noted.borrow().contains(&key),
+            "retired arm's canary was not noted on the repeat call"
+        );
+        // The gate is unaffected: the retired action never pauses
+        // the kind.
+        assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        // Once per run: a third install with the same live set
+        // notes nothing again.
+        budget.set_live_arms(&third_scan, &queue);
+        assert_eq!(budget.retired_arms_noted.borrow().len(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
