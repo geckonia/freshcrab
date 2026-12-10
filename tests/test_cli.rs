@@ -1039,6 +1039,52 @@ fn heartbeat_live_on_locked_entry_writes_the_report() {
 }
 
 #[test]
+fn heartbeat_updater_json_output_records_the_instance() {
+    // Item 5 of #258: the updater report records the instance of
+    // the entry it landed on, so a caller can tell which of two
+    // same-package entries on different instances was reported.
+    let entry = LOCKED_ENTRY.replace(
+        "\"package\": \"foo\"",
+        "\"package\": \"foo\", \"instance\": \"other\"",
+    );
+    let dir = heartbeat_fixture("instance-json", &format!("[{entry}]"), "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "foo", "--step", "build"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"store\":\"queue\""), "{stdout}");
+    assert!(stdout.contains("\"instance\":\"other\""), "{stdout}");
+}
+
+#[test]
+fn heartbeat_updater_json_output_records_an_empty_instance() {
+    // An entry no router stamped carries "": the report records
+    // the empty instance rather than omitting the field, so the
+    // field is always present on the updater report.
+    let dir = heartbeat_fixture("empty-instance-json", &format!("[{LOCKED_ENTRY}]"), "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "foo", "--step", "build"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"store\":\"queue\""), "{stdout}");
+    assert!(stdout.contains("\"instance\":\"\""), "{stdout}");
+}
+
+#[test]
 fn heartbeat_live_on_locked_record_writes_the_report() {
     let dir = heartbeat_fixture("record", "[]", &format!("[{LOCKED_RECORD}]"));
     let queue = dir.join("queue.json");
