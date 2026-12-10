@@ -9,20 +9,29 @@
 //! non-decline rows, announcing the cut (`N of M shown`) — the
 //! script's `--limit 40` is the default `--limit`, and the cap is
 //! disclosed, never silent. A failed search leg warns loudly and
-//! the view shows the leg that worked; the deadline gates only the
-//! per-item lookups (the detail budget), never the search itself.
+//! the view shows the leg that worked. Two deadlines bound the
+//! view: each search leg carries the search deadline (past it the
+//! leg fails as `search deadline reached`, like any other failed
+//! leg), and the detail phase carries the detail deadline, which
+//! gates only the per-item lookups (the detail budget).
 //! STALE is not checked for multi-action requests or requests
 //! pinning no revision — those rows read "not checked" with the
 //! reason.
+
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use crate::discovery::{
     status_view, SourceHead, SourceListing, StaleState, StatusOpts, STATUS_DETAIL_DEADLINE_SECS,
 };
 use crate::notify::strip_newlines;
-use crate::review_queue::{enumerate_instances, instance_clients, target_package, InstanceScan};
+use crate::review_queue::{
+    enumerate_instances, instance_clients, target_package, Instance, InstanceScan,
+};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
-    PullRequestBackend, PullRequestClient, PullRequestSearch, PullRequestStatus, PullRequestSummary,
+    PullRequestBackend, PullRequestClient, PullRequestSearch, PullRequestSearchResult,
+    PullRequestStatus, PullRequestSummary,
 };
 
 /// Source-head reads for an instance with no OBS arm: every read
@@ -54,8 +63,66 @@ impl SourceHead for NoHeads {
 /// reads as a bare `0 row(s)` with exit 0. With no scannable
 /// instances the view is a single `no scannable instances` line,
 /// never empty output.
+/// The default wall-clock bound on one status search leg (one
+/// instance, one backend): past it the leg fails as `search
+/// deadline reached` and warns in the view, like any other failed
+/// leg. The same 80 s as the detail deadline: a leg that cannot
+/// answer in the time the detail phase gets is a stalled forge,
+/// not a slow one. The bound is per leg, not per view — geectl
+/// bounds each HTTP request, but the leg is many requests
+/// (paginated search, one read-back per item), so only a
+/// leg-level deadline bounds it.
+pub const STATUS_SEARCH_DEADLINE_SECS: u64 = 80;
+
+/// Run one search leg (one instance, one backend) with a
+/// wall-clock deadline: past it the leg fails as `search deadline
+/// reached`, and the caller warns in the view exactly like any
+/// other failed leg.
+///
+/// The search is one opaque blocking call (`PullRequestClient::search`
+/// paginates and reads each item back, and geectl bounds each HTTP
+/// request, not the leg), so the deadline needs a thread: the leg
+/// runs on a worker thread built from the shared HTTP client, and
+/// the caller waits on the channel only up to the deadline. The
+/// client travels as an `Arc` because the thread needs owned data
+/// — the geectl clients borrow the HTTP client, and a borrowed
+/// client cannot cross into a spawned thread.
+///
+/// On expiry the worker thread keeps running detached until its
+/// search returns (a blocked read cannot be interrupted); the view
+/// never waits for it. A thread that ends without sending (a panic
+/// in the search) fails the leg as an internal error instead of
+/// hanging the view.
+fn search_leg_with_deadline(
+    http: &Arc<dyn geectl::http::HttpClient + Send + Sync>,
+    instance: &Instance,
+    query: &PullRequestSearch,
+    deadline: Duration,
+) -> Result<PullRequestSearchResult, GeectlError> {
+    let (tx, rx) = mpsc::channel();
+    let http = Arc::clone(http);
+    let instance = instance.clone();
+    let query = query.clone();
+    std::thread::spawn(move || {
+        let clients = instance_clients(&*http, &instance);
+        let client = PullRequestClient::new(clients.obs.as_ref(), clients.gitea.as_ref());
+        let _ = tx.send(client.search(&query));
+    });
+    match rx.recv_timeout(deadline) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(GeectlError::new(
+            ErrorKind::Timeout,
+            "search deadline reached",
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "search thread ended without a result",
+        )),
+    }
+}
+
 pub fn run_status(
-    geectl_http: &dyn geectl::http::HttpClient,
+    geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
     packages: Option<&[String]>,
     limit: usize,
 ) -> Result<String, String> {
@@ -66,12 +133,33 @@ pub fn run_status(
 /// Render the live status view over a pre-enumerated instance
 /// scan: the same view `run_status` renders, with the instance
 /// enumeration injected so tests drive it with a canned scan
-/// instead of the machine's real config.
+/// instead of the machine's real config. The search legs carry the
+/// default search deadline; `run_status_on_with_search_deadline`
+/// takes it explicitly.
 pub fn run_status_on(
-    geectl_http: &dyn geectl::http::HttpClient,
+    geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
     packages: Option<&[String]>,
     limit: usize,
     scan: &InstanceScan,
+) -> Result<String, String> {
+    run_status_on_with_search_deadline(
+        geectl_http,
+        packages,
+        limit,
+        scan,
+        STATUS_SEARCH_DEADLINE_SECS,
+    )
+}
+
+/// The `run_status_on` view with the search deadline explicit, in
+/// seconds: tests pin a short deadline to prove a stalled leg
+/// warns instead of stalling the view.
+pub fn run_status_on_with_search_deadline(
+    geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
+    packages: Option<&[String]>,
+    limit: usize,
+    scan: &InstanceScan,
+    search_deadline_secs: u64,
 ) -> Result<String, String> {
     for (alias, reason) in &scan.unscannable {
         eprintln!(
@@ -96,7 +184,7 @@ pub fn run_status_on(
         out.push_str("no scannable instances\n");
     }
     for instance in &scan.instances {
-        let clients = instance_clients(geectl_http, instance);
+        let clients = instance_clients(&*geectl_http, instance);
         let obs = clients.obs;
         let gitea = clients.gitea;
         let obs_build_error = clients.obs_error;
@@ -150,11 +238,16 @@ pub fn run_status_on(
                     vec![PullRequestStatus::Open, PullRequestStatus::Closed]
                 }
             };
-            match client.search(&PullRequestSearch {
-                backend: Some(backend),
-                states,
-                ..PullRequestSearch::default()
-            }) {
+            match search_leg_with_deadline(
+                &geectl_http,
+                instance,
+                &PullRequestSearch {
+                    backend: Some(backend),
+                    states,
+                    ..PullRequestSearch::default()
+                },
+                Duration::from_secs(search_deadline_secs),
+            ) {
                 Ok(found) => {
                     for skipped in &found.skipped_items {
                         eprintln!(
@@ -314,7 +407,7 @@ mod tests {
             instances: Vec::new(),
             unscannable: Vec::new(),
         };
-        let view = run_status_on(&FakeHttpClient::new(), None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(FakeHttpClient::new()), None, 40, &scan).unwrap();
         assert!(!view.is_empty());
     }
 
@@ -377,7 +470,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(&http, None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
         assert!(view.contains("11 row(s)"), "view was: {view}");
         assert!(
             !view.contains("(not fetched: detail budget reached)"),
@@ -408,7 +501,7 @@ mod tests {
             unscannable: Vec::new(),
         };
         let http = FakeHttpClient::new();
-        let view = run_status_on(&http, None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
         assert_eq!(view.lines().count(), 1, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
@@ -455,7 +548,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(&http, None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
         assert!(view.contains("2 row(s)"), "view was: {view}");
         assert!(
             view.contains("gitea:openSUSE/geectl#122"),
@@ -500,7 +593,7 @@ mod tests {
         let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
         let http =
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
-        let view = run_status_on(&http, None, 40, &obs_only_scan(None, None)).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &obs_only_scan(None, None)).unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(!view.contains("warning:"), "view was: {view}");
     }
@@ -511,7 +604,7 @@ mod tests {
         let http =
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
         let view = run_status_on(
-            &http,
+            Arc::new(http),
             None,
             40,
             &obs_only_scan(None, Some("gitea credentials half-configured")),
@@ -532,7 +625,7 @@ mod tests {
         // view must say so on stdout — a bare `0 row(s)` with
         // exit 0 would read as an empty view, not a failed leg.
         let http = FakeHttpClient::new();
-        let view = run_status_on(&http, None, 40, &obs_only_scan(None, None)).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &obs_only_scan(None, None)).unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: default obs search failed:"),
@@ -561,7 +654,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(&http, None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: default obs arm unavailable:"),
@@ -595,7 +688,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(&http, None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
         assert!(view.contains("1 row(s)"), "view was: {view}");
         // The title's newline is stripped, not rendered: the row
         // is one line carrying both halves.
@@ -638,7 +731,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(&http, None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: gitea gitea skipped search items: 1"),
@@ -654,7 +747,7 @@ mod tests {
         let http =
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
         let view = run_status_on(
-            &http,
+            Arc::new(http),
             None,
             40,
             &obs_only_scan(
@@ -677,5 +770,38 @@ mod tests {
             1,
             "view was: {view}"
         );
+    }
+
+    #[test]
+    fn run_status_search_deadline_reached_warns_in_the_view() {
+        // A stalled search leg must fail the leg, not the view: the
+        // Gitea search never answers inside the deadline, so the
+        // view warns `search deadline reached` and renders the
+        // (empty) leg instead of stalling. The deadline is 1 s
+        // against a 60 s stall, so the test proves the wait ends at
+        // the deadline — an implementation without one would sit in
+        // the stall for the full 60 s and render rows instead.
+        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50";
+        let http = FakeHttpClient::new().with_stalled(search_url);
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "gitea".to_string(),
+                url: "https://src.opensuse.org".to_string(),
+                obs_credentials: None,
+                gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                    token: "token".to_string(),
+                }),
+                obs_error: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let view = run_status_on_with_search_deadline(Arc::new(http), None, 40, &scan, 1).unwrap();
+        assert!(view.contains("0 row(s)"), "view was: {view}");
+        assert!(
+            view.contains("warning: gitea gitea search failed:"),
+            "view was: {view}"
+        );
+        assert!(view.contains("search deadline reached"), "view was: {view}");
     }
 }

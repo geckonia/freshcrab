@@ -1839,8 +1839,9 @@ pub struct StatusView {
 /// `detail_deadline_secs` is the wall-clock bound on the detail
 /// phase (the script's 80 s deadline, gating per-item lookups);
 /// `max_detail_lookups` caps the per-item `show` and source reads
-/// per sweep alongside it. Discovery itself (the search) is not
-/// gated.
+/// per sweep alongside it. Discovery itself (the search) is gated
+/// per leg by the search deadline in `run_status_on`, not by this
+/// struct.
 #[derive(Debug, Clone)]
 pub struct StatusOpts {
     pub row_limit: Option<usize>,
