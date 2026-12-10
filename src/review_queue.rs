@@ -19777,13 +19777,23 @@ mod tests {
         // Re-adding an instance under the same alias but a new URL
         // rebinds the record by URL: the stored record is dropped
         // and a fresh one inserted, so the re-check cycle resumes
-        // from the fresh record instead of the stale one.
+        // from the fresh record instead of the stale one. The
+        // stored binding is the shown PR's, so the binding-change
+        // reset cannot fire: only the URL rebind can clear the
+        // classification here, and the audit line pins the rebind
+        // path itself.
         let path = tmp_path("recheck-rebind");
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let config = test_config();
-        let mut stored =
-            ReviewRecord::new("obs:58", "default", "obs", "old title", "someone", None);
+        let mut stored = ReviewRecord::new(
+            "obs:58",
+            "default",
+            "obs",
+            "old title",
+            "someone",
+            Some(fake_pr_binding()),
+        );
         stored.instance_url = "https://api2.opensuse.org".to_string();
         stored.tier = "auto".to_string();
         stored.action = Some("comment".to_string());
@@ -19813,6 +19823,13 @@ mod tests {
         assert_eq!(record.instance_url, test_instance().url);
         assert!(record.tier.is_empty(), "rebind resets the classification");
         assert!(record.action.is_none(), "rebind resets the decided action");
+        assert!(
+            record.audit_log.iter().any(|line| line.contains(
+                "instance alias rebound from https://api2.opensuse.org to https://api.opensuse.org"
+            )),
+            "rebind audit line missing: {:?}",
+            record.audit_log
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
