@@ -2024,10 +2024,13 @@ mod tests {
     }
 
     /// A gate source counting its gate reads, so a test can prove
-    /// an entry skipped before any read.
+    /// an entry skipped before any read: gate_input and
+    /// build_results are counted separately, since a skip must
+    /// prove neither ran.
     struct CountingGateSource {
         inner: FakeGateSource,
         gate_calls: Arc<Mutex<usize>>,
+        build_results_calls: Arc<Mutex<usize>>,
     }
 
     impl GateSource for CountingGateSource {
@@ -2042,6 +2045,7 @@ mod tests {
         }
 
         fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
+            *self.build_results_calls.lock().unwrap() += 1;
             self.inner.build_results(package)
         }
     }
@@ -2503,9 +2507,11 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
         let gate_calls = Arc::new(Mutex::new(0usize));
+        let build_results_calls = Arc::new(Mutex::new(0usize));
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::clone(&build_results_calls),
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Obs,
@@ -2527,9 +2533,13 @@ mod tests {
             report.outcomes[0].reason,
             "skipped (forge down): obs is down"
         );
-        // Zero gate reads — and no decision recorded, so no
-        // per-entry save ran either.
+        // Zero gate reads — gate_input and build_results both —
+        // and no decision recorded, so no per-entry save ran
+        // either. The cursor still advanced past the entry, so
+        // rotation moves on.
         assert_eq!(*gate_calls.lock().unwrap(), 0);
+        assert_eq!(*build_results_calls.lock().unwrap(), 0);
+        assert_eq!(queue.scan_cursor(), Some("foo"));
         assert!(queue.decisions().is_empty());
         // The entry stays pending for the next cycle.
         assert_eq!(queue.find("foo").unwrap().status, "pending");
@@ -2621,6 +2631,7 @@ mod tests {
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::new(Mutex::new(0)),
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Obs,
@@ -2666,6 +2677,7 @@ mod tests {
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::new(Mutex::new(0)),
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Obs,
@@ -2720,6 +2732,7 @@ mod tests {
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::new(Mutex::new(0)),
         };
         let dispatcher =
             Dispatcher::new(&worker, &cfg, &dry, false, &gate).with_down_set(DownSet::default());
@@ -2756,6 +2769,7 @@ mod tests {
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::new(Mutex::new(0)),
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Obs,
@@ -2801,6 +2815,7 @@ mod tests {
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::new(Mutex::new(0)),
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Obs,
@@ -2846,6 +2861,7 @@ mod tests {
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::new(Mutex::new(0)),
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Gitea,
@@ -2898,6 +2914,7 @@ mod tests {
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::new(Mutex::new(0)),
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Gitea,
@@ -2945,6 +2962,7 @@ mod tests {
         let gate = CountingGateSource {
             inner: allow_gate(),
             gate_calls: Arc::clone(&gate_calls),
+            build_results_calls: Arc::new(Mutex::new(0)),
         };
         let down = DownSet::from_outcomes(&[ForgePoll {
             forge: ForgeKind::Gitea,
