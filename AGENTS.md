@@ -6,6 +6,7 @@ freshcrab is the automatic updater and validator for openSUSE Tumbleweed and Fac
 
 - Every change goes through a pull request from a branch, reviewed by a human. No direct pushes to main.
 - Commits are atomic, one concern per commit. Never a revert commit on a PR — fold fixes into the introducing commit (`--fixup` + autosquash). Push lease-guarded.
+- Commit subjects are Conventional: `type(scope): imperative lowercase subject`, ~72 cols. The COMMIT subject is what is checked, not just the PR title. Split so the type matches what the commit does (a test rename is `test:`, dead-code removal is `refactor:`) — never bundle two concerns under one mismatched title.
 
 ## Before pushing
 
