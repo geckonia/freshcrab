@@ -391,6 +391,35 @@ fn day_key(year: u32, month: u32, day: u32) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The money control as the status view reads it: the current
+/// month's spend against the month caps, today's spend against the
+/// day's allowances, and the live reservations the observer holds.
+/// One snapshot, computed through the same methods the live paths
+/// use, so the view and the gate can never disagree about "spent".
+/// All money in micro-dollars; caps and allowances are `None`
+/// when unlimited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetSnapshot {
+    /// The current month (`YYYY-MM`).
+    pub month: String,
+    /// Spend in the current month: (raw tokens, micro-dollars).
+    /// A stale ledger month reads as zero: no live path records
+    /// spend without rolling over first, so a stale ledger can
+    /// hold no current-month spend.
+    pub spent_month: (u64, u64),
+    /// The month caps: (raw tokens, micro-dollars).
+    pub month_caps: (Option<u64>, Option<u64>),
+    /// Spend today: (raw tokens, micro-dollars).
+    pub spent_today: (u64, u64),
+    /// Today's allowances: (raw tokens, micro-dollars).
+    pub daily_allowances: (Option<u64>, Option<u64>),
+    /// Live reservations held by this observer: (raw tokens,
+    /// micro-dollars). A status process loads a fresh observer,
+    /// so this reads none unless the observer granted some — the
+    /// value is what the observer holds, never invented.
+    pub reserved: (u64, u64),
+}
+
 /// The central observer: the budget settings, the persisted ledger,
 /// and the in-memory reservations.
 #[derive(Debug)]
@@ -419,21 +448,17 @@ impl Observer {
         }
     }
 
-    /// Load the ledger at the resolved path. A missing or unreadable
-    /// ledger fails closed — it is never silently treated as zero
-    /// spend. A ledger from a past month rolls over visibly: its
-    /// days are dropped, the month is set to the current one, the
-    /// rollover is noted on stderr, and the rolled-over ledger is
-    /// persisted at once (through the dry-run guard) — a crash
-    /// before the next save must not resurrect the stale month.
-    /// The per-client carried remainders survive the rollover:
-    /// they are ledger state, not a day's spend, so less than a
-    /// micro-dollar never vanishes at a boundary.
-    pub fn load(
-        settings: &ObserverSettings,
-        queue_path: &str,
-        dry_run: &DryRun,
-    ) -> Result<Self, BudgetError> {
+    /// Read the ledger at the resolved path and roll it over in
+    /// memory when its month is stale: the shared read path for
+    /// `load` and `load_readonly`. Returns the observer and
+    /// whether a rollover happened. A missing or unreadable ledger
+    /// fails closed — it is never silently treated as zero spend.
+    /// A ledger from a past month rolls over visibly: its days are
+    /// dropped, the month is set to the current one, the rollover
+    /// is noted on stderr, and the per-client carried remainders
+    /// survive it: they are ledger state, not a day's spend, so
+    /// less than a micro-dollar never vanishes at a boundary.
+    fn read(settings: &ObserverSettings, queue_path: &str) -> Result<(Self, bool), BudgetError> {
         let path = Self::ledger_path(settings, queue_path);
         let text = fs::read_to_string(&path).map_err(|e| {
             BudgetError(format!(
@@ -462,10 +487,43 @@ impl Observer {
             next_reservation: 1,
             degraded: None,
         };
-        if observer.maybe_rollover()? {
+        let rolled_over = observer.maybe_rollover()?;
+        Ok((observer, rolled_over))
+    }
+
+    /// Load the ledger at the resolved path. A missing or unreadable
+    /// ledger fails closed — it is never silently treated as zero
+    /// spend. A ledger from a past month rolls over visibly: its
+    /// days are dropped, the month is set to the current one, the
+    /// rollover is noted on stderr, and the rolled-over ledger is
+    /// persisted at once (through the dry-run guard) — a crash
+    /// before the next save must not resurrect the stale month.
+    /// The per-client carried remainders survive the rollover:
+    /// they are ledger state, not a day's spend, so less than a
+    /// micro-dollar never vanishes at a boundary.
+    pub fn load(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry_run: &DryRun,
+    ) -> Result<Self, BudgetError> {
+        let (mut observer, rolled_over) = Self::read(settings, queue_path)?;
+        if rolled_over {
             observer.save(dry_run)?;
         }
         Ok(observer)
+    }
+
+    /// Load the ledger for a read-only view (status): the same read
+    /// and in-memory rollover as `load`, but it never writes the
+    /// ledger — a read must not persist a rollover. A missing or
+    /// unreadable ledger fails closed, like `load`: the caller
+    /// renders the failure as a warning instead of inventing zero
+    /// spend.
+    pub fn load_readonly(
+        settings: &ObserverSettings,
+        queue_path: &str,
+    ) -> Result<Self, BudgetError> {
+        Self::read(settings, queue_path).map(|(observer, _)| observer)
     }
 
     /// Roll the ledger to the current month when its month is
@@ -627,6 +685,20 @@ impl Observer {
     /// Spend in the ledger's month: (raw tokens, micro-dollars).
     pub fn spent_this_month(&self) -> (u64, u64) {
         self.ledger.spent_in_month()
+    }
+
+    /// The status snapshot: the money control for the current
+    /// month (see `BudgetSnapshot`).
+    pub fn snapshot(&self) -> BudgetSnapshot {
+        let (year, month, _) = today_utc();
+        BudgetSnapshot {
+            month: month_key(year, month),
+            spent_month: self.spent_in_current_month(),
+            month_caps: (self.settings.token_cap, self.settings.money_cap_micros),
+            spent_today: self.spent_today(),
+            daily_allowances: (self.daily_allowance_tokens(), self.daily_allowance_micros()),
+            reserved: self.reserved(),
+        }
     }
 
     /// Spend in the current month: (raw tokens, micro-dollars).
@@ -2881,6 +2953,95 @@ mod tests {
                 input_per_million_micros: 1_000_000,
                 output_per_million_micros: 2_000_000,
             }
+        );
+    }
+
+    #[test]
+    fn snapshot_reports_month_spend_caps_allowance_and_reservations() {
+        // The status snapshot is the money control as the view
+        // reads it: month spend against the caps, today against
+        // the day's allowances, and the live reservations this
+        // observer holds — all through the live-path methods, so
+        // the view and the gate can never disagree about "spent".
+        let dir = tmpdir();
+        let dry = DryRun::new(false);
+        let mut settings = settings(10_000_000, 50_000_000);
+        settings.action_unit_model = "test-model".to_string();
+        settings.action_unit_estimate_input_tokens = 100_000;
+        settings.action_unit_estimate_output_tokens = 50_000;
+        let mut observer = observer_in(dir.path(), settings);
+        // One action unit's estimate at test-model's price
+        // (1.00 in / 2.00 out per million): 100_000 input micros
+        // + 100_000 output micros = 200_000 micros held.
+        let decision = observer.check_action_unit().unwrap();
+        assert!(matches!(decision, BudgetDecision::Proceed(_)));
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 800_000,
+                    output: 400_000,
+                },
+                &dry,
+            )
+            .unwrap();
+        let snapshot = observer.snapshot();
+        let (year, month, _) = today_utc();
+        assert_eq!(snapshot.month, month_key(year, month));
+        // Recorded: 800_000 in (800_000 micros) + 400_000 out
+        // (800_000 micros).
+        assert_eq!(snapshot.spent_month, (1_200_000, 1_600_000));
+        assert_eq!(snapshot.month_caps, (Some(10_000_000), Some(50_000_000)));
+        assert_eq!(snapshot.spent_today, (1_200_000, 1_600_000));
+        // The allowances are the remainder rule over the days left
+        // in the month — pinned by the allowance tests, so here
+        // the snapshot only has to carry the observer's own values.
+        assert_eq!(
+            snapshot.daily_allowances,
+            (
+                observer.daily_allowance_tokens(),
+                observer.daily_allowance_micros()
+            )
+        );
+        // The reservation still held: 100_000 in + 50_000 out
+        // tokens, 200_000 micros.
+        assert_eq!(snapshot.reserved, (150_000, 200_000));
+    }
+
+    #[test]
+    fn load_readonly_never_writes_the_ledger() {
+        // A status read must not persist a rollover: the file on
+        // disk keeps the stale month after a read-only load, and
+        // the in-memory observer still reads the current month.
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(100, 1_000_000_000);
+        let (year, month, _) = today_utc();
+        let (past_year, past_month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        let ledger = serde_json::json!({
+            "version": BUDGET_LEDGER_VERSION,
+            "month": month_key(past_year, past_month),
+            "days": { "2000-01-01": { "clients": { "obs": { "input_tokens": 10, "output_tokens": 0, "cost_micros": 10 } } } },
+            "carries": {},
+        });
+        let path = Observer::ledger_path(&settings, queue.to_str().unwrap());
+        fs::write(&path, serde_json::to_string_pretty(&ledger).unwrap()).unwrap();
+        let observer = Observer::load_readonly(&settings, queue.to_str().unwrap()).unwrap();
+        // The in-memory rollover happened: current month, zero spend.
+        assert_eq!(observer.month(), month_key(year, month));
+        assert_eq!(observer.spent_this_month(), (0, 0));
+        // ... but the file on disk is untouched.
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["month"], month_key(past_year, past_month));
+        assert_eq!(
+            on_disk["days"]["2000-01-01"]["clients"]["obs"]["input_tokens"],
+            10
         );
     }
 }
