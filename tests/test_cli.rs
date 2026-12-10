@@ -996,6 +996,42 @@ fn heartbeat_dry_run_on_locked_entry_exits_zero_and_writes_nothing() {
 }
 
 #[test]
+fn heartbeat_dry_run_on_unlocked_entry_exits_one() {
+    // The lock check runs before the dry-run short-circuit: a
+    // dry-run report on an unlocked entry errors, like the
+    // review-record path, instead of exiting 0.
+    let dir = heartbeat_fixture("dry-unlocked", &format!("[{UNLOCKED_ENTRY}]"), "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "foo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("not locked"), "{stderr}");
+}
+
+#[test]
+fn heartbeat_dry_run_on_unlocked_entry_with_instance_exits_one() {
+    // The lock check and the instance binding compose: a dry-run
+    // report on an unlocked entry carrying a non-empty instance
+    // errors, like the uninstanced case, instead of exiting 0.
+    let entry = UNLOCKED_ENTRY.replace(
+        r#""package": "foo""#,
+        r#""package": "foo", "instance": "other""#,
+    );
+    let dir = heartbeat_fixture("dry-unlocked-instance", &format!("[{entry}]"), "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "foo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("not locked"), "{stderr}");
+}
+
+#[test]
 fn heartbeat_live_on_unlocked_entry_exits_one() {
     let dir = heartbeat_fixture("unlocked", &format!("[{UNLOCKED_ENTRY}]"), "[]");
     let out = freshcrab()

@@ -838,6 +838,7 @@ fn main() -> ExitCode {
         match Queue::open(&queue_path) {
             Ok(mut store) => {
                 // An updater entry by package first: the live
+                // An updater entry by package first: the live
                 // executor reports the update it is running. The
                 // report records the instance of the entry it
                 // landed on: the entry identity is (package,
@@ -849,6 +850,20 @@ fn main() -> ExitCode {
                     .find(|e| e.package == target)
                     .map(|e| e.instance.clone())
                 {
+                    // The store call logs the would-do and returns Ok
+                    // in dry-run without checking the lock, so the
+                    // arm checks it first: a dry-run report on an
+                    // unlocked entry errors, like the review-record
+                    // path, instead of exiting 0.
+                    if store
+                        .entries()
+                        .iter()
+                        .find(|e| e.package == target)
+                        .is_some_and(|e| e.lock.is_none())
+                    {
+                        eprintln!("cannot heartbeat {target}: entry is not locked");
+                        return ExitCode::from(1);
+                    }
                     if let Err(e) =
                         store.heartbeat_entry(&target, step.clone(), progress, now, &dry_run)
                     {
