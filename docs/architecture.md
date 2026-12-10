@@ -392,20 +392,28 @@ flowchart TD
   `github:<instance>:<owner>/<repo>#<number>` /
   `gitlab:<instance>:<project-id>!<iid>`). The record persists
   the instance identity with its binding, credential reference,
-  authority, and history. The credential reference names the
-  credential source (instance plus environment variable or mounted
-  secret) and never carries secret material — secrets live outside
-  the repo and the store. An item never migrates between instances
+  authority, and history. The credential reference is
+  `<forge>:<instance>:<source>` — the forge, the instance identity
+  (geectl alias for OBS/Gitea, normalized host for GitHub/GitLab),
+  and the credential source name (environment variable or mounted
+  secret) — and never carries secret material; secrets live outside
+  the repo and the store. A record whose credentials cannot be
+  resolved carries an empty credential reference — `credential_ref_for`
+  returns the empty string when no source resolves — never a guess. An item never migrates between instances
   — work on another instance is a new item. Re-discovery updates the record
   in place, never duplicates it. No cross-forge
   dedup: the same logical change on two forges is two items, one per
   forge — there might be a reason it exists in two places (an OBS
   submission copied to an internal SUSE instance for security
-  patching). Discovery runs across ALL configured instances — every
-  OBS and every Gitea instance in the config, not just the default —
-  and the first GitHub host and the first GitLab host. GitHub and
-  GitLab poll any number of hosts, one token per host; discovery
-  still reads the first host of each only.
+  patching). Discovery runs across ALL configured OBS and Gitea
+  instances in the config, not just the default. GitHub and GitLab
+  take any number of hosts, one token per host (`GITHUB_TOKEN_<HOST>`
+  / `GITLAB_TOKEN_<HOST>`, the plain token serving the default host
+  only), but discovery reads one source per forge — the first
+  configured entry for it — into the single `github_leg` /
+  `gitlab_leg` and `bucket_github` / `bucket_gitlab`, sharing one
+  row cap and detail budget. A host with no token registers inert,
+  never Down, and never silently skipped.
   Bugs are a source of queue items too: the daemon polls bugwarden
   (Bugzilla) for bugs into the queue, like a forge; bugwarden pushes
   nothing. A bug becomes a review record like any other submission:
@@ -470,6 +478,15 @@ flowchart TD
   operations, not part of the queue surface. A newly configured
   forge is picked up on the next cycle, no restart; existing items
   are re-evaluated by the re-poll.
+  A removed instance orphans its records: a record whose instance
+  left the config stays stored with its last-known state, is never
+  re-checked, and never terminalizes by absence — absence from the
+  scan is not server state. The gate never sees an orphaned record:
+  it reads only this run's fresh discovery, and a removed instance
+  has no leg in it, so the orphan can neither pass nor fail a
+  filing. `freshcrab status` lists no orphans and no credential
+  source per instance. Re-adding the instance re-binds by URL and
+  the record resumes its re-check cycle.
 - One scope module defines which repo and arch counts, shared by the
   observer and the queues: Factory and Leap 16 repos on x86_64 and
   aarch64; `disabled` is the only off state — an `excluded` repo or

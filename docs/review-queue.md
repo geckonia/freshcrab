@@ -160,7 +160,15 @@ incomplete instead of reporting nothing pending.
   team re-verification exists there. The legs share the row cap and
   the detail budget with the OBS/Gitea legs, and a leg with no
   identity, a failed listing, or a truncated poll reads UNKNOWN or
-  Truncated, never a complete list.
+  Truncated, never a complete list. The GitHub and GitLab legs run
+  one source each: the first configured entry for the forge, on
+  its host, over the shared `github_repos` list (GitHub) or the
+  instance-wide open merge request list (GitLab). Each leg has one
+  outcome and one bucket on the discovery instance (`github_leg` /
+  `gitlab_leg`, `bucket_github` / `bucket_gitlab`); rows classify
+  against that source's repos and identity. The row cap and detail
+  budget are shared across the legs: one deployment's budget, not
+  one per leg.
 - Discovery runs across ALL configured instances: every OBS instance
   and every Gitea instance in the config, not just the default. If
   more instances are defined, they are all scanned. A submission on
@@ -181,8 +189,8 @@ incomplete instead of reporting nothing pending.
   known ref updates the record in place, never duplicates it. The
   record persists the instance identity with its binding, credential
   reference, authority, and history; an item never migrates between
-  instances. The credential reference names the credential source
-  and never carries secret material. A ref that leaves
+  instances. The credential reference is `<forge>:<instance>:<source>`
+  — it names the credential source and never carries secret material. A ref that leaves
   the server (deleted, superseded) is marked terminal from the server
   state, never deleted locally.
 - The GitHub record reference is `github:<owner>/<repo>#<number>`;
@@ -556,6 +564,20 @@ reviewers decline.
   one inserted instead. Only the self-filed cooldown — and its
   expiry-notification marker — carries across the rebind; the human
   decision does not survive it.
+- Instance removal: a removed instance orphans its records — a
+  record whose instance left the config stays stored with its
+  last-known state, is never re-checked, and never terminalizes by
+  absence. The gate never sees an orphaned record: it reads only
+  this run's fresh discovery, and a removed instance has no leg in
+  it, so an orphan can neither pass nor fail a filing. Re-adding
+  the instance re-binds by URL under the rebind rule above and the
+  record resumes its re-check cycle. `freshcrab status` lists no
+  orphans.
+- Maintenance pool host: maintenance writes go through one Gitea
+  instance, and no config key picks it — pool-host selection is
+  not implemented. The maintenance client uses the single buildable
+  Gitea instance and refuses with a named log when there is none or
+  more than one, rather than guessing.
 - Guards: `kill_switch` pauses the queue entirely; `report_only`
   suppresses all reviewer writes — comments, review-state changes,
   and follow-up writes, as well as filing; `dry_run` is the global
