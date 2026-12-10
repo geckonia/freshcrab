@@ -5924,6 +5924,7 @@ mod tests {
         gateway.file_maintenance_update = Ok(Some(Submitted {
             reference: PullRequestRef::Obs(1400002),
             superseded: Vec::new(),
+            warnings: Vec::new(),
             provenance: None,
             freshness: None,
         }));
