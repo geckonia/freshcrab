@@ -12815,9 +12815,10 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!(
-            "{}/freshcrab-test-review-{}-{}-{n}-{nanos}.json",
+            "{}/freshcrab-test-review-{}-{:?}-{}-{n}-{nanos}.json",
             env::temp_dir().display(),
             std::process::id(),
+            std::thread::current().id(),
             suffix
         )
     }

@@ -11,7 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn tmp_path() -> String {
     // A process-wide counter alongside the clock makes the path
     // unique: parallel tests can otherwise share a nanosecond and
-    // collide on the same queue file.
+    // collide on the same queue file. The thread id is in the name
+    // too, so two threads can never share a path even if their
+    // counter values ever coincided.
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -20,9 +22,10 @@ fn tmp_path() -> String {
         .unwrap()
         .as_nanos();
     format!(
-        "{}/freshcrab-test-queue-{}-{n}-{nanos}.json",
+        "{}/freshcrab-test-queue-{}-{:?}-{n}-{nanos}.json",
         env::temp_dir().display(),
-        std::process::id()
+        std::process::id(),
+        std::thread::current().id()
     )
 }
 

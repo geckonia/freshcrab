@@ -3359,9 +3359,10 @@ mod delta_watch_tests {
             .unwrap()
             .as_nanos();
         format!(
-            "{}/freshcrab-test-pipeline-delta-{}-{n}-{nanos}.json",
+            "{}/freshcrab-test-pipeline-delta-{}-{:?}-{n}-{nanos}.json",
             std::env::temp_dir().display(),
-            std::process::id()
+            std::process::id(),
+            std::thread::current().id()
         )
     }
 
@@ -4256,9 +4257,10 @@ mod discovery_tests {
             .unwrap()
             .as_nanos();
         format!(
-            "{}/freshcrab-test-pipeline-discovery-{}-{n}-{nanos}.json",
+            "{}/freshcrab-test-pipeline-discovery-{}-{:?}-{n}-{nanos}.json",
             std::env::temp_dir().display(),
-            std::process::id()
+            std::process::id(),
+            std::thread::current().id()
         )
     }
 
@@ -5524,9 +5526,10 @@ mod gate_tests {
             .unwrap()
             .as_nanos();
         format!(
-            "{}/freshcrab-test-pipeline-gate-{}-{n}-{nanos}.json",
+            "{}/freshcrab-test-pipeline-gate-{}-{:?}-{n}-{nanos}.json",
             std::env::temp_dir().display(),
-            std::process::id()
+            std::process::id(),
+            std::thread::current().id()
         )
     }
 
