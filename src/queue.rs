@@ -1694,8 +1694,11 @@ pub struct LastCycleDispatch {
 /// (cron + manual) racing a read-modify-write would silently lose
 /// entries (last rename wins).
 ///
-/// The lock is fail-fast, not queued: a second writer gets an error
-/// immediately instead of waiting. A failed open means that run is
+/// The lock is not queued: a second writer waits only for a short
+/// bounded retry (see `LOCK_RETRY_ATTEMPTS`) and then gets an error
+/// instead of hanging behind the first. The retry absorbs a reopen
+/// racing a just-dropped holder; a lock held by a live writer still
+/// errors out after the bounded wait. A failed open means that run is
 /// skipped, not partial — re-run it (the next scheduled run picks
 /// the packages up). The lock is per file descriptor, so the same
 /// process must drop its `Queue` before opening the same path again;
