@@ -1456,6 +1456,24 @@ fn finish_cycle(
     }
 }
 
+/// The `pipeline by forge` line for one pass: the per-forge
+/// dispatched/skipped counts, or a named empty line when the pass
+/// dispatched and skipped nothing — the store records the pass
+/// either way, so the log must say the pass was empty instead of
+/// saying nothing at all.
+fn pipeline_by_forge_line(
+    by_forge: &std::collections::BTreeMap<String, crate::dispatcher::ForgeDispatchCounts>,
+) -> String {
+    if by_forge.is_empty() {
+        "pipeline by forge: none dispatched or skipped".to_string()
+    } else {
+        format!(
+            "pipeline by forge: {}",
+            crate::dispatcher::format_dispatch_by_forge(by_forge)
+        )
+    }
+}
+
 /// Run one daemon cycle: the kill switch, the budget headroom
 /// probe, the forge poll with ingest, one pipeline pass, the
 /// cleanup triggers, and a queue save. A failed poll keeps the
@@ -1574,12 +1592,7 @@ fn cycle(
                 report.stuck,
                 report.held
             );
-            if !report.dispatch_by_forge.is_empty() {
-                eprintln!(
-                    "pipeline by forge: {}",
-                    crate::dispatcher::format_dispatch_by_forge(&report.dispatch_by_forge)
-                );
-            }
+            eprintln!("{}", pipeline_by_forge_line(&report.dispatch_by_forge));
             if report.save_failed {
                 eprintln!("pipeline: a reviewer-discovery or delta-watch save failed; the cycle-end save takes the rescue path");
             }
@@ -4944,6 +4957,28 @@ mod tests {
                 .expect("obs/default counts")
                 .dispatched,
             1
+        );
+    }
+
+    #[test]
+    fn pipeline_by_forge_line_names_an_empty_cycle() {
+        // An empty cycle logs a line too: the store records the
+        // pass, so the log must say the pass dispatched nothing
+        // instead of saying nothing at all.
+        assert_eq!(
+            pipeline_by_forge_line(&std::collections::BTreeMap::new()),
+            "pipeline by forge: none dispatched or skipped"
+        );
+        let by_forge = std::collections::BTreeMap::from([(
+            "obs/default".to_string(),
+            crate::dispatcher::ForgeDispatchCounts {
+                dispatched: 2,
+                skipped: 1,
+            },
+        )]);
+        assert_eq!(
+            pipeline_by_forge_line(&by_forge),
+            "pipeline by forge: obs/default dispatched 2 skipped 1"
         );
     }
 
