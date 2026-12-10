@@ -3136,8 +3136,13 @@ impl<'a> ReviewQueue<'a> {
     /// human judgment with the frozen step and refs in the
     /// reason, parked under the reclaim fingerprint so the next
     /// classify run keeps it parked, and never auto-requeues.
-    /// Runs alongside `reclaim_stale_records` at each arm. In
-    /// dry-run nothing moves and the count is zero.
+    /// The build wait is not exempt here: build is never a
+    /// legitimate review step, so a record whose lock is frozen
+    /// at the build step escalates like any other — the
+    /// exemption is updater-only (see
+    /// `ItemLock::content_silent_updater`). Runs alongside
+    /// `reclaim_stale_records` at each arm. In dry-run nothing
+    /// moves and the count is zero.
     pub fn escalate_content_silence_records(&mut self, now: u64, dry_run: &DryRun) -> usize {
         let silent: Vec<(String, String, String, String, Option<String>)> = self
             .records
@@ -31776,7 +31781,7 @@ mod tests {
         assert!(q.heartbeat_record(
             "default",
             "obs:123",
-            Some("build".to_string()),
+            Some("follow-up".to_string()),
             HandoffProgress {
                 branch_project: Some("home:fluff:branches:obs:123".to_string()),
                 gate_stamp_tree: Some("def456".to_string()),
@@ -31798,7 +31803,7 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "escalated");
         let reason = record.escalation_reason.as_ref().unwrap();
-        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(reason.contains("frozen at step 'follow-up'"), "{reason}");
         assert!(
             reason.contains("branch project home:fluff:branches:obs:123"),
             "{reason}"
@@ -31828,7 +31833,7 @@ mod tests {
         assert!(q.heartbeat_record(
             "default",
             "obs:123",
-            Some("build".to_string()),
+            Some("follow-up".to_string()),
             HandoffProgress {
                 branch_project: Some("home:fluff:branches:obs:123".to_string()),
                 gate_stamp_tree: Some("def456".to_string()),
@@ -31850,7 +31855,7 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "escalated");
         let reason = record.escalation_reason.as_ref().unwrap();
-        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(reason.contains("frozen at step 'follow-up'"), "{reason}");
         assert!(
             reason.contains("unreconciled action intent: follow-up write on obs:123"),
             "{reason}"
@@ -31869,12 +31874,12 @@ mod tests {
         q.upsert(review_record("obs:123"));
         q.lock_record("default", "obs:123", "worker-1", 1000, &live())
             .unwrap();
-        // Content advanced at 4000: 600s old at 4600, inside the
-        // window — working, not stuck.
+        // Content advanced at 4000, at a non-build step: 600s
+        // old at 4600, inside the window — working, not stuck.
         assert!(q.heartbeat_record(
             "default",
             "obs:123",
-            Some("build".to_string()),
+            Some("follow-up".to_string()),
             HandoffProgress::default(),
             4000,
             &live()
@@ -31892,6 +31897,45 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert_ne!(record.status, "escalated");
         assert!(record.lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_escalates_record_waiting_on_build() {
+        // The build-step exemption is updater-only: build is
+        // never a legitimate review step, so a review lock
+        // recorded at the build step heartbeating past the
+        // window escalates like any other frozen step instead
+        // of evading escalation forever.
+        let path = tmp_path("record-content-build-wait");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("build".to_string()),
+            HandoffProgress::default(),
+            1000,
+            &live()
+        ));
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            HandoffProgress::default(),
+            10000,
+            &live()
+        ));
+        assert_eq!(q.escalate_content_silence_records(10000, &live()), 1);
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "escalated");
+        let reason = record.escalation_reason.as_ref().unwrap();
+        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(record.lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

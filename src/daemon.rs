@@ -3117,7 +3117,7 @@ mod tests {
         queue
             .heartbeat_entry(
                 "foo",
-                Some("build".to_string()),
+                Some("validate".to_string()),
                 crate::queue::HandoffProgress {
                     branch_project: Some("home:foo:branches:bar".to_string()),
                     gate_stamp_tree: Some("deadbeef".to_string()),
@@ -3142,7 +3142,7 @@ mod tests {
             let mut record =
                 ReviewRecord::new("obs:1400001", "default", "obs", "title", "author", None);
             let mut lock = crate::queue::ItemLock::new("worker", 1000);
-            lock.step = Some("build".to_string());
+            lock.step = Some("follow-up".to_string());
             lock.last_progress_at = "8200".to_string();
             record.lock = Some(lock);
             review.upsert(record);
@@ -3162,7 +3162,7 @@ mod tests {
             .escalation_reason
             .as_ref()
             .unwrap()
-            .contains("frozen at step 'build'"));
+            .contains("frozen at step 'validate'"));
         // The escalation persisted: reopen and both items are
         // still escalated.
         drop(queue);

@@ -6,13 +6,15 @@
 //! submitter held for human review (testing-operation leaf 3):
 //! that section reads the queue store, never the forges, and is
 //! labelled store-read so it is never mistaken for live forge
-//! state. Below it, an escalated-entries section lists the
-//! entries the daemon parked for human triage, with the
-//! escalation reason — so a content-silence escalation shows
-//! its frozen step there. Below it, an in-progress section
-//! lists the items holding a live assignment lock with the
-//! lock's step and refs, and a parked section lists the
-//! escalated review records with their reconciliation state.
+//! state. Below it, an escalated section lists the entries the
+//! daemon parked for human triage, with the escalation reason —
+//! so a content-silence escalation shows its frozen step there —
+//! alongside escalated review records. `--packages` narrows the
+//! entries only: review records carry no package, so they render
+//! unfiltered. Below it, an in-progress section lists the items
+//! holding a live assignment lock with the lock's step and refs,
+//! and a parked section lists the escalated review records with
+//! their reconciliation state.
 //!
 //! The live section is live, never store-read: it searches the forges on
 //! every run, so a stale store cannot present an old request as
@@ -648,19 +650,20 @@ fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
     )
 }
 
-/// The escalated-entries section: entries the daemon parked for
-/// human triage, read from the queue store (never the forges).
-/// Each row is the package and the escalation reason, one line:
-/// a content-silence escalation carries the frozen step and refs
-/// in its reason, so the frozen step shows here. The section
-/// renders whenever the store reads, with its count, so an empty
-/// store reads as "none escalated" instead of a missing section.
-/// `--packages` scopes the rows to those packages, like the live
-/// rows; the row cap does not apply here — escalated entries are
-/// the triage surface, and they accumulate until a human clears
-/// them. A store that cannot be read warns in the view (and on
-/// stderr) and the live view still renders, like the
-/// held-filings section.
+/// The escalated section: entries the daemon parked for human
+/// triage, read from the queue store (never the forges), plus the
+/// escalated review records. Each entry row is the package and
+/// the escalation reason, one line: a content-silence escalation
+/// carries the frozen step and refs in its reason, so the frozen
+/// step shows here. The section renders whenever the store reads,
+/// with its count, so an empty store reads as "none escalated"
+/// instead of a missing section. `--packages` scopes the entry
+/// rows to those packages, like the live rows; review records
+/// carry no package, so they render unfiltered. The row cap does
+/// not apply here — escalated entries are the triage surface, and
+/// they accumulate until a human clears them. A store that cannot
+/// be read warns in the view (and on stderr) and the live view
+/// still renders, like the held-filings section.
 fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
     let mut out = String::new();
     let queue = match Queue::open_read(queue_path) {
@@ -683,7 +686,18 @@ fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
             packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package))
         })
         .collect();
-    if escalated.is_empty() {
+    // Review records escalate in place too (see
+    // `ReviewQueue::escalate_content_silence_records`): the
+    // section lists them alongside the entries, so a parked
+    // review record has the same status surface as a parked
+    // entry. Records carry no package, so the package filter
+    // narrows entries only.
+    let escalated_records: Vec<&ReviewRecord> = queue
+        .reviews()
+        .iter()
+        .filter(|record| record.status == "escalated")
+        .collect();
+    if escalated.is_empty() && escalated_records.is_empty() {
         out.push_str(&format!(
             "== escalated (store-read from {}): none escalated\n",
             strip_newlines(queue_path)
@@ -693,10 +707,13 @@ fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
     out.push_str(&format!(
         "== escalated (store-read from {}): {} escalated\n",
         strip_newlines(queue_path),
-        escalated.len()
+        escalated.len() + escalated_records.len()
     ));
     for entry in escalated {
         out.push_str(&format!("{}\n", escalated_row(entry)));
+    }
+    for record in escalated_records {
+        out.push_str(&format!("{}\n", escalated_record_row(record)));
     }
     out
 }
@@ -719,6 +736,31 @@ fn escalated_row(entry: &QueueEntry) -> String {
         format!(" — {reason}")
     };
     format!("{} escalated{}", strip_newlines(&entry.package), reason)
+}
+
+/// One escalated review record, one line: instance and
+/// reference and the escalation reason. Store-controlled
+/// fields render stripped, like the entry rows: a newline in
+/// a reason would forge rows in the operator view. A record
+/// without a reason renders the instance and reference alone
+/// (no escalation writes one, so this is defensive).
+fn escalated_record_row(record: &ReviewRecord) -> String {
+    let reason = record
+        .escalation_reason
+        .as_deref()
+        .map(strip_newlines)
+        .unwrap_or_default();
+    let reason = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" — {reason}")
+    };
+    format!(
+        "{} {} escalated{}",
+        strip_newlines(&record.instance),
+        strip_newlines(&record.reference),
+        reason
+    )
 }
 
 /// The lock's progress signal as one line: the step reached
@@ -1646,7 +1688,7 @@ mod tests {
         queue
             .heartbeat_entry(
                 "foo",
-                Some("build".to_string()),
+                Some("validate".to_string()),
                 crate::queue::HandoffProgress {
                     branch_project: Some("home:foo:branches:bar".to_string()),
                     gate_stamp_tree: Some("deadbeef".to_string()),
@@ -1695,7 +1737,7 @@ mod tests {
             "escalated row missing; view was: {view}"
         );
         assert!(
-            view.contains("frozen at step 'build'"),
+            view.contains("frozen at step 'validate'"),
             "frozen step missing; view was: {view}"
         );
         assert!(
@@ -1726,6 +1768,104 @@ mod tests {
             view.contains("none escalated"),
             "empty escalated section missing; view was: {view}"
         );
+    }
+
+    fn store_with_escalated_review_record(path: &str) {
+        let mut store = Queue::open(path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        queue
+            .lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        assert!(queue.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("follow-up".to_string()),
+            crate::queue::HandoffProgress {
+                branch_project: Some("home:fluff:branches:obs:123".to_string()),
+                gate_stamp_tree: Some("def456".to_string()),
+                pending_filing: false,
+            },
+            1000,
+            &live()
+        ));
+        assert!(queue.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            crate::queue::HandoffProgress::default(),
+            4600,
+            &live()
+        ));
+        assert_eq!(queue.escalate_content_silence_records(4600, &live()), 1);
+        queue.save(&live()).unwrap();
+    }
+
+    #[test]
+    fn escalated_section_lists_a_review_content_silence_escalation() {
+        // The section pins against a canned store: one review
+        // record escalated for content silence renders with its
+        // instance, reference, frozen step and refs in the reason.
+        let path = missing_queue_path();
+        store_with_escalated_review_record(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== escalated (store-read from"),
+            "escalated section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("default obs:123 escalated"),
+            "escalated review row missing; view was: {view}"
+        );
+        assert!(
+            view.contains("frozen at step 'follow-up'"),
+            "frozen step missing; view was: {view}"
+        );
+        assert!(
+            view.contains("branch project home:fluff:branches:obs:123"),
+            "frozen refs missing; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn escalated_section_packages_filter_narrows_entries_only() {
+        // `--packages` scopes the entry rows: an escalated entry
+        // for another package drops out, while an escalated review
+        // record — records carry no package — still renders.
+        let path = missing_queue_path();
+        store_with_escalated_foo(&path);
+        store_with_escalated_review_record(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&["bar".to_string()]),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            !view.contains("foo escalated"),
+            "entry for another package leaked through the filter; view was: {view}"
+        );
+        assert!(
+            view.contains("default obs:123 escalated"),
+            "escalated review record missing under --packages; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 
     /// A canned store holding one locked updater entry for
