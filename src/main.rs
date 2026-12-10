@@ -830,8 +830,17 @@ fn main() -> ExitCode {
         match Queue::open(&queue_path) {
             Ok(mut store) => {
                 // An updater entry by package first: the live
-                // executor reports the update it is running.
-                if store.entries().iter().any(|e| e.package == target) {
+                // executor reports the update it is running. The
+                // report records the instance of the entry it
+                // landed on: the entry identity is (package,
+                // instance), so the same package on two instances
+                // is two items.
+                if let Some(instance) = store
+                    .entries()
+                    .iter()
+                    .find(|e| e.package == target)
+                    .map(|e| e.instance.clone())
+                {
                     if let Err(e) =
                         store.heartbeat_entry(&target, step.clone(), progress, now, &dry_run)
                     {
@@ -848,6 +857,7 @@ fn main() -> ExitCode {
                             "target": target,
                             "store": "queue",
                             "step": step,
+                            "instance": instance,
                             "dry_run": dry_run.enabled(),
                         })
                     );
