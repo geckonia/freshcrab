@@ -1661,6 +1661,26 @@ struct QueueStoreFile {
     /// with none.
     #[serde(default)]
     llm_outage_packages: std::collections::HashSet<String>,
+    /// The last pipeline pass's per-forge dispatch counts (gap 10,
+    /// leaf 3). Queue files without the field load with none (no
+    /// pass has recorded yet).
+    #[serde(default)]
+    last_cycle_dispatch: Option<LastCycleDispatch>,
+}
+
+/// The last pipeline pass's per-forge dispatch counts (gap 10,
+/// leaf 3): what the cycle log printed and the status view shows.
+/// Persisted with the store (see `QueueStoreFile`), so a separate
+/// `freshcrab status` invocation reads the last daemon cycle's
+/// counts. None before the first pipeline pass has recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastCycleDispatch {
+    /// When the cycle ran, as epoch seconds (see `now_iso`).
+    pub at: String,
+    /// Per-forge dispatched/skipped counts, keyed
+    /// `"{forge}/{instance}"` (see
+    /// `crate::dispatcher::ForgeDispatchCounts`).
+    pub by_forge: std::collections::BTreeMap<String, crate::dispatcher::ForgeDispatchCounts>,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -1722,6 +1742,10 @@ pub struct Queue {
     /// outage declaration or clear. Persisted with the store (see
     /// `QueueStoreFile`).
     llm_outage_packages: std::collections::HashSet<String>,
+    /// The last pipeline pass's per-forge dispatch counts (gap 10,
+    /// leaf 3), or None before the first pass has recorded.
+    /// Persisted with the store (see `QueueStoreFile`).
+    last_cycle_dispatch: Option<LastCycleDispatch>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -1853,6 +1877,7 @@ impl Queue {
             cleanup_hygiene_first_seen: BTreeMap::new(),
             llm_backend_outage: None,
             llm_outage_packages: std::collections::HashSet::new(),
+            last_cycle_dispatch: None,
             lock_file,
             notifier: Notifier::disabled(),
         }
@@ -1893,6 +1918,7 @@ impl Queue {
                 cleanup_hygiene_first_seen: BTreeMap::new(),
                 llm_backend_outage: None,
                 llm_outage_packages: std::collections::HashSet::new(),
+                last_cycle_dispatch: None,
             }
         } else {
             serde_json::from_str(&text)
@@ -1915,6 +1941,7 @@ impl Queue {
         self.cleanup_hygiene_first_seen = store.cleanup_hygiene_first_seen;
         self.llm_backend_outage = store.llm_backend_outage;
         self.llm_outage_packages = store.llm_outage_packages;
+        self.last_cycle_dispatch = store.last_cycle_dispatch;
         Ok(())
     }
 
@@ -1961,6 +1988,7 @@ impl Queue {
             cleanup_hygiene_first_seen: self.cleanup_hygiene_first_seen.clone(),
             llm_backend_outage: self.llm_backend_outage.clone(),
             llm_outage_packages: self.llm_outage_packages.clone(),
+            last_cycle_dispatch: self.last_cycle_dispatch.clone(),
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -2516,6 +2544,29 @@ impl Queue {
     /// `note_llm_outage_package`).
     pub fn llm_outage_packages(&self) -> &std::collections::HashSet<String> {
         &self.llm_outage_packages
+    }
+
+    /// The last pipeline pass's per-forge dispatch counts, or None
+    /// before the first pass has recorded.
+    pub fn last_cycle_dispatch(&self) -> Option<&LastCycleDispatch> {
+        self.last_cycle_dispatch.as_ref()
+    }
+
+    /// Record one pipeline pass's per-forge dispatch counts with
+    /// the time it ran (gap 10, leaf 3). Returns true when the
+    /// record changed, so the cycle-end save persists a new record
+    /// even when nothing else in the cycle mutated the store.
+    pub fn record_last_cycle_dispatch(
+        &mut self,
+        at: String,
+        by_forge: std::collections::BTreeMap<String, crate::dispatcher::ForgeDispatchCounts>,
+    ) -> bool {
+        let next = LastCycleDispatch { at, by_forge };
+        if self.last_cycle_dispatch.as_ref() == Some(&next) {
+            return false;
+        }
+        self.last_cycle_dispatch = Some(next);
+        true
     }
 
     /// Note one package with an LLM-kind handoff for the outage
@@ -4920,6 +4971,44 @@ mod tests {
         fs::write(&legacy, "[]").unwrap();
         let q3 = Queue::open(&legacy).unwrap();
         assert_eq!(q3.cleanup_last_run(), None);
+        let _ = fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn last_cycle_dispatch_roundtrips_through_the_store() {
+        // A fresh store has no last-cycle record; a recorded one
+        // survives a save and a reopen, so a daemon restart does
+        // not leave the status view reading an older cycle — and
+        // re-recording the same pass reports unchanged, so the
+        // cycle-end save stays skipped when nothing else changed.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(q.last_cycle_dispatch(), None);
+        let by_forge = std::collections::BTreeMap::from([(
+            "obs/default".to_string(),
+            crate::dispatcher::ForgeDispatchCounts {
+                dispatched: 2,
+                skipped: 1,
+            },
+        )]);
+        assert!(q.record_last_cycle_dispatch("1700000000".to_string(), by_forge.clone()));
+        q.save(&live()).unwrap();
+        drop(q);
+        let mut q2 = Queue::open(&path).unwrap();
+        let record = q2
+            .last_cycle_dispatch()
+            .expect("last-cycle record persisted");
+        assert_eq!(record.at, "1700000000");
+        assert_eq!(record.by_forge, by_forge);
+        // Re-recording the identical pass changes nothing.
+        assert!(!q2.record_last_cycle_dispatch("1700000000".to_string(), by_forge));
+        let _ = fs::remove_file(&path);
+        // A store file without the field loads with none, never a
+        // fabricated record.
+        let legacy = tmp_path();
+        fs::write(&legacy, "[]").unwrap();
+        let q3 = Queue::open(&legacy).unwrap();
+        assert_eq!(q3.last_cycle_dispatch(), None);
         let _ = fs::remove_file(&legacy);
     }
 

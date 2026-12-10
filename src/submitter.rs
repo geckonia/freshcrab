@@ -37,6 +37,7 @@
 
 use crate::config::Config;
 use crate::discovery::split_repository;
+use crate::dispatcher::forge_dispatch_key;
 use crate::dry_run::DryRun;
 use crate::factory::{parse_spec_version, FACTORY_PROJECT};
 use crate::forward::{
@@ -50,6 +51,7 @@ use crate::queue::{
     now_iso, now_unix, DecisionRecord, PendingFiling, Queue, QueueEntry, VerdictProof,
 };
 use crate::review_queue::{classification_fingerprint, ReviewQueue, ReviewRecord, SignalSnapshot};
+use crate::sources::ForgeKind;
 use crate::version::is_newer;
 use crate::worker::{OcrVerdict, MAINTENANCE_PROJECT};
 use geectl::error::{ErrorKind, GeectlError};
@@ -120,6 +122,13 @@ pub struct SubmitterReport {
     pub forwards_filed: usize,
     pub forwards_planned: usize,
     pub forwards_skipped: usize,
+    /// Per-forge skipped counts, keyed `"{forge}/{instance}"`
+    /// (gap 10, leaf 3): the same events the `direct_skipped` /
+    /// `forwards_skipped` totals count, broken down by the (forge,
+    /// instance) pair. The pipeline fold merges this into the
+    /// dispatch report's per-forge map, so the folded map sums
+    /// equal the folded `skipped` total.
+    pub skipped_by_forge: BTreeMap<String, usize>,
     /// Forward candidates stopped by the daily SR cap (see
     /// `ForwardOutcome::CapStopped`): counted apart from the hour
     /// deferrals in `forwards_skipped`, so cap exhaustion is
@@ -150,6 +159,15 @@ pub struct SubmitterReport {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubmitterEntryOutcome {
     pub package: String,
+    /// The forge this outcome's work belongs to (`ForgeKind::Obs`
+    /// for direct filings and for forwards, whose candidates are
+    /// OBS records only).
+    pub forge: String,
+    /// The instance this outcome's work belongs to (the entry's
+    /// instance for a direct filing, the candidate's instance for
+    /// a forward): the (forge, instance) pair is the key the
+    /// per-forge counts aggregate on (gap 10, leaf 3).
+    pub instance: String,
     /// `filed`, `planned`, `skipped`, `escalated`, or `held`.
     pub outcome: String,
     /// Why (for skipped/escalated), or the SR id (for filed).
@@ -158,6 +176,30 @@ pub struct SubmitterEntryOutcome {
     pub sr_id: Option<String>,
     /// True for forward filings: appended, never replacing.
     pub forward: bool,
+}
+
+impl SubmitterReport {
+    /// Count one skipped direct filing, for the (forge, instance)
+    /// pair: the `direct_skipped` total and its per-forge count
+    /// move together.
+    fn count_direct_skipped(&mut self, forge: &str, instance: &str) {
+        self.direct_skipped += 1;
+        *self
+            .skipped_by_forge
+            .entry(forge_dispatch_key(forge, instance))
+            .or_default() += 1;
+    }
+
+    /// Count one skipped forward evaluation, for the (forge,
+    /// instance) pair: the `forwards_skipped` total and its
+    /// per-forge count move together.
+    fn count_forward_skipped(&mut self, forge: &str, instance: &str) {
+        self.forwards_skipped += 1;
+        *self
+            .skipped_by_forge
+            .entry(forge_dispatch_key(forge, instance))
+            .or_default() += 1;
+    }
 }
 
 /// Run both halves of the submitter queue: file the pending direct
@@ -272,9 +314,11 @@ fn run_direct_filings(
                     filing.retry_after.as_deref().unwrap_or_default()
                 );
             }
-            report.direct_skipped += 1;
+            report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: instance.clone(),
                 outcome: "skipped".to_string(),
                 reason: format!(
                     "retry backoff until {}",
@@ -291,7 +335,7 @@ fn run_direct_filings(
             .find(|entry| entry.matches_identity(&package, &instance))
             .cloned()
         else {
-            report.direct_skipped += 1;
+            report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             continue;
         };
         // Testing mode holds the filing: the work is real, the filing
@@ -312,6 +356,8 @@ fn run_direct_filings(
             report.direct_held += 1;
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: instance.clone(),
                 outcome: "held".to_string(),
                 reason: "testing mode: filing held for human review".to_string(),
                 sr_id: None,
@@ -325,9 +371,11 @@ fn run_direct_filings(
         if filing.kind != "maintenance-gitea"
             && queue.srs_filed_today() as u32 >= config.daily_sr_cap
         {
-            report.direct_skipped += 1;
+            report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: instance.clone(),
                 outcome: "skipped".to_string(),
                 reason: "daily SR cap reached".to_string(),
                 sr_id: None,
@@ -348,6 +396,8 @@ fn run_direct_filings(
                 report.direct_filed += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: instance.clone(),
                     outcome: "filed".to_string(),
                     reason: id.clone(),
                     sr_id: Some(id.clone()),
@@ -384,6 +434,8 @@ fn run_direct_filings(
                 report.direct_planned += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: instance.clone(),
                     outcome: "planned".to_string(),
                     reason: "dry-run: plan logged, nothing filed".to_string(),
                     sr_id: None,
@@ -401,9 +453,11 @@ fn run_direct_filings(
                     reason
                 };
                 eprintln!("submitter: dropping the filing for {package}: {reason}");
-                report.direct_skipped += 1;
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: instance.clone(),
                     outcome: "skipped".to_string(),
                     reason,
                     sr_id: None,
@@ -422,6 +476,8 @@ fn run_direct_filings(
                 report.escalated += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: instance.clone(),
                     outcome: "escalated".to_string(),
                     reason,
                     sr_id: None,
@@ -459,9 +515,11 @@ fn run_direct_filings(
                             "cannot record the retry backoff for {package}: {err}"
                         ))
                     })?;
-                report.direct_skipped += 1;
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: instance.clone(),
                     outcome: "skipped".to_string(),
                     reason,
                     sr_id: None,
@@ -1510,6 +1568,8 @@ fn run_forward_evaluations(
             report.forwards_held += 1;
             report.outcomes.push(SubmitterEntryOutcome {
                 package: candidate.package.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: candidate.instance.clone(),
                 outcome: "held".to_string(),
                 reason: "testing mode: forward held for human review".to_string(),
                 sr_id: None,
@@ -1536,6 +1596,8 @@ fn run_forward_evaluations(
                 report.forwards_filed += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance.clone(),
                     outcome: "filed".to_string(),
                     reason: id.clone(),
                     sr_id: Some(id),
@@ -1546,6 +1608,8 @@ fn run_forward_evaluations(
                 report.forwards_planned += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance.clone(),
                     outcome: "planned".to_string(),
                     reason: "dry-run: plan logged, nothing filed".to_string(),
                     sr_id: None,
@@ -1557,6 +1621,8 @@ fn run_forward_evaluations(
                 report.escalated += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance.clone(),
                     outcome: "escalated".to_string(),
                     reason,
                     sr_id: None,
@@ -1571,6 +1637,8 @@ fn run_forward_evaluations(
                 report.escalated += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance.clone(),
                     outcome: "escalated".to_string(),
                     reason,
                     sr_id: None,
@@ -1578,9 +1646,11 @@ fn run_forward_evaluations(
                 });
             }
             ForwardOutcome::Skipped(reason) => {
-                report.forwards_skipped += 1;
+                report.count_forward_skipped(ForgeKind::Obs.as_str(), &candidate.instance);
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance.clone(),
                     outcome: "skipped".to_string(),
                     reason,
                     sr_id: None,
@@ -1591,6 +1661,8 @@ fn run_forward_evaluations(
                 report.forwards_cap_stopped += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance.clone(),
                     outcome: "cap-stopped".to_string(),
                     reason,
                     sr_id: None,

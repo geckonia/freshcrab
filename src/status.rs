@@ -420,6 +420,7 @@ pub fn run_status_on_with_search_deadline(
     out.push_str(&in_progress_section(queue_path, packages));
     out.push_str(&parked_section(queue_path));
     out.push_str(&review_action_caps_section(queue_path, config_path));
+    out.push_str(&last_cycle_dispatch_section(queue_path));
     Ok(out)
 }
 
@@ -956,6 +957,73 @@ fn parked_section(queue_path: &str) -> String {
     out
 }
 
+/// Render a stored epoch-seconds timestamp the way the status
+/// view prints it: RFC 3339 in UTC, or the raw value when it does
+/// not parse (a store written by hand, or a clock that went
+/// backwards).
+fn format_cycle_time(at: &str) -> String {
+    let Ok(secs) = at.parse::<i64>() else {
+        return at.to_string();
+    };
+    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(secs) else {
+        return at.to_string();
+    };
+    dt.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| at.to_string())
+}
+
+/// The last-cycle dispatch section: the per-forge dispatched/
+/// skipped counts the last pipeline pass recorded (gap 10, leaf
+/// 3), read from the queue store (never the forges). The counts
+/// are the same events the cycle log's `pipeline by forge` line
+/// printed, so the operator reads the assignment where they
+/// already read cycle output — and in the status view, which is
+/// the durable read of the last cycle. The section renders
+/// whenever the store reads, with the cycle time, so a store
+/// with no recorded pass reads as "none recorded" instead of a
+/// missing section. A store that cannot be read warns in the
+/// view (and on stderr) and the live view still renders, like
+/// the held-filings section.
+fn last_cycle_dispatch_section(queue_path: &str) -> String {
+    let mut out = String::new();
+    let queue = match Queue::open_read(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("status: cannot read queue store {queue_path}: {e}");
+            out.push_str(&format!(
+                "warning: last cycle dispatch unreadable: {} (store-read from {})\n",
+                strip_newlines(&e.to_string()),
+                strip_newlines(queue_path)
+            ));
+            return out;
+        }
+    };
+    let Some(record) = queue.last_cycle_dispatch() else {
+        out.push_str(&format!(
+            "== last cycle dispatch (store-read from {}): none recorded\n",
+            strip_newlines(queue_path)
+        ));
+        return out;
+    };
+    let at = format_cycle_time(&record.at);
+    out.push_str(&format!(
+        "== last cycle dispatch (store-read from {}) at {}\n",
+        strip_newlines(queue_path),
+        strip_newlines(&at)
+    ));
+    if record.by_forge.is_empty() {
+        out.push_str("none dispatched or skipped\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "{}\n",
+        strip_newlines(&crate::dispatcher::format_dispatch_by_forge(
+            &record.by_forge
+        ))
+    ));
+    out
+}
+
 fn stale_string(stale: &StaleState) -> String {
     match stale {
         StaleState::Fresh => String::new(),
@@ -1104,12 +1172,13 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Seven lines: the live header, the held-filings,
+        // Eight lines: the live header, the held-filings,
         // escalated-entries, in-progress, and parked sections (all
         // store-read sections render even for a missing store),
-        // the caps usage line, and the config warning (no config
-        // file, so the default caps show).
-        assert_eq!(view.lines().count(), 7, "view was: {view}");
+        // the caps usage line, the last-cycle dispatch line, and
+        // the config warning (no config file, so the default caps
+        // show).
+        assert_eq!(view.lines().count(), 8, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -2189,6 +2258,126 @@ mod tests {
             view.contains("none parked"),
             "empty parked section missing; view was: {view}"
         );
+    }
+
+    /// A canned store holding a last-cycle dispatch record:
+    /// two dispatched and one skipped on obs/default, one skipped
+    /// on obs/other, at epoch 0.
+    fn store_with_last_cycle_dispatch(path: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        queue.record_last_cycle_dispatch(
+            "0".to_string(),
+            std::collections::BTreeMap::from([
+                (
+                    "obs/default".to_string(),
+                    crate::dispatcher::ForgeDispatchCounts {
+                        dispatched: 2,
+                        skipped: 1,
+                    },
+                ),
+                (
+                    "obs/other".to_string(),
+                    crate::dispatcher::ForgeDispatchCounts {
+                        dispatched: 0,
+                        skipped: 1,
+                    },
+                ),
+            ]),
+        );
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    #[test]
+    fn format_cycle_time_renders_epoch_zero_as_rfc3339() {
+        assert_eq!(format_cycle_time("0"), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn format_cycle_time_passes_through_an_unparsable_value() {
+        assert_eq!(format_cycle_time("not a time"), "not a time");
+    }
+
+    #[test]
+    fn last_cycle_dispatch_section_lists_per_forge_counts() {
+        // The section pins against a canned store: the counts the
+        // last cycle recorded render per (forge, instance) with
+        // the cycle time, in the same shape as the cycle log line.
+        let path = missing_queue_path();
+        store_with_last_cycle_dispatch(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== last cycle dispatch (store-read from"),
+            "last cycle dispatch section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("1970-01-01T00:00:00Z"),
+            "cycle time missing; view was: {view}"
+        );
+        assert!(
+            view.contains("obs/default dispatched 2 skipped 1"),
+            "obs/default counts missing; view was: {view}"
+        );
+        assert!(
+            view.contains("obs/other dispatched 0 skipped 1"),
+            "obs/other counts missing; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn last_cycle_dispatch_section_renders_none_when_empty() {
+        let path = missing_queue_path();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== last cycle dispatch (store-read from"),
+            "last cycle dispatch section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("none recorded"),
+            "empty last cycle dispatch section missing; view was: {view}"
+        );
+    }
+
+    #[test]
+    fn last_cycle_dispatch_section_warns_on_unreadable_store() {
+        // A corrupt store warns in the view and the live view
+        // still renders: a broken store must not take the live
+        // view down with it.
+        let path = missing_queue_path();
+        std::fs::write(&path, "not json").unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(view.contains("no scannable instances"), "view was: {view}");
+        assert!(
+            view.contains("warning: last cycle dispatch unreadable:"),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
