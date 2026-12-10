@@ -3255,6 +3255,27 @@ mod tests {
         assert!(scope.repositories.is_empty());
     }
 
+    /// Temp queue path for the poll tests, unique per thread like
+    /// `queue::tests::tmp_path`: a pid-only name is one copy-paste
+    /// away from a collision when the poll tests run on parallel
+    /// threads, so the thread id, a process-wide counter and the
+    /// clock all go in alongside the pid.
+    fn tmp_poll_path(name: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!(
+            "{}/freshcrab-test-poll-{name}-{}-{:?}-{n}-{nanos}.json",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            std::thread::current().id()
+        )
+    }
+
     #[test]
     fn poll_and_ingest_with_tokens_polls_configured_forges() {
         // The tokens are passed in explicitly, so the covered path
@@ -3262,11 +3283,7 @@ mod tests {
         // forges poll live off the fake and their items ingest.
         let (config, http) = token_poll_fixture();
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-        let path = format!(
-            "{}/freshcrab-test-poll-tokens-live-{}.json",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let path = tmp_poll_path("tokens-live");
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let summary = poll_and_ingest_with_tokens(
@@ -3296,11 +3313,7 @@ mod tests {
         // complete set, and the sweep never runs on it — the
         // record the row belongs to stays open.
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-        let path = format!(
-            "{}/freshcrab-test-poll-gitlab-no-path-{}.json",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let path = tmp_poll_path("gitlab-no-path");
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = live();
         let (config, http) = token_poll_fixture();
@@ -3374,11 +3387,7 @@ mod tests {
         // on the component name — so a bug ingests even with a
         // packages list configured.
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-        let path = format!(
-            "{}/freshcrab-test-poll-bug-packages-{}.json",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let path = tmp_poll_path("bug-packages");
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = live();
         let config = load_config_text(
@@ -3421,11 +3430,7 @@ mod tests {
         // nothing.
         let (config, http) = token_poll_fixture();
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-        let path = format!(
-            "{}/freshcrab-test-poll-tokens-inert-{}.json",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let path = tmp_poll_path("tokens-inert");
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let summary = poll_and_ingest_with_tokens(
@@ -3453,11 +3458,7 @@ mod tests {
         // hosts is two records.
         let (config, http) = two_github_hosts_fixture();
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-        let path = format!(
-            "{}/freshcrab-test-poll-two-github-hosts-{}.json",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let path = tmp_poll_path("two-github-hosts");
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let mut github_tokens = HostTokens::new();
@@ -3504,11 +3505,7 @@ mod tests {
         // unconfigured, never as a forge outage.
         let (config, http) = two_github_hosts_fixture();
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-        let path = format!(
-            "{}/freshcrab-test-poll-second-host-inert-{}.json",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let path = tmp_poll_path("second-host-inert");
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let mut github_tokens = HostTokens::new();
@@ -3540,11 +3537,7 @@ mod tests {
         // reads unconfigured rather than borrowing the plain token.
         let (config, http) = two_github_hosts_fixture();
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-        let path = format!(
-            "{}/freshcrab-test-poll-plain-token-default-{}.json",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let path = tmp_poll_path("plain-token-default");
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let github_tokens = token_map("github.com", "tok-default");

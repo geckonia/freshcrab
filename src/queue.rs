@@ -4626,6 +4626,12 @@ mod tests {
         // the open — the bounded retry absorbs the transient hold.
         // The holder signals acquisition before the open starts, so
         // the open deterministically meets a held lock.
+        // The pin stays timing-based by construction: the holder
+        // sleeps 100ms against the 500ms retry budget (50 x 10ms),
+        // so only a scheduling stall over ~400ms in that window
+        // flakes it. A deterministic pin would need a test hook in
+        // the production lock path to observe a retry attempt, which
+        // is disproportionate for a test pin — the 5x margin stands.
         let path = tmp_path();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let holder_path = path.clone();
