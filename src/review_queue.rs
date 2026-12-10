@@ -8206,6 +8206,18 @@ pub struct ActionBudget {
     /// fresh budget starts unverified; a kind whose canary never
     /// verifies stays paused.
     canary_verified_arms: std::cell::RefCell<HashSet<(usize, String, String)>>,
+    /// The (instance, backend) arms this run enumerates, once a
+    /// stage driver installs them: a canary action on an arm
+    /// outside the set can never verify — the instance left the
+    /// config, so no arm runs for it — and the kind must not
+    /// pause on it for the rest of the day. None until a driver
+    /// installs the set: without it every holding arm counts,
+    /// like before.
+    live_arms: std::cell::RefCell<Option<HashSet<(String, String)>>>,
+    /// Retired arms already noted this run, per (kind, instance,
+    /// backend): the note prints once per run, not once per
+    /// stage driver.
+    retired_arms_noted: std::cell::RefCell<HashSet<(usize, String, String)>>,
 }
 
 /// The pacing delay between two posted actions.
@@ -8381,23 +8393,26 @@ impl ActionBudget {
     }
 
     /// True when the kind's canary is outstanding this UTC day:
-    /// exactly the first `canary_size` actions of the kind landed
-    /// today, so the kind pauses until a run verifies them. Once
-    /// the kind acts past the canary the gate is open for the
-    /// rest of the day: verification is once per day, not every
-    /// run, so a canary record's lifecycle after it verifies
-    /// (merge, close) never re-pauses the kind. The count cannot
-    /// pass the canary without verification: the arms never
-    /// record an adoption while the kind's canary is pending. A
-    /// canary size of zero means no canary: the kind never
-    /// pauses on it. The count comes from the queue's action
-    /// history, like the per-day cap.
+    /// exactly the first `canary_size` actions of the kind on
+    /// live arms landed today, so the kind pauses until a run
+    /// verifies them. A retired arm's action never consumes the
+    /// canary slot: the window is chosen over live actions, so
+    /// the live arm's first action is the canary. Once the kind
+    /// acts past the canary the gate is open for the rest of the
+    /// day: verification is once per day, not every run, so a
+    /// canary record's lifecycle after it verifies (merge, close)
+    /// never re-pauses the kind. The count cannot pass the
+    /// canary without verification: the arms never record an
+    /// adoption while the kind's canary is pending. A canary size
+    /// of zero means no canary: the kind never pauses on it. The
+    /// count comes from the queue's action history, like the
+    /// per-day cap, over live arms only once the run installed
+    /// them.
     pub fn canary_outstanding(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
         if self.canary_size == 0 {
             return false;
         }
-        let (_, by_kind) = self.today_counts(queue);
-        by_kind[kind.index()] == self.canary_size
+        self.canary_candidates(kind, queue).len() == self.canary_size
     }
 
     /// True when the kind's canary is outstanding and some arm
@@ -8415,9 +8430,20 @@ impl ActionBudget {
             return false;
         }
         let verified = self.canary_verified_arms.borrow();
-        self.canary_actions(kind, queue)
-            .iter()
-            .any(|a| !verified.contains(&(kind.index(), a.instance.clone(), a.backend.clone())))
+        let live = self.live_arms.borrow();
+        self.canary_actions(kind, queue).iter().any(|a| {
+            // A canary action on an arm this run does not
+            // enumerate never verifies and never blocks: the
+            // instance left the config, so no arm runs for it.
+            // Without an installed live set every holding arm
+            // counts, like before.
+            if let Some(live) = live.as_ref() {
+                if !live.contains(&(a.instance.clone(), a.backend.clone())) {
+                    return false;
+                }
+            }
+            !verified.contains(&(kind.index(), a.instance.clone(), a.backend.clone()))
+        })
     }
 
     /// Record this run's verdict on one arm's share of the kind's
@@ -8440,8 +8466,55 @@ impl ActionBudget {
         }
     }
 
+    /// Install this run's live arms from the stage driver's
+    /// enumeration: every (instance, backend) pair the scan
+    /// names, including unscannable instances — an instance with
+    /// no usable credentials still counts, so its canary keeps
+    /// blocking until the credentials are fixed; only an
+    /// instance gone from the config entirely drops out. A
+    /// canary action on a dropped arm is noted once per run: the
+    /// kind no longer pauses on it, and the note names the arm
+    /// so the retirement is visible.
+    pub fn set_live_arms(&self, scan: &InstanceScan, queue: &ReviewQueue) {
+        let mut live: HashSet<(String, String)> = HashSet::new();
+        for instance in &scan.instances {
+            for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
+                live.insert((instance.alias.clone(), backend.as_str().to_string()));
+            }
+        }
+        for (alias, _) in &scan.unscannable {
+            for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
+                live.insert((alias.clone(), backend.as_str().to_string()));
+            }
+        }
+        for kind in [
+            ReviewActionKind::Comment,
+            ReviewActionKind::RequestChanges,
+            ReviewActionKind::FollowUp,
+        ] {
+            for action in self.canary_actions(kind, queue) {
+                let key = (
+                    kind.index(),
+                    action.instance.clone(),
+                    action.backend.clone(),
+                );
+                if !live.contains(&(action.instance.clone(), action.backend.clone()))
+                    && self.retired_arms_noted.borrow_mut().insert(key)
+                {
+                    eprintln!(
+                        "review queue: ignoring {} canary on retired arm {} ({}) — no arm runs there this run",
+                        kind.name(),
+                        action.instance,
+                        action.backend
+                    );
+                }
+            }
+        }
+        *self.live_arms.borrow_mut() = Some(live);
+    }
+
     /// The kind's canary this UTC day: the first `canary_size`
-    /// actions of the kind in the queue's history, earliest
+    /// actions of the kind on arms this run enumerates, earliest
     /// first. An unparsable timestamp sorts earliest, so an
     /// action with no usable time is in the canary rather than
     /// past it. Same-second actions order by the record's
@@ -8454,10 +8527,35 @@ impl ActionBudget {
         if self.canary_size == 0 {
             return Vec::new();
         }
+        let mut actions = self.canary_candidates(kind, queue);
+        actions.truncate(self.canary_size);
+        actions
+            .into_iter()
+            .map(|(_, _, _, action)| action)
+            .collect()
+    }
+
+    /// The kind's canary candidates this UTC day: its actions on
+    /// arms this run enumerates, earliest first, before the
+    /// canary size truncates them. A retired arm's action never
+    /// consumes the canary slot: the window is chosen over live
+    /// actions, so the live arm's first action is the canary.
+    /// Without an installed live set every arm counts, like
+    /// before.
+    fn canary_candidates(
+        &self,
+        kind: ReviewActionKind,
+        queue: &ReviewQueue,
+    ) -> Vec<(u64, usize, usize, CanaryAction)> {
         let mut actions: Vec<(u64, usize, usize, CanaryAction)> = Vec::new();
         for (position, index, record, action) in self.today_actions(queue) {
             if action.action != kind.name() {
                 continue;
+            }
+            if let Some(live) = self.live_arms.borrow().as_ref() {
+                if !live.contains(&(record.instance.clone(), record.backend.clone())) {
+                    continue;
+                }
             }
             actions.push((
                 action.at.parse::<u64>().unwrap_or(0),
@@ -8468,6 +8566,7 @@ impl ActionBudget {
                     reference: record.reference.clone(),
                     backend: record.backend.clone(),
                     id: action.id.clone(),
+                    fingerprint: action.fingerprint.clone(),
                 },
             ));
         }
@@ -8476,11 +8575,7 @@ impl ActionBudget {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        actions.truncate(self.canary_size);
         actions
-            .into_iter()
-            .map(|(_, _, _, action)| action)
-            .collect()
     }
 
     fn from_config_with_delay(config: &Config, delay_ms: u64) -> Self {
@@ -8507,6 +8602,8 @@ impl ActionBudget {
             ],
             consecutive_failures: std::cell::Cell::new(0),
             canary_verified_arms: std::cell::RefCell::new(HashSet::new()),
+            live_arms: std::cell::RefCell::new(None),
+            retired_arms_noted: std::cell::RefCell::new(HashSet::new()),
         }
     }
 
@@ -8608,15 +8705,22 @@ impl Default for ActionBudget {
 }
 
 /// One canary action: the instance and reference the action
-/// landed on, the backend it landed through, and the server id
-/// the landing recorded — the inputs the verification re-read
-/// checks against the server.
+/// landed on, the backend it landed through, the server id
+/// the landing recorded, and the fingerprint the action was
+/// recorded under — the inputs the verification re-read
+/// checks against the server. The fingerprint is the write-time
+/// content fingerprint from the action's history entry: the
+/// record's snapshot moves after the write, so a fingerprint
+/// recomputed from it no longer matches the recorded action.
+/// Empty for actions recorded before fingerprints existed; the
+/// verifier recomputes the fingerprint for those.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanaryAction {
     pub instance: String,
     pub reference: String,
     pub backend: String,
     pub id: String,
+    pub fingerprint: String,
 }
 
 /// Verify the kind's canary on one arm (gap 9 leaf 3): while the
@@ -8657,18 +8761,20 @@ fn verify_canary(
     if actions.is_empty() {
         return;
     }
-    let mut failed: Option<&CanaryAction> = None;
+    let mut failed: Option<(&CanaryAction, String)> = None;
     for action in &actions {
-        if !verify_canary_action(source, kind, queue, action, acting, ruleset, freshness) {
-            failed = Some(action);
+        if let Some(cause) =
+            verify_canary_action(source, kind, queue, action, acting, ruleset, freshness)
+        {
+            failed = Some((action, cause));
             break;
         }
     }
     let verified = failed.is_none();
     budget.set_canary_verified(kind, alias, backend.as_str(), verified);
-    if let Some(action) = failed {
+    if let Some((action, cause)) = failed {
         eprintln!(
-            "warning: {} canary on {alias} did not verify (record {} action {}); pausing {} actions until it does",
+            "warning: {} canary on {alias} did not verify ({cause}) (record {} action {}); pausing {} actions until it does",
             kind.name(),
             action.reference,
             action.id,
@@ -8677,18 +8783,21 @@ fn verify_canary(
     }
 }
 
-/// True when one canary action verifies against the server: the
-/// record is not escalated, the pull request still reads with
-/// the recorded binding, and the server shows the action with
-/// the identity the acting arm recorded. A failed read fails
-/// closed. A merged request verifies: the write landed and the
-/// item completed, so a merge never pauses the kind. A request
-/// in any other status — Declined, Withdrawn, Closed,
-/// Superseded, or Deleted — does not verify: the item left the
-/// open lifecycle, which is new review state since the action
-/// landed. A record that reached terminal verifies only through
-/// the same re-read: terminal covers a submission gone from the
-/// server, whose id no longer exists, as well as a merged one.
+/// None when one canary action verifies against the server, or
+/// the short cause it failed on: the record is not escalated,
+/// the pull request still reads with the recorded binding, and
+/// the server shows the action with the identity the acting arm
+/// recorded. A failed read fails closed. A merged request
+/// verifies: the write landed and the item completed, so a merge
+/// never pauses the kind. A request withdrawn, superseded, or
+/// closed without merging verifies too: the write landed and
+/// the presence checks below still read. A declined request does
+/// not verify: the item was rejected, which is new review state
+/// since the action landed. A deleted request does not verify
+/// either: its id no longer exists, so the re-read fails. A
+/// record that reached terminal verifies only through the same
+/// re-read: terminal covers a submission gone from the server,
+/// whose id no longer exists, as well as a merged one.
 fn verify_canary_action(
     source: &dyn PullRequestSource,
     kind: ReviewActionKind,
@@ -8697,35 +8806,48 @@ fn verify_canary_action(
     acting: &Option<String>,
     ruleset: &Ruleset,
     freshness: Option<&str>,
-) -> bool {
+) -> Option<String> {
     let Some(record) = queue.find(&action.instance, &action.reference) else {
-        return false;
+        return Some("record missing".to_string());
     };
     if record.status == "escalated" {
-        return false;
+        return Some("record escalated".to_string());
     }
     let Ok(reference) = action.reference.parse::<PullRequestRef>() else {
-        return false;
+        return Some("reference unparsable".to_string());
     };
     let Ok(fresh) = source.show(&reference) else {
-        return false;
+        return Some("pull-request read failed".to_string());
     };
-    if fresh.status != PullRequestStatus::Open && fresh.status != PullRequestStatus::Merged {
-        return false;
+    if !matches!(
+        fresh.status,
+        PullRequestStatus::Open
+            | PullRequestStatus::Merged
+            | PullRequestStatus::Withdrawn
+            | PullRequestStatus::Superseded
+            | PullRequestStatus::Closed
+    ) {
+        return Some(format!("status {}", fresh.status.as_str()));
     }
     let Some(binding) = &record.binding else {
-        return false;
+        return Some("no binding recorded".to_string());
     };
     if binding_of(&fresh) != *binding {
-        return false;
+        return Some("binding mismatch".to_string());
     }
     match kind {
         ReviewActionKind::Comment => match source.comments(&reference) {
-            Ok(comments) => comments.iter().any(|c| {
-                c.id.to_string() == action.id
-                    && acting.as_deref().is_none_or(|login| c.author == login)
-            }),
-            Err(_) => false,
+            Ok(comments) => {
+                if comments.iter().any(|c| {
+                    c.id.to_string() == action.id
+                        && acting.as_deref().is_none_or(|login| c.author == login)
+                }) {
+                    None
+                } else {
+                    Some("comment not on server".to_string())
+                }
+            }
+            Err(_) => Some("comment read failed".to_string()),
         },
         ReviewActionKind::RequestChanges => {
             // The recorded id is the reviewer's server-side name
@@ -8750,12 +8872,16 @@ fn verify_canary_action(
                 });
             if let Some(head) = head {
                 if fresh.source.commit.as_deref() != Some(head) {
-                    return false;
+                    return Some("head mismatch".to_string());
                 }
             }
-            fresh.reviews.iter().any(|r| {
+            if fresh.reviews.iter().any(|r| {
                 r.state == OpinionState::ChangesRequested && reviewer_names(&r.reviewer, reviewer)
-            })
+            }) {
+                None
+            } else {
+                Some("review not on server".to_string())
+            }
         }
         ReviewActionKind::FollowUp => {
             // No server-side proof of the landed write exists
@@ -8763,29 +8889,43 @@ fn verify_canary_action(
             // intent/reconcile machinery, not the canary, owns
             // whether the commit landed. The verification is the
             // write path's own completion state — the action
-            // recorded under the content fingerprint of the
-            // record's snapshot, like the loop's re-scan — plus
-            // the live re-read above. A write reverted after it
-            // landed has no server-side trace through this
-            // source, so the check cannot see it.
+            // recorded under the fingerprint it was written
+            // with, from the history entry — plus the live
+            // re-read above. The fingerprint is the write-time
+            // content fingerprint: the write itself moves the
+            // request content, so a fingerprint recomputed from
+            // the record's current snapshot never matches the
+            // recorded action again. An empty fingerprint is an
+            // action recorded before fingerprints existed: the
+            // fingerprint is recomputed, like before. A write
+            // reverted after it landed has no server-side trace
+            // through this source, so the check cannot see it.
             let Some(stored) = &record.signal_snapshot else {
-                return false;
+                return Some("snapshot missing".to_string());
             };
             let Ok(snapshot) = serde_json::from_value::<SignalSnapshot>(stored.clone()) else {
-                return false;
+                return Some("snapshot unparsable".to_string());
             };
             if let Some(token) = freshness {
                 if snapshot.freshness != token {
-                    return false;
+                    return Some("stale freshness".to_string());
                 }
             }
-            let fingerprint = content_fingerprint(&ruleset.version, &snapshot, &record.binding);
-            queue.action_recorded(
+            let fingerprint = if action.fingerprint.is_empty() {
+                content_fingerprint(&ruleset.version, &snapshot, &record.binding)
+            } else {
+                action.fingerprint.clone()
+            };
+            if queue.action_recorded(
                 &action.instance,
                 &action.reference,
                 "follow-up",
                 &fingerprint,
-            )
+            ) {
+                None
+            } else {
+                Some("follow-up not recorded".to_string())
+            }
         }
     }
 }
@@ -9288,6 +9428,10 @@ fn post_comments_with_scan(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<CommentReport, ReviewQueueError> {
+    // The canary gate counts only arms this run enumerates: a
+    // canary action on a retired arm never verifies and must not
+    // pause the kind (see `ActionBudget::set_live_arms`).
+    budget.set_live_arms(&scan, queue);
     run_arms(
         http,
         scan,
@@ -9899,6 +10043,10 @@ fn request_changes_with_scan(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<RequestChangesReport, ReviewQueueError> {
+    // The canary gate counts only arms this run enumerates: a
+    // canary action on a retired arm never verifies and must not
+    // pause the kind (see `ActionBudget::set_live_arms`).
+    budget.set_live_arms(&scan, queue);
     run_arms(
         http,
         scan,
@@ -10540,6 +10688,10 @@ fn act_accept_trivial_with_scan(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<AcceptReport, ReviewQueueError> {
+    // The canary gate counts only arms this run enumerates: a
+    // canary action on a retired arm never verifies and must not
+    // pause the kind (see `ActionBudget::set_live_arms`).
+    budget.set_live_arms(&scan, queue);
     run_arms(
         http,
         scan,
@@ -11384,6 +11536,10 @@ fn act_follow_up_with_scan(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<FollowUpReport, ReviewQueueError> {
+    // The canary gate counts only arms this run enumerates: a
+    // canary action on a retired arm never verifies and must not
+    // pause the kind (see `ActionBudget::set_live_arms`).
+    budget.set_live_arms(&scan, queue);
     run_arms(
         http,
         scan,
@@ -22993,6 +23149,447 @@ mod tests {
             &acting,
             &ruleset,
             Some("other"),
+        );
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_verifies_after_snapshot_and_binding_move() {
+        // The canary for a landed follow-up (#284 post-merge
+        // HIGH): the write lands under the content fingerprint
+        // at write time, and the write itself moves the request
+        // content — the next run's refresh stores a moved
+        // snapshot and a moved binding, so a fingerprint
+        // recomputed from the record no longer matches the
+        // recorded action. The verifier reads the fingerprint
+        // off the recorded action, so the canary still verifies.
+        let path = tmp_path("canary-verify-follow-up-moved");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue.record_action(
+                "default",
+                "obs:123",
+                "follow-up",
+                "r123",
+                &follow_up_fingerprint()
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        // The next run's refresh: the write moved the content,
+        // so the stored snapshot no longer yields the write-time
+        // fingerprint, and the head moved too.
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut moved = trivial_snapshot();
+            moved.diff.files = vec!["foo.changes".to_string(), "foo.spec".to_string()];
+            moved.freshness = "tok".to_string();
+            let moved_value = serde_json::to_value(moved).unwrap();
+            let mut binding = fake_pr_binding();
+            binding.source_commit = Some("newmd5".to_string());
+            {
+                let record = store
+                    .reviews_mut()
+                    .iter_mut()
+                    .find(|r| r.reference == "obs:123")
+                    .unwrap();
+                record.binding = Some(binding);
+                record.signal_snapshot = Some(moved_value);
+            }
+            store.save(&live_run).unwrap();
+        }
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let acting = Some("freshcrab".to_string());
+        let mut pr = obs_pr_with_reviews(vec![]);
+        pr.source.commit = Some("newmd5".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::FollowUp,
+            &acting,
+            &ruleset,
+            Some("tok"),
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_verifies_an_empty_fingerprint() {
+        // The empty-fingerprint fallback: an action recorded
+        // before fingerprints existed carries an empty
+        // fingerprint, so the verifier recomputes from the
+        // record's current snapshot — and verifies when the
+        // history carries an action under the recomputed
+        // fingerprint. Without a matching entry it stays paused.
+        let path = tmp_path("canary-verify-follow-up-empty-fingerprint");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "follow-up", "r123", ""));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: "r123".to_string(),
+            fingerprint: String::new(),
+        };
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("follow-up not recorded")
+        );
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r124",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            ),
+            None
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn canary_pending_ignores_a_retired_arm() {
+        // A canary action on an arm this run does not enumerate
+        // (the instance left the config) never verifies, so it
+        // must not keep the kind paused for the rest of the day.
+        // A canary action on a live arm that has not verified
+        // still pauses the kind.
+        let path = tmp_path("canary-retired-arm");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        // The live set names only another instance: the default
+        // arm is retired, so its canary does not pause the kind.
+        let mut other = test_instance();
+        other.alias = "other".to_string();
+        let retired_scan = InstanceScan {
+            instances: vec![other],
+            unscannable: vec![],
+        };
+        budget.set_live_arms(&retired_scan, &queue);
+        assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        // The control: with the default arm live and unverified,
+        // the kind pauses.
+        let live_scan = InstanceScan {
+            instances: vec![test_instance()],
+            unscannable: vec![],
+        };
+        budget.set_live_arms(&live_scan, &queue);
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        // The retired-first/live-second pair: the retired arm's
+        // action landed first, but it must not consume the
+        // canary slot — the live arm's first action is the
+        // canary, so the kind still pauses until it verifies.
+        queue.upsert(ReviewRecord::new(
+            "obs:124",
+            "other",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(fake_pr_binding()),
+        ));
+        assert!(queue.record_action(
+            "other",
+            "obs:124",
+            "follow-up",
+            "r124",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        budget.set_live_arms(&retired_scan, &queue);
+        let actions = budget.canary_actions(ReviewActionKind::FollowUp, &queue);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].reference, "obs:124");
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_action_names_the_failure_cause() {
+        // The pause message carries the cause, so an operator can
+        // tell a forge outage from a bad action: each failure
+        // mode names itself.
+        let path = tmp_path("canary-verify-cause");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let action = |reference: &str, fingerprint: &str| CanaryAction {
+            instance: "default".to_string(),
+            reference: reference.to_string(),
+            backend: "obs".to_string(),
+            id: "r123".to_string(),
+            fingerprint: fingerprint.to_string(),
+        };
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        // A missing record names itself.
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &action("obs:999", &follow_up_fingerprint()),
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("record missing")
+        );
+        // The recorded fingerprint verifies; a fingerprint the
+        // history does not carry does not.
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &action("obs:123", &follow_up_fingerprint()),
+                &acting,
+                &ruleset,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &action("obs:123", "not-recorded"),
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("follow-up not recorded")
+        );
+        // A stale freshness token names itself.
+        let mut snapshot = trivial_snapshot();
+        snapshot.freshness = "tok".to_string();
+        queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(snapshot).unwrap(),
+        );
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &action("obs:123", &follow_up_fingerprint()),
+                &acting,
+                &ruleset,
+                Some("other"),
+            )
+            .as_deref(),
+            Some("stale freshness")
+        );
+        queue.save(&live_run).unwrap();
+        drop(queue);
+        drop(store);
+        // An escalated record names itself.
+        let mut store = Queue::open(&path).unwrap();
+        {
+            let record = store
+                .reviews_mut()
+                .iter_mut()
+                .find(|r| r.reference == "obs:123")
+                .unwrap();
+            record.status = "escalated".to_string();
+        }
+        store.save(&live_run).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &action("obs:123", &follow_up_fingerprint()),
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("record escalated")
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_verifies_on_withdrawn_superseded_and_closed() {
+        // A follow-up that landed verifies when the request
+        // later leaves the open lifecycle without merging:
+        // withdrawn, superseded, or closed-not-merged still
+        // show the landed write. A declined request does not
+        // verify: the rejection is new review state.
+        for status in [
+            PullRequestStatus::Withdrawn,
+            PullRequestStatus::Superseded,
+            PullRequestStatus::Closed,
+        ] {
+            let path = tmp_path(&format!("canary-verify-follow-up-{}", status.as_str()));
+            let live_run = live();
+            let config = Config {
+                review_canary_size: 1,
+                ..Config::default()
+            };
+            let budget = ActionBudget::from_config(&config);
+            follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+            let ruleset = shipped_ruleset();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue.record_action(
+                "default",
+                "obs:123",
+                "follow-up",
+                "r123",
+                &follow_up_fingerprint()
+            ));
+            queue.save(&live_run).unwrap();
+            let acting = Some("freshcrab".to_string());
+            let source = FakeSource::new(vec![]).with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    status,
+                    "devel:foo/foo",
+                    None,
+                )),
+            );
+            assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+            verify_canary(
+                &source,
+                PullRequestBackend::Obs,
+                &test_instance(),
+                &queue,
+                &budget,
+                ReviewActionKind::FollowUp,
+                &acting,
+                &ruleset,
+                None,
+            );
+            assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+            assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
+        // The declined control: the same canary stays paused.
+        let path = tmp_path("canary-verify-follow-up-declined");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(fake_pr(
+                PullRequestRef::Obs(123),
+                PullRequestStatus::Declined,
+                "devel:foo/foo",
+                None,
+            )),
+        );
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::FollowUp,
+            &acting,
+            &ruleset,
+            None,
         );
         assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
         assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
