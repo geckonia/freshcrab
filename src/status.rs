@@ -15,6 +15,8 @@
 //! holding a live assignment lock with the lock's step and refs,
 //! and a parked section lists the escalated review records with
 //! their reconciliation state.
+//! Below it, an orphaned section lists the review records whose
+//! instance left the config, grouped under the missing instance.
 //! Below it, a budget section shows the money control from the
 //! budget ledger: month spend against the month caps, today
 //! against the day's allowances, and the live reservations the
@@ -424,6 +426,7 @@ pub fn run_status_on_with_search_deadline(
     out.push_str(&escalated_section(queue_path, packages));
     out.push_str(&in_progress_section(queue_path, packages));
     out.push_str(&parked_section(queue_path));
+    out.push_str(&orphaned_section(scan, queue_path));
     out.push_str(&review_action_caps_section(queue_path, config_path));
     out.push_str(&last_cycle_dispatch_section(queue_path));
     out.push_str(&budget_section(queue_path, config_path));
@@ -1072,6 +1075,87 @@ fn parked_section(queue_path: &str) -> String {
     out
 }
 
+fn orphaned_row(record: &ReviewRecord) -> String {
+    format!(
+        "{} orphaned \u{2014} instance {} not in the current scan",
+        strip_newlines(&record.location()),
+        strip_newlines(&record.instance)
+    )
+}
+
+/// The orphaned section: review records whose instance left the
+/// config, read from the queue store (never the forges). A record
+/// whose instance is absent from the current scan — neither
+/// scannable nor unscannable — is orphaned: it stays stored with
+/// its last-known state, it is never re-checked, and it never
+/// terminalizes by absence, so the view lists it under the missing
+/// instance until the instance returns or the operator clears it.
+/// Terminal records are not orphaned: they are decided, and the
+/// section is the watch over records still waiting on an
+/// instance. The section renders whenever the store reads, with
+/// its count, so an empty store reads as "none orphaned" instead
+/// of a missing section. `--packages` does not scope it: review
+/// records carry no package (like the parked section, which is
+/// also unscoped). A store that cannot be read warns in the view
+/// (and on stderr) and the live view still renders, like the
+/// parked section.
+fn orphaned_section(scan: &InstanceScan, queue_path: &str) -> String {
+    let mut out = String::new();
+    let queue = match Queue::open_read(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("status: cannot read queue store {queue_path}: {e}");
+            out.push_str(&format!(
+                "warning: orphaned unreadable: {} (store-read from {})\n",
+                strip_newlines(&e.to_string()),
+                strip_newlines(queue_path)
+            ));
+            return out;
+        }
+    };
+    // Grouped by missing instance, aliases sorted: the operator
+    // reads which instance is gone first, then what it held.
+    let mut orphaned: std::collections::BTreeMap<&str, Vec<&ReviewRecord>> =
+        std::collections::BTreeMap::new();
+    for record in queue.reviews() {
+        if record.status == "terminal" {
+            continue;
+        }
+        if scan.instances.iter().any(|i| i.alias == record.instance)
+            || scan
+                .unscannable
+                .iter()
+                .any(|(alias, _)| alias == &record.instance)
+        {
+            continue;
+        }
+        orphaned
+            .entry(record.instance.as_str())
+            .or_default()
+            .push(record);
+    }
+    let total: usize = orphaned.values().map(Vec::len).sum();
+    if total == 0 {
+        out.push_str(&format!(
+            "== orphaned (store-read from {}): none orphaned\n",
+            strip_newlines(queue_path)
+        ));
+        return out;
+    }
+    out.push_str(&format!(
+        "== orphaned (store-read from {}): {} orphaned on {} missing instance(s)\n",
+        strip_newlines(queue_path),
+        total,
+        orphaned.len()
+    ));
+    for (_instance, records) in orphaned {
+        for record in records {
+            out.push_str(&format!("{}\n", orphaned_row(record)));
+        }
+    }
+    out
+}
+
 /// Render a stored epoch-seconds timestamp the way the status
 /// view prints it: RFC 3339 in UTC, or the raw value when it does
 /// not parse (a store written by hand, or a clock that went
@@ -1287,14 +1371,14 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Nine lines: the live header, the held-filings,
-        // escalated-entries, in-progress, and parked sections (all
-        // store-read sections render even for a missing store),
-        // the caps usage line, the last-cycle dispatch line, the
-        // budget warning line (no ledger beside the missing store),
-        // and the config warning (no config file, so the default
-        // caps show).
-        assert_eq!(view.lines().count(), 9, "view was: {view}");
+        // Ten lines: the live header, the held-filings,
+        // escalated-entries, in-progress, parked, and orphaned
+        // sections (all store-read sections render even for a
+        // missing store), the caps usage line, the last-cycle
+        // dispatch line, the budget warning line (no ledger beside
+        // the missing store), and the config warning (no config
+        // file, so the default caps show).
+        assert_eq!(view.lines().count(), 10, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -2382,6 +2466,174 @@ mod tests {
         assert!(
             view.contains("none parked"),
             "empty parked section missing; view was: {view}"
+        );
+    }
+
+    /// A canned store holding one record on a missing instance
+    /// (`gone`) and one on a present instance (`default`), for
+    /// the orphaned-section tests.
+    fn store_with_orphaned_record(path: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        let mut records = ReviewQueue::new(&mut queue);
+        records.upsert(ReviewRecord::new(
+            "obs:42",
+            "gone",
+            "obs",
+            "Some title",
+            "author",
+            None,
+        ));
+        records.upsert(ReviewRecord::new(
+            "obs:43",
+            "default",
+            "obs",
+            "Other title",
+            "author",
+            None,
+        ));
+        records.save(&live()).unwrap();
+        drop(records);
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    /// A scan with one present instance (`default`, no
+    /// credentials — its live legs are skipped, which the
+    /// store-read sections ignore) and no unscannable entries.
+    fn scan_with_default() -> InstanceScan {
+        InstanceScan {
+            instances: vec![Instance {
+                alias: "default".to_string(),
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: None,
+                gitea_credentials: None,
+                obs_error: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn orphaned_section_lists_records_on_a_missing_instance() {
+        // The section pins against a canned store: a record whose
+        // instance left the scan renders under the missing
+        // instance, while a record on a present instance does not.
+        let path = missing_queue_path();
+        store_with_orphaned_record(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan_with_default(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== orphaned (store-read from"),
+            "orphaned section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("gone obs:42 orphaned"),
+            "orphaned record row missing; view was: {view}"
+        );
+        assert!(
+            !view.contains("default obs:43 orphaned"),
+            "present-instance record must not read as orphaned; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn orphaned_section_ignores_terminal_and_unscannable_instances() {
+        // A terminal record on a missing instance is decided, not
+        // orphaned; a record on an unscannable instance is still
+        // configured (just unreadable), so it is not orphaned
+        // either.
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut records = ReviewQueue::new(&mut queue);
+        records.upsert(ReviewRecord::new(
+            "obs:44",
+            "gone",
+            "obs",
+            "Terminal title",
+            "author",
+            None,
+        ));
+        records.mark_terminal("gone", "obs:44");
+        records.upsert(ReviewRecord::new(
+            "obs:45",
+            "broken",
+            "obs",
+            "Unscannable title",
+            "author",
+            None,
+        ));
+        records.save(&live()).unwrap();
+        drop(records);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "default".to_string(),
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: None,
+                gitea_credentials: None,
+                obs_error: None,
+                gitea_error: None,
+            }],
+            unscannable: vec![(
+                "broken".to_string(),
+                "no OBS credentials and no Gitea token configured for this instance".to_string(),
+            )],
+        };
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan,
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("none orphaned"),
+            "terminal and unscannable records must not orphan; view was: {view}"
+        );
+        assert!(
+            !view.contains("gone obs:44 orphaned"),
+            "terminal record must not read as orphaned; view was: {view}"
+        );
+        assert!(
+            !view.contains("broken obs:45 orphaned"),
+            "unscannable-instance record must not read as orphaned; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn orphaned_section_renders_none_when_empty() {
+        let path = missing_queue_path();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== orphaned (store-read from"),
+            "orphaned section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("none orphaned"),
+            "empty orphaned section missing; view was: {view}"
         );
     }
 

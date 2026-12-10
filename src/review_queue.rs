@@ -19473,6 +19473,51 @@ mod tests {
     }
 
     #[test]
+    fn discover_on_recheck_rebinds_a_record_whose_instance_url_changed() {
+        // Re-adding an instance under the same alias but a new URL
+        // rebinds the record by URL: the stored record is dropped
+        // and a fresh one inserted, so the re-check cycle resumes
+        // from the fresh record instead of the stale one.
+        let path = tmp_path("recheck-rebind");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        let mut stored =
+            ReviewRecord::new("obs:58", "default", "obs", "old title", "someone", None);
+        stored.instance_url = "https://api2.opensuse.org".to_string();
+        stored.tier = "auto".to_string();
+        stored.action = Some("comment".to_string());
+        queue.upsert(stored);
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:58",
+            Ok(fake_pr(
+                PullRequestRef::Obs(58),
+                PullRequestStatus::Open,
+                "devel:foo/foo",
+                None,
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+        );
+        assert_eq!(report.terminal_marked, 0);
+        let record = queue.find("default", "obs:58").unwrap();
+        assert_eq!(record.status, "open");
+        assert_eq!(record.title, "bump foo");
+        assert_eq!(record.instance_url, test_instance().url);
+        assert!(record.tier.is_empty(), "rebind resets the classification");
+        assert!(record.action.is_none(), "rebind resets the decided action");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn discover_on_recheck_marks_an_out_of_scope_ref_terminal_when_it_merges() {
         let path = tmp_path("recheck-out-of-scope");
         let mut store = Queue::open(&path).unwrap();
