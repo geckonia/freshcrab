@@ -9419,18 +9419,22 @@ fn verify_canary(
 /// comment: the id alone is not proof the comment is ours. A
 /// failed read fails closed. A merged request
 /// verifies: the write landed and the item completed, so a merge
-/// never pauses the kind. A request withdrawn or superseded
-/// verifies too: the write landed and the presence checks below
-/// still read. A declined request does not verify: the item was
-/// rejected, which is new review state since the action landed.
-/// A close without merging is the same outcome on a forge with
-/// no declined state — Gitea closes, never declines, and OBS
-/// declines, never closes — so it fails the same way. A deleted
-/// request does not verify either: its id no longer exists, so
-/// the re-read fails. A record that reached terminal verifies
-/// only through the same re-read: terminal covers a submission
-/// gone from the server, whose id no longer exists, as well as
-/// a merged one.
+/// never pauses the kind — even when a post-landing push moved
+/// the binding or the head past what the action recorded: the
+/// lifecycle is over, so the binding and the pinned head are
+/// stale by definition once the request leaves Open, and the
+/// presence checks below still read. A request withdrawn or
+/// superseded verifies too: the write landed and the presence
+/// checks below still read. A declined request does not verify:
+/// the item was rejected, which is new review state since the
+/// action landed. A close without merging is the same outcome
+/// on a forge with no declined state — Gitea closes, never
+/// declines, and OBS declines, never closes — so it fails the
+/// same way. A deleted request does not verify either: its id
+/// no longer exists, so the re-read fails. A record that
+/// reached terminal verifies only through the same re-read:
+/// terminal covers a submission gone from the server, whose id
+/// no longer exists, as well as a merged one.
 fn verify_canary_action(
     source: &dyn PullRequestSource,
     kind: ReviewActionKind,
@@ -9465,7 +9469,12 @@ fn verify_canary_action(
     let Some(binding) = &record.binding else {
         return Some("no binding recorded".to_string());
     };
-    if binding_of(&fresh) != *binding {
+    // A request that left Open verifies on the presence checks
+    // alone: the lifecycle is over, so the recorded binding is
+    // stale by definition — a post-landing push moves it — and
+    // the push cannot un-land the write. Only an Open request
+    // must still read with the recorded binding.
+    if fresh.status == PullRequestStatus::Open && binding_of(&fresh) != *binding {
         return Some("binding mismatch".to_string());
     }
     match kind {
@@ -9503,9 +9512,16 @@ fn verify_canary_action(
                 .map_or((action.id.as_str(), None), |(reviewer, head)| {
                     (reviewer, Some(head))
                 });
-            if let Some(head) = head {
-                if fresh.source.commit.as_deref() != Some(head) {
-                    return Some("head mismatch".to_string());
+            // A request that left Open keeps no pinned head:
+            // the merge (or close) froze the reviewed content,
+            // so a post-landing push moving the source commit
+            // cannot un-land the review. Only an Open request
+            // must still sit on the pinned head.
+            if fresh.status == PullRequestStatus::Open {
+                if let Some(head) = head {
+                    if fresh.source.commit.as_deref() != Some(head) {
+                        return Some("head mismatch".to_string());
+                    }
                 }
             }
             if fresh.reviews.iter().any(|r| {
@@ -26202,6 +26218,118 @@ mod tests {
         );
         assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
         assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_comment_verifies_merged_with_a_moved_binding() {
+        // A merged request verifies (issue #285): the write
+        // landed and the item completed, so a merge never pauses
+        // the kind — even when a post-landing push moved the
+        // source commit past the recorded binding. The binding
+        // is stale by definition once the request leaves Open;
+        // the presence check below still reads the comment.
+        let path = tmp_path("canary-verify-comment-merged-moved");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        request_queue(&path);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "comment", "200", "fp0"));
+        queue.save(&live_run).unwrap();
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let mut pr = obs_pr_with_reviews(vec![]);
+        pr.status = PullRequestStatus::Merged;
+        pr.merged = true;
+        pr.source.commit = Some("post-landing".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(pr))
+            .with_comments("obs:123", vec![server_comment]);
+        let acting = Some("freshcrab".to_string());
+        assert!(budget.canary_pending(ReviewActionKind::Comment, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_request_changes_verifies_merged_with_a_moved_head() {
+        // The same reconciliation for request-changes (issue
+        // #285): the review is by the recorded reviewer, the
+        // request merged, and a post-landing push moved the head
+        // past the pinned one. Neither the binding nor the pinned
+        // head blocks verification once merged: the merge froze
+        // the reviewed content, and the push cannot un-land the
+        // review.
+        let path = tmp_path("canary-verify-request-changes-merged-moved");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "request-changes",
+            "user freshcrab@srcmd5",
+            "fp0"
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let mut pr = obs_pr_with_reviews(vec![review_opinion(
+            "user freshcrab",
+            OpinionState::ChangesRequested,
+        )]);
+        pr.status = PullRequestStatus::Merged;
+        pr.merged = true;
+        pr.source.commit = Some("post-landing".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::RequestChanges,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
