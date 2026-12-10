@@ -4116,6 +4116,11 @@ pub trait PullRequestSource {
     /// acting login is in the list; a failed read is an error
     /// and the caller fails closed.
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError>;
+    /// The OBS group names, through geectl's `ObsClient::group_list`.
+    /// The caller tells group grants apart from person grants in a
+    /// flattened maintainer list; a failed read is an error and the
+    /// caller fails closed.
+    fn group_list(&self) -> Result<Vec<String>, GeectlError>;
 }
 
 impl<'a> PullRequestSource for PullRequestClient<'a> {
@@ -4251,6 +4256,16 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
             )
         })?;
         obs.group_members(group)
+    }
+
+    fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+        let obs = self.obs().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "the group list read needs the OBS arm: this client has no OBS backend",
+            )
+        })?;
+        obs.group_list()
     }
 }
 
@@ -11754,6 +11769,8 @@ mod tests {
         /// the member logins a group read returns when a review
         /// is asked of an OBS group.
         group_members_answers: Vec<(String, Result<Vec<String>, GeectlError>)>,
+        /// The OBS group names `group_list` returns.
+        group_list_answer: Vec<String>,
         /// When true, `show` does not append the reviews
         /// recorded by `request_changes`: the post-read then
         /// does not see the review that was just posted, which
@@ -11794,6 +11811,7 @@ mod tests {
                 whoami_login: "freshcrab".to_string(),
                 team_member_answers: Vec::new(),
                 group_members_answers: Vec::new(),
+                group_list_answer: Vec::new(),
                 suppress_posted_reviews: false,
                 posted_comments: std::cell::RefCell::new(Vec::new()),
                 next_comment_id: std::cell::Cell::new(0),
@@ -12271,6 +12289,10 @@ mod tests {
                 ErrorKind::NotFound,
                 format!("fake source has no group members answer for {group}"),
             ))
+        }
+
+        fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+            Ok(self.group_list_answer.clone())
         }
     }
 

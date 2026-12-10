@@ -296,6 +296,13 @@ impl freshcrab::review_queue::PullRequestSource for FakeSource {
             format!("fake source has no group members answer for {group}"),
         ))
     }
+
+    fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            "fake source has no group list answer".to_string(),
+        ))
+    }
 }
 
 fn summary(reference: PullRequestRef, target_repository: &str) -> PullRequestSummary {
