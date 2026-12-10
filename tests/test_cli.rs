@@ -1145,6 +1145,38 @@ fn heartbeat_instance_pins_the_ambiguous_reference() {
 }
 
 #[test]
+fn heartbeat_unknown_step_is_refused() {
+    let dir = heartbeat_fixture("bad-step", &format!("[{LOCKED_ENTRY}]"), "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "foo", "--step", "frobnicate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("not a known heartbeat step"), "{stderr}");
+    assert!(stderr.contains("frobnicate"), "{stderr}");
+}
+
+#[test]
+fn heartbeat_known_review_stage_step_is_accepted() {
+    // A review stage name is a known step: the report runs.
+    let dir = heartbeat_fixture("stage-step", "[]", &format!("[{LOCKED_RECORD}]"));
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "obs:123", "--step", "comment"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"store\":\"review\""), "{stdout}");
+}
+
+#[test]
 fn heartbeat_packages_flag_is_refused() {
     let dir = heartbeat_fixture("packages", "[]", "[]");
     let out = freshcrab()
