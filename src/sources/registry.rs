@@ -420,6 +420,28 @@ impl DownSet {
         DownSet { entries }
     }
 
+    /// Map the set's instance labels to the aliases entries are
+    /// keyed by (#264): the poll records config labels (the URL
+    /// host, the geectl alias, or the forge name for the default
+    /// instance) while `QueueEntry::instance` carries the alias, so
+    /// an exact match across the two spellings would miss a down
+    /// instance whose label is not its alias. Labels with no alias
+    /// mapping stay as they are. Entries that map to the same
+    /// (forge, alias) dedupe, first-seen wins.
+    pub fn normalize_instances(
+        &mut self,
+        label_to_alias: &std::collections::HashMap<String, String>,
+    ) {
+        let mut seen: Vec<(ForgeKind, String)> = Vec::new();
+        for (forge, instance) in self.entries.drain(..) {
+            let alias = label_to_alias.get(&instance).cloned().unwrap_or(instance);
+            if !seen.iter().any(|(f, i)| *f == forge && *i == alias) {
+                seen.push((forge, alias));
+            }
+        }
+        self.entries = seen;
+    }
+
     /// The down entry matching (forge, instance), if any: an exact
     /// match first; an entry with no instance ("", every entry the
     /// fix-work router did not stamp, including all Routine
@@ -855,6 +877,67 @@ mod tests {
         );
         assert_eq!(down.matching(ForgeKind::Gitea, ""), None);
         assert_eq!(down.matching(ForgeKind::GitHub, ""), None);
+    }
+
+    #[test]
+    fn down_set_normalize_maps_poll_labels_to_aliases() {
+        // Poll labels are config labels; entries are keyed by
+        // alias (#264): a down instance labeled by its host or
+        // forge name must match an entry stamped with its alias.
+        let outcomes = vec![
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "api.opensuse.org".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "obs".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Gitea,
+                instance: "gitea".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::GitHub,
+                instance: "github.com".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+        ];
+        let mut label_to_alias: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        label_to_alias.insert("api.opensuse.org".to_string(), "default".to_string());
+        label_to_alias.insert("obs".to_string(), "default".to_string());
+        label_to_alias.insert("gitea".to_string(), "default".to_string());
+        let mut down = DownSet::from_outcomes(&outcomes);
+        down.normalize_instances(&label_to_alias);
+        // Both OBS labels map to the one default alias (deduped);
+        // the GitHub host has no mapping and stays as it is.
+        assert_eq!(down.entries.len(), 3);
+        assert_eq!(
+            down.matching(ForgeKind::Obs, "default"),
+            Some((ForgeKind::Obs, "default".to_string()))
+        );
+        assert_eq!(
+            down.matching(ForgeKind::Gitea, "default"),
+            Some((ForgeKind::Gitea, "default".to_string()))
+        );
+        assert_eq!(
+            down.matching(ForgeKind::GitHub, "github.com"),
+            Some((ForgeKind::GitHub, "github.com".to_string()))
+        );
+        assert_eq!(down.matching(ForgeKind::Obs, "api.opensuse.org"), None);
+        assert_eq!(down.matching(ForgeKind::Obs, "obs"), None);
     }
 
     #[test]

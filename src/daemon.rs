@@ -830,6 +830,13 @@ fn poll_and_ingest_with_tokens(
             );
         }
     }
+    // The down set is keyed by the aliases entries are keyed by
+    // (#264): the poll's ForgePoll instances are config labels
+    // (host, alias, or forge name), while entry.instance carries
+    // the geectl alias — an exact match across the two spellings
+    // would miss a down instance whose label is not its alias.
+    let mut down = DownSet::from_outcomes(&report.outcomes);
+    down.normalize_instances(&label_to_alias);
     let mut summary = PollSummary {
         items: report.items.len(),
         polled_forges: counts.polled,
@@ -837,7 +844,7 @@ fn poll_and_ingest_with_tokens(
         skipped_not_configured: counts.skipped_not_configured,
         skipped_wrong_response: counts.skipped_wrong_response,
         truncated_forges: counts.truncated,
-        down: DownSet::from_outcomes(&report.outcomes),
+        down,
         ..PollSummary::default()
     };
     let mut review = ReviewQueue::new(queue);
