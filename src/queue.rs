@@ -3025,14 +3025,32 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.heartbeat_entry_for(package, "", step, progress, now, dry_run)
+    }
+
+    /// Report content on the locked entry for the (package,
+    /// instance) pair: the entry identity is (package, instance),
+    /// so two entries for the same package on different instances
+    /// are different work items (see `QueueEntry::matches_identity`)
+    /// and a package-only lookup would report to the first match —
+    /// a guess. Callers that know the instance report here.
+    pub fn heartbeat_entry_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        step: Option<String>,
+        progress: HandoffProgress,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("heartbeat {package}")) {
             return Ok(());
         }
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         match &mut entry.lock {
             Some(lock) => lock.report_content(step, progress, now),
             None => {
@@ -7817,6 +7835,58 @@ mod tests {
             .is_err());
         q.unlock_entry("foo", &live()).unwrap();
         assert!(q.lock_entry("missing", "worker-1", 1000, &live()).is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_entry_for_reports_to_the_pinned_instance() {
+        // The entry identity is (package, instance): two entries
+        // for the same package report to their own lock, never to
+        // the first match. The store is loaded from a file: `add`
+        // refuses a second entry for a package already in flight,
+        // but the file can hold both (the fix-work router stamps
+        // the second once the first is terminal). Both entries
+        // carry a non-empty instance: load compacts same-package
+        // entries whose instance is empty on either side
+        // (`matches_work_item`), so only distinct non-empty
+        // instances coexist.
+        let path = tmp_path();
+        let plain = r#"{"package": "foo", "instance": "default", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-1", "locked_at": "1000", "last_progress_at": "1000"}}"#;
+        let other = r#"{"package": "foo", "instance": "other", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-2", "locked_at": "1000", "last_progress_at": "1000"}}"#;
+        std::fs::write(&path, format!("{{\"entries\": [{plain}, {other}], \"reviews\": []}}"))
+            .unwrap();
+        let mut q = Queue::open(&path).unwrap();
+        q.heartbeat_entry_for(
+            "foo",
+            "other",
+            Some("build".to_string()),
+            HandoffProgress::default(),
+            2000,
+            &live(),
+        )
+        .unwrap();
+        let plain = q
+            .find_for("foo", "default")
+            .unwrap()
+            .lock
+            .clone()
+            .unwrap();
+        assert_eq!(plain.step, None);
+        let pinned = q.find_for("foo", "other").unwrap().lock.clone().unwrap();
+        assert_eq!(pinned.step.as_deref(), Some("build"));
+        // A pair that does not exist errors instead of falling
+        // back to the first match.
+        assert!(q
+            .heartbeat_entry_for(
+                "foo",
+                "missing",
+                None,
+                HandoffProgress::default(),
+                2000,
+                &live()
+            )
+            .is_err());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

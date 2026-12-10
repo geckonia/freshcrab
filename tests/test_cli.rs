@@ -941,6 +941,10 @@ const UNLOCKED_ENTRY: &str = r#"{"package": "foo", "factory_version": "1.9", "up
 
 const LOCKED_RECORD: &str = r#"{"reference": "obs:123", "instance": "default", "status": "open", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-1", "locked_at": "1000", "last_progress_at": "1000"}}"#;
 
+const LOCKED_ENTRY_OTHER: &str = r#"{"package": "foo", "instance": "other", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-2", "locked_at": "1000", "last_progress_at": "1000"}}"#;
+
+const LOCKED_ENTRY_DEFAULT: &str = r#"{"package": "foo", "instance": "default", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-1", "locked_at": "1000", "last_progress_at": "1000"}}"#;
+
 #[test]
 fn heartbeat_help_lists_the_flags() {
     let out = freshcrab().args(["heartbeat", "--help"]).output().unwrap();
@@ -1138,6 +1142,121 @@ fn heartbeat_live_on_locked_record_writes_the_report() {
     assert!(stdout.contains("\"store\":\"review\""), "{stdout}");
     let saved = std::fs::read_to_string(&queue).unwrap();
     assert!(saved.contains("\"step\": \"validate\""), "{saved}");
+}
+
+#[test]
+fn heartbeat_ambiguous_package_needs_an_instance() {
+    // The entry identity is (package, instance): the same package
+    // on two instances is two items, so the report refuses instead
+    // of guessing the first match.
+    let dir = heartbeat_fixture(
+        "ambiguous-package",
+        &format!("[{LOCKED_ENTRY_DEFAULT}, {LOCKED_ENTRY_OTHER}]"),
+        "[]",
+    );
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--live", "heartbeat", "foo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("several instances"), "{stderr}");
+    assert!(stderr.contains("other"), "{stderr}");
+}
+
+#[test]
+fn heartbeat_instance_pins_the_ambiguous_package() {
+    let dir = heartbeat_fixture(
+        "pinned-package",
+        &format!("[{LOCKED_ENTRY_DEFAULT}, {LOCKED_ENTRY_OTHER}]"),
+        "[]",
+    );
+    let queue = dir.join("queue.json");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args([
+            "--live",
+            "heartbeat",
+            "foo",
+            "--instance",
+            "other",
+            "--step",
+            "build",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let saved = std::fs::read_to_string(&queue).unwrap();
+    assert_eq!(saved.matches("\"step\": \"build\"").count(), 1, "{saved}");
+    // The step landed on the "other" entry, not the first match.
+    let instance_pos = saved.find("\"instance\": \"other\"").expect("other entry");
+    let step_pos = saved.find("\"step\": \"build\"").expect("reported step");
+    assert!(step_pos > instance_pos, "{saved}");
+}
+
+#[test]
+fn heartbeat_instance_pin_to_missing_instance_on_single_entry_is_refused() {
+    // A sole entry does not make the pin optional: an explicit
+    // --instance naming no entry is refused, never silently
+    // reported against the one entry that exists.
+    let dir = heartbeat_fixture(
+        "pinned-missing-single",
+        &format!("[{LOCKED_ENTRY_DEFAULT}]"),
+        "[]",
+    );
+    let queue = dir.join("queue.json");
+    let before = std::fs::read(&queue).unwrap();
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args([
+            "--live",
+            "heartbeat",
+            "foo",
+            "--instance",
+            "wrong",
+            "--step",
+            "build",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("no queue entry for foo on wrong"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&queue).unwrap(), before);
+}
+
+#[test]
+fn heartbeat_instance_pin_to_the_single_entry_reports() {
+    let dir = heartbeat_fixture("pinned-single", &format!("[{LOCKED_ENTRY_DEFAULT}]"), "[]");
+    let queue = dir.join("queue.json");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args([
+            "--live",
+            "heartbeat",
+            "foo",
+            "--instance",
+            "default",
+            "--step",
+            "build",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let saved = std::fs::read_to_string(&queue).unwrap();
+    assert!(saved.contains("\"step\": \"build\""), "{saved}");
 }
 
 #[test]

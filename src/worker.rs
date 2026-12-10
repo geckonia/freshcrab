@@ -708,8 +708,9 @@ impl<'a> Worker<'a> {
     ) -> impl FnMut(&str, HandoffProgress) -> Result<(), String> + 'b {
         move |step: &str, progress: HandoffProgress| {
             queue
-                .heartbeat_entry(
+                .heartbeat_entry_for(
                     &entry.package,
+                    &entry.instance,
                     Some(step.to_string()),
                     progress,
                     now_unix(),
