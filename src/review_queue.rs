@@ -11648,7 +11648,7 @@ mod tests {
         let xml = format!(
             r#"<request creator="someone" id="{id}">
   <action type="submit">
-    <source package="foo" project="home:alice" rev="srcmd5" />
+    <source package="foo" project="home:alice" rev="5" />
     <target package="foo" project="devel:foo" />
   </action>
   <state name="review" when="2026-11-28T00:00:00" who="someone" />
@@ -11663,7 +11663,7 @@ mod tests {
         let xml = format!(
             r#"<request creator="someone" id="{id}">
   <action type="submit">
-    <source package="foo" project="home:alice" rev="srcmd5" />
+    <source package="foo" project="home:alice" rev="5" />
     <target package="foo" project="devel:foo" />
   </action>
   <action type="add_role">
@@ -18880,7 +18880,7 @@ mod tests {
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_obs_request(123, Ok(obs_request_single_submit(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
-            .with_list_files("home:alice", "foo", Some("srcmd5"), source_listing)
+            .with_list_files("home:alice", "foo", Some("5"), source_listing)
             .with_list_files("devel:foo", "foo", None, target_listing)
     }
 
@@ -18908,9 +18908,11 @@ mod tests {
         assert_eq!(inputs.creator, "someone");
         assert_eq!(inputs.actions.len(), 1);
         assert_eq!(inputs.actions[0].action_type, "submit");
+        // The held action pins the request's rev: the capture
+        // read the source listing at that rev, not at any rev.
         assert_eq!(
             inputs.actions[0].source.get("rev").map(String::as_str),
-            Some("srcmd5")
+            Some("5")
         );
         assert!(inputs.actions[0].options.is_empty());
         assert_eq!(inputs.source_srcmd5, "a".repeat(32));
@@ -18957,6 +18959,28 @@ mod tests {
                 Some(&"d".repeat(32)),
                 &[("foo.spec", &"e".repeat(32))],
                 None,
+            )),
+        );
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert!(snapshot.stamp_inputs.is_none());
+    }
+
+    #[test]
+    fn read_signals_holds_no_stamp_inputs_for_a_link_target() {
+        // The listing `list_files` returns is unexpanded, and the
+        // key covers the expanded files: a link target holds no
+        // inputs, never the unexpanded ones.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[("foo.spec", &"b".repeat(32))],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                Some(("home:alice", "foo")),
             )),
         );
         let record = signal_record("obs:123", "obs");
