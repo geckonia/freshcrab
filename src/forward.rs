@@ -259,9 +259,10 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// the owner entries geectl's `owners` reads for the package
 /// (`GET /search/owner`, one entry per level, each carrying the
 /// project and — when the ownership is package-scoped — the
-/// package), the project's maintainer logins (via geectl's
-/// `project_maintainers` on the git `_maintainership.json`), the
-/// package's maintainer logins from the same file (via
+/// package), the project's maintainer logins (the OBS project-level
+/// maintainer persons — the project and its ancestors, via the owner
+/// search — plus the git `_maintainership.json` project maintainers),
+/// the package's maintainer logins from the same file (via
 /// `Maintainership::package_maintainers`), and the reviewer role
 /// the caller read. Only package-scoped entries feed the package
 /// legs: the caller holds maintainer on the package only when a
