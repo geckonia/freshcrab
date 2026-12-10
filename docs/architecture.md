@@ -5,8 +5,7 @@ a long-running daemon over one coherent queue across forges. It
 plans and runs the work: the updater queue (watch upstream releases,
 bump, build, validate), the reviewer queue (triage submissions through a ruleset), the submitter queue (file
 submissions), a hotfix queue, and cleanups (hygiene sweeps). A
-central observer controls token budget and cost, forge assignment,
-and item locking. Sources span OBS, Gitea, GitHub, GitLab, bugwarden bugs, and
+central observer controls token budget and cost, and item locking. Sources span OBS, Gitea, GitHub, GitLab, bugwarden bugs, and
 Jira; targets span Factory updates and Leap maintenance.
 Forge access goes through geectl's library for the forges it covers;
 GitHub, GitLab, and Bugzilla plug in directly as `ForgeSource`
@@ -29,7 +28,7 @@ flowchart TD
     end
 
     Queue["One coherent queue<br/>single store — one item per forge"]
-    Observer["Central observer<br/>token budget and cost<br/>forge assignment<br/>item locking with timestamps"]
+    Observer["Central observer<br/>token budget and cost<br/>item locking with timestamps"]
     Planner["Central queue planner<br/>long-running daemon"]
     Updater[Updater queue — watch, bump, build, validate]
     Reviewer[Reviewer queue — triage submissions]
@@ -39,7 +38,7 @@ flowchart TD
     Devel[Devel project — SR filed]
 
     Forges --> Queue
-    Observer -- "budget · assignment · locking" --> Queue
+    Observer -- "budget · locking" --> Queue
     Queue --> Planner
     Planner --> Updater
     Planner --> Reviewer
@@ -312,8 +311,10 @@ flowchart TD
 
 ### Central observer
 
-- Controls the token budget and runs the coherent queue. As more
-  forges are added, it assigns the items to execute.
+- Controls the token budget and gates the coherent queue on it. One
+  shared pool: one global priority order, one global concurrency, one
+  global budget. The dispatcher composes the batch; the observer gates
+  it on budget — the observer assigns nothing.
 - Token budget: LLM/agent token spend — real money. A lab has a token
   budget for the month; the observer paces spending so the month's
   budget lasts the month. The daemon must not spend it in a day or a
@@ -458,7 +459,7 @@ flowchart TD
 | [#21](https://github.com/geckonia/freshcrab/issues/21) review queue — design in the repo docs, issue body superseded | Reviewer |
 | [#22](https://github.com/geckonia/freshcrab/issues/22) hygiene sweeps | Cleanup (planner-run) |
 | [#24](https://github.com/geckonia/freshcrab/issues/24) crates.io publish | — |
-| [#26](https://github.com/geckonia/freshcrab/issues/26) multi-forge (GitHub/GitLab) | Observer (forge assignment) |
+| [#26](https://github.com/geckonia/freshcrab/issues/26) multi-forge (GitHub/GitLab) | Dispatcher (batch composition), Observer (budget gate) |
 
 ### Misfits
 

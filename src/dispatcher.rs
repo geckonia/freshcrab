@@ -2,6 +2,12 @@
 //! worker, respecting the concurrency limit, the daily SR cap, and the
 //! security-first ordering.
 //!
+//! Assignment policy, one shared pool: the dispatcher composes the
+//! batch — one global priority order, one global concurrency, one
+//! global budget — and the observer gates it on budget (see below).
+//! The observer assigns nothing, and there are no per-forge
+//! concurrency or budget slices.
+//!
 //! The dispatcher runs after the watcher has populated the queue. It:
 //!
 //! 1. takes the pending entries in dispatch order — the config's
