@@ -555,6 +555,7 @@ fn main() -> ExitCode {
         }
     };
     testing.log_mode();
+    testing.warn_if_dry_run(&dry_run);
 
     // Clear the unreadable waits for one package (clear-backoff):
     // an operator action on local state, not a pipeline stage, so

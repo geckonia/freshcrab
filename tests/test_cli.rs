@@ -1302,3 +1302,57 @@ fn no_testing_with_review_decide_is_rejected() {
         "{stderr}"
     );
 }
+
+#[test]
+fn testing_under_dry_run_warns() {
+    // `--testing` under dry-run (the default) warns: dry-run plans
+    // every filing and holds nothing, so the testing hold never
+    // engages. The run is cwd-based (a paused config): the warning
+    // prints at startup, before the kill-switch exit.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-testing-dry-run-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
+    let out = freshcrab()
+        .arg("--testing")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("warning: testing mode has no effect under dry-run"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn testing_under_live_does_not_warn() {
+    // `--live --testing` is a real testing run: the hold engages,
+    // so no warning. Same paused config as the dry-run case.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-testing-live-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
+    let out = freshcrab()
+        .args(["--live", "--testing"])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !stderr.contains("warning: testing mode has no effect under dry-run"),
+        "{stderr}"
+    );
+}
