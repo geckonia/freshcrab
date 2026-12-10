@@ -50,7 +50,7 @@ freshcrab\-daemon(1)
 run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent
 .TP
 freshcrab\-status(1)
-print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the held\-filings section read from the queue store (testing\-mode filings held for human review)
+print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the store\-read sections from the queue store (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps)
 .TP
 freshcrab\-clear\-backoff(1)
 clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry\-run by default; pass \-\-live before clear\-backoff to write (\-\-live is a top\-level flag, not a clear\-backoff flag)

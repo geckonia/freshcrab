@@ -190,8 +190,8 @@ fn main() -> ExitCode {
     // (which moves `cli.command`): status is live and read-only, so
     // `--live` changes nothing and the ruleset is never read — the
     // live view searches the forges, never the store. The queue
-    // store is read, but only for the held-filings section (the
-    // top-level `--queue` names it): that section is labelled
+    // store is read, but only for the store-read sections (the
+    // top-level `--queue` names it): those sections are labelled
     // store-read, beside the live view.
     // `--testing` / `--no-testing` change nothing either: the view
     // files nothing. `--packages` scopes the view to those packages.
@@ -473,8 +473,8 @@ fn main() -> ExitCode {
         // The status view is live and read-only: it searches the
         // forges and prints the view, touching no state — so it runs
         // here, before the config load and the rest of the pipeline
-        // setup. The held-filings section reads the queue store,
-        // but read-only and lock-free, so it changes nothing either.
+        // setup. The store-read sections read the queue store,
+        // but read-only and lock-free, so they change nothing either.
         // A broken config, an unimplemented target, a
         // missing credential, or the kill switch must not block a
         // read-only view: the switch pauses queueing and filing,

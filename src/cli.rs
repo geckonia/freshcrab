@@ -121,7 +121,7 @@ pub enum Commands {
         config: Option<String>,
     },
 
-    /// print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the held-filings section read from the queue store (testing-mode filings held for human review)
+    /// print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the store-read sections from the queue store (held filings, escalated entries, in-progress locks with their step and refs, parked records with their reconciliation state, review action caps)
     // Repeated here even though the root setting propagates to
     // subcommands: a repeated status --limit must stay last-wins
     // if the root ever drops it.

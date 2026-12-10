@@ -7203,8 +7203,10 @@ fn follow_up_intent(reference: &str) -> String {
 /// <reference>`). Any other intent shape stays parked: the pass
 /// only reconciles intents it can name. The deterministic
 /// pre-write failure (`follow-up write invalid:`) is not a
-/// marker: it would fail identically on retry.
-fn parked_follow_up_intent(record: &ReviewRecord) -> Option<String> {
+/// marker: it would fail identically on retry. The status
+/// surface reads it too, to show the reconciliation state of
+/// a parked record.
+pub(crate) fn parked_follow_up_intent(record: &ReviewRecord) -> Option<String> {
     let reason = record.escalation_reason.as_deref()?;
     for prefix in [RECLAIMED_INTENT_PREFIX, UNRECONCILED_INTENT_PREFIX] {
         if let Some(intent) = reason.strip_prefix(prefix) {
