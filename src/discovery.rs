@@ -883,15 +883,34 @@ fn user_maintains_package(
     }
     match source.maintainers(project, package) {
         Ok(roles) => {
+            let maintainers: Vec<NamedRole> = roles
+                .into_iter()
+                .filter(|role| role.role == "maintainer")
+                .collect();
+            // A proven direct Yes short-circuits before expanding
+            // unrelated groups (issue #274): an entry carrying
+            // whois email or realname is proven a person — groups
+            // never carry either — so it needs no directory read
+            // at all, and a name outside the group directory is a
+            // person by elimination. A failing or unrelated group
+            // read never turns this Yes into an error.
+            if maintainers
+                .iter()
+                .any(|role| role.name == user && (role.email.is_some() || role.realname.is_some()))
+            {
+                return Ok(true);
+            }
             let groups: BTreeSet<String> = source
                 .group_list()
                 .map_err(|error| format!("group list read failed: {error}"))?
                 .into_iter()
                 .collect();
-            let maintainers: Vec<NamedRole> = roles
-                .into_iter()
-                .filter(|role| role.role == "maintainer")
-                .collect();
+            if maintainers
+                .iter()
+                .any(|role| role.name == user && !groups.contains(&role.name))
+            {
+                return Ok(true);
+            }
             let logins =
                 expand_maintainer_logins(maintainers, &groups, |group| source.group_members(group))
                     .map_err(|error| format!("maintainer read failed: {error}"))?;
@@ -3269,6 +3288,39 @@ mod tests {
         assert!(
             !user_maintains_package(&source, "mallory", "devel:foo", "foo", &mut lookups, 10)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn user_maintains_package_direct_yes_skips_unrelated_groups() {
+        // A proven direct Yes short-circuits before expanding
+        // unrelated groups (issue #274): the group member read
+        // fails, but the direct grant already proves the answer,
+        // so the expansion never runs and the answer stays Yes.
+        let mut source = FakeSource::new();
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![
+                NamedRole {
+                    name: "carol".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                },
+                NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                },
+            ],
+        );
+        source.group_list = vec!["team".to_string()];
+        // No group_members answer for `team`: any expansion of it
+        // fails, so reaching the expansion fails the test.
+        let mut lookups = 0;
+        assert!(
+            user_maintains_package(&source, "carol", "devel:foo", "foo", &mut lookups, 10).unwrap()
         );
     }
 
