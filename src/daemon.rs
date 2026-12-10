@@ -199,7 +199,7 @@ pub struct IngestReport {
     /// discovery would drop them before acting, so ingesting them
     /// only buys a wasted show/refresh per record.
     pub skipped_out_of_scope: usize,
-    /// GitHub or GitLab records marked terminal because the
+    /// GitHub, GitLab, or Bugwarden records marked terminal because the
     /// cycle's complete poll did not list them: the ref left the
     /// server (closed or merged) or the watch.
     pub marked_terminal: usize,
@@ -525,7 +525,7 @@ pub struct PollSummary {
     /// Items skipped because their target repository is outside
     /// the watch scope.
     pub skipped_out_of_scope: usize,
-    /// GitHub or GitLab records marked terminal because the
+    /// GitHub, GitLab, or Bugwarden records marked terminal because the
     /// cycle's complete poll did not list them.
     pub marked_terminal: usize,
 }
