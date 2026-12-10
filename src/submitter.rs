@@ -607,13 +607,28 @@ fn malformed_filing_reason(entry: &QueueEntry, filing: &PendingFiling) -> Option
 /// the filing kind and the package; the landed id is recorded by
 /// `mark_filed` on success.
 fn filing_intent(package: &str, filing: &PendingFiling) -> String {
+    // A submit files the filing's first source package: for a
+    // renamed entry that is the devel package, not the entry
+    // package — the intent must name what the SR actually
+    // targets, or a human triaging the residue looks for the
+    // wrong package. Other kinds keep the entry package (the
+    // incident covers the filing's packages; the pull request
+    // names the repo, which the entry package identifies).
+    let filed = match filing.kind.as_str() {
+        "submit" => filing
+            .source_packages
+            .first()
+            .map(String::as_str)
+            .unwrap_or(package),
+        _ => package,
+    };
     match filing.kind.as_str() {
-        "submit" => format!("file SR for {package}"),
-        "maintenance-obs" => format!("file maintenance incident for {package}"),
-        "maintenance-gitea" => format!("file maintenance pull request for {package}"),
+        "submit" => format!("file SR for {filed}"),
+        "maintenance-obs" => format!("file maintenance incident for {filed}"),
+        "maintenance-gitea" => format!("file maintenance pull request for {filed}"),
         // An unknown kind is not a submit: name it, so a crash
         // recovery reads what was actually attempted.
-        other => format!("file {other} for {package}"),
+        other => format!("file {other} for {filed}"),
     }
 }
 
@@ -3332,6 +3347,17 @@ mod tests {
         let mut unknown = submit_filing("a".repeat(64));
         unknown.kind = "frobnicate".to_string();
         assert_eq!(filing_intent("foo", &unknown), "file frobnicate for foo");
+    }
+
+    #[test]
+    fn filing_intent_names_the_filed_package_for_a_renamed_submit() {
+        // The SR targets the filing's first source package, not
+        // the entry package: for a renamed entry the intent must
+        // name the devel package, or triage looks for the wrong SR.
+        assert_eq!(
+            filing_intent("foo", &submit_filing_for("foo-renamed", "a".repeat(64))),
+            "file SR for foo-renamed"
+        );
     }
 
     #[test]
