@@ -58,6 +58,7 @@ fn test_config() -> Config {
 fn test_instance() -> Instance {
     Instance {
         alias: "default".to_string(),
+        alias_configured: false,
         url: "https://api.opensuse.org".to_string(),
         obs_credentials: Some(Credentials::Basic {
             username: "freshcrab".to_string(),
