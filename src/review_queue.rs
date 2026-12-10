@@ -6875,14 +6875,21 @@ fn reconcile_with_scan(
 /// parked untouched.
 ///
 /// The re-read is the follow-up stage's own check (`source.diff`
-/// parsed by `parse_diff`): an empty diff proves the fix content
-/// is in the target (landed); a still trivial-only, changelog-only
-/// diff proves the fix still waits in the source (absent); anything
-/// else means the submission moved on and the refs prove neither
-/// (inconclusive). A connection-level read failure
-/// (`NetworkError`, `Timeout`) means the forge answers nothing:
-/// the record is skipped, not parked, and retried next cycle; any
-/// other read failure is inconclusive.
+/// parsed by `parse_diff`) plus the request-state check
+/// (`source.show`) and the binding re-check (`binding_of`
+/// against the stored binding): an empty diff the parser fully
+/// inspected, on a request still open or merged with the exact
+/// recorded binding, records the landing; an empty diff on a
+/// request in any other state, with a changed binding, or from a
+/// truncated or tarball-skipped diff proves nothing about the
+/// content and stays parked. A still trivial-only,
+/// changelog-only diff on the recorded binding proves the fix
+/// still waits in the source (absent); anything else means the
+/// submission moved on and the refs prove neither (inconclusive).
+/// A connection-level read failure (`NetworkError`, `Timeout`)
+/// means the forge answers nothing: the record is skipped, not
+/// parked, and retried next cycle; any other read failure is
+/// inconclusive.
 fn reconcile_on(
     source: &dyn PullRequestSource,
     backend: PullRequestBackend,
@@ -6941,14 +6948,95 @@ fn reconcile_on(
             Ok(text) => {
                 let signal = parse_diff(&text);
                 if signal.files.is_empty() {
-                    // Landed: the fix content is in the target, so
-                    // the follow-up records as done under the grace
-                    // fingerprint the stage's dedup uses, and the
-                    // intent clears with it. `record_action` leaves
-                    // the escalation fields behind (in the stage it
-                    // acts on a record that was never escalated),
-                    // so the pass clears them: a landed record
-                    // carries no stale park.
+                    // An empty file list proves nothing when the
+                    // parse itself is incomplete: a truncated diff
+                    // may hide anything in its uninspected tail, a
+                    // tarball-only change skips its contents
+                    // uninspected, and an unknown signal carries a
+                    // reason the diff could not be read at all. The
+                    // landing needs a diff the parser fully
+                    // inspected and found empty.
+                    if signal.truncated || signal.tarball_changed || signal.reason.is_some() {
+                        eprintln!(
+                            "warning: cannot reconcile {} on {instance_alias}: diff not fully inspected (truncated: {}, tarball changed: {}, reason: {:?}); staying parked",
+                            record.reference, signal.truncated, signal.tarball_changed, signal.reason
+                        );
+                        report.inconclusive += 1;
+                        continue;
+                    }
+                    // The empty diff alone proves only that source
+                    // equals target: a source branch reset to the
+                    // target reads exactly the same with the fix
+                    // reverted, never merged. Bind the landing to
+                    // request state, as the stage pre-write path
+                    // re-reads it: only a request still open or
+                    // merged can carry the landing. Any other state
+                    // proves nothing, so the record stays parked.
+                    let fresh = match source.show(&reference) {
+                        Ok(fresh) => fresh,
+                        Err(e)
+                            if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) =>
+                        {
+                            eprintln!(
+                                "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
+                                record.reference
+                            );
+                            report.skipped_down += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request state: {e}; staying parked",
+                                record.reference
+                            );
+                            report.inconclusive += 1;
+                            continue;
+                        }
+                    };
+                    if fresh.status != PullRequestStatus::Open
+                        && fresh.status != PullRequestStatus::Merged
+                    {
+                        eprintln!(
+                            "warning: cannot reconcile {} on {instance_alias}: request left the open lifecycle with an empty diff; staying parked",
+                            record.reference
+                        );
+                        report.inconclusive += 1;
+                        continue;
+                    }
+                    // Request state alone does not bind the landing
+                    // to this record: a source reset to the target
+                    // keeps the request open with an empty diff and
+                    // the fix reverted. The stored binding is the
+                    // exact revision the grace was seeded for — a
+                    // missing binding or a mismatch fails closed,
+                    // as the follow-up stage's own pre-write path
+                    // does, and the record stays parked.
+                    let Some(stored_binding) = &record.binding else {
+                        eprintln!(
+                            "warning: cannot reconcile {} on {instance_alias}: no binding recorded; staying parked",
+                            record.reference
+                        );
+                        report.inconclusive += 1;
+                        continue;
+                    };
+                    if binding_of(&fresh) != *stored_binding {
+                        eprintln!(
+                            "warning: cannot reconcile {} on {instance_alias}: binding changed since the grace was seeded; staying parked",
+                            record.reference
+                        );
+                        report.inconclusive += 1;
+                        continue;
+                    }
+                    // Landed: the diff is empty, the request is
+                    // still open or merged, and the binding matches
+                    // the recorded one, so the fix content reached
+                    // the target — the follow-up records as
+                    // done under the grace fingerprint the stage's
+                    // dedup uses, and the intent clears with it.
+                    // `record_action` leaves the escalation fields
+                    // behind (in the stage it acts on a record that
+                    // was never escalated), so the pass clears them:
+                    // a landed record carries no stale park.
                     let Some(fingerprint) = record.grace_fingerprint.clone() else {
                         eprintln!(
                             "warning: cannot reconcile {} on {instance_alias}: no grace fingerprint to record the landing under; staying parked",
@@ -6981,7 +7069,51 @@ fn reconcile_on(
                 } else if signal.trivial_only {
                     // Provably absent: the fix still waits in the
                     // source, so the intent clears and the record
-                    // requeues for a fresh attempt.
+                    // requeues for a fresh attempt — but only for
+                    // the binding the grace was seeded for. A head
+                    // or base move since then means the diff above
+                    // belongs to new content: clearing the park
+                    // would drop the guard and the record would
+                    // stall in the stage's own binding skip, so a
+                    // missing binding or a mismatch leaves the
+                    // record parked instead.
+                    let Some(stored_binding) = &record.binding else {
+                        eprintln!(
+                            "warning: cannot reconcile {} on {instance_alias}: no binding recorded; staying parked",
+                            record.reference
+                        );
+                        report.inconclusive += 1;
+                        continue;
+                    };
+                    let fresh = match source.show(&reference) {
+                        Ok(fresh) => fresh,
+                        Err(e)
+                            if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) =>
+                        {
+                            eprintln!(
+                                "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
+                                record.reference
+                            );
+                            report.skipped_down += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request: {e}; staying parked",
+                                record.reference
+                            );
+                            report.inconclusive += 1;
+                            continue;
+                        }
+                    };
+                    if binding_of(&fresh) != *stored_binding {
+                        eprintln!(
+                            "warning: cannot reconcile {} on {instance_alias}: binding changed since the grace was seeded; staying parked",
+                            record.reference
+                        );
+                        report.inconclusive += 1;
+                        continue;
+                    }
                     if dry_run.allow(&format!(
                         "reconcile {}: clear intent and requeue",
                         record.reference
@@ -20209,12 +20341,37 @@ mod tests {
     /// trivial-only fixture, reused as the reconcile absent case).
     const CHANGES_ONLY_DIFF: &str = "diff --git a/foo.changes b/foo.changes\nindex 333..444 100644\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Fix a typo in the description.\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n";
 
+    /// The binding the reconcile tests' `fake_pr` serves: source
+    /// home:alice/foo at srcmd5, target openSUSE:Factory at
+    /// targetmd5.
+    fn reconcile_binding() -> ReviewBinding {
+        ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "openSUSE:Factory".to_string(),
+            target_commit: Some("targetmd5".to_string()),
+        }
+    }
+
     /// Park a record over a follow-up intent in the test queue: the
     /// grace fingerprint the stage's dedup uses, parked under
-    /// `reason` with the escalation fingerprint.
+    /// `reason` with the escalation fingerprint, carrying the
+    /// binding the reconcile tests' `fake_pr` serves.
     fn park_follow_up(queue: &mut ReviewQueue, reference: &str, reason: &str) {
+        park_follow_up_with_binding(queue, reference, reason, Some(reconcile_binding()));
+    }
+
+    /// Park a record over a follow-up intent with an explicit
+    /// binding: `None` for a record that carries none, a moved
+    /// binding for a head or base change since the grace.
+    fn park_follow_up_with_binding(
+        queue: &mut ReviewQueue,
+        reference: &str,
+        reason: &str,
+        binding: Option<ReviewBinding>,
+    ) {
         let mut record =
-            ReviewRecord::new(reference, "default", "obs", "bump foo", "someone", None);
+            ReviewRecord::new(reference, "default", "obs", "bump foo", "someone", binding);
         record.grace_fingerprint = Some("grace-fp".to_string());
         queue.upsert(record);
         assert!(queue.escalate("default", reference, reason, None, "esc-fp"));
@@ -20222,9 +20379,19 @@ mod tests {
 
     #[test]
     fn reconcile_on_records_landed_follow_up() {
-        // The reclaimed park: the diff came back empty, so the fix
-        // content is in the target and the follow-up records landed.
-        let source = FakeSource::new(vec![]).with_diff("obs:123", Ok("".to_string()));
+        // The reclaimed park: the diff came back empty and the
+        // request is merged, so the follow-up records landed.
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok("".to_string()))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Merged,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
         let path = tmp_path("reconcile-landed");
         let live_run = live();
         let mut store = Queue::open(&path).unwrap();
@@ -20261,12 +20428,299 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_on_empty_diff_needs_open_or_merged_request() {
+        // An empty diff alone proves nothing: a source branch reset
+        // to the target reads the same with the fix reverted, never
+        // merged. The landing binds to request state — a closed
+        // request stays parked, an open one records landed.
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok("".to_string()))
+            .with_diff("obs:124", Ok("".to_string()))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Closed,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            )
+            .with_show(
+                "obs:124",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(124),
+                    PullRequestStatus::Open,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
+        let path = tmp_path("reconcile-binding");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "reclaimed with unreconciled action intent: follow-up write on obs:123",
+        );
+        park_follow_up(
+            &mut queue,
+            "obs:124",
+            "reclaimed with unreconciled action intent: follow-up write on obs:124",
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.landed, 1);
+        assert_eq!(report.inconclusive, 1);
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.skipped_down, 0);
+        let closed = queue.find("default", "obs:123").unwrap();
+        assert_eq!(closed.status, "escalated");
+        assert!(closed.action_history.is_empty());
+        let open = queue.find("default", "obs:124").unwrap();
+        assert_eq!(open.status, "actioned");
+        assert_eq!(open.action_history.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_landed_needs_recorded_binding() {
+        // An empty diff on an open or merged request records the
+        // landing only for the recorded binding: a source reset
+        // to the target keeps the request open with an empty diff
+        // and the fix reverted, and a record with no binding to
+        // compare against proves nothing either. Both stay parked.
+        let moved_binding = ReviewBinding {
+            source_commit: Some("othermd5".to_string()),
+            ..reconcile_binding()
+        };
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok("".to_string()))
+            .with_diff("obs:124", Ok("".to_string()))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Open,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            )
+            .with_show(
+                "obs:124",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(124),
+                    PullRequestStatus::Merged,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
+        let path = tmp_path("reconcile-landed-binding");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up_with_binding(
+            &mut queue,
+            "obs:123",
+            "reclaimed with unreconciled action intent: follow-up write on obs:123",
+            Some(moved_binding),
+        );
+        park_follow_up_with_binding(
+            &mut queue,
+            "obs:124",
+            "reclaimed with unreconciled action intent: follow-up write on obs:124",
+            None,
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.inconclusive, 2);
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.requeued, 0);
+        for reference in ["obs:123", "obs:124"] {
+            let record = queue.find("default", reference).unwrap();
+            assert_eq!(record.status, "escalated");
+            assert!(record.action_history.is_empty());
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_absent_needs_recorded_binding() {
+        // The trivial fix still in the source requeues only for
+        // the recorded binding: on a head move the diff belongs
+        // to new content, and clearing the park would drop the
+        // guard and stall the record in the stage's own binding
+        // skip — and a record with no binding to compare against
+        // proves nothing either. Both stay parked.
+        let moved_binding = ReviewBinding {
+            source_commit: Some("othermd5".to_string()),
+            ..reconcile_binding()
+        };
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()))
+            .with_diff("obs:124", Ok(CHANGES_ONLY_DIFF.to_string()))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Open,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            )
+            .with_show(
+                "obs:124",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(124),
+                    PullRequestStatus::Open,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
+        let path = tmp_path("reconcile-absent-binding");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up_with_binding(
+            &mut queue,
+            "obs:123",
+            "follow-up write failed: commit refused (may have landed; check before retrying)",
+            Some(moved_binding),
+        );
+        park_follow_up_with_binding(
+            &mut queue,
+            "obs:124",
+            "follow-up write failed: commit refused (may have landed; check before retrying)",
+            None,
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.inconclusive, 2);
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.landed, 0);
+        for reference in ["obs:123", "obs:124"] {
+            let record = queue.find("default", reference).unwrap();
+            assert_eq!(record.status, "escalated");
+            assert!(record.escalation_reason.is_some());
+            assert!(record.action_history.is_empty());
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reconcile_on_unreadable_diff_stays_parked() {
+        // An empty file list is not proof of landing when the
+        // parse itself is incomplete: a tarball-only change
+        // skips its contents uninspected, and a truncated diff
+        // may hide anything in its uninspected tail. Both stay
+        // parked even with the request merged.
+        let mut truncated = String::new();
+        for _ in 0..=MAX_DIFF_LINES {
+            truncated.push_str(" context\n");
+        }
+        let source = FakeSource::new(vec![])
+            .with_diff(
+                "obs:123",
+                Ok(
+                    "other changes:\n--------------\n\n++++++ foo-1.0.tar.gz -> foo-1.1.tar.gz\n"
+                        .to_string(),
+                ),
+            )
+            .with_diff("obs:124", Ok(truncated))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Merged,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            )
+            .with_show(
+                "obs:124",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(124),
+                    PullRequestStatus::Merged,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
+        let path = tmp_path("reconcile-unreadable");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        park_follow_up(
+            &mut queue,
+            "obs:123",
+            "reclaimed with unreconciled action intent: follow-up write on obs:123",
+        );
+        park_follow_up(
+            &mut queue,
+            "obs:124",
+            "reclaimed with unreconciled action intent: follow-up write on obs:124",
+        );
+        let report = reconcile_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &live_run,
+        );
+        assert_eq!(report.inconclusive, 2);
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.requeued, 0);
+        for reference in ["obs:123", "obs:124"] {
+            let record = queue.find("default", reference).unwrap();
+            assert_eq!(record.status, "escalated");
+            assert!(record.action_history.is_empty());
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn reconcile_on_requeues_absent_follow_up() {
         // The ambiguous failed write: the diff still shows the
-        // trivial fix, so the write provably did not land and the
-        // record requeues for a fresh attempt.
-        let source =
-            FakeSource::new(vec![]).with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()));
+        // trivial fix on the recorded binding, so the write
+        // provably did not land and the record requeues for a
+        // fresh attempt.
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Open,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
         let path = tmp_path("reconcile-absent");
         let live_run = live();
         let mut store = Queue::open(&path).unwrap();
@@ -20448,7 +20902,17 @@ mod tests {
         // The crash-window park is the primary shape: the next run
         // finds the pending intent and escalates before the lock
         // ages to reclaimable, so the pass is the way out of park.
-        let source = FakeSource::new(vec![]).with_diff("obs:123", Ok("".to_string()));
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok("".to_string()))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Merged,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
         let path = tmp_path("reconcile-crash-window");
         let live_run = live();
         let mut store = Queue::open(&path).unwrap();
@@ -20483,7 +20947,17 @@ mod tests {
         // fails closed: the dedup keys on the grace fingerprint, so
         // an empty one would never match, and the record stays
         // parked for a human.
-        let source = FakeSource::new(vec![]).with_diff("obs:123", Ok("".to_string()));
+        let source = FakeSource::new(vec![])
+            .with_diff("obs:123", Ok("".to_string()))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Merged,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
         let path = tmp_path("reconcile-graceless");
         let live_run = live();
         let mut store = Queue::open(&path).unwrap();
@@ -20521,7 +20995,25 @@ mod tests {
         // Dry-run plans both outcomes without mutating the records.
         let source = FakeSource::new(vec![])
             .with_diff("obs:123", Ok("".to_string()))
-            .with_diff("obs:124", Ok(CHANGES_ONLY_DIFF.to_string()));
+            .with_diff("obs:124", Ok(CHANGES_ONLY_DIFF.to_string()))
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Merged,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            )
+            .with_show(
+                "obs:124",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(124),
+                    PullRequestStatus::Open,
+                    "openSUSE:Factory",
+                    None,
+                )),
+            );
         let path = tmp_path("reconcile-dry");
         let dry_run = dry();
         let mut store = Queue::open(&path).unwrap();
