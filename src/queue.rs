@@ -3299,6 +3299,33 @@ impl Queue {
         Ok(())
     }
 
+    /// Undo the attempt counted by a fresh lock take when the
+    /// caller reached no filing: a re-check failure after the
+    /// submitter took the lock spends an attempt though nothing
+    /// was attempted, and the schedule would prioritise the entry
+    /// as if it had been. Saturating, and only for a take this
+    /// call made (a heartbeat re-acquire takes no attempt, so
+    /// callers only restore one they know they took). In dry-run,
+    /// logs the would-do and changes nothing.
+    pub fn unspend_attempt_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("unspend attempt for {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        entry.attempts = entry.attempts.saturating_sub(1);
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
     /// Record the mutating action the lock holder is about to take
     /// (e.g. `file SR 1401757 for foo`): the durable action intent
     /// reclaim checks before auto-retrying (see `reclaim_stale`).

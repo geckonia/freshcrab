@@ -603,6 +603,13 @@ fn file_pending_filing(
     // post-file epilogue already does for the dispatch outcomes);
     // a crash between take and release leaves a submitter lock
     // with no intent, which reclaim returns to pending.
+    // The take bumps `attempts` only on a fresh take; a
+    // re-acquired submitter lock (heartbeat) takes no attempt.
+    // Remember which it was: a re-check failure must not spend
+    // an attempt this call did not take (see the Retryable arms
+    // below), or the schedule prioritises the entry as if it had
+    // been attempted.
+    let lock_fresh = !matches!(&entry.lock, Some(lock) if lock.locked_by == SUBMITTER_LOCK_OWNER);
     if let Err(err) = queue.lock_entry_for(
         &entry.package,
         &entry.instance,
@@ -652,6 +659,9 @@ fn file_pending_filing(
         }
         Ok(StampProof::WaitNits(reason)) => {
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            if lock_fresh {
+                let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
+            }
             return FileOutcome::Retryable { reason };
         }
         Ok(StampProof::NoGo(reason)) => {
@@ -680,6 +690,9 @@ fn file_pending_filing(
                 return FileOutcome::Stale(format!("the branch tree is gone: {err}"));
             }
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            if lock_fresh {
+                let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
+            }
             return FileOutcome::Retryable {
                 reason: format!(
                     "cannot re-read the branch tree for {}: {err}",
@@ -709,6 +722,9 @@ fn file_pending_filing(
                 return FileOutcome::AuthFailed { forge: "OBS" };
             }
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            if lock_fresh {
+                let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
+            }
             return FileOutcome::Retryable {
                 reason: format!(
                     "cannot re-check the stranded/landed legs for {}: {err}",
@@ -3474,6 +3490,60 @@ mod tests {
         assert!(entry.pending_filing.is_none());
         assert_eq!(entry.status, "escalated");
         assert!(entry.lock.is_none());
+    }
+
+    #[test]
+    fn submitter_recheck_failure_does_not_spend_an_attempt() {
+        // The lock take before the re-checks bumps `attempts`;
+        // a re-check failure must give it back: nothing was
+        // attempted, so the schedule must not prioritise the
+        // entry as if it had been.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "cannot re-read the branch tree",
+        ));
+        gateway.has_open_sr = Ok(false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(queue.find("foo").unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn submitter_recheck_failure_keeps_an_attempt_from_a_reacquired_lock() {
+        // A re-acquired submitter lock (heartbeat) takes no
+        // attempt, so a re-check failure must not give one back:
+        // restoring here would spend an attempt from an earlier run.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue
+            .lock_entry_for("foo", "", SUBMITTER_LOCK_OWNER, now_unix(), &dry)
+            .expect("lock entry");
+        assert_eq!(queue.find("foo").unwrap().attempts, 1);
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "cannot re-read the branch tree",
+        ));
+        gateway.has_open_sr = Ok(false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(queue.find("foo").unwrap().attempts, 1);
     }
 
     #[test]
