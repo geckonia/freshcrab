@@ -72,7 +72,7 @@ impl SourceHead for NoHeads {
 /// bounds each HTTP request, but the leg is many requests
 /// (paginated search, one read-back per item), so only a
 /// leg-level deadline bounds it.
-pub const STATUS_SEARCH_DEADLINE_SECS: u64 = 80;
+pub const STATUS_SEARCH_DEADLINE_SECS: u64 = STATUS_DETAIL_DEADLINE_SECS;
 
 /// Run one search leg (one instance, one backend) with a
 /// wall-clock deadline: past it the leg fails as `search deadline
@@ -803,5 +803,13 @@ mod tests {
             "view was: {view}"
         );
         assert!(view.contains("search deadline reached"), "view was: {view}");
+    }
+
+    #[test]
+    fn search_deadline_is_the_detail_deadline() {
+        // The constant is the detail deadline, not a second copy
+        // of its value: a drifted literal would silently re-split
+        // the two deadlines the doc claims are the same.
+        assert_eq!(STATUS_SEARCH_DEADLINE_SECS, STATUS_DETAIL_DEADLINE_SECS);
     }
 }
