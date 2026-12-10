@@ -674,6 +674,13 @@ implementing PR requires plusky's review before landing.
    own). Needs the geectl pull-request review-level act and
    PR-level act; the Gitea push needs the working-copy layer.
    Stage 4.
+8. Parked follow-up reconcile: a daemon-cycle pass over parked
+   records carrying a follow-up intent re-reads the server diff
+   for the intent's refs. An empty diff records the follow-up
+   landed; a still trivial-only diff clears the intent and
+   requeues the record; anything else stays parked. A forge that
+   answers nothing skips the item until it returns. The pass runs
+   only when the follow-up stage is ready. Stage 4.
 
 ## Non-goals
 

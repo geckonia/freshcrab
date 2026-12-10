@@ -42,8 +42,9 @@ use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover, effective_obs_url,
     enumerate_instances, freshness_token, human_handoff_report, instance_clients,
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
-    post_comments, record_pending_verdicts, refresh_signals, request_changes, review_stage_ready,
-    route_hotfix_fix_work, ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewStage,
+    post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
+    review_stage_ready, route_hotfix_fix_work, ActionBudget, Instance, InstanceScan,
+    PullRequestSource, ReviewStage,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -1121,6 +1122,49 @@ pub fn run_pipeline_once(
         }
         Err(e) => {
             eprintln!("review queue follow-up stage failed: {e}");
+        }
+    }
+
+    // The reconcile pass (gap 8, leaf 5): parked records whose
+    // follow-up intent is unreconciled get a server re-read before
+    // dispatch, so a landed write records and clears instead of
+    // waiting on a human, and a provably absent write requeues.
+    // The pass only reads; it writes nothing to the forge. A
+    // failure is logged loudly and the run continues.
+    if config.report_only
+        && config.review_follow_up_stage
+        && review_stage_ready(config, ReviewStage::FollowUp).is_ok()
+    {
+        eprintln!("review queue: reconcile stage skipped: report_only suppresses reviewer writes");
+    }
+    match reconcile_parked(config, &own_filings, geectl_http, &mut *queue, dry_run) {
+        Ok(report) => {
+            eprintln!(
+                "review queue: parked records reconciled: {} landed, {} requeued, {} inconclusive, {} skipped (forge down), {} planned (dry-run)",
+                report.landed,
+                report.requeued,
+                report.inconclusive,
+                report.skipped_down,
+                report.planned
+            );
+            for instance in &report.instances {
+                if let Some(error) = &instance.error {
+                    if instance.skipped {
+                        eprintln!(
+                            "review queue: {} {} skipped: {error}",
+                            instance.alias, instance.backend
+                        );
+                    } else {
+                        eprintln!(
+                            "review queue: {} {} reconcile failed: {error}",
+                            instance.alias, instance.backend
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("review queue reconcile stage failed: {e}");
         }
     }
 
