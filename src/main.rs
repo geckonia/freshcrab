@@ -866,9 +866,7 @@ fn main() -> ExitCode {
                         None => Some((*one).to_string()),
                     },
                     several => match &instance {
-                        Some(pinned) if several.contains(&pinned.as_str()) => {
-                            Some(pinned.clone())
-                        }
+                        Some(pinned) if several.contains(&pinned.as_str()) => Some(pinned.clone()),
                         Some(pinned) => {
                             eprintln!("no queue entry for {target} on {pinned}");
                             return ExitCode::from(1);
