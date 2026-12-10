@@ -96,6 +96,14 @@ forges:
   - github
   - gitlab
 
+# The Gitea instance the maintenance Gitea arm files to: the
+# geectl alias of the pool host. Empty (the default) names no
+# host: with one buildable Gitea instance the arm uses it, with
+# more than one it refuses rather than guessing. When set, the arm
+# uses the named instance when its client builds and refuses
+# otherwise.
+maintenance_gitea_host: ""
+
 # The Bugzilla search the bugwarden source polls (quicksearch text,
 # e.g. a product/component query). Empty (the default) leaves the
 # bugwarden source unconfigured: it reports NotConfigured and polls

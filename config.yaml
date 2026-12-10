@@ -73,6 +73,13 @@ dry_run: true
 # report_only: false.
 home_project: ""
 
+# The Gitea instance the maintenance Gitea arm files to: the geectl
+# alias of the pool host. Empty (the default) names no host: with
+# one buildable Gitea instance the arm uses it, with more than one
+# it refuses rather than guessing. When set, the arm uses the named
+# instance when its client builds and refuses otherwise.
+# maintenance_gitea_host: ""
+
 # The Bugzilla search the bugwarden source polls (quicksearch text)
 # and the assignee emails it selects for (issue #74): only bugs
 # assigned to one of these enter the queue; unassigned bugs never

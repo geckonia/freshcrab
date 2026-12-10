@@ -206,19 +206,23 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
 }
 
 /// Choose the Gitea client for the maintenance Gitea arm from an
-/// instance scan: the one instance whose Gitea client builds.
+/// instance scan: the pool host named in config when it is set and
+/// buildable, else the one instance whose Gitea client builds.
 /// Logged loudly, because the choice is silent otherwise: a run
 /// that files a Gitea maintenance pull request must say which
 /// instance it files to. None when no instance carries buildable
 /// Gitea credentials — the gateway then stays OBS-only and the
-/// Gitea arm fails closed. More than one buildable instance is
-/// also None, logged loudly: picking the first would silently file
-/// to whichever instance happens to sort first, and the pool host
-/// is the selection that matters — until pool-host selection
-/// lands, refuse rather than guess.
+/// Gitea arm fails closed. More than one buildable instance with
+/// no pool host named is also None, logged loudly: picking the
+/// first would silently file to whichever instance happens to sort
+/// first, and the pool host is the selection that matters — name
+/// it in `maintenance_gitea_host` instead of guessing. A named
+/// pool host whose client does not build is None the same way,
+/// with the name in the log.
 fn select_maintenance_gitea_client<'a>(
     scan: &InstanceScan,
     geectl_http: &'a dyn geectl::http::HttpClient,
+    pool_host: Option<&str>,
 ) -> Option<geectl::gitea::GiteaClient<'a>> {
     let mut buildable: Vec<(&Instance, geectl::gitea::GiteaClient<'a>)> = Vec::new();
     let mut failed = 0usize;
@@ -243,6 +247,36 @@ fn select_maintenance_gitea_client<'a>(
                 );
             }
         }
+    }
+    if let Some(name) = pool_host.filter(|name| !name.is_empty()) {
+        if let Some((instance, gitea)) = buildable
+            .into_iter()
+            .find(|(instance, _)| instance.alias == name)
+        {
+            eprintln!(
+                "maintenance Gitea client: using pool host {} ({})",
+                strip_newlines(&instance.alias),
+                strip_newlines(&instance.url)
+            );
+            return Some(gitea);
+        }
+        match scan.instances.iter().find(|instance| instance.alias == name) {
+            None => eprintln!(
+                "maintenance Gitea client: pool host {} matches no configured instance; the maintenance Gitea arm is unavailable",
+                strip_newlines(name)
+            ),
+            Some(instance) if instance.gitea_credentials.is_none() => eprintln!(
+                "maintenance Gitea client: pool host {} ({}) carries no Gitea credentials; the maintenance Gitea arm is unavailable",
+                strip_newlines(&instance.alias),
+                strip_newlines(&instance.url)
+            ),
+            Some(instance) => eprintln!(
+                "maintenance Gitea client: pool host {} ({}) carries Gitea credentials but no client could be built; the maintenance Gitea arm is unavailable",
+                strip_newlines(&instance.alias),
+                strip_newlines(&instance.url)
+            ),
+        }
+        return None;
     }
     match buildable.len() {
         0 => {
@@ -269,7 +303,7 @@ fn select_maintenance_gitea_client<'a>(
         }
         n => {
             eprintln!(
-                "maintenance Gitea client: {n} Gitea instances are buildable ({}); refusing to pick one — pool-host selection is not implemented, so the maintenance Gitea arm is unavailable",
+                "maintenance Gitea client: {n} Gitea instances are buildable ({}); refusing to pick one — set maintenance_gitea_host to name the pool host, so the maintenance Gitea arm is unavailable",
                 buildable
                     .iter()
                     .map(|(instance, _)| format!(
@@ -287,10 +321,12 @@ fn select_maintenance_gitea_client<'a>(
 
 /// The Gitea client for the maintenance Gitea arm: from the same
 /// instance scan the review queue uses (see
-/// [`select_maintenance_gitea_client`]). None when the scan fails —
+/// [`select_maintenance_gitea_client`]), for the pool host named
+/// in config (`None` when it is unset). None when the scan fails —
 /// the gateway then stays OBS-only and the Gitea arm fails closed.
 fn maintenance_gitea_client<'a>(
     geectl_http: &'a dyn geectl::http::HttpClient,
+    pool_host: Option<&str>,
 ) -> Option<geectl::gitea::GiteaClient<'a>> {
     let scan = match enumerate_instances() {
         Ok(scan) => scan,
@@ -299,7 +335,7 @@ fn maintenance_gitea_client<'a>(
             return None;
         }
     };
-    select_maintenance_gitea_client(&scan, geectl_http)
+    select_maintenance_gitea_client(&scan, geectl_http, pool_host)
 }
 
 /// Run one full pipeline pass over `queue` with `config`.
@@ -510,7 +546,9 @@ pub fn run_pipeline_once(
     // filings are computed. "" when no client is configured — the
     // Gitea arm then stays unavailable, and an own Gitea filing
     // keyed to "" matches nothing.
-    let gitea_client = maintenance_gitea_client(geectl_http);
+    let pool_host = (!config.maintenance_gitea_host.is_empty())
+        .then_some(config.maintenance_gitea_host.as_str());
+    let gitea_client = maintenance_gitea_client(geectl_http, pool_host);
     let gitea_url = gitea_client
         .as_ref()
         .map(|c| c.base_url().to_string())
@@ -4498,8 +4536,8 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let client =
-            select_maintenance_gitea_client(&scan, &http).expect("one buildable Gitea instance");
+        let client = select_maintenance_gitea_client(&scan, &http, None)
+            .expect("one buildable Gitea instance");
         assert_eq!(client.base_url(), "https://src.opensuse.org");
     }
 
@@ -4510,7 +4548,7 @@ mod discovery_tests {
             instances: vec![obs_only_instance("default", "https://api.opensuse.org")],
             unscannable: Vec::new(),
         };
-        assert!(select_maintenance_gitea_client(&scan, &http).is_none());
+        assert!(select_maintenance_gitea_client(&scan, &http, None).is_none());
     }
 
     #[test]
@@ -4526,7 +4564,68 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        assert!(select_maintenance_gitea_client(&scan, &http).is_none());
+        assert!(select_maintenance_gitea_client(&scan, &http, None).is_none());
+    }
+
+    #[test]
+    fn maintenance_gitea_client_selects_the_named_pool_host() {
+        // Two buildable Gitea instances: the named pool host wins,
+        // the other is ignored — no guessing, no first-sorted pick.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![
+                gitea_instance("default", "https://src.opensuse.org"),
+                gitea_instance("other", "https://gitea.example.com"),
+            ],
+            unscannable: Vec::new(),
+        };
+        let client = select_maintenance_gitea_client(&scan, &http, Some("other"))
+            .expect("named pool host is buildable");
+        assert_eq!(client.base_url(), "https://gitea.example.com");
+    }
+
+    #[test]
+    fn maintenance_gitea_client_refuses_a_pool_host_without_gitea_credentials() {
+        // The pool host names an instance that carries no Gitea
+        // credentials: it is not buildable, so the arm refuses
+        // rather than falling back to the buildable instance.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![
+                obs_only_instance("pool", "https://api.opensuse.org"),
+                gitea_instance("other", "https://gitea.example.com"),
+            ],
+            unscannable: Vec::new(),
+        };
+        assert!(select_maintenance_gitea_client(&scan, &http, Some("pool")).is_none());
+    }
+
+    #[test]
+    fn maintenance_gitea_client_refuses_an_unknown_pool_host() {
+        // The pool host names no configured instance at all: the
+        // arm refuses rather than falling back to the buildable one.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![gitea_instance("other", "https://gitea.example.com")],
+            unscannable: Vec::new(),
+        };
+        assert!(select_maintenance_gitea_client(&scan, &http, Some("missing")).is_none());
+    }
+
+    #[test]
+    fn maintenance_gitea_client_refuses_a_pool_host_whose_client_fails_to_build() {
+        // The pool host names an instance whose Gitea URL is not
+        // a bare base, so no client builds for it: the arm refuses
+        // rather than falling back to the buildable instance.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![
+                gitea_instance("bad", "not-a-url"),
+                gitea_instance("other", "https://gitea.example.com"),
+            ],
+            unscannable: Vec::new(),
+        };
+        assert!(select_maintenance_gitea_client(&scan, &http, Some("bad")).is_none());
     }
 
     #[test]
