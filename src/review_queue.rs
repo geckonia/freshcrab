@@ -9021,6 +9021,17 @@ impl ActionBudget {
         }
     }
 
+    /// True when this run already verified the kind's canary on
+    /// the arm: the joined driver pass marks it, so the stage's
+    /// own pass does not re-read the same actions.
+    fn canary_arm_verified(&self, kind: ReviewActionKind, instance: &str, backend: &str) -> bool {
+        self.canary_verified_arms.borrow().contains(&(
+            kind.index(),
+            instance.to_string(),
+            backend.to_string(),
+        ))
+    }
+
     /// Install this run's live arms from the stage driver's
     /// enumeration: every (instance, backend) pair the scan
     /// names that carries credentials for that backend. An
@@ -9361,10 +9372,12 @@ pub(crate) struct CanaryAction {
 /// the forge reads are per arm, but the gate is global: the kind
 /// spends nothing past its canary until every holding arm
 /// verified, so a failure on one arm pauses the kind on every
-/// arm until that arm verifies. The pass runs at the start of
-/// every arm while the canary is outstanding; past the canary
-/// it runs again on the next run, so a kind that acted past it
-/// re-verifies the first actions before acting further.
+/// arm until that arm verifies. The stage driver runs the pass
+/// over every arm before any arm acts (see
+/// `verify_canary_on_scan`); the pass also runs at the start of
+/// every arm, as the fallback for a direct stage call. Past the
+/// canary it runs again on the next run, so a kind that acted
+/// past it re-verifies the first actions before acting further.
 #[allow(clippy::too_many_arguments)]
 fn verify_canary(
     source: &dyn PullRequestSource,
@@ -9381,6 +9394,12 @@ fn verify_canary(
         return;
     }
     let alias = &instance.alias;
+    // The joined driver pass already verified this arm: the
+    // verdict stands for the run, so the stage's own pass does
+    // not re-read the same actions.
+    if budget.canary_arm_verified(kind, alias, backend.as_str()) {
+        return;
+    }
     let actions: Vec<CanaryAction> = budget
         .canary_actions(kind, queue)
         .into_iter()
@@ -9598,6 +9617,97 @@ fn verify_canary_action(
             None
         }
     }
+}
+
+/// One arm's source for the joined canary verification: the
+/// forge source the arm reads through, its backend, and the
+/// instance it belongs to. The source borrows the caller-owned
+/// client, so the arms live only for the pass.
+struct CanaryArm<'a> {
+    source: &'a dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &'a Instance,
+}
+
+/// Verify the kind's canary on each arm in turn: the joined
+/// per-arm verification (issue #285). Every arm's pass runs
+/// before any arm acts — the driver calls this over the whole
+/// scan first — so an early arm is never starved by a later
+/// holding arm that simply has not run yet. The acting identity
+/// resolves per arm, like the stage's own pass.
+fn verify_canary_for_arms(
+    arms: &[CanaryArm<'_>],
+    queue: &ReviewQueue,
+    budget: &ActionBudget,
+    kind: ReviewActionKind,
+    ruleset: &Ruleset,
+    freshness: Option<&str>,
+) {
+    for arm in arms {
+        let acting = acting_login(arm.source, arm.backend, arm.instance);
+        verify_canary(
+            arm.source,
+            arm.backend,
+            arm.instance,
+            queue,
+            budget,
+            kind,
+            &acting,
+            ruleset,
+            freshness,
+        );
+    }
+}
+
+/// Verify the kind's canary on every arm the scan enumerates,
+/// before any arm acts (issue #285): the joined per-arm
+/// verification, so an early arm is never starved by a later
+/// holding arm that simply has not run yet — by the time any arm
+/// acts, every holding arm has had its verification pass. A later
+/// arm that genuinely fails verification still pauses the kind:
+/// the gate is global, and the failure is the fail-closed pause,
+/// not starvation. Arms without a client — no credentials, or a
+/// client that failed to build — are skipped: they cannot verify,
+/// and their stage reports the failure when `run_arms` reaches
+/// them.
+fn verify_canary_on_scan(
+    http: &dyn geectl::http::HttpClient,
+    scan: &InstanceScan,
+    queue: &ReviewQueue,
+    budget: &ActionBudget,
+    kind: ReviewActionKind,
+    ruleset: &Ruleset,
+    freshness: Option<&str>,
+) {
+    // Own the per-instance clients first, so the per-arm sources
+    // borrowing them stay alive for the whole pass.
+    let stores: Vec<InstanceClients<'_>> = scan
+        .instances
+        .iter()
+        .map(|instance| instance_clients(http, instance))
+        .collect();
+    let mut clients: Vec<PullRequestClient<'_>> = Vec::new();
+    let mut arm_backends: Vec<(PullRequestBackend, usize)> = Vec::new();
+    for (index, store) in stores.iter().enumerate() {
+        if let Some(obs) = &store.obs {
+            clients.push(PullRequestClient::new(Some(obs), None));
+            arm_backends.push((PullRequestBackend::Obs, index));
+        }
+        if let Some(gitea) = &store.gitea {
+            clients.push(PullRequestClient::new(None, Some(gitea)));
+            arm_backends.push((PullRequestBackend::Gitea, index));
+        }
+    }
+    let arms: Vec<CanaryArm<'_>> = clients
+        .iter()
+        .zip(&arm_backends)
+        .map(|(client, (backend, index))| CanaryArm {
+            source: client,
+            backend: *backend,
+            instance: &scan.instances[*index],
+        })
+        .collect();
+    verify_canary_for_arms(&arms, queue, budget, kind, ruleset, freshness);
 }
 
 /// The acting identity for a review action on one arm: the login
@@ -10132,6 +10242,18 @@ fn post_comments_with_scan(
     // canary action on a retired arm never verifies and must not
     // pause the kind (see `ActionBudget::set_live_arms`).
     budget.set_live_arms(&scan, queue);
+    // Join the per-arm canary verification into one pass before
+    // any arm acts (issue #285): an early arm is never starved
+    // by a later holding arm that simply has not run yet.
+    verify_canary_on_scan(
+        http,
+        &scan,
+        queue,
+        budget,
+        ReviewActionKind::Comment,
+        ruleset,
+        freshness,
+    );
     run_arms(
         http,
         scan,
@@ -10758,6 +10880,18 @@ fn request_changes_with_scan(
     // canary action on a retired arm never verifies and must not
     // pause the kind (see `ActionBudget::set_live_arms`).
     budget.set_live_arms(&scan, queue);
+    // Join the per-arm canary verification into one pass before
+    // any arm acts (issue #285): an early arm is never starved
+    // by a later holding arm that simply has not run yet.
+    verify_canary_on_scan(
+        http,
+        &scan,
+        queue,
+        budget,
+        ReviewActionKind::RequestChanges,
+        ruleset,
+        freshness,
+    );
     run_arms(
         http,
         scan,
@@ -11404,6 +11538,18 @@ fn act_accept_trivial_with_scan(
     // canary action on a retired arm never verifies and must not
     // pause the kind (see `ActionBudget::set_live_arms`).
     budget.set_live_arms(&scan, queue);
+    // Join the per-arm canary verification into one pass before
+    // any arm acts (issue #285): an early arm is never starved
+    // by a later holding arm that simply has not run yet.
+    verify_canary_on_scan(
+        http,
+        &scan,
+        queue,
+        budget,
+        ReviewActionKind::Comment,
+        ruleset,
+        freshness,
+    );
     run_arms(
         http,
         scan,
@@ -12253,6 +12399,18 @@ fn act_follow_up_with_scan(
     // canary action on a retired arm never verifies and must not
     // pause the kind (see `ActionBudget::set_live_arms`).
     budget.set_live_arms(&scan, queue);
+    // Join the per-arm canary verification into one pass before
+    // any arm acts (issue #285): an early arm is never starved
+    // by a later holding arm that simply has not run yet.
+    verify_canary_on_scan(
+        http,
+        &scan,
+        queue,
+        budget,
+        ReviewActionKind::FollowUp,
+        ruleset,
+        freshness,
+    );
     run_arms(
         http,
         scan,
@@ -26330,6 +26488,220 @@ mod tests {
         );
         assert!(!budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
         assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_skips_re_read_when_arm_already_verified() {
+        // The joined driver pass (issue #285) verifies an arm
+        // before the stage's own pass runs: the verdict stands
+        // for the run, so the stage's pass must not re-read the
+        // same actions. The second pass makes no server read at
+        // all — the source fails its second `show`, and the arm
+        // still counts verified.
+        let path = tmp_path("canary-verify-skip-reread");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        request_queue(&path);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "comment", "200", "fp0"));
+        queue.save(&live_run).unwrap();
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment])
+            .with_fail_show_on_call(2);
+        let acting = Some("freshcrab".to_string());
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A queue file with three clean records for the joined
+    /// canary test: two canary holders on different arms
+    /// (obs:123 on default, obs:124 on other) and one record
+    /// awaiting a comment on the first arm (obs:125 on default).
+    /// Every record carries the binding the comment re-check
+    /// requires: it matches the PR `obs_pr_with_reviews`
+    /// returns.
+    fn comment_queue_two_arms(path: &str) {
+        let live_run = live();
+        {
+            let mut store = Queue::open(path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            for (reference, instance) in [
+                ("obs:123", "default"),
+                ("obs:124", "other"),
+                ("obs:125", "default"),
+            ] {
+                queue.upsert(ReviewRecord::new(
+                    reference,
+                    instance,
+                    "obs",
+                    "bump foo",
+                    "someone",
+                    Some(ReviewBinding {
+                        source_repository: "home:alice/foo".to_string(),
+                        source_commit: Some("srcmd5".to_string()),
+                        target_repository: "devel:foo/foo".to_string(),
+                        target_commit: Some("targetmd5".to_string()),
+                    }),
+                ));
+                queue.set_signal_snapshot(
+                    instance,
+                    reference,
+                    serde_json::to_value(base_snapshot()).unwrap(),
+                );
+            }
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn comment_on_first_arm_posts_after_joined_verification() {
+        // The joined canary verification (issue #285): the
+        // canary is split across two arms, one action each, so
+        // the first arm alone can never unblock the kind — its
+        // own pass verifies, but the second arm has not run yet,
+        // and the kind stays paused. The first arm posts nothing
+        // until a joined pass verifies both arms; then its
+        // awaiting record posts in the same run.
+        let path = tmp_path("comment-canary-joined");
+        let live_run = live();
+        comment_queue_two_arms(&path);
+        let ruleset = shipped_ruleset();
+        let config = Config {
+            review_canary_size: 2,
+            ..test_config()
+        };
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let fingerprint = classification_fingerprint(
+            &ruleset.version,
+            &base_snapshot(),
+            &Some(fake_pr_binding()),
+        );
+        assert!(queue.record_action("default", "obs:123", "comment", "200", &fingerprint));
+        assert!(queue.record_action("other", "obs:124", "comment", "201", &fingerprint));
+        queue.save(&live_run).unwrap();
+        let comment = |id: u64| ReviewComment {
+            id,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source_a = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_show("obs:125", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![comment(200)]);
+        let source_b = FakeSource::new(vec![])
+            .with_show("obs:124", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:124", vec![comment(201)]);
+        let other = Instance {
+            alias: "other".to_string(),
+            ..test_instance()
+        };
+        // The first arm alone starves: its own pass verifies,
+        // but the second arm has not run yet.
+        let report = comment_on(
+            &source_a,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        // The joined pass verifies both arms; the first arm
+        // posts its awaiting record in the same run.
+        let budget = ActionBudget::from_config(&config);
+        verify_canary_for_arms(
+            &[
+                CanaryArm {
+                    source: &source_a,
+                    backend: PullRequestBackend::Obs,
+                    instance: &test_instance(),
+                },
+                CanaryArm {
+                    source: &source_b,
+                    backend: PullRequestBackend::Obs,
+                    instance: &other,
+                },
+            ],
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        let report = comment_on(
+            &source_a,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &budget,
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(source_a.posted().len(), 1);
+        queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
