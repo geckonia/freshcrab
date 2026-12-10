@@ -8801,13 +8801,7 @@ impl ActionBudget {
             ReviewActionKind::RequestChanges,
             ReviewActionKind::FollowUp,
         ] {
-            // The note reads the canary without the live-arm
-            // filter: the filtered window hides an action on an
-            // arm in neither the old nor the new live set, so on
-            // a repeat call it would miss its one-per-run note.
-            // The gate never reads this window: its canary stays
-            // live-only, so a retired arm's action never consumes
-            // the canary slot.
+            // Unfiltered on purpose: see `canary_actions_unfiltered`.
             for action in self.canary_actions_unfiltered(kind, queue) {
                 let key = (
                     kind.index(),
