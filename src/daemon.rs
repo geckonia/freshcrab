@@ -3221,10 +3221,10 @@ mod tests {
         assert!(scope.repositories.is_empty());
     }
 
-    /// Temp queue path for the poll tests, unique per thread like
-    /// Was the same construction as `queue::tests::tmp_path` (pid +
-    /// thread id + counter + clock); both now share
-    /// `queue::unique_tmp_path`, keeping the `poll-<name>` label.
+    /// Temp queue path for the poll tests, unique per thread.
+    /// Shares the construction with `queue::tests::tmp_path` (pid +
+    /// thread id + counter + clock) via `queue::unique_tmp_path`,
+    /// keeping the `poll-<name>` label.
     fn tmp_poll_path(name: &str) -> String {
         crate::queue::unique_tmp_path(&format!("poll-{name}"))
     }
