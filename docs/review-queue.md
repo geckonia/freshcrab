@@ -199,6 +199,15 @@ incomplete instead of reporting nothing pending.
   never marked terminal on an incomplete read. The discovery
   buckets are recomputed from the polled rows each run, so a closed
   item leaves the buckets on the next run.
+- A removed instance orphans its records: a record whose instance
+  is absent from the current scan stays stored with its
+  last-known state, is never re-checked, and never terminalizes
+  by absence; `freshcrab status` lists it under the missing
+  instance, and the dispatch gate reads the instance as UNKNOWN
+  (empty buckets, incomplete) instead of its last-known buckets,
+  so a filing never proceeds on state the gate never read.
+  Re-adding the instance re-binds by URL under the rebind rule
+  and the record resumes its re-check cycle.
 - A multi-action OBS request reads only its first action's endpoints
   (geectl `PullRequest::from_obs`): a request whose first action
   targets an excluded or maintenance package but a later action

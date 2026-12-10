@@ -2168,6 +2168,44 @@ fn run_reviewer_discovery_with(
             )),
         }
     }
+    // Instances the previous run recorded but this scan no longer
+    // contains were removed from the config: their records are
+    // orphaned, so the fresh record carries them as UNKNOWN
+    // instead of dropping them — the gate must read their absence
+    // as "unread", never as "nothing pending", and their
+    // last-known buckets are discarded, never carried. An alias
+    // the current scan already covers (scanned or unscannable)
+    // keeps its fresh entry; the synthetic "production" alias is
+    // owned by the production fallback below, never carried
+    // forward. The entry goes away once no non-terminal record
+    // names the alias: with nothing left to guard, it must not
+    // fail the gate closed forever for an instance the operator
+    // already cleared.
+    if let Some(previous) = queue.reviewer_discovery() {
+        for instance in &previous.instances {
+            if instance.alias == "production" {
+                continue;
+            }
+            if instances.iter().any(|i| i.alias == instance.alias) {
+                continue;
+            }
+            if !queue
+                .reviews()
+                .iter()
+                .any(|r| r.instance == instance.alias && r.status != "terminal")
+            {
+                continue;
+            }
+            eprintln!(
+                "reviewer discovery: instance {} removed from the config: its records are orphaned, last-known buckets discarded",
+                strip_newlines(&instance.alias)
+            );
+            instances.push(unknown_discovery_instance(
+                &instance.alias,
+                "instance removed from the config: its records are orphaned and their last-known buckets are discarded",
+            ));
+        }
+    }
     // The filing instance is production: the pipeline files
     // submit requests there (see `effective_obs_url`), so the
     // gate must read production reviewer state before it proceeds
@@ -4315,7 +4353,7 @@ mod discovery_tests {
     use crate::discovery::{CoverageVerdict, PackageCoverage, SourceState};
     use crate::http::FakeHttpClient;
     use crate::queue::UpdateKind;
-    use crate::review_queue::{Instance, InstanceScan};
+    use crate::review_queue::{Instance, InstanceScan, ReviewRecord};
     use crate::target::Target;
 
     fn tmp_path() -> String {
@@ -4406,6 +4444,123 @@ mod discovery_tests {
             .instances
             .iter()
             .any(|instance| instance.alias == "other"));
+    }
+
+    /// A previous discovery record naming one complete instance
+    /// with a bucketed row, for the removed-instance
+    /// carry-forward tests.
+    fn previous_record_with(alias: &str) -> ReviewerDiscoveryRecord {
+        ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-10T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: alias.to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: "known".to_string(),
+                gitea_leg: "known".to_string(),
+                github_leg: "known".to_string(),
+                gitlab_leg: "known".to_string(),
+                bucket_a: vec![ReviewerDiscoveryBucketItem {
+                    reference: "obs:42".to_string(),
+                    package: "foo".to_string(),
+                }],
+                complete: true,
+                ..Default::default()
+            }],
+            unresolved_devel_packages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn removed_instance_is_carried_forward_as_unknown_not_dropped() {
+        // An instance the previous run recorded but this scan no
+        // longer contains was removed from the config: the fresh
+        // record carries it as UNKNOWN — empty buckets, incomplete,
+        // the removal named in every leg — so the gate reads its
+        // absence as "unread", never as "nothing pending", and its
+        // last-known buckets are discarded, never carried.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue.record_reviewer_discovery(previous_record_with("gone"), &dry_run);
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:42",
+            "gone",
+            "obs",
+            "Some title",
+            "author",
+            None,
+        ));
+        let http = FakeHttpClient::new();
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            None,
+            None,
+            &mut queue,
+            &dry_run,
+            unscannable_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        let gone = fresh
+            .instances
+            .iter()
+            .find(|instance| instance.alias == "gone")
+            .expect("removed instance carried forward in the record");
+        assert!(!gone.complete, "removed instance reads complete");
+        assert!(gone.bucket_a.is_empty(), "last-known buckets discarded");
+        assert!(gone.bucket_b.is_empty());
+        assert!(gone.bucket_c.is_empty());
+        assert!(gone.bucket_github.is_empty());
+        assert!(gone.bucket_gitlab.is_empty());
+        assert!(!gone.unknown_items.is_empty());
+        assert!(gone.obs_leg.starts_with("unknown:"));
+        assert!(gone.gitea_leg.starts_with("unknown:"));
+        assert!(gone.github_leg.starts_with("unknown:"));
+        assert!(gone.gitlab_leg.starts_with("unknown:"));
+        assert!(
+            gone.obs_leg.contains("removed from the config"),
+            "removal named in the leg: {}",
+            gone.obs_leg
+        );
+        // The counterfactual: without the carried entry the run
+        // records nothing for the removed instance, and the gate
+        // keeps reading the previous run's stored buckets as if
+        // they were current.
+        let record = queue.reviewer_discovery().expect("discovery record stored");
+        assert!(record
+            .instances
+            .iter()
+            .any(|instance| instance.alias == "gone"));
+    }
+
+    #[test]
+    fn removed_instance_entry_goes_away_when_no_records_remain() {
+        // The UNKNOWN entry guards orphaned records: once the
+        // operator clears the last record for the instance, the
+        // entry goes with it instead of failing the gate closed
+        // forever for an instance with nothing left to guard.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue.record_reviewer_discovery(previous_record_with("gone"), &dry_run);
+        let http = FakeHttpClient::new();
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            None,
+            None,
+            &mut queue,
+            &dry_run,
+            unscannable_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert!(
+            fresh
+                .instances
+                .iter()
+                .all(|instance| instance.alias != "gone"),
+            "no records left, so no UNKNOWN entry for the removed instance"
+        );
     }
 
     #[test]
@@ -6975,6 +7130,54 @@ mod gate_tests {
             "expected the unparsable-target error, got {:?}",
             input.input_errors
         );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn gate_input_fails_closed_on_an_orphaned_filing_instance() {
+        // The carried-forward UNKNOWN entry for a removed filing
+        // instance fails the gate closed: the gate reads the
+        // orphan as UNKNOWN, never as "nothing pending" from its
+        // (discarded) buckets.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let discovery = ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-10T00:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "api".to_string(),
+                user: String::new(),
+                obs_leg: "unknown: instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string(),
+                gitea_leg: "unknown: instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string(),
+                github_leg: "unknown: instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string(),
+                gitlab_leg: "unknown: instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string(),
+                unknown_items: vec!["instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string()],
+                complete: false,
+                ..Default::default()
+            }],
+            unresolved_devel_packages: Vec::new(),
+        };
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(discovery),
+            None,
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|error| error.contains("leg not known on instance api")),
+            "gate must fail closed on the orphaned filing instance, got {:?}",
+            input.input_errors
+        );
+        let verdict = dispatch_gate(input).unwrap();
+        assert_eq!(verdict.kind, GateKind::CheckFailed);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
