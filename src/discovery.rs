@@ -303,8 +303,10 @@ pub trait ProjectMetaRead {
     /// and its ancestor projects' owners filtered to the role, with
     /// group grants expanded to
     /// their member logins (geectl's
-    /// `ObsClient::project_maintainers` plus `group_list` /
-    /// `group_members`). Sorted, deduped. A failed read is an
+    /// `ObsClient::project_owners`, persons and groups on separate
+    /// lists, plus `group_members`). Sorted, deduped. A person
+    /// sharing a group id keeps their own grant alongside the group
+    /// expansion. A failed read is an
     /// error: the caller fails closed, never "not a maintainer".
     /// The owner search behind the read needs OBS credentials;
     /// without them the read fails loudly.
@@ -324,12 +326,30 @@ pub trait ProjectMetaRead {
 
 impl ProjectMetaRead for ObsClient<'_> {
     fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
-        // The geectl leaf flattens persons and groups into one
-        // `(name, role)` list; the group directory tells them
-        // apart, and each group expands to its member logins.
-        let roles = ObsClient::project_maintainers(self, project)?;
-        let groups: BTreeSet<String> = self.group_list()?.into_iter().collect();
-        expand_maintainer_logins(roles, &groups, |group| self.group_members(group))
+        // The owners arrive split into persons and groups, so a
+        // person sharing a group id keeps their own grant while the
+        // group still expands to its member logins (issue #274):
+        // the flattened leaf cannot tell the two apart, and its
+        // read dropped the person grant. No group-directory read:
+        // the split is already in the owners. Each group reads its
+        // members once.
+        let mut logins = BTreeSet::new();
+        let mut expanded: BTreeSet<String> = BTreeSet::new();
+        for owner in self.project_owners(project)? {
+            for person in owner.persons {
+                if person.role == "maintainer" {
+                    logins.insert(person.name);
+                }
+            }
+            for group in owner.groups {
+                if group.role == "maintainer" && expanded.insert(group.name.clone()) {
+                    for member in self.group_members(&group.name)? {
+                        logins.insert(member);
+                    }
+                }
+            }
+        }
+        Ok(logins.into_iter().collect())
     }
 
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError> {
@@ -365,15 +385,20 @@ impl ProjectMetaRead for ObsClient<'_> {
 }
 
 /// Expand a flattened maintainer list (persons and groups, as
-/// geectl's `ObsClient::project_maintainers` returns it) to the
+/// geectl's `ObsClient::maintainers` returns it) to the
 /// logins holding the role: person names pass through, each group
 /// name expands through `members` to its member logins. Sorted,
 /// deduped — the leaf repeats a name maintaining both the project
 /// and an ancestor project, and a group named twice reads once.
-/// A name in the group directory reads as a group: the flattened
-/// list carries no person/group flag, so a person sharing a group
-/// id is not listed separately. A failed member read is an error:
-/// the caller fails closed, never "not a maintainer".
+/// A name in the group directory reads as a group — except a name
+/// the flattened list proves is a person: the owner search
+/// enriches persons with their whois email and realname while
+/// groups carry neither, so an entry carrying either keeps its own
+/// grant alongside the group expansion (issue #274). A name with
+/// neither stays group-only: the flattened list cannot prove a
+/// person grant there, so the read fails closed on it. A failed
+/// member read is an error: the caller fails closed, never "not a
+/// maintainer".
 fn expand_maintainer_logins(
     roles: Vec<NamedRole>,
     groups: &BTreeSet<String>,
@@ -383,6 +408,9 @@ fn expand_maintainer_logins(
     let mut expanded: BTreeSet<String> = BTreeSet::new();
     for role in roles {
         if groups.contains(&role.name) {
+            if role.email.is_some() || role.realname.is_some() {
+                logins.insert(role.name.clone());
+            }
             if expanded.insert(role.name.clone()) {
                 for member in members(&role.name)? {
                     logins.insert(member);
@@ -406,9 +434,11 @@ fn expand_maintainer_logins(
 /// project-maintainer reads all draw from it: past it, items read
 /// UNKNOWN with reason "detail budget reached" while the leg still
 /// counts as known. One budget unit is one logical read, not one
-/// HTTP request: a maintainer read fans out to an owner search plus
+/// HTTP request: a package-maintainer read fans out to an owner search plus
 /// a whois per distinct person plus the group directory and a member
-/// read per group. Unscoped (`packages` None): the search covers
+/// read per group; a project-maintainer read fans out the same way
+/// minus the group directory (its owners arrive split into persons
+/// and groups). Unscoped (`packages` None): the search covers
 /// every open request, so the budgets are the only bound — on a
 /// busy instance they guarantee a truncated leg and UNKNOWN items,
 /// and the dispatch gate fails closed on them every run, forever.
@@ -2920,12 +2950,6 @@ mod tests {
                 <state>confirmed</state></person>",
             )
             .with(
-                "https://api.opensuse.org/group",
-                "<directory count=\"1\">\
-                <entry name=\"factory-maintainers\"/>\
-                </directory>",
-            )
-            .with(
                 "https://api.opensuse.org/group/factory-maintainers",
                 "<group><title>Factory Maintainers</title>\
                 <person userid=\"carol\"/><person userid=\"dave\"/></group>",
@@ -2945,9 +2969,50 @@ mod tests {
     }
 
     #[test]
+    fn project_maintainers_keeps_a_colliding_person_grant() {
+        // A person and a group share the id `team`: the person
+        // grant is kept alongside the group expansion instead of
+        // being dropped (issue #274). No group directory stub: the
+        // split-owners read must not consult it at all, so any
+        // directory read errors on the unstubbed URL.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/search/owner?project=devel%3Afoo",
+                "<collection matches=\"1\">\
+                <owner rootproject=\"\" project=\"devel:foo\">\
+                <person name=\"team\" role=\"maintainer\"/>\
+                <group name=\"team\" role=\"maintainer\"/>\
+                </owner>\
+                </collection>",
+            )
+            .with(
+                "https://api.opensuse.org/person/team",
+                "<person><login>team</login><email>team@example.com</email>\
+                <realname>Team</realname><state>confirmed</state></person>",
+            )
+            .with(
+                "https://api.opensuse.org/group/team",
+                "<group><title>Team</title>\
+                <person userid=\"carol\"/></group>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ProjectMetaRead::project_maintainers(&obs, "devel:foo").unwrap(),
+            vec!["carol".to_string(), "team".to_string()]
+        );
+    }
+
+    #[test]
     fn project_maintainers_group_read_failure_fails_closed() {
-        // The group directory lists the group but the member read
-        // fails: the whole read errors, never "not a maintainer".
+        // The group member read fails: the whole read errors,
+        // never "not a maintainer".
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/search/owner?project=devel%3Afoo",
@@ -2956,12 +3021,6 @@ mod tests {
                 <group name=\"factory-maintainers\" role=\"maintainer\"/>\
                 </owner>\
                 </collection>",
-            )
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory count=\"1\">\
-                <entry name=\"factory-maintainers\"/>\
-                </directory>",
             )
             .with_status(
                 "https://api.opensuse.org/group/factory-maintainers",
@@ -3071,6 +3130,52 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.get(), 1);
+        assert_eq!(logins, vec!["carol".to_string()]);
+    }
+
+    #[test]
+    fn expand_maintainer_logins_keeps_a_colliding_person_grant() {
+        // A person and a group share the id `team`: the person
+        // entry carries its whois email, so the person grant is
+        // kept alongside the group expansion instead of being
+        // dropped (issue #274).
+        let roles = vec![
+            NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: Some("team@example.com".to_string()),
+                realname: None,
+            },
+            NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+        ];
+        let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+        let logins = expand_maintainer_logins(roles, &groups, |group| {
+            assert_eq!(group, "team");
+            Ok(vec!["carol".to_string()])
+        })
+        .unwrap();
+        assert_eq!(logins, vec!["carol".to_string(), "team".to_string()]);
+    }
+
+    #[test]
+    fn expand_maintainer_logins_never_grants_a_group_id() {
+        // A group-only grant: the entry carries no whois data, so
+        // the group id itself is not a login — only its members
+        // are. A group id equal to a login never grants.
+        let roles = vec![NamedRole {
+            name: "team".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+        let logins =
+            expand_maintainer_logins(roles, &groups, |_| Ok(vec!["carol".to_string()])).unwrap();
         assert_eq!(logins, vec!["carol".to_string()]);
     }
 
