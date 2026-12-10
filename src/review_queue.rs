@@ -6084,9 +6084,11 @@ fn refresh_with_scan(
 /// as `unknown` on the record (never green) and counted, and the
 /// refresh continues with the next record. A fresh snapshot whose
 /// target is out of scope (the submission retargeted) is not
-/// stored: the record keeps its last in-scope signals, so a
-/// retargeted submission never carries fresh signals for a target
-/// the queue no longer watches. A server-confirmed own filing
+/// stored: the record keeps its last in-scope signals, except the
+/// held stamp inputs, which are blanked so the router cannot route
+/// fix work on them — a retargeted submission never carries fresh
+/// signals for a target the queue no longer watches, and its stale
+/// inputs never route fix work. A server-confirmed own filing
 /// starts the 24h self-filed cooldown (`record_self_filed`): the
 /// reviewer does not act on its own submissions for a day. Once
 /// only — re-arming on every refresh would make the cooldown
@@ -6142,6 +6144,28 @@ fn refresh_on(
                     &instance.url,
                 ) {
                     report.skipped_out_of_scope += 1;
+                    // The record retargeted out of scope: its last
+                    // in-scope held stamp inputs no longer describe
+                    // watched content, so blank them — otherwise the
+                    // router would re-derive the recorded key from
+                    // stale inputs and route fix work for a
+                    // submission the queue no longer watches. The
+                    // other stored signals stay: the fresh snapshot
+                    // is never stored for an out-of-scope target.
+                    if let Some(stored) = record
+                        .signal_snapshot
+                        .as_ref()
+                        .and_then(|value| {
+                            serde_json::from_value::<SignalSnapshot>(value.clone()).ok()
+                        })
+                        .filter(|snapshot| snapshot.stamp_inputs.is_some())
+                    {
+                        let mut blanked = stored;
+                        blanked.stamp_inputs = None;
+                        if let Ok(json) = serde_json::to_value(&blanked) {
+                            queue.set_signal_snapshot(instance_alias, &record.reference, json);
+                        }
+                    }
                     continue;
                 }
             }
@@ -19392,6 +19416,60 @@ mod tests {
         let snapshot: SignalSnapshot =
             serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
         assert_eq!(snapshot.freshness, "");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn refresh_on_blanks_held_stamp_inputs_for_a_retargeted_record() {
+        // The record's stored snapshot holds stamp inputs for its
+        // in-scope target, but the server now shows the request
+        // retargeted out of scope: the fresh snapshot is not stored
+        // and the held inputs are blanked, so the router cannot
+        // route fix work on stale inputs. The other stored signals
+        // stay as the last in-scope read.
+        let mut config = test_config();
+        config.packages = vec!["devel:foo/foo".to_string()];
+        let retargeted = {
+            let mut pr = obs_pr_with_reviews(vec![]);
+            pr.target.repository = "home:alice/foo".to_string();
+            pr
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(retargeted))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let path = tmp_path("refresh-retarget-blanks-inputs");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        let mut stored = base_snapshot();
+        stored.stamp_inputs = Some(fixable_stamp_inputs("obs:123").0);
+        queue.set_signal_snapshot("default", "obs:123", serde_json::to_value(stored).unwrap());
+        queue.save(&live_run).unwrap();
+        let report = refresh_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            "test-token",
+            &mut queue,
+            &live_run,
+            1000,
+        );
+        assert_eq!(report.refreshed, 0);
+        assert_eq!(report.skipped_out_of_scope, 1);
+        // The stored snapshot keeps its last in-scope signals
+        // with the held inputs blanked.
+        let record = queue.find("default", "obs:123").unwrap();
+        let snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        assert_eq!(snapshot.freshness, "");
+        assert!(snapshot.stamp_inputs.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
