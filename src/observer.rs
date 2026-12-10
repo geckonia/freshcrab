@@ -830,6 +830,15 @@ impl Observer {
     /// changes nothing but degrading the observer. A degraded
     /// observer refuses before touching the reservation, like
     /// `check` and `record_spend`.
+    ///
+    /// A reservation whose lease has run out is committed the
+    /// same way, not errored: the unit ran, the tokens are spent,
+    /// and the ledger must say so. The spend is recorded against
+    /// the reservation's client and model, the lease expiry is
+    /// logged with the unit, and the recorded cost is returned.
+    /// Only a reservation that never existed, or was already
+    /// committed or released, still errors with "no such
+    /// reservation".
     pub fn commit(
         &mut self,
         reservation_id: u64,
@@ -846,13 +855,22 @@ impl Observer {
         // them.
         let ledger_before = self.ledger.clone();
         let reservations_before = self.reservations.clone();
-        self.prune_expired_reservations();
-        let Some(reservation) = self
+        // Find the reservation before pruning: a lease that ran
+        // out while the unit worked still names the client and
+        // model to bill, and the prune below would drop it before
+        // the spend is recorded.
+        let found = self
             .reservations
             .iter()
             .find(|r| r.id == reservation_id)
-            .cloned()
-        else {
+            .cloned();
+        let now = now_unix();
+        let expired = match &found {
+            Some(reservation) => reservation.is_expired(now),
+            None => false,
+        };
+        self.prune_expired_reservations();
+        let Some(reservation) = found else {
             self.ledger = ledger_before;
             self.reservations = reservations_before;
             return Err(BudgetError(format!(
@@ -877,6 +895,26 @@ impl Observer {
             self.ledger = ledger_before;
             self.reservations = reservations_before;
             return Err(error);
+        }
+        if expired {
+            // The lease ran out while the unit worked: the spend
+            // is recorded, not lost. The reservation's job was
+            // the pre-check, and the ledger must say what the lab
+            // paid. The dispatcher passes the estimate as the
+            // actual spend today (the metering seam), so recording
+            // `actual` records the estimate. The prune above
+            // already dropped the hold, so there is nothing left
+            // to release.
+            eprintln!(
+                "budget reservation {} expired after {}s (lease {}s); recorded {} micro-dollars of spend for {} model {}",
+                reservation.id,
+                now.saturating_sub(reservation.created_secs),
+                RESERVATION_TTL_SECS,
+                cost,
+                reservation.client.name(),
+                reservation.model
+            );
+            return Ok(cost);
         }
         if let Some(position) = self
             .reservations
@@ -1971,6 +2009,99 @@ mod tests {
             .is_err());
         assert_eq!(observer.reserved(), (100, 100));
         assert_eq!(observer.spent_today(), (0, 0));
+    }
+
+    #[test]
+    fn commit_records_the_spend_when_the_reservation_expired() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        assert_eq!(observer.reserved(), (10, 10));
+        // Age the reservation past the 1-hour lease, as a unit
+        // that ran long would: the commit must record the spend
+        // instead of erroring, and the batch continues.
+        let aged = observer
+            .reservations
+            .iter_mut()
+            .find(|r| r.id == reservation.id)
+            .expect("reservation just granted");
+        aged.created_secs = now_unix().saturating_sub(RESERVATION_TTL_SECS + 1);
+        // The dispatcher passes the estimate as the actual spend.
+        let cost = observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cost, 10);
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_this_month(), (10, 10));
+        assert!(observer.reservations.is_empty());
+    }
+
+    #[test]
+    fn commit_still_errors_for_a_reservation_that_never_existed() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let error = observer
+            .commit(
+                999,
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "budget error: no such reservation: 999");
+        assert_eq!(observer.spent_this_month(), (0, 0));
+    }
+
+    #[test]
+    fn commit_expired_reservation_logs_the_lease_expiry() {
+        // The visibility half, pinned on the bytes: there is no
+        // in-process stderr capture in std, so run the spend test
+        // above in a child process — the test binary itself — and
+        // assert its stderr carries the lease-expiry line. The child
+        // runs exactly one test (substring filter, unique name) with
+        // output uncaptured, so the line reaches its stderr.
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("commit_records_the_spend_when_the_reservation_expired")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "expiry test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("budget reservation 1 expired"),
+            "stderr was: {stderr}"
+        );
+        assert!(stderr.contains("(lease 3600s)"), "stderr was: {stderr}");
+        assert!(
+            stderr.contains("recorded 10 micro-dollars of spend for obs model test-model"),
+            "stderr was: {stderr}"
+        );
     }
 
     #[test]
