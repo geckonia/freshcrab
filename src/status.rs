@@ -3004,6 +3004,22 @@ mod tests {
     }
 
     #[test]
+    fn credential_ref_source_names_nothing_for_a_malformed_reference() {
+        // Missing parts, an empty forge, or an empty source name
+        // nothing: the row reads unknown instead of rendering a
+        // half-parsed reference.
+        assert_eq!(credential_ref_source(""), None);
+        assert_eq!(credential_ref_source("obs"), None);
+        assert_eq!(credential_ref_source("obs:default"), None);
+        assert_eq!(credential_ref_source(":default:GEECTL_OBS_USERNAME"), None);
+        assert_eq!(credential_ref_source("obs:default:"), None);
+        assert_eq!(
+            credential_ref_source("obs:default:GEECTL_OBS_USERNAME"),
+            Some(("obs", "GEECTL_OBS_USERNAME"))
+        );
+    }
+
+    #[test]
     fn orphaned_section_counts_per_missing_instance_with_sources() {
         // The orphan line per missing instance carries its orphan
         // count and the credential source its records name. A
@@ -3093,6 +3109,30 @@ mod tests {
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 
+    #[test]
+    fn orphaned_section_warns_on_an_unreadable_store() {
+        // A corrupt store warns in the view and the live view
+        // still renders: a broken store must not take the live
+        // view down with it.
+        let path = missing_queue_path();
+        std::fs::write(&path, "not json").unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(view.contains("no scannable instances"), "view was: {view}");
+        assert!(
+            view.contains("warning: orphaned unreadable:"),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A canned store holding a last-cycle dispatch record:
     /// two dispatched and one skipped on obs/default, one skipped
     /// on obs/other, at epoch 0.
@@ -3129,6 +3169,13 @@ mod tests {
     #[test]
     fn format_cycle_time_passes_through_an_unparsable_value() {
         assert_eq!(format_cycle_time("not a time"), "not a time");
+    }
+
+    #[test]
+    fn format_cycle_time_passes_through_an_out_of_range_value() {
+        // An integer that parses but is no real time (past year
+        // 9999) renders as-is, like any other unparsable value.
+        assert_eq!(format_cycle_time("253402300800"), "253402300800");
     }
 
     #[test]
