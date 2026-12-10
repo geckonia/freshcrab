@@ -11,6 +11,15 @@
 # version instead, so an edited file in the PR never runs with the
 # secret. The paths filter still gates the trigger.
 #
+# GitHub blocks pull_request_target by default in public repositories,
+# so this trigger needs a repo Actions event policy allowlisting it
+# for this file ("Allow pull_request_target for lockfile-refresh token
+# check", repo Settings > Actions > Policies). Without the policy
+# every run ends in startup_failure with zero jobs — a platform block,
+# not a workflow file problem. The allowlist stays safe because this
+# workflow runs no pull request code: it checks out the base branch
+# explicitly, never the PR head.
+#
 # Advisory only, never a required check: this workflow runs solely on
 # pull_request_target events whose paths touch the two workflow files,
 # so on any other PR it never reports at all.
