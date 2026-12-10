@@ -738,7 +738,8 @@ impl Observer {
             if month_tokens > cap {
                 return Ok(BudgetDecision::BudgetExhausted {
                     reason: format!(
-                        "month token budget spent: {month_tokens} of {cap} tokens accounted for"
+                        "month token budget spent: {month_tokens} of {cap} tokens accounted for (overshoot {} tokens)",
+                        month_tokens - cap
                     ),
                 });
             }
@@ -747,7 +748,8 @@ impl Observer {
             if month_micros > cap {
                 return Ok(BudgetDecision::BudgetExhausted {
                     reason: format!(
-                        "month money budget spent: {month_micros} of {cap} micro-dollars accounted for"
+                        "month money budget spent: {month_micros} of {cap} micro-dollars accounted for (overshoot {} micro-dollars)",
+                        month_micros - cap
                     ),
                 });
             }
@@ -839,6 +841,11 @@ impl Observer {
     /// Only a reservation that never existed, or was already
     /// committed or released, still errors with "no such
     /// reservation".
+    ///
+    /// When the recorded spend passes the reservation's estimate
+    /// or the month cap, the overshoot is logged with the amounts
+    /// — the commit itself still succeeds; the log is the
+    /// surfacing, not a refusal.
     pub fn commit(
         &mut self,
         reservation_id: u64,
@@ -896,6 +903,12 @@ impl Observer {
             self.reservations = reservations_before;
             return Err(error);
         }
+        // The spend is recorded and persisted: surface it when it
+        // passes the reservation's estimate or the month cap. A
+        // failed record or save rolled back above, so there is
+        // nothing to surface for those; this runs for the
+        // expired-lease path too, since its spend is recorded.
+        self.log_commit_overshoot(&reservation, actual, cost);
         if expired {
             // The lease ran out while the unit worked: the spend
             // is recorded, not lost. The reservation's job was
@@ -924,6 +937,48 @@ impl Observer {
             self.reservations.remove(position);
         }
         Ok(cost)
+    }
+
+    /// Log when the spend this commit just recorded passes the
+    /// reservation's estimate or the month cap, naming how far
+    /// past each bound it stands. The commit already succeeded —
+    /// the log is the surfacing, not a refusal. Silent when
+    /// nothing overran.
+    fn log_commit_overshoot(&self, reservation: &Reservation, actual: TokenUsage, cost: u64) {
+        let mut parts: Vec<String> = Vec::new();
+        if actual.total() > reservation.estimate.total() || cost > reservation.estimate_micros {
+            parts.push(format!(
+                "actual {} tokens ({} micro-dollars) passed the reservation estimate of {} tokens ({} micro-dollars)",
+                actual.total(),
+                cost,
+                reservation.estimate.total(),
+                reservation.estimate_micros
+            ));
+        }
+        let (month_tokens, month_micros) = self.spent_this_month();
+        if let Some(cap) = self.settings.token_cap {
+            if month_tokens > cap {
+                parts.push(format!(
+                    "month token spend {month_tokens} passed the cap of {cap} tokens by {}",
+                    month_tokens - cap
+                ));
+            }
+        }
+        if let Some(cap) = self.settings.money_cap_micros {
+            if month_micros > cap {
+                parts.push(format!(
+                    "month money spend {month_micros} passed the cap of {cap} micro-dollars by {}",
+                    month_micros - cap
+                ));
+            }
+        }
+        if !parts.is_empty() {
+            eprintln!(
+                "budget overshoot on commit for reservation {}: {}",
+                reservation.id,
+                parts.join("; ")
+            );
+        }
     }
 
     /// Release a reservation without recording spend (the action
@@ -2101,6 +2156,308 @@ mod tests {
         assert!(
             stderr.contains("recorded 10 micro-dollars of spend for obs model test-model"),
             "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
+    fn commit_records_actual_spend_above_the_estimate() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        // The unit spent twice its estimate; the commit records
+        // the actual spend, and the overshoot is logged.
+        let cost = observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 20,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cost, 20);
+        assert_eq!(observer.spent_this_month(), (20, 20));
+    }
+
+    #[test]
+    fn commit_overshoot_line_names_the_estimate_overrun() {
+        // No in-process stderr capture in std: run the spend test
+        // above in a child process — the test binary itself — and
+        // assert its stderr carries the overshoot line.
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("commit_records_actual_spend_above_the_estimate")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "spend test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("budget overshoot on commit for reservation 1:"),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "actual 20 tokens (20 micro-dollars) passed the reservation estimate of 10 tokens (10 micro-dollars)"
+            ),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            !stderr.contains("month token spend"),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            !stderr.contains("month money spend"),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
+    fn commit_records_spend_past_the_month_token_cap() {
+        let dir = tmpdir();
+        // Token cap 15: an estimate of 1 still fits the daily
+        // allowance at check time, but the unit's actual 20
+        // pushes the month to 20, past the cap.
+        let mut observer = observer_in(dir.path(), settings(15, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        let cost = observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 20,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cost, 20);
+        assert_eq!(observer.spent_this_month(), (20, 20));
+    }
+
+    #[test]
+    fn commit_overshoot_line_names_the_month_token_overrun() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("commit_records_spend_past_the_month_token_cap")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "spend test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("budget overshoot on commit for reservation 1:"),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains("month token spend 20 passed the cap of 15 tokens by 5"),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
+    fn commit_records_spend_past_the_month_money_cap() {
+        let dir = tmpdir();
+        // Money cap 15 micros: an estimate of 1 still fits the
+        // daily allowance at check time, but the unit's actual 20
+        // costs 20 micros, past the cap.
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 15));
+        let dry = DryRun::new(false);
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        let cost = observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 20,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cost, 20);
+        assert_eq!(observer.spent_this_month(), (20, 20));
+    }
+
+    #[test]
+    fn commit_overshoot_line_names_the_month_money_overrun() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("commit_records_spend_past_the_month_money_cap")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "spend test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("budget overshoot on commit for reservation 1:"),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains("month money spend 20 passed the cap of 15 micro-dollars by 5"),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
+    fn commit_within_estimate_and_cap_logs_nothing() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        let cost = observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cost, 10);
+        assert_eq!(observer.spent_this_month(), (10, 10));
+    }
+
+    #[test]
+    fn commit_within_estimate_and_cap_logs_no_overshoot() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("commit_within_estimate_and_cap_logs_nothing")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "spend test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("budget overshoot"), "stderr was: {stderr}");
+    }
+
+    #[test]
+    fn check_token_exhaustion_reason_names_the_overshoot() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(15, u64::MAX / 2));
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::BudgetExhausted { reason } = decision else {
+            panic!("expected BudgetExhausted, got {decision:?}");
+        };
+        assert!(
+            reason.contains(
+                "month token budget spent: 20 of 15 tokens accounted for (overshoot 5 tokens)"
+            ),
+            "reason was: {reason}"
+        );
+    }
+
+    #[test]
+    fn check_money_exhaustion_reason_names_the_overshoot() {
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(u64::MAX / 2, 15));
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::BudgetExhausted { reason } = decision else {
+            panic!("expected BudgetExhausted, got {decision:?}");
+        };
+        assert!(
+            reason.contains("month money budget spent: 20 of 15 micro-dollars accounted for (overshoot 5 micro-dollars)"),
+            "reason was: {reason}"
         );
     }
 
