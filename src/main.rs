@@ -912,15 +912,12 @@ fn main() -> ExitCode {
                         eprintln!("{e}");
                         return ExitCode::from(1);
                     }
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "target": target,
-                            "store": "queue",
-                            "step": step,
-                            "instance": updater_instance,
-                            "dry_run": dry_run.enabled(),
-                        })
+                    print_heartbeat_report(
+                        &target,
+                        "queue",
+                        &step,
+                        &dry_run,
+                        Some(&updater_instance),
                     );
                     return ExitCode::from(0);
                 }
@@ -977,15 +974,7 @@ fn main() -> ExitCode {
                     eprintln!("{e}");
                     return ExitCode::from(1);
                 }
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "target": target,
-                        "store": "review",
-                        "step": step,
-                        "dry_run": dry_run.enabled(),
-                    })
-                );
+                print_heartbeat_report(&target, "review", &step, &dry_run, None);
                 return ExitCode::from(0);
             }
             Err(e) => {
@@ -1132,6 +1121,35 @@ fn main() -> ExitCode {
 /// or a paused pipeline (the kill switch prints an empty report).
 /// Status needs only this client; the pipeline builds it after the
 /// kill-switch check.
+/// Print the heartbeat report line: the target, which store
+/// the report landed in, the step, and the dry-run mode. The
+/// instance is the entry the report landed on; the review path
+/// carries none, so the field is omitted there.
+fn print_heartbeat_report(
+    target: &str,
+    store: &str,
+    step: &Option<String>,
+    dry_run: &freshcrab::dry_run::DryRun,
+    instance: Option<&str>,
+) {
+    let report = match instance {
+        Some(instance) => serde_json::json!({
+            "target": target,
+            "store": store,
+            "step": step,
+            "instance": instance,
+            "dry_run": dry_run.enabled(),
+        }),
+        None => serde_json::json!({
+            "target": target,
+            "store": store,
+            "step": step,
+            "dry_run": dry_run.enabled(),
+        }),
+    };
+    println!("{report}");
+}
+
 fn build_geectl_http() -> Result<geectl::http::UreqClient, geectl::error::GeectlError> {
     geectl::http::UreqClient::new(geectl::http::Timeout::default())
 }
