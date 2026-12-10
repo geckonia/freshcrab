@@ -7262,20 +7262,25 @@ pub struct FixWorkRouteReport {
 /// re-derives which finding was graded by re-reviewing the
 /// pinned content.
 /// Whether the record's stamp key re-validates against the
-/// snapshot's held inputs (issue #210 item 1): true for a
-/// non-OBS record — the check is the OBS stamp-key
-/// re-validation, and a Gitea record holds no inputs (the daemon
-/// lists no trees) while its binding already covers the key's
-/// moving parts — and for an OBS record only when the snapshot
-/// holds inputs and the key they re-derive equals the recorded
+/// snapshot's held inputs (issue #210 item 1): true for a Gitea
+/// record — the check is the OBS stamp-key re-validation, and a
+/// Gitea record holds no inputs (the daemon lists no trees) while
+/// its binding already covers the key's moving parts — and for an
+/// OBS record only when the snapshot holds inputs and the key they
+/// re-derive equals the recorded
 /// key. No held inputs is a deferral because the key cannot be
 /// re-derived, never a route; a key that differs is a deferral
 /// because the request's actions or the target files moved since
 /// the grade without moving the binding, so the graded content is
-/// no longer what the server holds.
+/// no longer what the server holds. A record on any other
+/// backend defers: its binding is not the OBS re-validation, so
+/// no key is trusted unvalidated.
 fn stamp_key_revalidates(record: &ReviewRecord) -> bool {
-    if record.backend != "obs" {
+    if record.backend == "gitea" {
         return true;
+    }
+    if record.backend != "obs" {
+        return false;
     }
     let Some(inputs) = record
         .signal_snapshot
@@ -13562,6 +13567,36 @@ mod tests {
         assert_eq!(report.deferred, 0);
         assert_eq!(report.skipped, 0);
         assert!(store.find_for("foo", "default").is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn route_hotfix_fix_work_defers_an_unknown_backend_record() {
+        // The re-validation bypass is Gitea only: a record on a
+        // backend that is neither OBS nor Gitea holds no inputs
+        // the router can re-derive from, so its fix work defers
+        // rather than routing on an unvalidated key.
+        let path = tmp_path("fix-work-defers-unknown-backend");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = fixable_record("obs:42", "foo");
+        record.backend = "other".to_string();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.stamp_inputs = None;
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        drop(store);
+
+        let mut store = Queue::open(&path).unwrap();
+        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        assert_eq!(report.routed, 0);
+        assert_eq!(report.already_routed, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(store.find("foo").is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
