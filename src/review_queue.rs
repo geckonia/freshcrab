@@ -7901,10 +7901,10 @@ impl ActionBudget {
     /// the kind acts past the canary the gate is open for the
     /// rest of the day: verification is once per day, not every
     /// run, so a canary record's lifecycle after it verifies
-    /// (merge, close) never re-pauses the kind. An adoption can
-    /// push the count past the canary the same way: the adopted
-    /// action is server-confirmed, so the gate opens on it too.
-    /// A canary size of zero means no canary: the kind never
+    /// (merge, close) never re-pauses the kind. The count cannot
+    /// pass the canary without verification: the arms never
+    /// record an adoption while the kind's canary is pending. A
+    /// canary size of zero means no canary: the kind never
     /// pauses on it. The count comes from the queue's action
     /// history, like the per-day cap.
     pub fn canary_outstanding(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
@@ -7921,7 +7921,10 @@ impl ActionBudget {
     /// verification re-read marks its own records verified. An
     /// arm with no canary record of the kind neither verifies
     /// nor unblocks: only a holding arm's pass sets its key, so
-    /// a vacuous pass can never mark the kind verified.
+    /// a vacuous pass can never mark the kind verified. The
+    /// count cannot pass the canary unverified either: the arms
+    /// never record an adoption while the kind's canary is
+    /// pending, so the only way past it is a verified spend.
     pub fn canary_pending(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
         if !self.canary_outstanding(kind, queue) {
             return false;
@@ -8133,32 +8136,37 @@ fn verify_canary(
     if actions.is_empty() {
         return;
     }
-    let mut verified = true;
+    let mut failed: Option<&CanaryAction> = None;
     for action in &actions {
         if !verify_canary_action(source, kind, queue, action, acting, ruleset, freshness) {
-            verified = false;
+            failed = Some(action);
             break;
         }
     }
+    let verified = failed.is_none();
     budget.set_canary_verified(kind, alias, backend.as_str(), verified);
-    if !verified {
+    if let Some(action) = failed {
         eprintln!(
-            "warning: {} canary on {alias} did not verify; pausing {} actions until it does",
+            "warning: {} canary on {alias} did not verify (record {} action {}); pausing {} actions until it does",
             kind.name(),
+            action.reference,
+            action.id,
             kind.name()
         );
     }
 }
 
 /// True when one canary action verifies against the server: the
-/// record is not escalated, the pull request still reads as Open
-/// with the recorded binding, and the server shows the action
-/// with the identity the acting arm recorded. A failed read
-/// fails closed. A closed or merged request does not verify: the
-/// re-read must show no new review state since the action
-/// landed. A record that reached terminal verifies only through
-/// the same re-read: terminal covers a submission gone from the
-/// server, whose id no longer exists, as well as a merged one.
+/// record is not escalated, the pull request still reads with
+/// the recorded binding, and the server shows the action with
+/// the identity the acting arm recorded. A failed read fails
+/// closed. A merged request verifies: the write landed and the
+/// item completed, so a merge never pauses the kind. A closed
+/// (declined) request does not verify: the item was rejected,
+/// which is new review state since the action landed. A record
+/// that reached terminal verifies only through the same re-read:
+/// terminal covers a submission gone from the server, whose id
+/// no longer exists, as well as a merged one.
 fn verify_canary_action(
     source: &dyn PullRequestSource,
     kind: ReviewActionKind,
@@ -8180,7 +8188,7 @@ fn verify_canary_action(
     let Ok(fresh) = source.show(&reference) else {
         return false;
     };
-    if fresh.status != PullRequestStatus::Open {
+    if fresh.status != PullRequestStatus::Open && fresh.status != PullRequestStatus::Merged {
         return false;
     }
     let Some(binding) = &record.binding else {
@@ -8201,13 +8209,17 @@ fn verify_canary_action(
             // The recorded id is the reviewer's server-side name
             // plus the head it was pinned to (`review_action_id`):
             // no server review id is carried on a review. The
-            // review must be by that reviewer, on the recorded
-            // head, and carrying the body the record's snapshot
-            // classifies to — the same three checks the arm's own
-            // post-read and adoption apply. A head without a `@`
-            // separator means the review was recorded without a
-            // pinned head, and the head check is vacuous, like
-            // the arm's own `head_ok`.
+            // review must be by that reviewer on the recorded
+            // head. The body is not re-checked: the arm's own
+            // post-read verified it against the snapshot at
+            // record time, and the landing itself flips the
+            // snapshot's review state — the daemon's own review
+            // maps into it on the next refresh — so a body
+            // recomputed a run later systematically mismatches
+            // the landed one. A head without a `@` separator
+            // means the review was recorded without a pinned
+            // head, and the head check is vacuous, like the
+            // arm's own `head_ok`.
             let (reviewer, head) = action
                 .id
                 .split_once('@')
@@ -8219,29 +8231,8 @@ fn verify_canary_action(
                     return false;
                 }
             }
-            let Some(stored) = &record.signal_snapshot else {
-                return false;
-            };
-            let Ok(snapshot) = serde_json::from_value::<SignalSnapshot>(stored.clone()) else {
-                return false;
-            };
-            if let Some(token) = freshness {
-                if snapshot.freshness != token {
-                    return false;
-                }
-            }
-            let verdict = classify(ruleset, &snapshot);
-            if verdict.action != "request-changes"
-                || verdict.tier != record.tier
-                || verdict.rule.as_deref() != record.matched_rule.as_deref()
-            {
-                return false;
-            }
-            let body = triage_comment_body(&snapshot, &verdict);
             fresh.reviews.iter().any(|r| {
-                r.state == OpinionState::ChangesRequested
-                    && reviewer_names(&r.reviewer, reviewer)
-                    && r.comment == body
+                r.state == OpinionState::ChangesRequested && reviewer_names(&r.reviewer, reviewer)
             })
         }
         ReviewActionKind::FollowUp => {
@@ -9026,22 +9017,31 @@ pub fn comment_on(
         // posts the deterministic body first would suppress ours.
         // An unresolvable acting identity never adopts: the
         // comment is posted instead.
-        if let Some(existing) = server_comments.iter().find(|c| {
-            c.body == body
-                && c.body.starts_with("freshcrab triage: ")
-                && c.parent_id.is_none()
-                && c.diff_target.is_none()
-                && acting.as_deref().is_some_and(|login| c.author == login)
-        }) {
-            queue.record_action(
-                instance_alias,
-                &record.reference,
-                "comment",
-                &existing.id.to_string(),
-                &fingerprint,
-            );
-            report.skipped_adopted += 1;
-            continue;
+        // Canary (gap 9 leaf 3): never record an adoption while
+        // the kind's canary is pending — an adopted action counts
+        // toward the day's total, so recording one while the
+        // canary is outstanding would push the count past it and
+        // open the gate without any verification. The adoption
+        // is deferred to the next run; the record below is
+        // skipped by the budget check instead.
+        if !budget.canary_pending(ReviewActionKind::Comment, queue) {
+            if let Some(existing) = server_comments.iter().find(|c| {
+                c.body == body
+                    && c.body.starts_with("freshcrab triage: ")
+                    && c.parent_id.is_none()
+                    && c.diff_target.is_none()
+                    && acting.as_deref().is_some_and(|login| c.author == login)
+            }) {
+                queue.record_action(
+                    instance_alias,
+                    &record.reference,
+                    "comment",
+                    &existing.id.to_string(),
+                    &fingerprint,
+                );
+                report.skipped_adopted += 1;
+                continue;
+            }
         }
         // Take the assignment lock before the server act: the
         // reviewer owns the record while it posts, and a record
@@ -9633,7 +9633,15 @@ pub fn request_changes_on(
                 }
                 None => false,
             };
-            if adopted {
+            // Canary (gap 9 leaf 3): never record an adoption
+            // while the kind's canary is pending — an adopted
+            // action counts toward the day's total, so recording
+            // one while the canary is outstanding would push the
+            // count past it and open the gate without any
+            // verification. The record is skipped either way
+            // (already requested on the server); only the
+            // recording is deferred to the next run.
+            if adopted && !budget.canary_pending(ReviewActionKind::RequestChanges, queue) {
                 let reviewer = asked_reviewer_for(backend, acting.as_deref().unwrap_or_default());
                 queue.record_action(
                     instance_alias,
@@ -10499,22 +10507,32 @@ pub fn accept_trivial_on(
                     continue;
                 }
             };
-            if let Some(existing) = server_comments.iter().find(|c| {
-                c.body.starts_with(&body)
-                    && c.body.starts_with("freshcrab triage: ")
-                    && c.parent_id.is_none()
-                    && c.diff_target.is_none()
-                    && acting.as_deref().is_some_and(|login| c.author == login)
-            }) {
-                queue.record_action(
-                    instance_alias,
-                    &record.reference,
-                    "comment",
-                    &existing.id.to_string(),
-                    &fingerprint,
-                );
-                adopted = true;
-                report.skipped_adopted += 1;
+            // Canary (gap 9 leaf 3): never record an adoption
+            // while the kind's canary is pending — an adopted
+            // action counts toward the day's total, so recording
+            // one while the canary is outstanding would push the
+            // count past it and open the gate without any
+            // verification. The adoption is deferred to the next
+            // run; the record below is skipped by the budget
+            // check instead.
+            if !budget.canary_pending(ReviewActionKind::Comment, queue) {
+                if let Some(existing) = server_comments.iter().find(|c| {
+                    c.body.starts_with(&body)
+                        && c.body.starts_with("freshcrab triage: ")
+                        && c.parent_id.is_none()
+                        && c.diff_target.is_none()
+                        && acting.as_deref().is_some_and(|login| c.author == login)
+                }) {
+                    queue.record_action(
+                        instance_alias,
+                        &record.reference,
+                        "comment",
+                        &existing.id.to_string(),
+                        &fingerprint,
+                    );
+                    adopted = true;
+                    report.skipped_adopted += 1;
+                }
             }
         }
         // Take the assignment lock before the server act: the
@@ -21357,10 +21375,11 @@ mod tests {
     #[test]
     fn verify_canary_request_changes_checks_the_review() {
         // The canary verification for request-changes (gap 9 leaf
-        // 3): the recorded review — reviewer plus pinned head plus
-        // the body the record's snapshot classifies to — must be
-        // visible on the server as changes-requested, or the kind
-        // stays paused.
+        // 3): the recorded review — reviewer plus pinned head —
+        // must be visible on the server as changes-requested, or
+        // the kind stays paused. The body is not re-checked: the
+        // arm's post-read verified it at record time, and the
+        // landing itself flips the snapshot's review state.
         let path = tmp_path("canary-verify-request-changes");
         let live_run = live();
         let config = Config {
@@ -21370,8 +21389,6 @@ mod tests {
         let budget = ActionBudget::from_config(&config);
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let snapshot = base_snapshot();
-        let body = triage_comment_body(&snapshot, &classify(&ruleset, &snapshot));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         assert!(queue.record_action(
@@ -21385,15 +21402,10 @@ mod tests {
         let acting = Some("freshcrab".to_string());
         let source = FakeSource::new(vec![]).with_show(
             "obs:123",
-            Ok(obs_pr_with_reviews(vec![ReviewOpinion {
-                reviewer: "user freshcrab".to_string(),
-                team_id: None,
-                group: None,
-                event_id: None,
-                state: OpinionState::ChangesRequested,
-                comment: body,
-                when: None,
-            }])),
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::ChangesRequested,
+            )])),
         );
         assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
         verify_canary(
@@ -21428,8 +21440,6 @@ mod tests {
         let budget = ActionBudget::from_config(&config);
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let snapshot = base_snapshot();
-        let body = triage_comment_body(&snapshot, &classify(&ruleset, &snapshot));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         assert!(queue.record_action(
@@ -21441,15 +21451,10 @@ mod tests {
         ));
         queue.save(&live_run).unwrap();
         let acting = Some("freshcrab".to_string());
-        let mut pr = obs_pr_with_reviews(vec![ReviewOpinion {
-            reviewer: "user freshcrab".to_string(),
-            team_id: None,
-            group: None,
-            event_id: None,
-            state: OpinionState::ChangesRequested,
-            comment: body,
-            when: None,
-        }]);
+        let mut pr = obs_pr_with_reviews(vec![review_opinion(
+            "user freshcrab",
+            OpinionState::ChangesRequested,
+        )]);
         pr.source.commit = Some("newhead".to_string());
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
         assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
@@ -21598,6 +21603,110 @@ mod tests {
             &acting,
             &ruleset,
             None,
+        );
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_verifies_with_a_matching_freshness_token() {
+        // The freshness gate in the follow-up verification: a
+        // token matching the record's snapshot verifies, so the
+        // gate is exercised in the pass direction, not only with
+        // no token at all. The fingerprint is unchanged by the
+        // token: the fingerprint scrubs freshness out.
+        let path = tmp_path("canary-verify-follow-up-fresh");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut snapshot = trivial_snapshot();
+        snapshot.freshness = "tok".to_string();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(snapshot).unwrap(),
+        );
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::FollowUp,
+            &acting,
+            &ruleset,
+            Some("tok"),
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_stays_paused_on_a_stale_freshness_token() {
+        // The same canary, but the freshness token does not match
+        // the record's snapshot: the snapshot is stale, so the
+        // kind stays paused — a stale snapshot never verifies.
+        let path = tmp_path("canary-verify-follow-up-stale");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut snapshot = trivial_snapshot();
+        snapshot.freshness = "tok".to_string();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(snapshot).unwrap(),
+        );
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::FollowUp,
+            &acting,
+            &ruleset,
+            Some("other"),
         );
         assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
         assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
