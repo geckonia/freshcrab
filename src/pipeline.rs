@@ -950,7 +950,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (comment cap {}/run, {}/day)",
+                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (comment cap {}/run, {}/day; total cap {}/run, {}/day)",
                 report.posted,
                 report.skipped_unchanged,
                 report.skipped_adopted,
@@ -961,7 +961,9 @@ pub fn run_pipeline_once(
                 report.canary_stopped,
                 report.failed,
                 action_budget.per_kind_run_limit(ReviewActionKind::Comment),
-                action_budget.per_kind_day_limit(ReviewActionKind::Comment)
+                action_budget.per_kind_day_limit(ReviewActionKind::Comment),
+                action_budget.per_run_limit(),
+                action_budget.per_day_limit()
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -1022,7 +1024,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (request-changes cap {}/run, {}/day)",
+                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (request-changes cap {}/run, {}/day; total cap {}/run, {}/day)",
                 report.requested,
                 report.skipped_unchanged,
                 report.skipped_already_requested,
@@ -1033,7 +1035,9 @@ pub fn run_pipeline_once(
                 report.canary_stopped,
                 report.failed,
                 action_budget.per_kind_run_limit(ReviewActionKind::RequestChanges),
-                action_budget.per_kind_day_limit(ReviewActionKind::RequestChanges)
+                action_budget.per_kind_day_limit(ReviewActionKind::RequestChanges),
+                action_budget.per_run_limit(),
+                action_budget.per_day_limit()
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -1091,7 +1095,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (comment cap {}/run, {}/day)",
+                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (comment cap {}/run, {}/day; total cap {}/run, {}/day)",
                 report.graces_started,
                 report.posted,
                 report.skipped_unchanged,
@@ -1104,7 +1108,9 @@ pub fn run_pipeline_once(
                 report.canary_stopped,
                 report.failed,
                 action_budget.per_kind_run_limit(ReviewActionKind::Comment),
-                action_budget.per_kind_day_limit(ReviewActionKind::Comment)
+                action_budget.per_kind_day_limit(ReviewActionKind::Comment),
+                action_budget.per_run_limit(),
+                action_budget.per_day_limit()
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -1158,7 +1164,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} skipped, {} not refreshed, {} escalated, {} cap-stopped, {} canary-stopped, {} failed (follow-up cap {}/run, {}/day)",
+                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} skipped, {} not refreshed, {} escalated, {} cap-stopped, {} canary-stopped, {} failed (follow-up cap {}/run, {}/day; total cap {}/run, {}/day)",
                 report.followed_up,
                 report.skipped_unchanged,
                 report.awaiting_approval,
@@ -1170,7 +1176,9 @@ pub fn run_pipeline_once(
                 report.canary_stopped,
                 report.failed,
                 action_budget.per_kind_run_limit(ReviewActionKind::FollowUp),
-                action_budget.per_kind_day_limit(ReviewActionKind::FollowUp)
+                action_budget.per_kind_day_limit(ReviewActionKind::FollowUp),
+                action_budget.per_run_limit(),
+                action_budget.per_day_limit()
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
