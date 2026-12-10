@@ -445,17 +445,21 @@ impl Config {
         self.priority_override(handle).unwrap_or(default)
     }
 
-    /// The GitHub repo list for `host` (normalized): the default
-    /// host reads `github_repos`; any other host reads its own
+    /// The GitHub repo list for `host`: the default host reads
+    /// `github_repos`; any other host reads its own
     /// `github_repos_<HOST>` key, or nothing when the host carries
     /// no key — a host with no list polls nothing, and a repo
-    /// listed for one host is never returned for another.
+    /// listed for one host is never returned for another. The host
+    /// is normalized here, so an unnormalized default-host spelling
+    /// still reads `github_repos` instead of silently returning an
+    /// empty list.
     pub fn github_repos_for_host(&self, host: &str) -> &[String] {
+        let host = crate::sources::github::normalize_host(host);
         if host == crate::sources::github::DEFAULT_HOST {
             return &self.github_repos;
         }
         self.github_repos_by_host
-            .get(host)
+            .get(&host)
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -1737,8 +1741,9 @@ fn validate_github_repos(key: &str, repos: Vec<String>) -> Result<Vec<String>, C
 /// `github_repos`, never a suffixed key; a key for a host the
 /// `forges` list does not configure fails here, not as a list that
 /// silently polls nothing; two hosts spelling to one key fail here
-/// too. Each list validates exactly as `validate_github_repos`
-/// validates the single list.
+/// too. Two entries for one host spelled differently are one host,
+/// not a collision. Each list validates exactly as
+/// `validate_github_repos` validates the single list.
 fn validate_github_repos_by_host(
     map: &serde_yaml::Mapping,
     forges: &[ForgeEntry],
@@ -1755,9 +1760,16 @@ fn validate_github_repos_by_host(
         }
         let key = format!("github_repos_{}", crate::sources::host_suffix(&host));
         if let Some(first) = expected.insert(key.clone(), host.clone()) {
-            return Err(ConfigError(format!(
-                "hosts {first:?} and {host:?} spell the same github_repos key {key:?}"
-            )));
+            // Two forges entries normalizing to the same host are
+            // one host spelled twice, not a collision: the second
+            // spelling is dropped, first-seen wins (like `forges`
+            // duplicates). Only genuinely different hosts spelling
+            // to one key fail here.
+            if first != host {
+                return Err(ConfigError(format!(
+                    "hosts {first:?} and {host:?} spell the same github_repos key {key:?}"
+                )));
+            }
         }
     }
     // A suffixed key for the default host is a mistake: the default
@@ -2427,6 +2439,23 @@ mod tests {
             cfg.github_repos_for_host("github.com"),
             vec!["geckonia/freshcrab".to_string()]
         );
+        // An unnormalized default-host spelling still reads
+        // `github_repos`.
+        assert_eq!(
+            cfg.github_repos_for_host("https://GitHub.COM/"),
+            vec!["geckonia/freshcrab".to_string()]
+        );
+        // One host spelled twice (case, trailing slash) is one
+        // host, not a collision: the list loads and serves the
+        // normalized host.
+        let same_host = load_config_text(
+            "forges:\n  - github:GHE.EXAMPLE.COM\n  - github:ghe.example.com/\ngithub_repos_GHE_EXAMPLE_COM:\n  - geckonia/other\n",
+        )
+        .unwrap();
+        assert_eq!(
+            same_host.github_repos_for_host("ghe.example.com"),
+            vec!["geckonia/other".to_string()]
+        );
         // A padded entry is stored trimmed, and a duplicate is
         // dropped, first-seen wins — the same rule as the single
         // list.
@@ -2479,8 +2508,16 @@ mod tests {
             )
             .is_err()
         );
-        // Any other unknown key still fails.
-        assert!(load_config_text("github_repos_FOO: geckonia/other\n").is_err());
+        // Any other unknown key still fails: the forges list is
+        // present, so the failure is the unknown key, not the
+        // missing forges list.
+        let err = load_config_text("forges:\n  - github\ngithub_repos_FOO: geckonia/other\n")
+            .unwrap_err();
+        assert!(
+            err.0.contains("names no configured GitHub host"),
+            "unexpected error: {}",
+            err.0
+        );
     }
 
     #[test]
