@@ -573,6 +573,32 @@ fn file_pending_filing(
     if let Some(reason) = malformed_filing_reason(entry, filing) {
         return FileOutcome::Fatal { reason };
     }
+    // Take the filing lock BEFORE the re-checks: a filing on an
+    // entry held by another executor predates the owner run and
+    // must not reach the submitter while the owner may file it
+    // too — and the re-checks below can return Retryable
+    // (WaitNits, a tree re-read error, a stranded/landed re-check
+    // error), whose arm records a retry backoff via
+    // `record_pending_filing_for`, which unconditionally clears
+    // the entry lock and preserves the backoff for the owner's
+    // fresh filing. Taking the lock first makes a lock-held entry
+    // return Skipped before any Retryable can be produced; the
+    // owner rebuilds the filing when its worker hands one over.
+    // Every early return below releases the lock it took (the
+    // post-file epilogue already does for the dispatch outcomes);
+    // a crash between take and release leaves a submitter lock
+    // with no intent, which reclaim returns to pending.
+    if let Err(err) = queue.lock_entry_for(
+        &entry.package,
+        &entry.instance,
+        SUBMITTER_LOCK_OWNER,
+        now_unix(),
+        dry_run,
+    ) {
+        return FileOutcome::Skipped {
+            reason: format!("cannot take the filing lock for {}: {err}", entry.package),
+        };
+    }
     // The exact-tree check: the entry's gate stamp exists, names
     // the filing's tree, and carries a GREEN build + PASS review —
     // and the branch tree as it stands now still hashes to the
@@ -581,12 +607,15 @@ fn file_pending_filing(
     match stamp_proves_tree(gateway, entry, filing) {
         Ok(StampProof::Proved) => {}
         Ok(StampProof::Unproved(reason)) => {
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             return FileOutcome::Stale(reason);
         }
         Ok(StampProof::WaitNits(reason)) => {
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             return FileOutcome::Retryable { reason };
         }
         Ok(StampProof::NoGo(reason)) => {
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             return FileOutcome::Fatal { reason };
         }
         Err(err) => {
@@ -599,6 +628,7 @@ fn file_pending_filing(
                 } else {
                     "OBS"
                 };
+                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
                 return FileOutcome::AuthFailed { forge };
             }
             if err.kind() == ErrorKind::NotFound {
@@ -606,8 +636,10 @@ fn file_pending_filing(
                 // fork branch): the filing is stale, not retryable
                 // — the worker rebuilds it next cycle instead of
                 // deferring it hourly forever.
+                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
                 return FileOutcome::Stale(format!("the branch tree is gone: {err}"));
             }
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             return FileOutcome::Retryable {
                 reason: format!(
                     "cannot re-read the branch tree for {}: {err}",
@@ -627,11 +659,16 @@ fn file_pending_filing(
     // like a moved tree.
     match stranded_or_landed(queue, gateway, entry, acting_login, filing_instance) {
         Ok(None) => {}
-        Ok(Some(reason)) => return FileOutcome::Stale(reason),
+        Ok(Some(reason)) => {
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            return FileOutcome::Stale(reason);
+        }
         Err(err) => {
             if is_auth_error(&err) {
+                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
                 return FileOutcome::AuthFailed { forge: "OBS" };
             }
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             return FileOutcome::Retryable {
                 reason: format!(
                     "cannot re-check the stranded/landed legs for {}: {err}",
@@ -641,26 +678,12 @@ fn file_pending_filing(
         }
     }
     // No write without a durable intent (gap 8 leaf 6): the
-    // re-checks above passed, so the POST is next. Take the filing
-    // lock, record the intent, and persist it — a crash after the
-    // POST then leaves a parked entry the next run escalates
-    // instead of re-filing (see `Queue::reclaim_stale`). A lock
-    // the submitter cannot take means the entry is held
-    // elsewhere: skip it without recording anything — the owner
-    // rebuilds the filing when its worker hands one over, and a
-    // recorded backoff would drop the owner's lock. The filing
-    // never goes out without the intent.
-    if let Err(err) = queue.lock_entry_for(
-        &entry.package,
-        &entry.instance,
-        SUBMITTER_LOCK_OWNER,
-        now_unix(),
-        dry_run,
-    ) {
-        return FileOutcome::Skipped {
-            reason: format!("cannot take the filing lock for {}: {err}", entry.package),
-        };
-    }
+    // re-checks above passed, so the POST is next. The lock was
+    // taken before the re-checks; record the intent and persist
+    // it — a crash after the POST then leaves a parked entry the
+    // next run escalates instead of re-filing (see
+    // `Queue::reclaim_stale`). The filing never goes out without
+    // the intent.
     if let Err(err) = queue.record_action_intent_for(
         &entry.package,
         &entry.instance,
@@ -3352,10 +3375,86 @@ mod tests {
     }
 
     #[test]
+    fn submitter_skips_wait_nits_filing_when_lock_held() {
+        // The re-checks run after the lock take now: a filing
+        // whose stamp is WaitNits, on an entry held by another
+        // executor, skips without recording anything — the
+        // WaitNits Retryable never reaches the backoff arm, so
+        // the owner's lock stays and its fresh filing inherits
+        // no hour-long wait. WaitNits is the routine trigger:
+        // it is the normal state during every nit fix loop.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let verdict = OcrVerdict::go_with_nits(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.changes".to_string(),
+                line: 3,
+                evidence: "trailing whitespace".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .expect("nits-only GO builds");
+        record_verdict(&mut queue, "foo", verdict, &tree, &dry);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue
+            .lock_entry_for("foo", "", "worker-1", now_unix(), &dry)
+            .expect("lock entry");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("cannot take the filing lock"),
+            "the skip names the lock: {}",
+            report.outcomes[0].reason
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert_eq!(
+            entry.lock.as_ref().map(|lock| lock.locked_by.as_str()),
+            Some("worker-1"),
+            "the skip leaves the owner's lock alone"
+        );
+        assert!(
+            entry
+                .pending_filing
+                .as_ref()
+                .is_some_and(|filing| filing.retry_after.is_none()),
+            "the skip records no backoff"
+        );
+        // The owner rebuilds the filing when its worker hands one
+        // over — and the rebuild inherits no wait from the skip.
+        queue
+            .record_pending_filing("foo", submit_filing("a".repeat(64)), &dry)
+            .expect("owner records its fresh filing");
+        let entry = queue.find("foo").unwrap();
+        assert!(
+            entry
+                .pending_filing
+                .as_ref()
+                .is_some_and(|filing| filing.retry_after.is_none()),
+            "the owner's fresh filing waits for nothing the skip recorded"
+        );
+    }
+
+    #[test]
     fn stale_filing_records_no_intent() {
-        // The re-checks precede the intent: a filing the stamp
-        // no longer proves drops without ever taking the lock or
-        // recording an intent for it.
+        // The re-checks run after the lock take now: a filing the
+        // stamp no longer proves drops as Stale and releases the
+        // lock — and it never records an intent for it.
         let dry = live();
         let mut queue = test_queue();
         add_stamped_entry(&mut queue);
