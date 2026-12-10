@@ -46,10 +46,12 @@ use crate::forward::{
 use crate::gates::{pool_gate_input, pool_route, record_pool_stamp_from_gate, PoolRoute};
 use crate::hygiene::is_branch_of;
 use crate::obs_gateway::ObsGateway;
-use crate::queue::{now_iso, now_unix, DecisionRecord, PendingFiling, Queue, QueueEntry};
+use crate::queue::{
+    now_iso, now_unix, DecisionRecord, PendingFiling, Queue, QueueEntry, VerdictProof,
+};
 use crate::review_queue::{classification_fingerprint, ReviewQueue, ReviewRecord, SignalSnapshot};
 use crate::version::is_newer;
-use crate::worker::{OcrVerdict, OcrVerdictKind, MAINTENANCE_PROJECT};
+use crate::worker::{OcrVerdict, MAINTENANCE_PROJECT};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
@@ -685,21 +687,13 @@ fn stamp_proves_tree(
     // The verdict leg (issue #238): the filing files only on a
     // recorded verdict for this tree. A verdict on another tree
     // never binds this filing — the worker rebuilds it next cycle.
-    Ok(match entry.ocr_verdict.as_ref() {
-        None => StampProof::Unproved(format!(
-            "no OCR verdict recorded for the filing for {}",
-            entry.package
-        )),
-        Some(verdict) if verdict.tree() != filing.tree => StampProof::Unproved(format!(
-            "the recorded OCR verdict judged tree {} but the filing is tree {}",
-            verdict.tree(),
-            filing.tree
-        )),
-        Some(verdict) if verdict.kind() == OcrVerdictKind::Go && verdict.findings().is_empty() => {
-            StampProof::Proved
-        }
-        Some(verdict) if verdict.kind() == OcrVerdictKind::Go => {
-            let nits = verdict.findings().len();
+    Ok(match entry.ocr_verdict_proof(filing) {
+        VerdictProof::CleanGo => StampProof::Proved,
+        VerdictProof::GoWithNits => {
+            let nits = entry
+                .ocr_verdict
+                .as_ref()
+                .map_or(0, |verdict| verdict.findings().len());
             let reason = if nits == 1 {
                 format!("OCR GO carries 1 nit for {}", entry.package)
             } else {
@@ -707,7 +701,28 @@ fn stamp_proves_tree(
             };
             StampProof::WaitNits(reason)
         }
-        Some(verdict) => StampProof::NoGo(ocr_nogo_reason(entry, verdict)),
+        VerdictProof::NoGo => {
+            let verdict = entry
+                .ocr_verdict
+                .as_ref()
+                .expect("a NO-GO proof implies a recorded verdict");
+            StampProof::NoGo(ocr_nogo_reason(entry, verdict))
+        }
+        VerdictProof::NoVerdict => StampProof::Unproved(format!(
+            "no OCR verdict recorded for the filing for {}",
+            entry.package
+        )),
+        VerdictProof::WrongTree => {
+            let verdict = entry
+                .ocr_verdict
+                .as_ref()
+                .expect("a wrong-tree proof implies a recorded verdict");
+            StampProof::Unproved(format!(
+                "the recorded OCR verdict judged tree {} but the filing is tree {}",
+                verdict.tree(),
+                filing.tree
+            ))
+        }
     })
 }
 

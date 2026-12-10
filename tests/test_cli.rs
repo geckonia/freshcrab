@@ -745,6 +745,7 @@ fn status_queue_flag_reads_held_filings() {
     use freshcrab::dry_run::DryRun;
     use freshcrab::queue::{DedupChecks, PendingFiling, Queue, QueueEntry, UpdateKind};
     use freshcrab::target::Target;
+    use freshcrab::worker::OcrVerdict;
     use std::collections::BTreeMap;
     let dir = std::env::temp_dir().join(format!(
         "freshcrab-test-cli-status-held-{}.d",
@@ -802,6 +803,20 @@ fn status_queue_flag_reads_held_filings() {
         )
         .unwrap();
     queue.mark_testing_for("foo", "", &dry).unwrap();
+    queue
+        .record_ocr_verdict(
+            "foo",
+            "",
+            OcrVerdict::go(
+                tree.clone(),
+                "ocr-run-1".to_string(),
+                None,
+                "2026-12-09T17:30:00Z".to_string(),
+            ),
+            &tree,
+            &dry,
+        )
+        .unwrap();
     queue.save(&dry).unwrap();
     drop(queue);
     let out = freshcrab()
