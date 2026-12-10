@@ -1110,10 +1110,7 @@ fn main() -> ExitCode {
             // persists the record; in dry-run the save is a no-op,
             // so nothing is recorded.
             if packages.is_none() {
-                queue.record_last_cycle_dispatch(
-                    now_unix().to_string(),
-                    report.dispatch_by_forge.clone(),
-                );
+                queue.record_last_cycle_dispatch(now_unix().to_string(), report.dispatch_by_forge);
                 if let Err(e) = queue.save(&dry_run) {
                     eprintln!("pipeline: cannot save the last-cycle dispatch record: {e}");
                     return ExitCode::from(1);

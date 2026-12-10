@@ -1395,7 +1395,7 @@ pub fn run_pipeline_once(
         escalated: report.escalated,
         stuck: report.stuck,
         held: report.held,
-        dispatch_by_forge: report.dispatch_by_forge.clone(),
+        dispatch_by_forge: report.dispatch_by_forge,
         save_failed,
         stdout_json: json,
     })
