@@ -480,7 +480,10 @@ fn main() -> ExitCode {
         // read-only view: the switch pauses queueing and filing,
         // and status does neither. The kill-switch check below is
         // never reached for status (this return runs first); its
-        // `status_config` clause is belt-and-braces.
+        // `status_config` clause is belt-and-braces. The caps
+        // section reads the config best-effort for the same
+        // reason: a broken config falls back to the default caps
+        // with a warning, never an error.
         if let Err(e) = check_packages(&packages) {
             eprintln!("{e}");
             return ExitCode::from(1);
@@ -497,6 +500,7 @@ fn main() -> ExitCode {
             packages.as_deref(),
             limit,
             &queue_path,
+            &config_path,
         ) {
             Ok(view) => {
                 print!("{view}");

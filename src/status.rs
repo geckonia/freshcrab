@@ -29,13 +29,15 @@
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use crate::config::{load_config, Config};
 use crate::discovery::{
     status_view, SourceHead, SourceListing, StaleState, StatusOpts, STATUS_DETAIL_DEADLINE_SECS,
 };
 use crate::notify::strip_newlines;
 use crate::queue::{PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
-    enumerate_instances, instance_clients, target_package, Instance, InstanceScan,
+    enumerate_instances, instance_clients, target_package, today_action_usage, Instance,
+    InstanceScan, ReviewActionKind,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
@@ -137,9 +139,10 @@ pub fn run_status(
     packages: Option<&[String]>,
     limit: usize,
     queue_path: &str,
+    config_path: &str,
 ) -> Result<String, String> {
     let scan = enumerate_instances().map_err(|e| format!("cannot enumerate instances: {e}"))?;
-    run_status_on(geectl_http, packages, limit, &scan, queue_path)
+    run_status_on(geectl_http, packages, limit, &scan, queue_path, config_path)
 }
 
 /// Render the live status view over a pre-enumerated instance
@@ -154,6 +157,7 @@ pub fn run_status_on(
     limit: usize,
     scan: &InstanceScan,
     queue_path: &str,
+    config_path: &str,
 ) -> Result<String, String> {
     run_status_on_with_search_deadline(
         geectl_http,
@@ -162,6 +166,7 @@ pub fn run_status_on(
         scan,
         STATUS_SEARCH_DEADLINE_SECS,
         queue_path,
+        config_path,
     )
 }
 
@@ -175,6 +180,7 @@ pub fn run_status_on_with_search_deadline(
     scan: &InstanceScan,
     search_deadline_secs: u64,
     queue_path: &str,
+    config_path: &str,
 ) -> Result<String, String> {
     for (alias, reason) in &scan.unscannable {
         eprintln!(
@@ -397,6 +403,7 @@ pub fn run_status_on_with_search_deadline(
     }
     out.push_str(&held_filings_section(queue_path, packages));
     out.push_str(&escalated_section(queue_path, packages));
+    out.push_str(&review_action_caps_section(queue_path, config_path));
     Ok(out)
 }
 
@@ -458,6 +465,100 @@ fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String
     ));
     for (entry, filing) in held {
         out.push_str(&format!("{}\n", held_row(entry, filing)));
+    }
+    out
+}
+
+/// The review-action caps section: today's per-kind usage
+/// against the day cap, read from the queue store's
+/// `action_history` plus the config caps — store-read, like the
+/// held-filings section, and labelled so. The counts are the
+/// same ones the budget enforces (`today_action_usage`), so the
+/// view and the cap can never disagree about "today". The run
+/// cap does not appear here: it bounds one run, not the day.
+/// A kind at its cap reads "(cap reached)". The section is not
+/// scoped by `--packages`: the caps are one global budget per
+/// run, not per package.
+///
+/// A store that cannot be read warns in the view (and on
+/// stderr) and the section renders nothing further, like the
+/// held-filings section. A config that cannot be read warns
+/// and the default caps show, so a broken config never blocks
+/// the read-only view — but the caps shown are then the
+/// defaults, never the instance's tuned values, and the warning
+/// says so.
+fn review_action_caps_section(queue_path: &str, config_path: &str) -> String {
+    let mut out = String::new();
+    let queue = match Queue::open_read(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("status: cannot read queue store {queue_path}: {e}");
+            out.push_str(&format!(
+                "warning: review action caps unreadable: {} (store-read from {})\n",
+                strip_newlines(&e.to_string()),
+                strip_newlines(queue_path)
+            ));
+            return out;
+        }
+    };
+    let (config, config_warning) = match load_config(config_path) {
+        Ok(config) => (config, None),
+        Err(e) => {
+            // No stderr line here: status runs before the config
+            // load, so a missing config must not surface as a
+            // config-read error on stderr (see
+            // `status_ignores_missing_config`) — the warning in
+            // the view itself is the disclosure.
+            (
+                Config::default(),
+                Some(format!(
+                    "config unreadable: {} (showing default caps)",
+                    strip_newlines(&e.to_string())
+                )),
+            )
+        }
+    };
+    let usage = today_action_usage(queue.reviews());
+    let mut kinds = String::new();
+    for (kind, name, day_cap) in [
+        (
+            ReviewActionKind::Comment,
+            "comment",
+            config.max_comment_actions_per_day as usize,
+        ),
+        (
+            ReviewActionKind::RequestChanges,
+            "request-changes",
+            config.max_request_changes_actions_per_day as usize,
+        ),
+        (
+            ReviewActionKind::FollowUp,
+            "follow-up",
+            config.max_follow_up_actions_per_day as usize,
+        ),
+    ] {
+        let used = usage.count(kind);
+        if !kinds.is_empty() {
+            kinds.push_str(", ");
+        }
+        kinds.push_str(&format!("{name} {used}/{day_cap}"));
+        if used >= day_cap {
+            kinds.push_str(" (cap reached)");
+        }
+    }
+    let total_cap = config.max_review_actions_per_day as usize;
+    let total = format!("total {}/{}", usage.total, total_cap);
+    let total = if usage.total >= total_cap {
+        format!("{total} (cap reached)")
+    } else {
+        total
+    };
+    out.push_str(&format!(
+        "== review action caps today (store-read from {}): {kinds}, {total}\n",
+        strip_newlines(queue_path)
+    ));
+    if let Some(warning) = config_warning {
+        out.push_str(&format!("warning: {warning}\n"));
     }
     out
 }
@@ -620,7 +721,7 @@ mod tests {
     use crate::dry_run::DryRun;
     use crate::http::FakeHttpClient;
     use crate::queue::{DedupChecks, UpdateKind};
-    use crate::review_queue::Instance;
+    use crate::review_queue::{Instance, ReviewAction, ReviewRecord};
     use crate::target::Target;
     use crate::worker::{OcrFinding, OcrGrade, OcrVerdict};
     use std::collections::BTreeMap;
@@ -641,6 +742,7 @@ mod tests {
             40,
             &scan,
             &missing_queue_path(),
+            &missing_config_path(),
         )
         .unwrap();
         assert!(!view.is_empty());
@@ -705,7 +807,15 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
         assert!(view.contains("11 row(s)"), "view was: {view}");
         assert!(
             !view.contains("(not fetched: detail budget reached)"),
@@ -736,11 +846,21 @@ mod tests {
             unscannable: Vec::new(),
         };
         let http = FakeHttpClient::new();
-        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
-        // Three lines: the live header, the held-filings section,
-        // and the escalated-entries section (both store-read
-        // sections render even for a missing store).
-        assert_eq!(view.lines().count(), 3, "view was: {view}");
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        // Five lines: the live header, the held-filings section,
+        // the escalated-entries section (both store-read sections
+        // render even for a missing store), the caps usage line,
+        // and the config warning (no config file, so the default
+        // caps show).
+        assert_eq!(view.lines().count(), 5, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -790,7 +910,15 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
         assert!(view.contains("2 row(s)"), "view was: {view}");
         assert!(
             view.contains("gitea:openSUSE/geectl#122"),
@@ -835,16 +963,29 @@ mod tests {
         let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
         let http =
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
+        // A real empty store and a real (empty) config, so the
+        // store-read sections render instead of warning: the
+        // test pins that the single arm itself warns nothing.
+        let queue_path = missing_queue_path();
+        let config_path = missing_config_path();
+        {
+            let queue = Queue::open(&queue_path).unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
         let view = run_status_on(
             Arc::new(http),
             None,
             40,
             &obs_only_scan(None, None),
-            &missing_queue_path(),
+            &queue_path,
+            &config_path,
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(!view.contains("warning:"), "view was: {view}");
+        let _ = std::fs::remove_file(&queue_path);
+        let _ = std::fs::remove_file(&config_path);
     }
 
     #[test]
@@ -858,6 +999,7 @@ mod tests {
             40,
             &obs_only_scan(None, Some("gitea credentials half-configured")),
             &missing_queue_path(),
+            &missing_config_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -881,6 +1023,7 @@ mod tests {
             40,
             &obs_only_scan(None, None),
             &missing_queue_path(),
+            &missing_config_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -911,7 +1054,15 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: default obs arm unavailable:"),
@@ -945,7 +1096,15 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
         assert!(view.contains("1 row(s)"), "view was: {view}");
         // The title's newline is stripped, not rendered: the row
         // is one line carrying both halves.
@@ -988,7 +1147,15 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: gitea gitea skipped search items: 1"),
@@ -1003,6 +1170,10 @@ mod tests {
         let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
         let http =
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
+        // A real (empty) config, so the only warning line in the
+        // view is the arm error the test pins.
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, "").unwrap();
         let view = run_status_on(
             Arc::new(http),
             None,
@@ -1012,6 +1183,7 @@ mod tests {
                 Some("gitea credentials half-configured\ninjected line"),
             ),
             &missing_queue_path(),
+            &config_path,
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -1028,6 +1200,7 @@ mod tests {
             1,
             "view was: {view}"
         );
+        let _ = std::fs::remove_file(&config_path);
     }
 
     #[test]
@@ -1061,6 +1234,7 @@ mod tests {
             &scan,
             1,
             &missing_queue_path(),
+            &missing_config_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -1093,6 +1267,21 @@ mod tests {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         format!(
             "{}/freshcrab-status-test-queue-{}-{n}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )
+    }
+
+    /// A config path no file exists at: the caps section reads
+    /// the default caps with a warning, so the live-view tests
+    /// above keep asserting on the live view alone. Unique per
+    /// call so parallel tests never share it.
+    fn missing_config_path() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        format!(
+            "{}/freshcrab-status-test-config-{}-{n}.yaml",
             std::env::temp_dir().display(),
             std::process::id()
         )
@@ -1287,6 +1476,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         assert!(
@@ -1318,6 +1508,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         assert!(
@@ -1371,6 +1562,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         assert!(
@@ -1421,6 +1613,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         assert!(
@@ -1476,6 +1669,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         assert!(
@@ -1521,6 +1715,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         assert!(
@@ -1560,6 +1755,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         assert!(
@@ -1592,6 +1788,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         let row_lines: Vec<&str> = view.lines().filter(|line| line.contains("line1")).collect();
@@ -1614,6 +1811,7 @@ mod tests {
             40,
             &empty_scan(),
             &path,
+            &missing_config_path(),
         )
         .unwrap();
         assert!(view.contains("no scannable instances"), "view was: {view}");
@@ -1622,5 +1820,174 @@ mod tests {
             "view was: {view}"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A store with three actions landed today, one per kind
+    /// except follow-up, plus one follow-up from yesterday: the
+    /// section shows today's per-kind usage against the config
+    /// day caps, and yesterday's action does not count.
+    fn caps_store(path: &str, config: &str) -> String {
+        let queue_path = path.to_string();
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, config).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let day_start = now - (now % 86_400);
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        for (kind, at) in [
+            ("comment", now.to_string()),
+            ("comment", now.to_string()),
+            ("request-changes", now.to_string()),
+            ("follow-up", (day_start - 1).to_string()),
+        ] {
+            record.action_history.push(ReviewAction {
+                action: kind.to_string(),
+                id: format!("{kind}-{at}"),
+                at,
+                fingerprint: "fp".to_string(),
+            });
+        }
+        let mut store = Queue::open(&queue_path).unwrap();
+        store.reviews_mut().push(record);
+        store.save(&live()).unwrap();
+        drop(store);
+        config_path
+    }
+
+    const CAPS_CONFIG: &str = "max_review_actions_per_day: 100\nmax_comment_actions_per_day: 60\nmax_request_changes_actions_per_day: 40\nmax_follow_up_actions_per_day: 20\n";
+
+    #[test]
+    fn review_action_caps_section_shows_today_usage_against_the_day_cap() {
+        let queue_path = missing_queue_path();
+        let config_path = caps_store(&queue_path, CAPS_CONFIG);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &config_path,
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "== review action caps today (store-read from {queue_path}): comment 2/60, request-changes 1/40, follow-up 0/20, total 3/100"
+            )),
+            "view was: {view}"
+        );
+        assert!(!view.contains("warning:"), "view was: {view}");
+        let _ = std::fs::remove_file(&queue_path);
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn review_action_caps_section_marks_a_kind_at_its_cap() {
+        // 60 comments today is the comment day cap: the kind
+        // reads "(cap reached)" while the total (60 of 100)
+        // does not.
+        let queue_path = missing_queue_path();
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, CAPS_CONFIG).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        for i in 0..60 {
+            record.action_history.push(ReviewAction {
+                action: "comment".to_string(),
+                id: format!("c{i}"),
+                at: now.to_string(),
+                fingerprint: format!("fpc{i}"),
+            });
+        }
+        let mut store = Queue::open(&queue_path).unwrap();
+        store.reviews_mut().push(record);
+        store.save(&live()).unwrap();
+        drop(store);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &config_path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("comment 60/60 (cap reached)"),
+            "view was: {view}"
+        );
+        assert!(view.contains("total 60/100"), "view was: {view}");
+        assert!(
+            !view.contains("total 60/100 (cap reached)"),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&queue_path);
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn review_action_caps_section_warns_on_an_unreadable_store() {
+        // A malformed store warns and renders no usage line: the
+        // view must never present invented counts. (A missing
+        // store reads as empty, so the warning needs corrupt
+        // content, not a missing path.)
+        let queue_path = missing_queue_path();
+        std::fs::write(&queue_path, "not json").unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("warning: review action caps unreadable:"),
+            "view was: {view}"
+        );
+        assert!(
+            !view.contains("== review action caps today"),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&queue_path);
+    }
+
+    #[test]
+    fn review_action_caps_section_falls_back_to_default_caps_on_an_unreadable_config() {
+        // A real empty store with no config file: the section
+        // still renders, against the default caps, with a
+        // warning that says so.
+        let queue_path = missing_queue_path();
+        {
+            let queue = Queue::open(&queue_path).unwrap();
+            queue.save(&live()).unwrap();
+        }
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "== review action caps today (store-read from {queue_path}): comment 0/60, request-changes 0/40, follow-up 0/20, total 0/100"
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("warning: config unreadable:"),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&queue_path);
     }
 }

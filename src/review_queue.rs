@@ -8229,6 +8229,58 @@ impl ReviewActionKind {
     }
 }
 
+/// Today's landed review actions, per kind, read from the
+/// records' `action_history`: the same count `can_spend`
+/// enforces against, so the status view and the budget can never
+/// disagree about "today". The UTC day starts at
+/// `now - (now % 86_400)`; an unparsable timestamp counts as
+/// today's, so the cap fails closed, like the retention rule
+/// keeps unparsable `updated_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TodayActionUsage {
+    /// All landed actions today, every kind.
+    pub total: usize,
+    /// Landed actions today per kind, indexed by
+    /// `ReviewActionKind::index`.
+    pub by_kind: [usize; 3],
+}
+
+impl TodayActionUsage {
+    /// Landed actions of `kind` today.
+    pub fn count(&self, kind: ReviewActionKind) -> usize {
+        self.by_kind[kind.index()]
+    }
+}
+
+/// Count today's landed review actions over `records`: the
+/// per-kind counts the budget caps and the status view shows,
+/// from the one `action_history` every landed action writes —
+/// no second store, no second window. An action whose name is
+/// none of the three kinds still counts in the total, like
+/// `can_spend` counted it before this helper existed.
+pub fn today_action_usage(records: &[ReviewRecord]) -> TodayActionUsage {
+    let now = now_unix();
+    let day_start = now - (now % 86_400);
+    let mut usage = TodayActionUsage::default();
+    for action in records
+        .iter()
+        .flat_map(|r| r.action_history.iter())
+        .filter(|a| a.at.parse::<u64>().map_or(true, |ts| ts >= day_start))
+    {
+        usage.total += 1;
+        for kind in [
+            ReviewActionKind::Comment,
+            ReviewActionKind::RequestChanges,
+            ReviewActionKind::FollowUp,
+        ] {
+            if action.action == kind.name() {
+                usage.by_kind[kind.index()] += 1;
+            }
+        }
+    }
+    usage
+}
+
 impl ActionBudget {
     /// The production budget from the loaded config: the totals,
     /// per-kind caps and canary size come from `config.yaml`
@@ -8297,21 +8349,18 @@ impl ActionBudget {
     /// Today's action counts from the queue's history: the total
     /// and the per-kind counts, this UTC day.
     fn today_counts(&self, queue: &ReviewQueue) -> (usize, [usize; 3]) {
-        let mut today = 0;
-        let mut by_kind = [0; 3];
-        for (_, _, _, action) in self.today_actions(queue) {
-            today += 1;
-            for kind in [
-                ReviewActionKind::Comment,
-                ReviewActionKind::RequestChanges,
-                ReviewActionKind::FollowUp,
-            ] {
-                if action.action == kind.name() {
-                    by_kind[kind.index()] += 1;
-                }
-            }
-        }
-        (today, by_kind)
+        // One counting implementation for the cap checks and the
+        // status view: `today_action_usage` reads the same
+        // day-window over the same history.
+        let usage = today_action_usage(queue.entries());
+        (
+            usage.total,
+            [
+                usage.count(ReviewActionKind::Comment),
+                usage.count(ReviewActionKind::RequestChanges),
+                usage.count(ReviewActionKind::FollowUp),
+            ],
+        )
     }
 
     /// True when the kind's canary is outstanding this UTC day:
@@ -8444,9 +8493,8 @@ impl ActionBudget {
         }
     }
 
-    /// True when another action of `kind` may be spent: the
-    /// kind's per-run and per-day caps and the total per-run
-    /// and per-day caps all still have room, and the kind's
+    /// True when another action of `kind` may be spent: no cap
+    /// binds it (`cap_hit_reason` returns None) and the kind's
     /// canary — the first `canary_size` actions of the kind per
     /// UTC day — already verified this run (see
     /// `canary_pending`). The per-day counts come from the
@@ -8454,20 +8502,57 @@ impl ActionBudget {
     /// timestamp counts as today's, so the cap fails closed,
     /// like the retention rule keeps unparsable `updated_at`.
     pub fn can_spend(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
-        if self.used_this_run.get() >= self.per_run_limit {
-            return false;
-        }
+        self.cap_hit_reason(kind, queue).is_none() && !self.canary_pending(kind, queue)
+    }
+
+    /// The reason another action of `kind` may not be spent, or
+    /// None when the budget still has room: the kind's per-run
+    /// cap, then the kind's per-day cap, then the total per-run
+    /// and per-day caps, in that order — the kind is what the
+    /// stage acts on, so its bound is the actionable reason when
+    /// several bind at once. The stage records this reason with
+    /// the skip, so a cap-hit names the bound that stopped it.
+    /// The canary is not a cap: a pending canary leaves the
+    /// reason None while `can_spend` is false, so the stage
+    /// defers the adoption instead of counting a cap-hit.
+    pub fn cap_hit_reason(
+        &self,
+        kind: ReviewActionKind,
+        queue: &ReviewQueue,
+    ) -> Option<&'static str> {
         if self.used_this_run_by_kind[kind.index()].get() >= self.per_kind_run_limits[kind.index()]
         {
-            return false;
+            return Some(match kind {
+                ReviewActionKind::Comment => "comment cap reached (per run)",
+                ReviewActionKind::RequestChanges => "request-changes cap reached (per run)",
+                ReviewActionKind::FollowUp => "follow-up cap reached (per run)",
+            });
         }
         let (today, by_kind) = self.today_counts(queue);
-        if today >= self.per_day_limit
-            || by_kind[kind.index()] >= self.per_kind_day_limits[kind.index()]
-        {
-            return false;
+        if by_kind[kind.index()] >= self.per_kind_day_limits[kind.index()] {
+            return Some(match kind {
+                ReviewActionKind::Comment => "comment cap reached (per day)",
+                ReviewActionKind::RequestChanges => "request-changes cap reached (per day)",
+                ReviewActionKind::FollowUp => "follow-up cap reached (per day)",
+            });
         }
-        !self.canary_pending(kind, queue)
+        if self.used_this_run.get() >= self.per_run_limit {
+            return Some("review action budget exhausted (per run)");
+        }
+        if today >= self.per_day_limit {
+            return Some("review action budget exhausted (per day)");
+        }
+        None
+    }
+
+    /// The per-run cap for `kind` actions (from config).
+    pub fn per_kind_run_limit(&self, kind: ReviewActionKind) -> usize {
+        self.per_kind_run_limits[kind.index()]
+    }
+
+    /// The per-day cap for `kind` actions (from config).
+    pub fn per_kind_day_limit(&self, kind: ReviewActionKind) -> usize {
+        self.per_kind_day_limits[kind.index()]
     }
 
     /// Record a spent action of `kind` (a posted comment,
@@ -8828,6 +8913,10 @@ pub struct CommentReport {
     pub skipped: usize,
     /// Items whose post failed.
     pub failed: usize,
+    /// Items stopped by the comment cap: skipped with the reason
+    /// recorded, counted apart from `skipped` so cap exhaustion
+    /// is visible in the totals.
+    pub cap_stopped: usize,
 }
 
 /// The outcome of commenting on one instance on one backend.
@@ -8846,6 +8935,10 @@ pub struct CommentInstanceReport {
     /// counted, never posted.
     pub skipped_other: usize,
     pub failed: usize,
+    /// Items stopped by the comment cap on this arm: skipped
+    /// with the reason recorded, counted apart from
+    /// `skipped_other`.
+    pub cap_stopped: usize,
     /// The comment run itself failed (no records commented on
     /// this arm).
     pub error: Option<String>,
@@ -8888,6 +8981,7 @@ impl ArmSummary<CommentInstanceReport> for CommentReport {
         self.planned += report.planned;
         self.skipped += report.skipped_other;
         self.failed += report.failed;
+        self.cap_stopped += report.cap_stopped;
     }
 }
 
@@ -8919,6 +9013,11 @@ pub struct AcceptReport {
     pub skipped: usize,
     /// Items whose post failed.
     pub failed: usize,
+    /// Items stopped by the comment cap: skipped with the reason
+    /// recorded, counted apart from `skipped` so cap exhaustion
+    /// is visible in the totals. The accept stage posts a
+    /// comment, so its action kind is `Comment`, not `Accept`.
+    pub cap_stopped: usize,
     /// Items escalated because the grace tier could not be
     /// resolved on this backend (Gitea: no maintainer read).
     pub escalated: usize,
@@ -8941,6 +9040,11 @@ pub struct AcceptInstanceReport {
     /// an unresolvable grace tier): counted, never posted.
     pub skipped_other: usize,
     pub failed: usize,
+    /// Items stopped by the comment cap on this arm: skipped
+    /// with the reason recorded, counted apart from
+    /// `skipped_other`. The accept stage posts a comment, so its
+    /// action kind is `Comment`, not `Accept`.
+    pub cap_stopped: usize,
     pub escalated: usize,
     /// The accept run itself failed (no records acted on this arm).
     pub error: Option<String>,
@@ -8984,6 +9088,7 @@ impl ArmSummary<AcceptInstanceReport> for AcceptReport {
         self.planned += report.planned;
         self.skipped += report.skipped_other;
         self.failed += report.failed;
+        self.cap_stopped += report.cap_stopped;
         self.escalated += report.escalated;
     }
 }
@@ -9015,6 +9120,10 @@ pub struct FollowUpReport {
     pub skipped: usize,
     /// Items whose write failed.
     pub failed: usize,
+    /// Items stopped by the follow-up cap: skipped with the
+    /// reason recorded, counted apart from `skipped` so cap
+    /// exhaustion is visible in the totals.
+    pub cap_stopped: usize,
     /// Items escalated for a human: a Gitea record the follow-up
     /// cannot run on (the accept stage escalates every Gitea
     /// record, so a Gitea record with an expired grace needs a
@@ -9041,6 +9150,10 @@ pub struct FollowUpInstanceReport {
     /// failed server read): counted, never written.
     pub skipped_other: usize,
     pub failed: usize,
+    /// Items stopped by the follow-up cap on this arm: skipped
+    /// with the reason recorded, counted apart from
+    /// `skipped_other`.
+    pub cap_stopped: usize,
     pub escalated: usize,
     /// The follow-up run itself failed (no records acted on this arm).
     pub error: Option<String>,
@@ -9083,6 +9196,7 @@ impl ArmSummary<FollowUpInstanceReport> for FollowUpReport {
         self.planned += report.planned;
         self.skipped += report.skipped_other;
         self.failed += report.failed;
+        self.cap_stopped += report.cap_stopped;
         self.escalated += report.escalated;
     }
 }
@@ -9511,13 +9625,26 @@ pub fn comment_on(
                 continue;
             }
         }
-        if !budget.can_spend(ReviewActionKind::Comment, queue) {
+        if budget.canary_pending(ReviewActionKind::Comment, queue) {
+            // Canary (gap 9 leaf 3): the kind pauses until the
+            // run verifies the canary — skip without acting,
+            // counted as skipped, never as a cap-hit: no cap
+            // binds here, the pause is the verification gate.
             eprintln!(
-                "warning: review action budget exhausted; skipping comment on {} on {instance_alias}",
+                "warning: comment canary pending verification; skipping comment on {} on {instance_alias}",
                 record.reference
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.skipped_other += 1;
+            continue;
+        }
+        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
+            eprintln!(
+                "warning: {reason}; skipping comment on {} on {instance_alias}",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.cap_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -9616,6 +9743,10 @@ pub struct RequestChangesReport {
     pub skipped: usize,
     /// Items whose request failed.
     pub failed: usize,
+    /// Items stopped by the request-changes cap: skipped with
+    /// the reason recorded, counted apart from `skipped` so cap
+    /// exhaustion is visible in the totals.
+    pub cap_stopped: usize,
 }
 
 /// The outcome of requesting changes on one instance on one
@@ -9635,6 +9766,10 @@ pub struct RequestChangesInstanceReport {
     /// failed server read): counted, never acted on.
     pub skipped_other: usize,
     pub failed: usize,
+    /// Items stopped by the request-changes cap on this arm:
+    /// skipped with the reason recorded, counted apart from
+    /// `skipped_other`.
+    pub cap_stopped: usize,
     /// The request-changes run itself failed (no records acted
     /// on this arm).
     pub error: Option<String>,
@@ -9677,6 +9812,7 @@ impl ArmSummary<RequestChangesInstanceReport> for RequestChangesReport {
         self.planned += report.planned;
         self.skipped += report.skipped_other;
         self.failed += report.failed;
+        self.cap_stopped += report.cap_stopped;
     }
 }
 
@@ -10165,13 +10301,26 @@ pub fn request_changes_on(
                 continue;
             }
         }
-        if !budget.can_spend(ReviewActionKind::RequestChanges, queue) {
+        if budget.canary_pending(ReviewActionKind::RequestChanges, queue) {
+            // Canary (gap 9 leaf 3): the kind pauses until the
+            // run verifies the canary — skip without acting,
+            // counted as skipped, never as a cap-hit: no cap
+            // binds here, the pause is the verification gate.
             eprintln!(
-                "warning: review action budget exhausted; skipping request-changes on {} on {instance_alias}",
+                "warning: request-changes canary pending verification; skipping request-changes on {} on {instance_alias}",
                 record.reference
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.skipped_other += 1;
+            continue;
+        }
+        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::RequestChanges, queue) {
+            eprintln!(
+                "warning: {reason}; skipping request-changes on {} on {instance_alias}",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.cap_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -11025,13 +11174,26 @@ pub fn accept_trivial_on(
                     continue;
                 }
             }
-            if !budget.can_spend(ReviewActionKind::Comment, queue) {
+            if budget.canary_pending(ReviewActionKind::Comment, queue) {
+                // Canary (gap 9 leaf 3): the kind pauses until the
+                // run verifies the canary — skip without acting,
+                // counted as skipped, never as a cap-hit: no cap
+                // binds here, the pause is the verification gate.
                 eprintln!(
-                    "warning: review action budget exhausted; skipping accept-trivial on {} on {instance_alias}",
+                    "warning: comment canary pending verification; skipping accept-trivial on {} on {instance_alias}",
                     record.reference
                 );
                 queue.unlock_record(instance_alias, &record.reference, dry_run);
                 report.skipped_other += 1;
+                continue;
+            }
+            if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
+                eprintln!(
+                    "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
+                    record.reference
+                );
+                queue.unlock_record(instance_alias, &record.reference, dry_run);
+                report.cap_stopped += 1;
                 continue;
             }
             if !dry_run.allow(&format!(
@@ -11724,13 +11886,26 @@ pub fn follow_up_trivial_on(
                 continue;
             }
         }
-        if !budget.can_spend(ReviewActionKind::FollowUp, queue) {
+        if budget.canary_pending(ReviewActionKind::FollowUp, queue) {
+            // Canary (gap 9 leaf 3): the kind pauses until the
+            // run verifies the canary — skip without acting,
+            // counted as skipped, never as a cap-hit: no cap
+            // binds here, the pause is the verification gate.
             eprintln!(
-                "warning: review action budget exhausted; skipping follow-up on {} on {instance_alias}",
+                "warning: follow-up canary pending verification; skipping follow-up on {} on {instance_alias}",
                 record.reference
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.skipped_other += 1;
+            continue;
+        }
+        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::FollowUp, queue) {
+            eprintln!(
+                "warning: {reason}; skipping follow-up on {} on {instance_alias}",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.cap_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -22262,6 +22437,9 @@ mod tests {
         assert_eq!(report.posted, 2);
         assert_eq!(source.posted().len(), 2);
         assert_eq!(report.skipped_other, 1);
+        // The pause is the canary verification gate, not a cap:
+        // nothing counts as cap-stopped.
+        assert_eq!(report.cap_stopped, 0);
         let actioned = queue
             .entries()
             .iter()
@@ -23243,7 +23421,7 @@ mod tests {
     fn comment_on_dry_run_spends_budget() {
         // A dry-run plan spends a budget slot, so the plan is
         // accurate: with the budget pre-spent to 24, one plan
-        // exhausts it and the next plan is skipped.
+        // exhausts it and the next plan is cap-stopped.
         let path = tmp_path("comment-dry-budget");
         comment_queue(&path);
         let ruleset = shipped_ruleset();
@@ -23284,7 +23462,8 @@ mod tests {
             None,
         );
         assert_eq!(report.planned, 0);
-        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -27519,7 +27698,7 @@ mod tests {
     fn request_changes_on_dry_run_spends_budget() {
         // A dry-run plan spends a budget slot, so the plan is
         // accurate: with the budget pre-spent to 24, one plan
-        // exhausts it and the next plan is skipped.
+        // exhausts it and the next plan is cap-stopped.
         let path = tmp_path("request-dry-budget");
         request_queue(&path);
         let ruleset = test_reject_ruleset();
@@ -27566,7 +27745,8 @@ mod tests {
             None,
         );
         assert_eq!(report.planned, 0);
-        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -28878,6 +29058,354 @@ mod tests {
         let request_canary = budget.canary_actions(ReviewActionKind::RequestChanges, &queue);
         assert_eq!(request_canary.len(), 1);
         assert_eq!(request_canary[0].id, "r0");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// Spend a kind's day cap on the record before a stage runs:
+    /// `count` actions of `kind` landed today, recorded straight
+    /// into the history — `record_action` would mark the record
+    /// actioned, and the stage would skip it for that reason
+    /// instead of the cap.
+    fn spend_day_cap(path: &str, reference: &str, kind: &str, count: usize) {
+        let live_run = live();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut store = Queue::open(path).unwrap();
+        for record in store.reviews_mut().iter_mut() {
+            if record.reference != reference {
+                continue;
+            }
+            for i in 0..count {
+                record.action_history.push(ReviewAction {
+                    action: kind.to_string(),
+                    id: format!("cap{i}"),
+                    at: now.to_string(),
+                    fingerprint: format!("capfp{i}"),
+                });
+            }
+        }
+        store.save(&live_run).unwrap();
+    }
+
+    #[test]
+    fn today_action_usage_counts_today_per_kind() {
+        // Today only, per kind: yesterday's actions do not
+        // count, an unparsable timestamp counts as today's, an
+        // action of an unknown kind counts in the total only.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let day_start = now - (now % 86_400);
+        let mut record = review_record("obs:123");
+        for i in 0..3 {
+            record.action_history.push(ReviewAction {
+                action: "comment".to_string(),
+                id: format!("c{i}"),
+                at: now.to_string(),
+                fingerprint: format!("fpc{i}"),
+            });
+        }
+        record.action_history.push(ReviewAction {
+            action: "request-changes".to_string(),
+            id: "r0".to_string(),
+            at: now.to_string(),
+            fingerprint: "req0".to_string(),
+        });
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "old".to_string(),
+            at: (day_start - 1).to_string(),
+            fingerprint: "fp-old".to_string(),
+        });
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "bad".to_string(),
+            at: "not-a-timestamp".to_string(),
+            fingerprint: "fp-bad".to_string(),
+        });
+        record.action_history.push(ReviewAction {
+            action: "something-else".to_string(),
+            id: "x0".to_string(),
+            at: now.to_string(),
+            fingerprint: "fpx0".to_string(),
+        });
+        let usage = today_action_usage(&[record]);
+        assert_eq!(usage.total, 6);
+        assert_eq!(usage.count(ReviewActionKind::Comment), 4);
+        assert_eq!(usage.count(ReviewActionKind::RequestChanges), 1);
+        assert_eq!(usage.count(ReviewActionKind::FollowUp), 0);
+    }
+
+    #[test]
+    fn action_budget_cap_hit_reason_names_the_kind_caps() {
+        // Each kind bound names itself, and `can_spend` agrees
+        // with the reason in every case: a reason exactly when
+        // the budget has no room.
+        let path = tmp_path("budget-reason-kind");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let budget = ActionBudget::for_tests();
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::Comment, &queue),
+            None
+        );
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        // The kind's per-run cap: 15 comments spent.
+        for _ in 0..15 {
+            budget.spend(ReviewActionKind::Comment);
+        }
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::Comment, &queue),
+            Some("comment cap reached (per run)")
+        );
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        // The kind cap binds only its kind.
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::RequestChanges, &queue),
+            None
+        );
+        // The kind's per-day cap: 60 comments landed today.
+        let budget = ActionBudget::for_tests();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut record = review_record("obs:123");
+        for i in 0..60 {
+            record.action_history.push(ReviewAction {
+                action: "comment".to_string(),
+                id: format!("c{i}"),
+                at: now.to_string(),
+                fingerprint: format!("fpc{i}"),
+            });
+        }
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::Comment, &queue),
+            Some("comment cap reached (per day)")
+        );
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_cap_hit_reason_names_the_total_caps() {
+        // The totals bind only when no kind cap binds first:
+        // 25 spent across kinds, none of them at its own
+        // per-run cap, and 100 landed today, none of them at
+        // its own per-day cap.
+        let path = tmp_path("budget-reason-total");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let budget = ActionBudget::for_tests();
+        for _ in 0..14 {
+            budget.spend(ReviewActionKind::Comment);
+        }
+        for _ in 0..9 {
+            budget.spend(ReviewActionKind::RequestChanges);
+        }
+        for _ in 0..2 {
+            budget.spend(ReviewActionKind::FollowUp);
+        }
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::Comment, &queue),
+            Some("review action budget exhausted (per run)")
+        );
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::FollowUp, &queue),
+            Some("review action budget exhausted (per run)")
+        );
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut record = review_record("obs:123");
+        for (kind, count) in [("comment", 59), ("request-changes", 39), ("follow-up", 2)] {
+            for i in 0..count {
+                record.action_history.push(ReviewAction {
+                    action: kind.to_string(),
+                    id: format!("{kind}-{i}"),
+                    at: now.to_string(),
+                    fingerprint: format!("fp-{kind}-{i}"),
+                });
+            }
+        }
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let budget = ActionBudget::for_tests();
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::FollowUp, &queue),
+            Some("review action budget exhausted (per day)")
+        );
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_counts_a_cap_hit_apart_from_skipped() {
+        // The comment day cap is spent before the stage runs:
+        // the record skips with the cap reason, counted as
+        // cap-stopped — never posted, never folded into skipped.
+        let path = tmp_path("comment-cap-stopped");
+        let live_run = live();
+        comment_queue(&path);
+        spend_day_cap(&path, "obs:123", "comment", 60);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
+        assert!(source.posted().is_empty());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_counts_a_cap_hit_apart_from_skipped() {
+        // The request-changes day cap is spent before the stage
+        // runs: the record skips with the cap reason, counted as
+        // cap-stopped — never requested, never folded into skipped.
+        let path = tmp_path("request-cap-stopped");
+        let live_run = live();
+        request_queue(&path);
+        spend_day_cap(&path, "obs:123", "request-changes", 40);
+        let ruleset = test_reject_ruleset();
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::Asked,
+            )])),
+        );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
+        assert!(source.requested().is_empty());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_counts_a_cap_hit_apart_from_skipped() {
+        // The comment day cap is spent before the accept stage
+        // runs: the record skips with the cap reason, counted as
+        // cap-stopped — no comment posted, no grace started, never
+        // folded into skipped.
+        let path = tmp_path("accept-cap-stopped");
+        let live_run = live();
+        accept_queue(&path);
+        spend_day_cap(&path, "obs:123", "comment", 60);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
+        assert!(source.posted().is_empty());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_counts_a_cap_hit_apart_from_skipped() {
+        // The follow-up day cap is spent before the stage runs:
+        // the record skips with the cap reason, counted as
+        // cap-stopped — never written, never folded into skipped.
+        let path = tmp_path("follow-up-cap-stopped");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        spend_day_cap(&path, "obs:123", "follow-up", 20);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.followed_up, 0);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
+        queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
