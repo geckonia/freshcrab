@@ -346,7 +346,13 @@ All signals are read through geectl:
   work and behind security work. The handoff names the submission
   and the stamp key that pins the reviewed content; the graded
   finding text is not carried, so the worker re-derives which
-  finding was graded by re-reviewing the pinned content. The
+  finding was graded by re-reviewing the pinned content. Before
+  routing, an OBS record's stamp key is re-derived from the
+  snapshot's held stamp-key inputs and compared with the recorded
+  key: a record with no held inputs, or a key that differs,
+  defers instead of routing — the graded content moved since the
+  grade. A Gitea record holds no inputs and routes on the
+  recorded key. The
   dispatcher never runs a Hotfix entry as a version bump: the
   entry carries the handoff record, and an entry without one is
   skipped. The record starts un-attempted, and each dispatch
