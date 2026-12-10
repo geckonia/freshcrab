@@ -691,6 +691,108 @@ processes or machines
    executed. Escalates to a human on build failure, unfixable
    findings, a spec logic change, or a conflicting SR.
 
+### Progress signal
+
+The lock carries the progress signal (`src/queue.rs`): `ItemLock`
+holds the step reached (`step`), the artifact refs produced
+(`progress: HandoffProgress` — branch project, gate stamp tree,
+pending filing), and two timestamps — `progress_at`, when the
+content last advanced, and `last_progress_at`, when the last
+heartbeat arrived. A report with new content refreshes both; a
+report with no new content is still a heartbeat and refreshes
+`last_progress_at` only. Old queue files load unchanged: all three
+fields are serde-defaulted, and a lock without them reads as no
+step reached, no refs, content as old as the lock.
+
+The producer is the executor: it reports at every step boundary
+and at least every 10 minutes inside a long step, through
+`Queue::heartbeat_entry` and `ReviewQueue::heartbeat_record`
+(step and refs alongside the timestamp). In-process the shipped
+`DryRunExecutor` calls the store method directly at each step it
+logs; the live executor reports per step through the same call.
+The CLI is the contract surface the live executor programs
+against: `freshcrab heartbeat <package-or-reference>` with
+`--step` (one of `branch`, `bump`, `build`, `validate`, `file`,
+`comment`, `request-changes`, `accept`, `follow-up`),
+`--branch-project`, `--gate-stamp-tree`, `--pending-filing`, and
+`--instance`. A bare heartbeat is a keep-alive: no step, no refs,
+just the progress timestamp. Heartbeat writes are dry-run by
+default; `--live` goes before `heartbeat` to write.
+
+Staleness is judged on the heartbeat, exactly as before: no
+heartbeat for the worker limit (30 minutes) means stale, and stale
+plus 1 hour of age means reclaimable. The heartbeat is the
+liveness signal; content judges the takeover. A reclaimed item is
+re-dispatched fresh: reclaim drops the lock, so no snapshot
+survives and the next dispatch starts the item over instead of
+resuming from the recorded step. The snapshot re-spawn — the
+re-spawn re-verifies the refs (branch project exists, gate stamp
+still matches the tree, filing still pending) instead of redoing
+the steps that produced them — belongs to the worker-stop
+handoff path (`record_stuck_handoff` /
+`Dispatcher::route_handoff`), not to reclaim.
+
+Content silence gets its own response, separate from reclaim. A
+lock whose heartbeat continues but whose content is unchanged for
+the full reclaim window (1 hour) is a worker that is alive and not
+advancing, so the daemon escalates the item for human judgment,
+with the frozen step and refs in the escalation reason — it never
+auto-reclaims on content silence, which would break the long-build
+rule. A lock recorded at the build step never escalates on content
+silence: a healthy build longer than an hour heartbeats with the
+same step, and the exemption lives in
+`ItemLock::content_silent_updater`, not in the shared predicate.
+
+Reclaim keeps its shape, its order, and its predicates. The
+reclaim report carries counts only — how many items requeued, how
+many parked. A requeued record keeps no snapshot: reclaim drops
+the lock, so the next dispatch starts the item fresh instead of
+resuming from the recorded step. An intent-carrying item escalates
+with the intent named in the escalation reason and stays parked
+until a human decision or a newer upstream version unparks it —
+the lock's step and refs are dropped with the lock, and no handoff
+is built from them.
+
+Reconciliation re-reads the server before any repeat of a reclaimed
+item: landed work is not repeated — the review side records it with
+`record_action`, and the updater side finds it through the open-SR
+dedup and escalates the entry instead of filing again; provably
+absent work clears the intent and requeues for a fresh attempt;
+unreadable or inconclusive work parks for manual handling and is
+never auto-retried. A down forge is the existing skip rule,
+not this one: a forge that answers nothing skips the item until it
+returns. The per-action mechanism is the one the architecture
+names: a fencing token where the forge issues one, a forge
+idempotency key where the action carries one, a deterministic
+comment marker where the action is a comment. Comment markers
+deduplicate comments only — they do not make accepts or commits
+idempotent, and the reconcile pass never treats a marker as proof
+an accept or commit landed.
+
+Parked items get a reconcile pass of their own: the daemon runs
+`reconcile_parked` in the cycle before dispatch, over parked
+records whose forge is readable, re-reading the server for the
+intent's refs and applying the three outcomes. The pass only reads
+and writes nothing to the forge; an item it cannot prove landed or
+absent stays parked. The pass reconciles review-side parks only.
+The updater side reconciles at dispatch: the submitter re-checks
+the stranded/landed legs and the open-SR dedup before any repeat
+filing, so a repeat never files over work that already landed.
+
+The updater side files with no durable intent. The submitter
+files the entry's `pending_filing`; `Queue::record_action_intent`
+is the review-side follow-up arm's call, not the submitter's. On
+success the landed SR id is marked and saved immediately
+(`mark_filed`, the decision record, then the queue save), so a
+crash after filing must not lose the id — a lost save fails the
+run loudly instead of refiling next cycle, and the open-SR dedup
+is the backstop. A crash between the POST and the save leaves the
+filing unmarked: the next run's dedup finds the landed SR and
+escalates the entry instead of filing again.
+
+`freshcrab status` shows the signal: the lock's step and refs for
+in-progress items, and the reconciliation state for parked items.
+
 ### Collectors (priority order)
 
 | Priority | Collector | What it gives |
