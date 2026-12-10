@@ -80,6 +80,12 @@ pub struct PipelineReport {
     pub stuck: usize,
     /// Entries whose filing the submitter held in testing mode.
     pub held: usize,
+    /// Per-forge dispatched/skipped counts, keyed
+    /// `"{forge}/{instance}"` (gap 10, leaf 3): the same events
+    /// the `dispatched`/`skipped` totals count, broken down by
+    /// the (forge, instance) pair. The map sums equal the totals.
+    pub dispatch_by_forge:
+        std::collections::BTreeMap<String, crate::dispatcher::ForgeDispatchCounts>,
     /// A reviewer-discovery or delta-watch queue save failed
     /// mid-run: the in-memory queue holds a mutation the file
     /// lacks, so the cycle-end flush shortcut is unsafe and the
@@ -107,7 +113,10 @@ pub struct PipelineReport {
 /// count, so a package the dispatcher skipped and the submitter
 /// then held is held once, never skipped and held. A forward cap
 /// stop is appended as a `cap-stopped` row and counted apart, in
-/// `cap_stopped`.
+/// `cap_stopped`. The submitter's per-forge skipped counts merge into
+/// the dispatch report's per-forge map, and a superseded skipped row's
+/// count leaves the map with the row, so the folded map sums equal the
+/// folded `skipped` total (gap 10, leaf 3).
 fn fold_submitter_report(
     report: &mut crate::dispatcher::DispatchReport,
     submitter: &crate::submitter::SubmitterReport,
@@ -122,9 +131,18 @@ fn fold_submitter_report(
     report.cap_stopped += submitter.forwards_cap_stopped;
     report.held += submitter.direct_held + submitter.forwards_held;
     report.escalated += submitter.escalated;
+    // Merge the submitter's per-forge skipped counts: every skipped
+    // count the submitter recorded has a row below, and the take-back
+    // removes the superseded rows' counts with their rows.
+    for (key, count) in &submitter.skipped_by_forge {
+        let counts = report.dispatch_by_forge.entry(key.clone()).or_default();
+        counts.skipped += count;
+    }
     for outcome in &submitter.outcomes {
         let mapped = crate::dispatcher::DispatchEntryOutcome {
             package: outcome.package.clone(),
+            forge: outcome.forge.clone(),
+            instance: outcome.instance.clone(),
             outcome: outcome.outcome.clone(),
             reason: outcome.reason.clone(),
             sr_id: outcome.sr_id.clone(),
@@ -150,10 +168,20 @@ fn fold_submitter_report(
             // cap skip the dispatcher recorded and a hold the
             // submitter recorded for the same filing, or a backoff
             // skip both stages recorded.
-            match existing.outcome.as_str() {
+            let old_outcome = existing.outcome.clone();
+            let old_key =
+                crate::dispatcher::forge_dispatch_key(&existing.forge, &existing.instance);
+            match old_outcome.as_str() {
                 "filed" => report.filed = report.filed.saturating_sub(1),
                 "planned" => report.planned = report.planned.saturating_sub(1),
-                "skipped" => report.skipped = report.skipped.saturating_sub(1),
+                "skipped" => {
+                    report.skipped = report.skipped.saturating_sub(1);
+                    // The superseded row's skipped count leaves the
+                    // per-forge map with the row.
+                    if let Some(counts) = report.dispatch_by_forge.get_mut(&old_key) {
+                        counts.skipped = counts.skipped.saturating_sub(1);
+                    }
+                }
                 "escalated" => report.escalated = report.escalated.saturating_sub(1),
                 "held" => report.held = report.held.saturating_sub(1),
                 _ => {}
@@ -1197,6 +1225,7 @@ pub fn run_pipeline_once(
             escalated: 0,
             stuck: 0,
             held: 0,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
             save_failed,
             stdout_json: json,
         });
@@ -1332,6 +1361,7 @@ pub fn run_pipeline_once(
         escalated: report.escalated,
         stuck: report.stuck,
         held: report.held,
+        dispatch_by_forge: report.dispatch_by_forge.clone(),
         save_failed,
         stdout_json: json,
     })
@@ -5672,9 +5702,18 @@ mod gate_tests {
             stuck: 1,
             held: 0,
             cap_remaining: 10,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 2,
+                    skipped: 1,
+                },
+            )]),
             outcomes: vec![
                 crate::dispatcher::DispatchEntryOutcome {
                     package: "foo".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "pending-filing".to_string(),
                     reason: "submit request ready to file".to_string(),
                     sr_id: None,
@@ -5682,6 +5721,8 @@ mod gate_tests {
                 },
                 crate::dispatcher::DispatchEntryOutcome {
                     package: "bar".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "pending-filing".to_string(),
                     reason: "submit request ready to file".to_string(),
                     sr_id: None,
@@ -5700,9 +5741,12 @@ mod gate_tests {
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
             forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::from([("obs/default".to_string(), 1)]),
             outcomes: vec![
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "filed".to_string(),
                     reason: "1400001".to_string(),
                     sr_id: Some("1400001".to_string()),
@@ -5710,6 +5754,8 @@ mod gate_tests {
                 },
                 crate::submitter::SubmitterEntryOutcome {
                     package: "bar".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "escalated".to_string(),
                     reason: "submit request already open for bar".to_string(),
                     sr_id: None,
@@ -5717,6 +5763,8 @@ mod gate_tests {
                 },
                 crate::submitter::SubmitterEntryOutcome {
                     package: "baz".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "filed".to_string(),
                     reason: "1400002".to_string(),
                     sr_id: Some("1400002".to_string()),
@@ -5730,6 +5778,23 @@ mod gate_tests {
         assert_eq!(report.filed, 2);
         assert_eq!(report.planned, 1);
         assert_eq!(report.skipped, 2);
+        // The per-forge map follows the totals through the fold.
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .values()
+                .map(|c| c.skipped)
+                .sum::<usize>(),
+            2
+        );
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .values()
+                .map(|c| c.dispatched)
+                .sum::<usize>(),
+            2
+        );
         assert_eq!(report.escalated, 1);
         // The fold carries the stuck count through: a parked entry
         // is neither filed nor escalated, so the fold must not
@@ -5784,8 +5849,17 @@ mod gate_tests {
             stuck: 0,
             held: 0,
             cap_remaining: 10,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 1,
+                    skipped: 0,
+                },
+            )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "pending-filing".to_string(),
                 reason: "submit request ready to file".to_string(),
                 sr_id: None,
@@ -5803,8 +5877,11 @@ mod gate_tests {
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
             forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::new(),
             outcomes: vec![crate::submitter::SubmitterEntryOutcome {
                 package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "held".to_string(),
                 reason: "testing mode: filing held for human review".to_string(),
                 sr_id: None,
@@ -5842,8 +5919,17 @@ mod gate_tests {
             stuck: 0,
             held: 0,
             cap_remaining: 10,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 1,
+                    skipped: 0,
+                },
+            )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "pending-filing".to_string(),
                 reason: "submit request ready to file".to_string(),
                 sr_id: None,
@@ -5861,8 +5947,11 @@ mod gate_tests {
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
             forwards_held: 1,
+            skipped_by_forge: std::collections::BTreeMap::new(),
             outcomes: vec![crate::submitter::SubmitterEntryOutcome {
                 package: "bar".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "held".to_string(),
                 reason: "testing mode: forward held for human review".to_string(),
                 sr_id: None,
@@ -5910,8 +5999,17 @@ mod gate_tests {
             stuck: 0,
             held: 0,
             cap_remaining: 0,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 0,
+                    skipped: 1,
+                },
+            )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "skipped".to_string(),
                 reason: "daily SR cap reached".to_string(),
                 sr_id: None,
@@ -5929,8 +6027,11 @@ mod gate_tests {
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
             forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::new(),
             outcomes: vec![crate::submitter::SubmitterEntryOutcome {
                 package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "held".to_string(),
                 reason: "testing mode: filing held for human review".to_string(),
                 sr_id: None,
@@ -5940,6 +6041,15 @@ mod gate_tests {
         };
         fold_submitter_report(&mut report, &submitter, 0);
         assert_eq!(report.skipped, 0);
+        // The superseded skipped row's count leaves the map with it.
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .values()
+                .map(|c| c.skipped)
+                .sum::<usize>(),
+            0
+        );
         assert_eq!(report.held, 1);
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "held");
@@ -5961,6 +6071,7 @@ mod gate_tests {
             stuck: 0,
             held: 0,
             cap_remaining: 0,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
         let json = serde_json::to_string(&report).expect("serialize");
@@ -5983,8 +6094,17 @@ mod gate_tests {
             stuck: 0,
             held: 0,
             cap_remaining: 10,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 0,
+                    skipped: 1,
+                },
+            )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "skipped".to_string(),
                 reason: "retry backoff until 1799999999".to_string(),
                 sr_id: None,
@@ -6002,8 +6122,11 @@ mod gate_tests {
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
             forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::from([("obs/default".to_string(), 1)]),
             outcomes: vec![crate::submitter::SubmitterEntryOutcome {
                 package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "skipped".to_string(),
                 reason: "retry backoff until 1799999999".to_string(),
                 sr_id: None,
@@ -6013,6 +6136,15 @@ mod gate_tests {
         };
         fold_submitter_report(&mut report, &submitter, 10);
         assert_eq!(report.skipped, 1);
+        // One event, one row, one per-forge count.
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .values()
+                .map(|c| c.skipped)
+                .sum::<usize>(),
+            1
+        );
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "skipped");
     }
@@ -6033,8 +6165,17 @@ mod gate_tests {
             stuck: 0,
             held: 0,
             cap_remaining: 0,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 1,
+                    skipped: 1,
+                },
+            )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
                 outcome: "skipped".to_string(),
                 reason: "daily SR cap reached".to_string(),
                 sr_id: None,
@@ -6052,9 +6193,12 @@ mod gate_tests {
             forwards_skipped: 0,
             forwards_cap_stopped: 2,
             forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::from([("obs/default".to_string(), 1)]),
             outcomes: vec![
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "skipped".to_string(),
                     reason: "daily SR cap reached".to_string(),
                     sr_id: None,
@@ -6062,6 +6206,8 @@ mod gate_tests {
                 },
                 crate::submitter::SubmitterEntryOutcome {
                     package: "bar".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "cap-stopped".to_string(),
                     reason: "daily SR cap reached".to_string(),
                     sr_id: None,
@@ -6069,6 +6215,8 @@ mod gate_tests {
                 },
                 crate::submitter::SubmitterEntryOutcome {
                     package: "baz".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "cap-stopped".to_string(),
                     reason: "daily SR cap reached".to_string(),
                     sr_id: None,
@@ -6110,6 +6258,7 @@ mod gate_tests {
             stuck: 0,
             held: 0,
             cap_remaining: 10,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
         let submitter = crate::submitter::SubmitterReport {
@@ -6123,9 +6272,12 @@ mod gate_tests {
             forwards_skipped: 0,
             forwards_cap_stopped: 0,
             forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::new(),
             outcomes: vec![
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "filed".to_string(),
                     reason: "1400002".to_string(),
                     sr_id: Some("1400002".to_string()),
@@ -6133,6 +6285,8 @@ mod gate_tests {
                 },
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "default".to_string(),
                     outcome: "filed".to_string(),
                     reason: "1400001".to_string(),
                     sr_id: Some("1400001".to_string()),

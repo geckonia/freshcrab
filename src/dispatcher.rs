@@ -103,7 +103,7 @@ use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
 use crate::worker::{AuthForge, Worker, WorkerOutcome};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::BuildResults;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The forge reads the dispatch gate needs (issue #40, component
 /// 5) and the bounded wait needs (component 6): the gate inputs
@@ -146,10 +146,57 @@ impl WorkerRunner for Worker<'_> {
     }
 }
 
+/// Per-forge dispatch counts for one (forge, instance) pair:
+/// how many entries reached the worker and how many skipped
+/// (gap 10, leaf 3). Keyed by `"{forge}/{instance}"` (see
+/// `forge_dispatch_key`); updater dispatch counts OBS work under
+/// `ForgeKind::Obs`, so the forge is "obs" for every row today
+/// and the instance is the entry's instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ForgeDispatchCounts {
+    /// Entries handed to the worker.
+    pub dispatched: usize,
+    /// Entries skipped: the same events the `skipped` total
+    /// counts — a skipped row, a gated row, a waiting row, or a
+    /// down-forge skip.
+    pub skipped: usize,
+}
+
+/// The map key for one (forge, instance) pair's dispatch counts.
+pub fn forge_dispatch_key(forge: &str, instance: &str) -> String {
+    format!("{forge}/{instance}")
+}
+
+/// Render per-forge dispatch counts the way the cycle log and the
+/// status view print them: one `forge/instance dispatched D
+/// skipped S` segment per pair, sorted, joined with `; `.
+pub fn format_dispatch_by_forge(
+    by_forge: &std::collections::BTreeMap<String, ForgeDispatchCounts>,
+) -> String {
+    by_forge
+        .iter()
+        .map(|(key, counts)| {
+            format!(
+                "{key} dispatched {} skipped {}",
+                counts.dispatched, counts.skipped
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// One entry's outcome in a dispatch run, for the report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DispatchEntryOutcome {
     pub package: String,
+    /// The forge this outcome's work belongs to (`ForgeKind::Obs`
+    /// for updater dispatch: every dispatched entry is OBS work).
+    pub forge: String,
+    /// The instance this outcome's work belongs to (the entry's
+    /// instance, or the matched down-set instance for a down-forge
+    /// skip): the (forge, instance) pair is the key the per-forge
+    /// counts aggregate on (gap 10, leaf 3).
+    pub instance: String,
     /// `filed`, `planned`, `skipped`, `escalated`, `stuck`, `gated`, `waiting`,
     /// or `pending-filing` (handed to the submitter, not yet filed).
     pub outcome: String,
@@ -194,7 +241,38 @@ pub struct DispatchReport {
     pub held: usize,
     /// Daily SR cap remaining after this run.
     pub cap_remaining: u32,
+    /// Per-forge dispatched/skipped counts, keyed
+    /// `"{forge}/{instance}"` (gap 10, leaf 3): the same events
+    /// the `dispatched`/`skipped` totals count, broken down by
+    /// the (forge, instance) pair. The map sums equal the totals.
+    pub dispatch_by_forge: std::collections::BTreeMap<String, ForgeDispatchCounts>,
     pub outcomes: Vec<DispatchEntryOutcome>,
+}
+
+impl DispatchReport {
+    /// Count one entry handed to the worker, for the (forge,
+    /// instance) pair: the `dispatched` total and its per-forge
+    /// count move together, so the map sums always equal the total.
+    fn count_dispatched(&mut self, forge: &str, instance: &str) {
+        self.dispatched += 1;
+        self.dispatch_by_forge
+            .entry(forge_dispatch_key(forge, instance))
+            .or_default()
+            .dispatched += 1;
+    }
+
+    /// Count one skipped entry, for the (forge, instance) pair:
+    /// the `skipped` total and its per-forge count move together.
+    /// Called for every event the `skipped` total counts — a
+    /// skipped row, a gated row, a waiting row, or a down-forge
+    /// skip — so the map sums always equal the total.
+    fn count_skipped(&mut self, forge: &str, instance: &str) {
+        self.skipped += 1;
+        self.dispatch_by_forge
+            .entry(forge_dispatch_key(forge, instance))
+            .or_default()
+            .skipped += 1;
+    }
 }
 
 /// The executor id the dispatcher locks entries under: the
@@ -375,6 +453,8 @@ impl<'a> Dispatcher<'a> {
             report.stuck += 1;
             report.outcomes.push(DispatchEntryOutcome {
                 package: package.to_string(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: instance.to_string(),
                 outcome: "stuck".to_string(),
                 reason: reason.to_string(),
                 sr_id: None,
@@ -391,6 +471,8 @@ impl<'a> Dispatcher<'a> {
             report.escalated += 1;
             report.outcomes.push(DispatchEntryOutcome {
                 package: package.to_string(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: instance.to_string(),
                 outcome: "escalated".to_string(),
                 reason: reason.to_string(),
                 sr_id: None,
@@ -662,6 +744,7 @@ impl<'a> Dispatcher<'a> {
             stuck: 0,
             held: 0,
             cap_remaining: remaining_cap,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
         let mut observer = observer;
@@ -741,9 +824,11 @@ impl<'a> Dispatcher<'a> {
             // fire on genuine evidence seeded from the store.
             if entry.kind == UpdateKind::Hotfix {
                 if outage_active {
-                    report.skipped += 1;
+                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
                         outcome: "skipped".to_string(),
                         reason: "LLM backend outage declared; fix work waits".to_string(),
                         sr_id: None,
@@ -809,6 +894,8 @@ impl<'a> Dispatcher<'a> {
                         report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: entry.instance.clone(),
                             outcome: "escalated".to_string(),
                             reason: reason.to_string(),
                             sr_id: None,
@@ -857,9 +944,11 @@ impl<'a> Dispatcher<'a> {
                         entry.package
                     );
                 }
-                report.skipped += 1;
+                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: entry.instance.clone(),
                     outcome: "skipped".to_string(),
                     reason: format!(
                         "retry backoff until {}",
@@ -907,9 +996,11 @@ impl<'a> Dispatcher<'a> {
             // so it spends no cap — skipping it would count the
             // package skipped while the submitter counts it held.
             if remaining_cap == 0 && sr_bound && !self.testing && !entry.testing {
-                report.skipped += 1;
+                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: entry.instance.clone(),
                     outcome: "skipped".to_string(),
                     reason: "daily SR cap reached".to_string(),
                     sr_id: None,
@@ -944,9 +1035,11 @@ impl<'a> Dispatcher<'a> {
                     )
                 };
                 eprintln!("dispatch: {} {}", strip_newlines(&entry.package), reason);
-                report.skipped += 1;
+                report.count_skipped(forge.as_str(), &instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
+                    forge: forge.as_str().to_string(),
+                    instance: instance.clone(),
                     outcome: "skipped".to_string(),
                     reason,
                     sr_id: None,
@@ -1013,9 +1106,11 @@ impl<'a> Dispatcher<'a> {
                     // outcome save below, so it persists with the
                     // skipped outcome.
                     queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                    report.skipped += 1;
+                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
                         outcome: "skipped".to_string(),
                         reason: format!(
                             "dispatch gate failed for {}: {}",
@@ -1064,9 +1159,11 @@ impl<'a> Dispatcher<'a> {
                     // The clear lands before the outcome save below,
                     // so it persists with the gated outcome.
                     queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                    report.skipped += 1;
+                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
                         outcome: "gated".to_string(),
                         reason,
                         sr_id: None,
@@ -1157,9 +1254,11 @@ impl<'a> Dispatcher<'a> {
                     // before the outcome save below, so it persists
                     // with the skipped outcome.
                     queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                    report.skipped += 1;
+                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
                         outcome: "skipped".to_string(),
                         reason: format!(
                             "bounded wait: cannot read build results for {}: {}",
@@ -1249,9 +1348,11 @@ impl<'a> Dispatcher<'a> {
                     // clear lands before the outcome save below, so
                     // it persists with the waiting outcome.
                     queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                    report.skipped += 1;
+                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
                         outcome: "waiting".to_string(),
                         reason: format!("{}: {reason}", verdict.as_str()),
                         sr_id: None,
@@ -1329,9 +1430,11 @@ impl<'a> Dispatcher<'a> {
                 // before the outcome save below, so it persists
                 // with the skipped outcome.
                 queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                report.skipped += 1;
+                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: entry.instance.clone(),
                     outcome: "skipped".to_string(),
                     reason: e.to_string(),
                     sr_id: None,
@@ -1350,7 +1453,7 @@ impl<'a> Dispatcher<'a> {
                 .find_for(&entry.package, &entry.instance)
                 .cloned()
                 .unwrap_or_else(|| entry.clone());
-            report.dispatched += 1;
+            report.count_dispatched(ForgeKind::Obs.as_str(), &entry.instance);
             // Whether this entry's outcome keeps a declared
             // outage declared: a routed handoff record, or an
             // escalation without one. The outage stop-gap reads
@@ -1381,9 +1484,11 @@ impl<'a> Dispatcher<'a> {
                             "done",
                             self.dry_run,
                         )?;
-                        report.skipped += 1;
+                        report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: entry.instance.clone(),
                             outcome: "skipped".to_string(),
                             reason,
                             sr_id: None,
@@ -1404,6 +1509,8 @@ impl<'a> Dispatcher<'a> {
                         report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: entry.instance.clone(),
                             outcome: "escalated".to_string(),
                             reason: "no devel project for this package".to_string(),
                             sr_id: None,
@@ -1424,6 +1531,8 @@ impl<'a> Dispatcher<'a> {
                         report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: entry.instance.clone(),
                             outcome: "escalated".to_string(),
                             reason,
                             sr_id: None,
@@ -1441,6 +1550,8 @@ impl<'a> Dispatcher<'a> {
                         report.planned += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: entry.instance.clone(),
                             outcome: "planned".to_string(),
                             reason: "dry-run: plan logged, nothing filed".to_string(),
                             sr_id: None,
@@ -1505,6 +1616,8 @@ impl<'a> Dispatcher<'a> {
                                 report.escalated += 1;
                                 report.outcomes.push(DispatchEntryOutcome {
                                     package: entry.package.clone(),
+                                    forge: ForgeKind::Obs.as_str().to_string(),
+                                    instance: entry.instance.clone(),
                                     outcome: "escalated".to_string(),
                                     reason,
                                     sr_id: None,
@@ -1578,6 +1691,8 @@ impl<'a> Dispatcher<'a> {
                             report.escalated += 1;
                             report.outcomes.push(DispatchEntryOutcome {
                                 package: entry.package.clone(),
+                                forge: ForgeKind::Obs.as_str().to_string(),
+                                instance: entry.instance.clone(),
                                 outcome: "escalated".to_string(),
                                 reason,
                                 sr_id: None,
@@ -1639,6 +1754,8 @@ impl<'a> Dispatcher<'a> {
                         };
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: entry.instance.clone(),
                             outcome: "pending-filing".to_string(),
                             reason,
                             sr_id: None,
@@ -4535,6 +4652,8 @@ mod tests {
                 &mut queue,
                 &DispatchEntryOutcome {
                     package: "foo".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "".to_string(),
                     outcome: "escalated".to_string(),
                     reason: "no devel project".to_string(),
                     sr_id: None,
@@ -4589,6 +4708,8 @@ mod tests {
                 &mut queue,
                 &DispatchEntryOutcome {
                     package: "foo".to_string(),
+                    forge: "obs".to_string(),
+                    instance: "".to_string(),
                     outcome: "escalated".to_string(),
                     reason: "no devel project".to_string(),
                     sr_id: None,
@@ -6464,6 +6585,7 @@ mod tests {
             stuck: 0,
             held: 0,
             cap_remaining: 20,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
         let record = |kind: HandoffKind, attempt: u32, time: Option<u64>| {
@@ -6569,6 +6691,58 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn dispatch_by_forge_sums_match_the_totals() {
+        // The per-forge map is a breakdown of the totals, not a
+        // second count: its dispatched and skipped sums equal the
+        // report totals, so the cycle log line and the status view
+        // can never disagree with the pipeline line.
+        let mut report = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            held: 0,
+            cap_remaining: 20,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        report.count_dispatched("obs", "default");
+        report.count_dispatched("obs", "other");
+        report.count_dispatched("obs", "default");
+        report.count_skipped("obs", "default");
+        report.count_skipped("obs", "other");
+        assert_eq!(report.dispatched, 3);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .values()
+                .map(|counts| counts.dispatched)
+                .sum::<usize>(),
+            report.dispatched,
+            "per-forge dispatched sum must equal the dispatched total"
+        );
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .values()
+                .map(|counts| counts.skipped)
+                .sum::<usize>(),
+            report.skipped,
+            "per-forge skipped sum must equal the skipped total"
+        );
+        assert_eq!(
+            report.dispatch_by_forge.len(),
+            2,
+            "one map entry per (forge, instance) pair"
+        );
     }
 
     #[test]

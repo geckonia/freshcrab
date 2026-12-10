@@ -59,9 +59,10 @@ base64 = "0.23"
 # (2.3.2 is already in the lock via ureq; no new transitive deps).
 percent-encoding = "2"
 # RFC 3339 timestamps (GitHub `published_at`): time's parser replaces
-# the hand-rolled parser in src/version.rs. Only parsing is used, so
-# default features are off and only `parsing` is enabled.
-time = { version = "0.3", default-features = false, features = ["parsing"] }
+# the hand-rolled parser in src/version.rs, and the status view
+# formats cycle times with it. Default features are off; only
+# `parsing` and `formatting` are enabled.
+time = { version = "0.3", default-features = false, features = ["parsing", "formatting"] }
 # Regex for the scope predicates (src/scope.rs): the literal
 # Factory/Leap repo patterns and the optional widening patterns.
 regex = "1"

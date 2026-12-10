@@ -1437,11 +1437,17 @@ fn finish_cycle(
     run: &CleanupRun,
     queue_clean: bool,
     mid_cycle_failed: bool,
+    // A changed last-cycle dispatch record (gap 10, leaf 3): the
+    // cycle-end save persists it even when nothing else in the
+    // cycle mutated the store, or the status view would keep
+    // reading the cycle before.
+    last_cycle_changed: bool,
 ) -> bool {
     if run.newly_recorded.is_empty()
         && queue.cleanup_last_run() == run.prev_last_run
         && queue_clean
         && !mid_cycle_failed
+        && !last_cycle_changed
     {
         queue.notifier().flush(dry_run);
         queue_clean
@@ -1539,6 +1545,7 @@ fn cycle(
             (true, DownSet::default())
         }
     };
+    let mut last_cycle_changed = false;
     let (pipeline_failed, pipeline_save_failed) = match run_pipeline_once(
         geectl_http,
         http,
@@ -1567,9 +1574,22 @@ fn cycle(
                 report.stuck,
                 report.held
             );
+            if !report.dispatch_by_forge.is_empty() {
+                eprintln!(
+                    "pipeline by forge: {}",
+                    crate::dispatcher::format_dispatch_by_forge(&report.dispatch_by_forge)
+                );
+            }
             if report.save_failed {
                 eprintln!("pipeline: a reviewer-discovery or delta-watch save failed; the cycle-end save takes the rescue path");
             }
+            // The last-cycle record is what the status view shows:
+            // record it even when the pass dispatched and skipped
+            // nothing, so the view never reads the cycle before.
+            last_cycle_changed = queue.record_last_cycle_dispatch(
+                crate::queue::now_iso(),
+                report.dispatch_by_forge.clone(),
+            );
             (false, report.save_failed)
         }
         Err(e) => {
@@ -1584,6 +1604,7 @@ fn cycle(
         &run,
         queue_clean,
         poll_failed || pipeline_failed || pipeline_save_failed,
+        last_cycle_changed,
     );
     (CycleOutcome::Continue, queue_clean)
 }
@@ -4823,7 +4844,7 @@ mod tests {
             &live(),
         );
         let run = CleanupRun::not_run(None, None);
-        assert!(finish_cycle(&mut queue, &live(), &run, true, true));
+        assert!(finish_cycle(&mut queue, &live(), &run, true, true, false));
         // The rescue save landed the mutation: the next cycle's
         // reload keeps it.
         queue.load().unwrap();
@@ -4854,7 +4875,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let run = CleanupRun::not_run(None, None);
-        assert!(!finish_cycle(&mut queue, &live(), &run, true, true));
+        assert!(!finish_cycle(&mut queue, &live(), &run, true, true, false));
         // The mutation is still in memory for the next cycle.
         assert_eq!(queue.decisions().len(), 1);
     }
@@ -4880,11 +4901,50 @@ mod tests {
             &live(),
         );
         let run = CleanupRun::not_run(None, None);
-        assert!(finish_cycle(&mut queue, &live(), &run, true, false));
+        assert!(finish_cycle(&mut queue, &live(), &run, true, false, false));
         // The flush persisted nothing: the reload drops the
         // unsaved in-memory mutation, as before.
         queue.load().unwrap();
         assert!(queue.decisions().is_empty());
+    }
+
+    #[test]
+    fn finish_cycle_saves_when_the_last_cycle_record_changed() {
+        // A changed last-cycle dispatch record forces the
+        // cycle-end save even when nothing else in the cycle
+        // mutated the store: the status view reads the record
+        // from the file, so a skipped save would leave it
+        // reading the cycle before.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        queue.save(&live()).unwrap();
+        let changed = queue.record_last_cycle_dispatch(
+            now_iso(),
+            std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 1,
+                    skipped: 0,
+                },
+            )]),
+        );
+        assert!(changed);
+        let run = CleanupRun::not_run(None, None);
+        assert!(finish_cycle(&mut queue, &live(), &run, true, false, true));
+        // The save landed the record: the reload keeps it.
+        queue.load().unwrap();
+        let record = queue
+            .last_cycle_dispatch()
+            .expect("last-cycle record persisted");
+        assert_eq!(record.by_forge.len(), 1);
+        assert_eq!(
+            record
+                .by_forge
+                .get("obs/default")
+                .expect("obs/default counts")
+                .dispatched,
+            1
+        );
     }
 
     #[test]
