@@ -8531,7 +8531,11 @@ impl ActionBudget {
     /// the skip, so a cap-hit names the bound that stopped it.
     /// The canary is not a cap: a pending canary leaves the
     /// reason None while `can_spend` is false, so the stage
-    /// defers the adoption instead of counting a cap-hit.
+    /// skips the record as skipped_other through the canary
+    /// check instead of counting a cap-hit. The adoption
+    /// deferral is separate — the gap 9 leaf 3 gate before the
+    /// lock, which never records an adoption while the canary
+    /// is pending.
     pub fn cap_hit_reason(
         &self,
         kind: ReviewActionKind,
