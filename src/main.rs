@@ -429,7 +429,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        return match freshcrab::status::run_status(&geectl_http, packages.as_deref(), limit) {
+        return match freshcrab::status::run_status(
+            std::sync::Arc::new(geectl_http),
+            packages.as_deref(),
+            limit,
+        ) {
             Ok(view) => {
                 print!("{view}");
                 ExitCode::from(0)

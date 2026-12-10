@@ -317,6 +317,10 @@ pub struct FakeHttpClient {
     /// still serves the canned body, so a caller that falls back
     /// to bytes on a UTF-8 failure can be tested.
     invalid_utf8: Mutex<HashSet<String>>,
+    /// URLs whose GET stalls: the fake sleeps 60 s before
+    /// answering, modelling a forge whose response read never
+    /// returns inside the deadline.
+    stalled: Mutex<HashSet<String>>,
     posted: Mutex<Vec<(String, String)>>,
     posted_json: Mutex<Vec<(String, String)>>,
     posted_auth: Mutex<Vec<bool>>,
@@ -351,6 +355,24 @@ impl FakeHttpClient {
     pub fn with_invalid_utf8(self, url: &str) -> Self {
         self.invalid_utf8.lock().unwrap().insert(url.to_string());
         self
+    }
+
+    /// Mark `url` as stalled: a GET to it sleeps 60 s before
+    /// answering, modelling a forge whose response read never
+    /// returns inside the deadline. The sleep is bounded, so a
+    /// caller without a deadline fails the test after a minute
+    /// instead of hanging the suite.
+    pub fn with_stalled(self, url: &str) -> Self {
+        self.stalled.lock().unwrap().insert(url.to_string());
+        self
+    }
+
+    /// Sleep 60 s when `url` is stalled, modelling a response read
+    /// that never returns inside the deadline.
+    fn stall_if_stalled(&self, url: &str) {
+        if self.stalled.lock().unwrap().contains(url) {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
     }
 
     /// Add a canned response for a POST to `url`.
@@ -530,12 +552,14 @@ impl HttpClient for FakeHttpClient {
     }
 
     fn get(&self, url: &str) -> Result<String, HttpError> {
+        self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
         canned(&self.responses, url, "no canned response", false)
     }
 
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
         let _ = (username, password);
+        self.stall_if_stalled(url);
         self.authed_gets.lock().unwrap().push(url.to_string());
         canned(&self.responses, url, "no canned response", true)
     }
@@ -547,6 +571,7 @@ impl HttpClient for FakeHttpClient {
         // credentialed one, like `get_auth`: a 401/403 is an auth
         // rejection.
         let _ = token;
+        self.stall_if_stalled(url);
         self.bearer_gets.lock().unwrap().push(url.to_string());
         canned(&self.responses, url, "no canned response", true)
     }
