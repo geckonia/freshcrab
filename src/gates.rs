@@ -403,13 +403,15 @@ pub fn record_gate_run(
 /// the reason none could be resolved.
 ///
 /// The target is supplied, never resolved here: the
-/// target-resolution precedence (explicit `--git-base`, then OBS
-/// target, then link origin, then committed copy for direct
-/// commits only, then upstream ref) is a geectl leaf to build
-/// (G-193-2); #42 consumes the leaf when it exists and never
-/// reimplements the precedence in Rust. An unresolvable target
-/// is UNKNOWN, never targetless-green — the skill's fail-closed
-/// target rule (`notarget`, rc 2).
+/// target-resolution precedence lives in geectl's
+/// `resolve_changelog_target` leaf, which resolves from a
+/// directory (`.osc` checkout, git config, working copy) plus
+/// an `ObsClient` handle. The worktree-less daemon has neither,
+/// so the daemon's changelog target comes from the plan (the
+/// maintained package for the OBS arm, none for Gitea) and the
+/// precedence is never reimplemented in Rust. An unresolvable
+/// target is UNKNOWN, never targetless-green — the skill's
+/// fail-closed target rule (`notarget`, rc 2).
 #[derive(Debug, Clone)]
 pub enum ChangelogTarget {
     /// The resolved target snapshot: the target's files, read
