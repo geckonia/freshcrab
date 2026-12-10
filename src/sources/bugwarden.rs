@@ -324,6 +324,18 @@ impl ForgeSource for BugwardenSource<'_> {
                 {
                     continue;
                 }
+                // Status backstop (gap 3 leaf 4): only bugs in
+                // the pinned open set enter the queue. The search
+                // URL already asks the server for `bug_status` in
+                // the set, but a server that ignored it must not
+                // admit a resolved bug — the check reads the one
+                // shared `OPEN_STATUSES` constant, mirroring the
+                // assignee backstop above. Dropped before
+                // counting, so a dropped bug never consumes a
+                // limit slot.
+                if !is_open_status(&bug.status) {
+                    continue;
+                }
                 items.push(SourceItem {
                     handle: bugzilla_handle(BUGZILLA_HOST, bug.id),
                     forge: ForgeKind::Bugwarden,
@@ -803,6 +815,56 @@ mod tests {
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].handle, "bugzilla:bugzilla.opensuse.org:1");
         assert_eq!(page.items[1].handle, "bugzilla:bugzilla.opensuse.org:4");
+    }
+
+    #[test]
+    fn poll_drops_bugs_outside_the_open_set_even_when_the_server_lists_them() {
+        // Status backstop (gap 3 leaf 4): the server was asked
+        // for the pinned open statuses, but it listed resolved
+        // bugs anyway — the poll drops them before counting.
+        let search = "foo";
+        let body = r#"{"bugs": [
+            {"id": 1, "summary": "open", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 2, "summary": "resolved", "status": "RESOLVED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 3, "summary": "closed", "status": "CLOSED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 4, "summary": "verified", "status": "VERIFIED", "creator": "a", "assigned_to": "bob@example.com", "product": "p", "component": "c"},
+            {"id": 5, "summary": "reopened", "status": "REOPENED", "creator": "a", "assigned_to": "bob@example.com", "product": "p", "component": "c"}
+        ]}"#;
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), body);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "bugzilla:bugzilla.opensuse.org:1");
+        assert_eq!(page.items[1].handle, "bugzilla:bugzilla.opensuse.org:5");
+    }
+
+    #[test]
+    fn poll_drops_closed_bugs_before_the_limit() {
+        // A dropped bug never consumes a limit slot: with a
+        // limit of one, the open bug still comes back even when
+        // the resolved bug arrives first.
+        let search = "foo";
+        let body = r#"{"bugs": [
+            {"id": 1, "summary": "resolved", "status": "RESOLVED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 2, "summary": "open", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"}
+        ]}"#;
+        let http = FakeHttpClient::new()
+            .with(&search_url(search, &assignees(), 2), body)
+            .with(
+                &format!("{}&offset=2", search_url(search, &assignees(), 2)),
+                r#"{"bugs": []}"#,
+            );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let scope = PollScope {
+            repositories: Vec::new(),
+            limit: Some(1),
+        };
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].handle, "bugzilla:bugzilla.opensuse.org:2");
     }
 
     #[test]
