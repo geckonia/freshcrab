@@ -115,6 +115,14 @@ forges:
   - github
   - gitlab
 
+# The Gitea instance the maintenance Gitea arm files to: the
+# geectl alias of the pool host. Empty (the default) names no
+# host: with one buildable Gitea instance the arm uses it, with
+# more than one it refuses rather than guessing. When set, the arm
+# uses the named instance when its client builds and refuses
+# otherwise.
+maintenance_gitea_host: ""
+
 # The Bugzilla search the bugwarden source polls (quicksearch text,
 # e.g. a product/component query). Empty (the default) leaves the
 # bugwarden source unconfigured: it reports NotConfigured and polls
@@ -149,11 +157,12 @@ github_repos:
 # github_repos_GHE_EXAMPLE_COM:
 #   - geckonia/other-repo
 
-# Maintenance writes go through one Gitea instance, and no config
-# key picks it: pool-host selection is not implemented. The
-# maintenance client uses the single buildable Gitea instance and
-# refuses with a named log when there is none or more than one,
-# rather than guessing.
+# Maintenance writes go through one Gitea instance, picked by
+# `maintenance_gitea_host` (the geectl alias of the pool host).
+# Empty (the default) names no host: with one buildable Gitea
+# instance the arm uses it, with more than one it refuses with a
+# named log rather than guessing. When set, the arm uses the named
+# instance when its client builds and refuses otherwise.
 
 # The cleanup timer interval in hours. 168 (the default) runs it
 # weekly; 0 disables the timer; the threshold trigger still works.

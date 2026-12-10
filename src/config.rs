@@ -76,6 +76,7 @@ const KNOWN_KEYS: &[&str] = &[
     "observer",
     "planner",
     "forges",
+    "maintenance_gitea_host",
     "bugzilla_search",
     "bugzilla_assignees",
     "github_repos",
@@ -342,6 +343,14 @@ pub struct Config {
     /// forge, same instance) are
     /// dropped at load, so a doubled entry never double-polls.
     pub forges: Vec<ForgeEntry>,
+    /// The Gitea instance the maintenance Gitea arm files to: the
+    /// geectl alias of the pool host (see
+    /// `select_maintenance_gitea_client`). Empty (the default)
+    /// names no host: with more than one buildable Gitea instance
+    /// the arm refuses rather than guessing, and with one it uses
+    /// that instance. When set, the arm uses the named instance
+    /// when its client builds and refuses otherwise.
+    pub maintenance_gitea_host: String,
     /// The Bugzilla search the bugwarden source polls
     /// (`quicksearch` text, e.g. a product/component query).
     /// Empty (the default) leaves the bugwarden source
@@ -416,6 +425,7 @@ impl Default for Config {
             observer: ObserverSettings::default(),
             planner: PlannerSettings::default(),
             forges: Vec::new(),
+            maintenance_gitea_host: String::new(),
             bugzilla_search: String::new(),
             bugzilla_assignees: Vec::new(),
             github_repos: Vec::new(),
@@ -1127,6 +1137,10 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         observer: require_observer(map)?,
         planner: require_planner(map)?,
         forges,
+        maintenance_gitea_host: validate_maintenance_gitea_host(require_string(
+            map,
+            "maintenance_gitea_host",
+        )?)?,
         bugzilla_search: require_string(map, "bugzilla_search")?,
         bugzilla_assignees: validate_bugzilla_assignees(require_list(map, "bugzilla_assignees")?)?,
         github_repos: validate_github_repos("github_repos", require_list(map, "github_repos")?)?,
@@ -1341,6 +1355,23 @@ fn validate_home_project(raw: String) -> Result<String, ConfigError> {
     if name.is_empty() || name.contains(':') || !valid_obs_name(name) {
         return Err(ConfigError(format!(
             "invalid home_project {raw:?}: expected \"home:<username>\" with a valid OBS username"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate the `maintenance_gitea_host` value at config load: the
+/// geectl alias of the pool host, or empty (unset). A non-empty
+/// value with whitespace can never match an instance alias, so it
+/// fails the config.
+fn validate_maintenance_gitea_host(raw: String) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return Err(ConfigError(format!(
+            "invalid maintenance_gitea_host {raw:?}: expected a geectl alias with no whitespace (or empty to leave the pool host unnamed)"
         )));
     }
     Ok(trimmed.to_string())
@@ -2400,6 +2431,17 @@ mod tests {
         assert!(load_config_text("bugzilla_assignees:\n  - 'a@@b'\n").is_err());
         assert!(load_config_text("bugzilla_assignees:\n  - '   '\n").is_err());
         assert!(load_config_text("bugzilla_assignees:\n  - alice\n").is_err());
+    }
+
+    #[test]
+    fn maintenance_gitea_host_loads_and_rejects_whitespace() {
+        let config = load_config_text("maintenance_gitea_host: pool-gitea\n").unwrap();
+        assert_eq!(config.maintenance_gitea_host, "pool-gitea");
+        assert!(load_config_text("maintenance_gitea_host: ''\n")
+            .unwrap()
+            .maintenance_gitea_host
+            .is_empty());
+        assert!(load_config_text("maintenance_gitea_host: 'has space'\n").is_err());
     }
 
     #[test]
