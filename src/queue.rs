@@ -1724,19 +1724,35 @@ pub struct ClearWaitsOutcome {
     pub cleared: Vec<ClearedWait>,
 }
 
+/// Lock-acquisition retries in `Queue::open`: the exclusive lock
+/// is taken non-blocking, and a WouldBlock is retried this many times
+/// with this delay between attempts (50 x 10ms, about 500ms worst
+/// case) before the open fails. A queue reopened right after its
+/// previous holder dropped can still see the flock held for a
+/// scheduling instant under parallel load; the retry absorbs that
+/// transient contention, and a lock held by a live writer still
+/// errors out after the bounded wait instead of hanging.
+const LOCK_RETRY_ATTEMPTS: u32 = 50;
+const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
 impl Queue {
     /// Open the queue at `path`. A missing file is an empty queue.
     ///
     /// The exclusive lock is held until the returned `Queue` is
     /// dropped, and flock is per file descriptor: opening the same
     /// path twice in one process fails on the second open, so drop
-    /// the first `Queue` before reopening (the tests pin this).
+    /// the first `Queue` before reopening (the tests pin this). The
+    /// lock attempt retries briefly on WouldBlock (see
+    /// `LOCK_RETRY_ATTEMPTS`): a reopen racing a just-dropped holder
+    /// succeeds instead of failing the open, while a lock held by a
+    /// live writer still errors out after the bounded wait.
     pub fn open(path: &str) -> Result<Self, QueueError> {
         // Take the exclusive lock before reading: the open → add →
         // save sequence is a read-modify-write, and the lock is what
         // makes it atomic against a second writer. The lock is taken
-        // non-blocking (fail fast): a second writer errors out
-        // immediately instead of hanging behind the first.
+        // non-blocking with a short bounded retry on WouldBlock (see
+        // LOCK_RETRY_ATTEMPTS): a second writer errors out after the
+        // bounded wait instead of hanging behind the first.
         let lock_path = format!("{path}.lock");
         // The lock file holds the flock only — it is opened without truncation.
         let lock_file = OpenOptions::new()
@@ -1745,11 +1761,24 @@ impl Queue {
             .truncate(false)
             .open(&lock_path)
             .map_err(|e| QueueError(format!("cannot open queue lock file {lock_path}: {e}")))?;
-        lock_file.try_lock_exclusive().map_err(|e| {
-            QueueError(format!(
-                "cannot lock queue file {path} (another writer holds it?): {e}"
-            ))
-        })?;
+        let mut attempt = 0;
+        loop {
+            match lock_file.try_lock_exclusive() {
+                Ok(()) => break,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && attempt < LOCK_RETRY_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(LOCK_RETRY_DELAY);
+                }
+                Err(e) => {
+                    return Err(QueueError(format!(
+                        "cannot lock queue file {path} (another writer holds it?): {e}"
+                    )));
+                }
+            }
+        }
         let mut queue = Self::empty(path, Some(lock_file));
         if Path::new(path).exists() {
             queue.load()?;
@@ -3794,7 +3823,9 @@ mod tests {
     fn tmp_path() -> String {
         // A process-wide counter (not just the clock) makes the path
         // unique: parallel tests can otherwise share a nanosecond and
-        // collide on the same queue file.
+        // collide on the same queue file. The thread id is in the name
+        // too, so two threads can never share a path even if their
+        // counter values ever coincided.
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -3803,9 +3834,10 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!(
-            "{}/freshcrab-test-queue-{}-{n}-{nanos}.json",
+            "{}/freshcrab-test-queue-{}-{:?}-{n}-{nanos}.json",
             env::temp_dir().display(),
-            std::process::id()
+            std::process::id(),
+            std::thread::current().id()
         )
     }
 
@@ -4461,6 +4493,52 @@ mod tests {
         let q3 = Queue::open(&legacy).unwrap();
         assert!(!q3.find("foo").unwrap().testing);
         let _ = fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn queue_open_retries_a_transient_lock_holder() {
+        // The lock-retry half of the queue-lock flake: a holder that
+        // drops the queue shortly after the open starts must not fail
+        // the open — the bounded retry absorbs the transient hold.
+        // The holder signals acquisition before the open starts, so
+        // the open deterministically meets a held lock.
+        let path = tmp_path();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let queue = Queue::open(&holder_path).unwrap();
+            acquired_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(queue);
+        });
+        acquired_rx.recv().unwrap();
+        let opened = Queue::open(&path).unwrap();
+        drop(opened);
+        holder.join().unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queue_open_still_fails_on_a_held_lock() {
+        // The fail-fast half: a lock held past the retry budget still
+        // errors out — the retry never waits on a live writer.
+        let path = tmp_path();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let queue = Queue::open(&holder_path).unwrap();
+            acquired_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(queue);
+        });
+        acquired_rx.recv().unwrap();
+        assert!(Queue::open(&path).is_err());
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]

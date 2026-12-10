@@ -1777,9 +1777,10 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!(
-            "{}/freshcrab-test-dispatch-{}-{n}-{nanos}.json",
+            "{}/freshcrab-test-dispatch-{}-{:?}-{n}-{nanos}.json",
             env::temp_dir().display(),
-            std::process::id()
+            std::process::id(),
+            std::thread::current().id()
         )
     }
 
