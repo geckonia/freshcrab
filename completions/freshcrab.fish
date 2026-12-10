@@ -72,10 +72,10 @@ complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-verdict" -l t
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-verdict" -l touches-secrecy -d 'the finding touches secrecy (FIXABLE only)'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-verdict" -l borderline -d 'the grade is borderline: escalate to a human for the grade instead of recording (FIXABLE only)'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-verdict" -s h -l help -d 'Print help'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l step -d 'the pipeline step reached (branch, bump, build, validate, file; review stages use their stage names)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l step -d 'the pipeline step reached: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l branch-project -d 'the branch project the worker resolved' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l gate-stamp-tree -d 'the gate-stamp tree key for the tree under work' -r
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l instance -d 'the instance the reference lives on (review records only): the reference carries no host, so the same ref on two instances is two records — without this, an ambiguous reference is refused' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l instance -d 'the instance the item lives on: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l pending-filing -d 'a filing is pending for this item'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -s h -l help -d 'Print help'
