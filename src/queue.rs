@@ -7854,8 +7854,11 @@ mod tests {
         let path = tmp_path();
         let plain = r#"{"package": "foo", "instance": "default", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-1", "locked_at": "1000", "last_progress_at": "1000"}}"#;
         let other = r#"{"package": "foo", "instance": "other", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-2", "locked_at": "1000", "last_progress_at": "1000"}}"#;
-        std::fs::write(&path, format!("{{\"entries\": [{plain}, {other}], \"reviews\": []}}"))
-            .unwrap();
+        std::fs::write(
+            &path,
+            format!("{{\"entries\": [{plain}, {other}], \"reviews\": []}}"),
+        )
+        .unwrap();
         let mut q = Queue::open(&path).unwrap();
         q.heartbeat_entry_for(
             "foo",
@@ -7866,12 +7869,7 @@ mod tests {
             &live(),
         )
         .unwrap();
-        let plain = q
-            .find_for("foo", "default")
-            .unwrap()
-            .lock
-            .clone()
-            .unwrap();
+        let plain = q.find_for("foo", "default").unwrap().lock.clone().unwrap();
         assert_eq!(plain.step, None);
         let pinned = q.find_for("foo", "other").unwrap().lock.clone().unwrap();
         assert_eq!(pinned.step.as_deref(), Some("build"));
