@@ -8937,7 +8937,7 @@ impl ActionBudget {
     /// the skip, so a cap-hit names the bound that stopped it.
     /// The canary is not a cap: a pending canary leaves the
     /// reason None while `can_spend` is false, so the stage
-    /// skips the record as skipped_other through the canary
+    /// skips the record as canary_stopped through the canary
     /// check instead of counting a cap-hit. The adoption
     /// deferral is separate — the gap 9 leaf 3 gate before the
     /// lock, which never records an adoption while the canary
@@ -9387,6 +9387,11 @@ pub struct CommentReport {
     /// recorded, counted apart from `skipped` so cap exhaustion
     /// is visible in the totals.
     pub cap_stopped: usize,
+    /// Items paused at the canary verification gate: skipped
+    /// until a run verifies the kind's canary, counted apart
+    /// from `skipped` and `cap_stopped` so a canary pause is
+    /// never read as cap exhaustion.
+    pub canary_stopped: usize,
 }
 
 /// The outcome of commenting on one instance on one backend.
@@ -9409,6 +9414,10 @@ pub struct CommentInstanceReport {
     /// with the reason recorded, counted apart from
     /// `skipped_other`.
     pub cap_stopped: usize,
+    /// Items paused at the canary verification gate on this arm:
+    /// skipped until a run verifies the kind's canary, counted
+    /// apart from `skipped_other` and `cap_stopped`.
+    pub canary_stopped: usize,
     /// The comment run itself failed (no records commented on
     /// this arm).
     pub error: Option<String>,
@@ -9452,6 +9461,7 @@ impl ArmSummary<CommentInstanceReport> for CommentReport {
         self.skipped += report.skipped_other;
         self.failed += report.failed;
         self.cap_stopped += report.cap_stopped;
+        self.canary_stopped += report.canary_stopped;
     }
 }
 
@@ -9488,6 +9498,11 @@ pub struct AcceptReport {
     /// is visible in the totals. The accept stage posts a
     /// comment, so its action kind is `Comment`, not `Accept`.
     pub cap_stopped: usize,
+    /// Items paused at the canary verification gate: skipped
+    /// until a run verifies the kind's canary, counted apart
+    /// from `skipped` and `cap_stopped` so a canary pause is
+    /// never read as cap exhaustion.
+    pub canary_stopped: usize,
     /// Items escalated because the grace tier could not be
     /// resolved on this backend (Gitea: no maintainer read).
     pub escalated: usize,
@@ -9515,6 +9530,10 @@ pub struct AcceptInstanceReport {
     /// `skipped_other`. The accept stage posts a comment, so its
     /// action kind is `Comment`, not `Accept`.
     pub cap_stopped: usize,
+    /// Items paused at the canary verification gate on this arm:
+    /// skipped until a run verifies the kind's canary, counted
+    /// apart from `skipped_other` and `cap_stopped`.
+    pub canary_stopped: usize,
     pub escalated: usize,
     /// The accept run itself failed (no records acted on this arm).
     pub error: Option<String>,
@@ -9559,6 +9578,7 @@ impl ArmSummary<AcceptInstanceReport> for AcceptReport {
         self.skipped += report.skipped_other;
         self.failed += report.failed;
         self.cap_stopped += report.cap_stopped;
+        self.canary_stopped += report.canary_stopped;
         self.escalated += report.escalated;
     }
 }
@@ -9594,6 +9614,11 @@ pub struct FollowUpReport {
     /// reason recorded, counted apart from `skipped` so cap
     /// exhaustion is visible in the totals.
     pub cap_stopped: usize,
+    /// Items paused at the canary verification gate: skipped
+    /// until a run verifies the kind's canary, counted apart
+    /// from `skipped` and `cap_stopped` so a canary pause is
+    /// never read as cap exhaustion.
+    pub canary_stopped: usize,
     /// Items escalated for a human: a Gitea record the follow-up
     /// cannot run on (the accept stage escalates every Gitea
     /// record, so a Gitea record with an expired grace needs a
@@ -9624,6 +9649,10 @@ pub struct FollowUpInstanceReport {
     /// with the reason recorded, counted apart from
     /// `skipped_other`.
     pub cap_stopped: usize,
+    /// Items paused at the canary verification gate on this arm:
+    /// skipped until a run verifies the kind's canary, counted
+    /// apart from `skipped_other` and `cap_stopped`.
+    pub canary_stopped: usize,
     pub escalated: usize,
     /// The follow-up run itself failed (no records acted on this arm).
     pub error: Option<String>,
@@ -9667,6 +9696,7 @@ impl ArmSummary<FollowUpInstanceReport> for FollowUpReport {
         self.skipped += report.skipped_other;
         self.failed += report.failed;
         self.cap_stopped += report.cap_stopped;
+        self.canary_stopped += report.canary_stopped;
         self.escalated += report.escalated;
     }
 }
@@ -10102,14 +10132,15 @@ pub fn comment_on(
         if budget.canary_pending(ReviewActionKind::Comment, queue) {
             // Canary (gap 9 leaf 3): the kind pauses until the
             // run verifies the canary — skip without acting,
-            // counted as skipped, never as a cap-hit: no cap
-            // binds here, the pause is the verification gate.
+            // counted as canary-stopped, apart from skipped and
+            // cap-stopped: no cap binds here, the pause is the
+            // verification gate.
             eprintln!(
                 "warning: comment canary pending verification; skipping comment on {} on {instance_alias}",
                 record.reference
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.skipped_other += 1;
+            report.canary_stopped += 1;
             continue;
         }
         if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
@@ -10221,6 +10252,11 @@ pub struct RequestChangesReport {
     /// the reason recorded, counted apart from `skipped` so cap
     /// exhaustion is visible in the totals.
     pub cap_stopped: usize,
+    /// Items paused at the canary verification gate: skipped
+    /// until a run verifies the kind's canary, counted apart
+    /// from `skipped` and `cap_stopped` so a canary pause is
+    /// never read as cap exhaustion.
+    pub canary_stopped: usize,
 }
 
 /// The outcome of requesting changes on one instance on one
@@ -10244,6 +10280,10 @@ pub struct RequestChangesInstanceReport {
     /// skipped with the reason recorded, counted apart from
     /// `skipped_other`.
     pub cap_stopped: usize,
+    /// Items paused at the canary verification gate on this arm:
+    /// skipped until a run verifies the kind's canary, counted
+    /// apart from `skipped_other` and `cap_stopped`.
+    pub canary_stopped: usize,
     /// The request-changes run itself failed (no records acted
     /// on this arm).
     pub error: Option<String>,
@@ -10287,6 +10327,7 @@ impl ArmSummary<RequestChangesInstanceReport> for RequestChangesReport {
         self.skipped += report.skipped_other;
         self.failed += report.failed;
         self.cap_stopped += report.cap_stopped;
+        self.canary_stopped += report.canary_stopped;
     }
 }
 
@@ -10782,14 +10823,15 @@ pub fn request_changes_on(
         if budget.canary_pending(ReviewActionKind::RequestChanges, queue) {
             // Canary (gap 9 leaf 3): the kind pauses until the
             // run verifies the canary — skip without acting,
-            // counted as skipped, never as a cap-hit: no cap
-            // binds here, the pause is the verification gate.
+            // counted as canary-stopped, apart from skipped and
+            // cap-stopped: no cap binds here, the pause is the
+            // verification gate.
             eprintln!(
                 "warning: request-changes canary pending verification; skipping request-changes on {} on {instance_alias}",
                 record.reference
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.skipped_other += 1;
+            report.canary_stopped += 1;
             continue;
         }
         if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::RequestChanges, queue) {
@@ -11659,14 +11701,15 @@ pub fn accept_trivial_on(
             if budget.canary_pending(ReviewActionKind::Comment, queue) {
                 // Canary (gap 9 leaf 3): the kind pauses until the
                 // run verifies the canary — skip without acting,
-                // counted as skipped, never as a cap-hit: no cap
-                // binds here, the pause is the verification gate.
+                // counted as canary-stopped, apart from skipped and
+                // cap-stopped: no cap binds here, the pause is the
+                // verification gate.
                 eprintln!(
                     "warning: comment canary pending verification; skipping accept-trivial on {} on {instance_alias}",
                     record.reference
                 );
                 queue.unlock_record(instance_alias, &record.reference, dry_run);
-                report.skipped_other += 1;
+                report.canary_stopped += 1;
                 continue;
             }
             if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
@@ -12375,14 +12418,15 @@ pub fn follow_up_trivial_on(
         if budget.canary_pending(ReviewActionKind::FollowUp, queue) {
             // Canary (gap 9 leaf 3): the kind pauses until the
             // run verifies the canary — skip without acting,
-            // counted as skipped, never as a cap-hit: no cap
-            // binds here, the pause is the verification gate.
+            // counted as canary-stopped, apart from skipped and
+            // cap-stopped: no cap binds here, the pause is the
+            // verification gate.
             eprintln!(
                 "warning: follow-up canary pending verification; skipping follow-up on {} on {instance_alias}",
                 record.reference
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.skipped_other += 1;
+            report.canary_stopped += 1;
             continue;
         }
         if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::FollowUp, queue) {
@@ -23633,7 +23677,8 @@ mod tests {
         );
         assert_eq!(report.posted, 2);
         assert_eq!(source.posted().len(), 2);
-        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.canary_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
         // The pause is the canary verification gate, not a cap:
         // nothing counts as cap-stopped.
         assert_eq!(report.cap_stopped, 0);
@@ -23802,7 +23847,8 @@ mod tests {
         // adoption was deferred, so the count stays at the canary.
         assert_eq!(report.posted, 2);
         assert_eq!(report.skipped_adopted, 0);
-        assert_eq!(report.skipped_other, 1);
+        assert_eq!(report.canary_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
         let record = queue.find("default", "obs:125").unwrap();
         assert!(record.action_history.is_empty());
         assert_eq!(record.status, "triaged");
@@ -31042,6 +31088,178 @@ mod tests {
         assert_eq!(report.followed_up, 0);
         assert_eq!(report.planned, 0);
         assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.skipped_other, 0);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_counts_a_canary_skip_apart_from_cap_stopped() {
+        // The kind's canary is outstanding before the stage runs
+        // (3 comments landed today, the default canary size, none
+        // verified): the record skips at the verification gate,
+        // counted as canary-stopped — never posted, never folded
+        // into skipped, never counted as a cap-hit.
+        let path = tmp_path("comment-canary-stopped");
+        let live_run = live();
+        comment_queue(&path);
+        spend_day_cap(&path, "obs:123", "comment", 3);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.canary_stopped, 1);
+        assert_eq!(report.cap_stopped, 0);
+        assert_eq!(report.skipped_other, 0);
+        assert!(source.posted().is_empty());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn request_changes_on_counts_a_canary_skip_apart_from_cap_stopped() {
+        // The request-changes canary is outstanding before the
+        // stage runs: the record skips at the verification gate,
+        // counted as canary-stopped — never requested, never
+        // folded into skipped, never counted as a cap-hit.
+        let path = tmp_path("request-canary-stopped");
+        let live_run = live();
+        request_queue(&path);
+        spend_day_cap(&path, "obs:123", "request-changes", 3);
+        let ruleset = test_reject_ruleset();
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion(
+                "user freshcrab",
+                OpinionState::Asked,
+            )])),
+        );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = request_changes_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.canary_stopped, 1);
+        assert_eq!(report.cap_stopped, 0);
+        assert_eq!(report.skipped_other, 0);
+        assert!(source.requested().is_empty());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_counts_a_canary_skip_apart_from_cap_stopped() {
+        // The comment canary is outstanding before the accept
+        // stage runs: the record skips at the verification gate,
+        // counted as canary-stopped — no comment posted, no grace
+        // started, never folded into skipped, never a cap-hit.
+        let path = tmp_path("accept-canary-stopped");
+        let live_run = live();
+        accept_queue(&path);
+        spend_day_cap(&path, "obs:123", "comment", 3);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.canary_stopped, 1);
+        assert_eq!(report.cap_stopped, 0);
+        assert_eq!(report.skipped_other, 0);
+        assert!(source.posted().is_empty());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_counts_a_canary_skip_apart_from_cap_stopped() {
+        // The follow-up canary is outstanding before the stage
+        // runs: the record skips at the verification gate,
+        // counted as canary-stopped — never written, never folded
+        // into skipped, never counted as a cap-hit.
+        let path = tmp_path("follow-up-canary-stopped");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        spend_day_cap(&path, "obs:123", "follow-up", 3);
+        let ruleset = shipped_ruleset();
+        // The first show fails, so the arm-start verification
+        // pass cannot verify the canary: a follow-up canary
+        // self-verifies on a readable PR (its check is the
+        // recorded fingerprint), so without the failed read the
+        // pause would clear before the loop runs.
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()))
+            .with_fail_show_on_call(1);
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.followed_up, 0);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.canary_stopped, 1);
+        assert_eq!(report.cap_stopped, 0);
         assert_eq!(report.skipped_other, 0);
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);

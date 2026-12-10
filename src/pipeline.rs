@@ -950,7 +950,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} failed (comment cap {}/run, {}/day)",
+                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (comment cap {}/run, {}/day)",
                 report.posted,
                 report.skipped_unchanged,
                 report.skipped_adopted,
@@ -958,6 +958,7 @@ pub fn run_pipeline_once(
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.cap_stopped,
+                report.canary_stopped,
                 report.failed,
                 action_budget.per_kind_run_limit(ReviewActionKind::Comment),
                 action_budget.per_kind_day_limit(ReviewActionKind::Comment)
@@ -1021,7 +1022,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} failed (request-changes cap {}/run, {}/day)",
+                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (request-changes cap {}/run, {}/day)",
                 report.requested,
                 report.skipped_unchanged,
                 report.skipped_already_requested,
@@ -1029,6 +1030,7 @@ pub fn run_pipeline_once(
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.cap_stopped,
+                report.canary_stopped,
                 report.failed,
                 action_budget.per_kind_run_limit(ReviewActionKind::RequestChanges),
                 action_budget.per_kind_day_limit(ReviewActionKind::RequestChanges)
@@ -1089,7 +1091,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} failed (comment cap {}/run, {}/day)",
+                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (comment cap {}/run, {}/day)",
                 report.graces_started,
                 report.posted,
                 report.skipped_unchanged,
@@ -1099,6 +1101,7 @@ pub fn run_pipeline_once(
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.cap_stopped,
+                report.canary_stopped,
                 report.failed,
                 action_budget.per_kind_run_limit(ReviewActionKind::Comment),
                 action_budget.per_kind_day_limit(ReviewActionKind::Comment)
@@ -1155,7 +1158,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} skipped, {} not refreshed, {} escalated, {} cap-stopped, {} failed (follow-up cap {}/run, {}/day)",
+                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} skipped, {} not refreshed, {} escalated, {} cap-stopped, {} canary-stopped, {} failed (follow-up cap {}/run, {}/day)",
                 report.followed_up,
                 report.skipped_unchanged,
                 report.awaiting_approval,
@@ -1164,6 +1167,7 @@ pub fn run_pipeline_once(
                 report.skipped_not_refreshed,
                 report.escalated,
                 report.cap_stopped,
+                report.canary_stopped,
                 report.failed,
                 action_budget.per_kind_run_limit(ReviewActionKind::FollowUp),
                 action_budget.per_kind_day_limit(ReviewActionKind::FollowUp)
