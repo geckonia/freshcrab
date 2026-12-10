@@ -35,7 +35,7 @@ use crate::review_queue::{
 use crate::target::Target;
 use crate::version::{compare_evr, is_newer};
 use crate::waits::WaitState;
-use crate::worker::OcrVerdict;
+use crate::worker::{OcrVerdict, OcrVerdictKind};
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use serde::{Deserialize, Serialize};
@@ -1006,6 +1006,26 @@ pub struct GateRpms {
     pub recorded_at: String,
 }
 
+/// The recorded OCR verdict's standing for a filing's tree (issue
+/// #238): the classification the submitter's verdict leg and the
+/// held-filings listing share, so the two verdicts agree on the
+/// verdict dimension. A verdict on another tree never binds this
+/// filing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictProof {
+    /// A clean GO verdict for this tree: zero findings.
+    CleanGo,
+    /// A GO verdict for this tree carrying only nits: the filing
+    /// waits for the fix loop instead of filing.
+    GoWithNits,
+    /// A NO-GO verdict for this tree: the filing is refused.
+    NoGo,
+    /// No verdict recorded at all.
+    NoVerdict,
+    /// A verdict is recorded, but for another tree.
+    WrongTree,
+}
+
 impl QueueEntry {
     pub fn new(
         package: &str,
@@ -1099,9 +1119,10 @@ impl QueueEntry {
     /// the filing's tree, and carries a GREEN build and a PASS
     /// review. The live branch re-hash is NOT checked here — it is
     /// the submitter's leg, read through the gateway. The
-    /// held-filings listing on `status` shares this check (it is
-    /// store-read and cannot check the live leg), so the two
-    /// verdicts cannot drift apart: a leg added here reaches both.
+    /// held-filings listing on `status` shares these stored legs
+    /// and the verdict classification (`ocr_verdict_proof`), so the
+    /// two verdicts agree on everything except the live leg, which
+    /// only the submitter checks.
     pub fn stored_stamp_proves_tree(&self, filing: &PendingFiling) -> bool {
         let Some(stamp) = self.gate_stamp.as_ref() else {
             return false;
@@ -1118,6 +1139,25 @@ impl QueueEntry {
             .as_ref()
             .is_some_and(|review| review.verdict == "PASS");
         build_green && review_pass
+    }
+
+    /// Classify the recorded OCR verdict for `filing`'s tree (issue
+    /// #238). The submitter's verdict leg and the held-filings
+    /// listing share this classification: a clean GO files, a GO
+    /// with nits waits, a NO-GO refuses, and no verdict — or a
+    /// verdict for another tree — leaves the filing unproved.
+    pub fn ocr_verdict_proof(&self, filing: &PendingFiling) -> VerdictProof {
+        match self.ocr_verdict.as_ref() {
+            None => VerdictProof::NoVerdict,
+            Some(verdict) if verdict.tree() != filing.tree => VerdictProof::WrongTree,
+            Some(verdict)
+                if verdict.kind() == OcrVerdictKind::Go && verdict.findings().is_empty() =>
+            {
+                VerdictProof::CleanGo
+            }
+            Some(verdict) if verdict.kind() == OcrVerdictKind::Go => VerdictProof::GoWithNits,
+            Some(_) => VerdictProof::NoGo,
+        }
     }
 
     /// Record a GREEN run's tree (gate.sh `stamp()`): the files the
@@ -2545,7 +2585,7 @@ impl Queue {
     }
 
     /// Record the OCR verdict for the (package, instance) pair,
-    /// bound to the gate-stamp tree key it judged (issue #238).
+    /// bound to the tree key the caller passes (issue #238).
     /// Matches strictly (see `QueueEntry::matches_identity`), so a
     /// verdict lands on the entry that built the filing, never
     /// another instance's entry for the same package. The verdict
@@ -2575,7 +2615,7 @@ impl Queue {
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if verdict.tree() != tree {
             return Err(QueueError(format!(
-                "OCR verdict tree {} does not match stamped tree {tree} for {package}",
+                "OCR verdict tree {} does not match tree {tree} for {package}",
                 verdict.tree()
             )));
         }

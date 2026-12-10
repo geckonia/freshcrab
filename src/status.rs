@@ -30,7 +30,7 @@ use crate::discovery::{
     status_view, SourceHead, SourceListing, StaleState, StatusOpts, STATUS_DETAIL_DEADLINE_SECS,
 };
 use crate::notify::strip_newlines;
-use crate::queue::{PendingFiling, Queue, QueueEntry};
+use crate::queue::{PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
     enumerate_instances, instance_clients, target_package, Instance, InstanceScan,
 };
@@ -411,7 +411,8 @@ pub fn run_status_on_with_search_deadline(
 /// review surface, and the queue bounds them. The gate verdict is
 /// judged from the store alone (see `held_gate_verdict`): the
 /// submitter re-checks the live branch tree before filing, so a
-/// GREEN here is the stored stamp's verdict, not a live re-hash.
+/// GREEN here is the stored verdict (stamp legs plus a clean GO),
+/// not a live re-hash.
 ///
 /// A store that cannot be read warns in the view (and on stderr)
 /// and the live view still renders: a broken store must not take
@@ -459,22 +460,32 @@ fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String
 
 /// The gate verdict for a held filing, judged from the store
 /// alone: the entry's gate stamp names the filing's tree and
-/// carries a GREEN build and a PASS review. GREEN means the stored
-/// stamp proves the tree; STALE means a stamp exists but does not
-/// prove this filing's tree (moved tree, or a missing build/review
-/// leg); "no stamp" means the entry carries no gate stamp at all.
-/// The stored legs are shared with the submitter
-/// (`QueueEntry::stored_stamp_proves_tree`): the live branch
-/// re-hash is the submitter's leg, not checked here — this section
-/// is store-read, and a GREEN here is the stored stamp's verdict.
+/// carries a GREEN build and a PASS review, and the recorded OCR
+/// verdict is a clean GO for this tree (issue #238). GREEN means
+/// the stored legs and the verdict leg both prove the tree;
+/// WAIT-NITS means a GO with nits (the filing waits for the fix
+/// loop); NO-GO means a recorded NO-GO (the submitter refuses
+/// it); STALE means a stamp exists but does not prove this
+/// filing's tree (moved tree, a missing build/review leg, no
+/// verdict recorded, or a verdict for another tree); "no stamp"
+/// means the entry carries no gate stamp at all. The stored legs
+/// and the verdict classification are shared with the submitter
+/// (`QueueEntry::stored_stamp_proves_tree`,
+/// `QueueEntry::ocr_verdict_proof`): the live branch re-hash is
+/// the submitter's leg, not checked here — this section is
+/// store-read, and a GREEN here is the stored verdict.
 fn held_gate_verdict(entry: &QueueEntry, filing: &PendingFiling) -> &'static str {
     if entry.gate_stamp.is_none() {
         return "no stamp";
     }
-    if entry.stored_stamp_proves_tree(filing) {
-        "GREEN"
-    } else {
-        "STALE"
+    if !entry.stored_stamp_proves_tree(filing) {
+        return "STALE";
+    }
+    match entry.ocr_verdict_proof(filing) {
+        VerdictProof::CleanGo => "GREEN",
+        VerdictProof::GoWithNits => "WAIT-NITS",
+        VerdictProof::NoGo => "NO-GO",
+        VerdictProof::NoVerdict | VerdictProof::WrongTree => "STALE",
     }
 }
 
@@ -534,6 +545,7 @@ mod tests {
     use crate::queue::{DedupChecks, UpdateKind};
     use crate::review_queue::Instance;
     use crate::target::Target;
+    use crate::worker::{OcrFinding, OcrGrade, OcrVerdict};
     use std::collections::BTreeMap;
 
     #[test]
@@ -1037,6 +1049,47 @@ mod tests {
         entry
     }
 
+    fn go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+    }
+
+    fn go_with_nits_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go_with_nits(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "src/status.rs".to_string(),
+                line: 470,
+                evidence: "display-only nit".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .expect("a GO with one nit validates")
+    }
+
+    fn nogo_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::no_go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "src/submitter.rs".to_string(),
+                line: 632,
+                evidence: "verdict leg missing".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("a NO-GO with one low validates")
+    }
+
     fn submit_filing(tree: String) -> PendingFiling {
         PendingFiling {
             kind: "submit".to_string(),
@@ -1078,6 +1131,9 @@ mod tests {
         let entry = stamped_entry();
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         let tree = add_held(&mut queue, entry, submit_filing(tree));
+        queue
+            .record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+            .unwrap();
         queue.save(&live()).unwrap();
         drop(queue);
         tree
@@ -1193,6 +1249,108 @@ mod tests {
         );
         assert!(
             view.contains("bar submit devel:bar tree aaaaaaaaaaaa gate no stamp"),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_shows_a_nogo_and_a_go_with_nits() {
+        // The verdict leg reaches the display: a recorded NO-GO
+        // reads NO-GO and a GO with nits reads WAIT-NITS, even
+        // though the stored stamp legs prove the tree in both
+        // cases — the submitter refuses the first and waits on
+        // the second, so GREEN would lie.
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let nogo_entry = stamped_entry();
+        let nogo_tree = nogo_entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let nogo_tree = add_held(&mut queue, nogo_entry, submit_filing(nogo_tree));
+        queue
+            .record_ocr_verdict("foo", "", nogo_verdict(&nogo_tree), &nogo_tree, &live())
+            .unwrap();
+        let mut nits_entry = stamped_entry();
+        nits_entry.package = "bar".to_string();
+        let nits_tree = nits_entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let mut nits_filing = submit_filing(nits_tree);
+        nits_filing.source_packages = vec!["bar".to_string()];
+        let nits_tree = add_held(&mut queue, nits_entry, nits_filing);
+        queue
+            .record_ocr_verdict(
+                "bar",
+                "",
+                go_with_nits_verdict(&nits_tree),
+                &nits_tree,
+                &live(),
+            )
+            .unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "foo submit devel:languages:python tree {} gate NO-GO",
+                &nogo_tree[..12]
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "bar submit devel:languages:python tree {} gate WAIT-NITS",
+                &nits_tree[..12]
+            )),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_marks_a_missing_or_wrong_tree_verdict_stale() {
+        // No verdict recorded, or a verdict for another tree, is
+        // STALE: the stored stamp legs prove the tree, but the
+        // submitter drops the filing as unproved without a verdict
+        // for this tree, so GREEN would lie.
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let plain_entry = stamped_entry();
+        let plain_tree = plain_entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let plain_tree = add_held(&mut queue, plain_entry, submit_filing(plain_tree));
+        let mut wrong_tree_entry = stamped_entry();
+        wrong_tree_entry.package = "bar".to_string();
+        wrong_tree_entry.ocr_verdict = Some(go_verdict(&"f".repeat(64)));
+        let wrong_tree = wrong_tree_entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let mut wrong_tree_filing = submit_filing(wrong_tree);
+        wrong_tree_filing.source_packages = vec!["bar".to_string()];
+        let wrong_tree = add_held(&mut queue, wrong_tree_entry, wrong_tree_filing);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "foo submit devel:languages:python tree {} gate STALE",
+                &plain_tree[..12]
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "bar submit devel:languages:python tree {} gate STALE",
+                &wrong_tree[..12]
+            )),
             "view was: {view}"
         );
         let _ = std::fs::remove_file(&path);
