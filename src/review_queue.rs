@@ -4184,7 +4184,7 @@ pub fn discover_on(
 /// The injectable half of `discover_on`: `vars` reports whether a
 /// variable is set, so tests pin the credential reference with a
 /// canned map instead of the process environment.
-// The arm takes its inputs flat; the injected variable lookup
+// The function takes its inputs flat; the injected variable lookup
 // pushes this one past clippy's argument count.
 #[allow(clippy::too_many_arguments)]
 fn discover_on_with_vars(
