@@ -1101,6 +1101,24 @@ fn main() -> ExitCode {
     ) {
         Ok(report) => {
             println!("{}", report.stdout_json);
+            // The last-cycle dispatch record is what the status
+            // view shows: record it for a full one-shot pass too,
+            // so the view never reads the cycle before. A scoped
+            // pass (--packages) does not overwrite it — its counts
+            // cover only the scoped packages, and the view would
+            // read a partial pass as the last cycle. The save
+            // persists the record; in dry-run the save is a no-op,
+            // so nothing is recorded.
+            if packages.is_none() {
+                queue.record_last_cycle_dispatch(
+                    now_unix().to_string(),
+                    report.dispatch_by_forge.clone(),
+                );
+                if let Err(e) = queue.save(&dry_run) {
+                    eprintln!("pipeline: cannot save the last-cycle dispatch record: {e}");
+                    return ExitCode::from(1);
+                }
+            }
             if report.save_failed {
                 eprintln!(
                     "pipeline: a reviewer-discovery or delta-watch save failed; the in-memory queue holds a mutation the file lacks"
