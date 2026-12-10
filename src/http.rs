@@ -390,7 +390,11 @@ impl FakeHttpClient {
     /// Sleep 60 s when `url` is stalled, modelling a response read
     /// that never returns inside the deadline.
     fn stall_if_stalled(&self, url: &str) {
-        if self.stalled.lock().unwrap().contains(url) {
+        // Copy the check out before the sleep: the sleep must
+        // never run with the stalled-set lock held, or every
+        // other fake call would block for the whole stall.
+        let stalled = self.stalled.lock().unwrap().contains(url);
+        if stalled {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
     }
@@ -1013,6 +1017,42 @@ mod tests {
             .get("https://example.invalid/unknown")
             .unwrap_err()
             .is_auth_rejected());
+    }
+
+    #[test]
+    fn stalled_get_does_not_block_other_gets() {
+        // A stalled GET sleeps 60 s; the stalled-set check is
+        // copied out before the sleep, so a GET to another URL
+        // answers while the stall is in progress instead of
+        // blocking on the stalled-set lock for the full minute.
+        // The 1 s settle lets the spawned thread enter the stall:
+        // thread start plus the set lookup is microseconds, so
+        // the margin is wide, and the 10 s bound is far above a
+        // local fake round trip.
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let stalled_url = "https://example.invalid/stalled";
+        let other_url = "https://example.invalid/other";
+        let http = Arc::new(
+            FakeHttpClient::new()
+                .with_stalled(stalled_url)
+                .with(other_url, "body"),
+        );
+        let stalled_http = Arc::clone(&http);
+        // Detached on purpose: the stalled thread sleeps 60 s
+        // and the suite must not wait for it.
+        let _ = std::thread::spawn(move || {
+            let _ = stalled_http.get(stalled_url);
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        let start = Instant::now();
+        let body = http.get(other_url).unwrap();
+        assert_eq!(body, "body".to_string());
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "other GET blocked on the stalled lock for {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

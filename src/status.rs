@@ -105,7 +105,8 @@ pub const STATUS_SEARCH_DEADLINE_SECS: u64 = STATUS_DETAIL_DEADLINE_SECS;
 /// search returns (a blocked read cannot be interrupted); the view
 /// never waits for it. A thread that ends without sending (a panic
 /// in the search) fails the leg as an internal error instead of
-/// hanging the view.
+/// hanging the view, and a thread that cannot be created fails
+/// the leg the same way instead of panicking.
 fn search_leg_with_deadline(
     http: &Arc<dyn geectl::http::HttpClient + Send + Sync>,
     instance: &Instance,
@@ -116,11 +117,19 @@ fn search_leg_with_deadline(
     let http = Arc::clone(http);
     let instance = instance.clone();
     let query = query.clone();
-    std::thread::spawn(move || {
+    // `thread::spawn` panics when the thread cannot be created;
+    // a spawn failure is a failed leg like any other, so it maps
+    // to a leg error and the view warns instead of dying.
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
         let clients = instance_clients(&*http, &instance);
         let client = PullRequestClient::new(clients.obs.as_ref(), clients.gitea.as_ref());
         let _ = tx.send(client.search(&query));
-    });
+    }) {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!("failed to spawn search thread: {e}"),
+        ));
+    }
     match rx.recv_timeout(deadline) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(GeectlError::new(
