@@ -46,9 +46,7 @@ use crate::forward::{
 use crate::gates::{pool_gate_input, pool_route, record_pool_stamp_from_gate, PoolRoute};
 use crate::hygiene::is_branch_of;
 use crate::obs_gateway::ObsGateway;
-use crate::queue::{
-    now_iso, now_unix, DecisionRecord, GateBuild, PendingFiling, Queue, QueueEntry,
-};
+use crate::queue::{now_iso, now_unix, DecisionRecord, PendingFiling, Queue, QueueEntry};
 use crate::review_queue::{classification_fingerprint, ReviewQueue, ReviewRecord, SignalSnapshot};
 use crate::version::is_newer;
 use crate::worker::MAINTENANCE_PROJECT;
@@ -603,10 +601,9 @@ fn file_pending_filing(
     }
 }
 
-/// The exact-tree check for a pending filing: the entry's gate
-/// stamp exists, names the filing's tree, and carries a GREEN build
-/// and a PASS review, and the branch tree as it stands now still
-/// hashes to the filing's tree.
+/// The exact-tree check for a pending filing: the stored legs
+/// (`QueueEntry::stored_stamp_proves_tree`) plus the branch tree
+/// as it stands now still hashing to the filing's tree.
 ///
 /// A stale stamp returns `Ok(false)` (drop the filing); a failed
 /// branch listing returns `Err` — the caller reads NotFound (a
@@ -617,21 +614,9 @@ fn stamp_proves_tree(
     entry: &QueueEntry,
     filing: &PendingFiling,
 ) -> Result<bool, GeectlError> {
-    let Some(stamp) = entry.gate_stamp.as_ref() else {
-        return Ok(false);
-    };
-    if stamp.tree != filing.tree {
-        return Ok(false);
-    }
-    let build_green = stamp
-        .build
-        .as_ref()
-        .is_some_and(|build| GateBuild::is_valid_kind(&build.kind));
-    let review_pass = stamp
-        .review
-        .as_ref()
-        .is_some_and(|review| review.verdict == "PASS");
-    if !build_green || !review_pass {
+    // The stored legs first: a stamp that does not prove the
+    // filing's tree in the store cannot prove it live either.
+    if !entry.stored_stamp_proves_tree(filing) {
         return Ok(false);
     }
     // The branch tree as it stands now: a branch change after the

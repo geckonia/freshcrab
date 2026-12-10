@@ -737,6 +737,101 @@ fn status_validates_packages_before_the_view() {
 }
 
 #[test]
+fn status_queue_flag_reads_held_filings() {
+    // `--queue` names the store the held-filings section reads: a
+    // canned store with one GREEN held filing renders its row in
+    // the spawned binary's view. The run is cwd-based and hermetic,
+    // so the live view has no scannable instances.
+    use freshcrab::dry_run::DryRun;
+    use freshcrab::queue::{DedupChecks, PendingFiling, Queue, QueueEntry, UpdateKind};
+    use freshcrab::target::Target;
+    use std::collections::BTreeMap;
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-status-held-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let queue_path = dir.join("queue.json");
+    let path = queue_path.to_str().unwrap();
+    let dry = DryRun::new(false);
+    let mut queue = Queue::open(path).unwrap();
+    let mut entry = QueueEntry::new(
+        "foo",
+        "1.9",
+        "2.0",
+        "repology",
+        &Target::Factory,
+        UpdateKind::Routine,
+    );
+    let files = BTreeMap::from([
+        (
+            "foo.spec".to_string(),
+            "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+        ),
+        (
+            "foo.changes".to_string(),
+            "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+        ),
+    ]);
+    assert!(entry.record_gate_green(files));
+    let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+    assert!(entry.record_gate_build("obs"));
+    assert!(entry.record_gate_review(&tree[..12], &"0123456789abcdef".repeat(4)));
+    queue.add(entry, DedupChecks::none(), &dry).unwrap();
+    queue
+        .record_pending_filing(
+            "foo",
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:alice:branches:devel:languages:python".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "Update foo to 2.0".to_string(),
+                changes_entry: "- Update to 2.0".to_string(),
+                cves: Vec::new(),
+                tree: tree.clone(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+            },
+            &dry,
+        )
+        .unwrap();
+    queue.mark_testing_for("foo", "", &dry).unwrap();
+    queue.save(&dry).unwrap();
+    drop(queue);
+    let out = freshcrab()
+        .args(["--queue", path, "status"])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("== held filings (store-read from {path}): 1 held")),
+        "stdout was: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "foo submit devel:languages:python tree {} gate GREEN branch home:alice:branches:devel:languages:python — Update foo to 2.0",
+            &tree[..12]
+        )),
+        "stdout was: {stdout}"
+    );
+}
+
+#[test]
 fn review_decide_ignores_invalid_packages() {
     // --review-decide records a human decision on local state:
     // it never reads --packages, so an invalid entry must not

@@ -188,8 +188,11 @@ fn main() -> ExitCode {
     }
     // The status subcommand is detected before the hygiene branch
     // (which moves `cli.command`): status is live and read-only, so
-    // `--live` changes nothing and the queue and ruleset are never
-    // read — the view searches the forges, never the store.
+    // `--live` changes nothing and the ruleset is never read — the
+    // live view searches the forges, never the store. The queue
+    // store is read, but only for the held-filings section (the
+    // top-level `--queue` names it): that section is labelled
+    // store-read, beside the live view.
     // `--testing` / `--no-testing` change nothing either: the view
     // files nothing. `--packages` scopes the view to those packages.
     let mut status_config: Option<usize> = None;
@@ -204,10 +207,6 @@ fn main() -> ExitCode {
         }
         if matches.value_source("dry_run") == Some(ValueSource::CommandLine) {
             eprintln!("--dry-run has no effect on status: the view is read-only");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("queue") == Some(ValueSource::CommandLine) {
-            eprintln!("--queue has no effect on status: the view is live, never store-read");
             return ExitCode::from(2);
         }
         if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
@@ -464,7 +463,9 @@ fn main() -> ExitCode {
         // The status view is live and read-only: it searches the
         // forges and prints the view, touching no state — so it runs
         // here, before the config load and the rest of the pipeline
-        // setup. A broken config, an unimplemented target, a
+        // setup. The held-filings section reads the queue store,
+        // but read-only and lock-free, so it changes nothing either.
+        // A broken config, an unimplemented target, a
         // missing credential, or the kill switch must not block a
         // read-only view: the switch pauses queueing and filing,
         // and status does neither. The kill-switch check below is
@@ -485,6 +486,7 @@ fn main() -> ExitCode {
             std::sync::Arc::new(geectl_http),
             packages.as_deref(),
             limit,
+            &queue_path,
         ) {
             Ok(view) => {
                 print!("{view}");
