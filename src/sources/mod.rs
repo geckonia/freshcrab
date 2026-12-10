@@ -407,20 +407,18 @@ pub(crate) fn env_token_set(var: &str) -> bool {
 /// token is unconfigured, never served by another host's token.
 pub(crate) type HostTokens = HashMap<String, Option<String>>;
 
-/// The environment variable naming the token for `host` on a forge
-/// whose plain token variable is `base` (`GITHUB_TOKEN` /
-/// `GITLAB_TOKEN`): the host suffixed onto the plain variable,
-/// uppercased, with every character that is not a letter, digit, or
-/// underscore mapped to an underscore — the same rule geectl uses
-/// for its per-alias credential variables, so operators learn one
-/// rule. `GITHUB_TOKEN` + `ghe.example.com` reads
-/// `GITHUB_TOKEN_GHE_EXAMPLE_COM`. A `:` maps to `_` too, so a raw
-/// label carrying one cannot silently compute an un-settable name
-/// (validated config rejects `:` in labels, so the mapping is
-/// unreachable from a loaded config).
-pub(crate) fn host_token_var(base: &str, host: &str) -> String {
-    let suffix: String = host
-        .chars()
+/// The host suffix shared by the per-host names: the host uppercased,
+/// with every character that is not a letter, digit, or underscore
+/// mapped to an underscore — the same rule geectl uses for its
+/// per-alias credential variables, so operators learn one rule.
+/// `ghe.example.com` reads `GHE_EXAMPLE_COM`. A `:` maps to `_` too,
+/// so a raw label carrying one cannot silently compute an un-settable
+/// name (validated config rejects `:` in labels, so the mapping is
+/// unreachable from a loaded config). The per-host token variables
+/// (`GITHUB_TOKEN_<HOST>`) and the per-host `github_repos_<HOST>`
+/// config keys spell the host this way.
+pub(crate) fn host_suffix(host: &str) -> String {
+    host.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
                 c.to_ascii_uppercase()
@@ -428,8 +426,16 @@ pub(crate) fn host_token_var(base: &str, host: &str) -> String {
                 '_'
             }
         })
-        .collect();
-    format!("{base}_{suffix}")
+        .collect()
+}
+
+/// The environment variable naming the token for `host` on a forge
+/// whose plain token variable is `base` (`GITHUB_TOKEN` /
+/// `GITLAB_TOKEN`): the host suffixed onto the plain variable.
+/// `GITHUB_TOKEN` + `ghe.example.com` reads
+/// `GITHUB_TOKEN_GHE_EXAMPLE_COM`.
+pub(crate) fn host_token_var(base: &str, host: &str) -> String {
+    format!("{base}_{}", host_suffix(host))
 }
 
 /// The token variable for `host` on a forge with plain variable

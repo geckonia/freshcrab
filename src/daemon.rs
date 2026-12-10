@@ -3814,7 +3814,7 @@ mod tests {
 
     fn two_github_hosts_fixture() -> (Config, FakeHttpClient) {
         let config = load_config_text(
-            "forges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - geckonia/freshcrab\n",
+            "forges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - geckonia/freshcrab\ngithub_repos_GHE_EXAMPLE_COM:\n  - geckonia/freshcrab\n",
         )
         .unwrap();
         let http = FakeHttpClient::new()

@@ -541,8 +541,9 @@ impl<'a> SourceRegistry<'a> {
 /// or a mounted secret; `github_tokens` / `gitlab_tokens` are the
 /// per-host GitHub/GitLab tokens the same way, keyed by normalized
 /// host (a host with no entry, or a `None` entry, reads the forge
-/// unconfigured). The GitHub arm also reads the config's
-/// `github_repos` list: a GitHub entry with no repos polls nothing.
+/// unconfigured). The GitHub arm also reads the config's per-host
+/// `github_repos` lists: a GitHub entry with no repos for its host
+/// polls nothing.
 /// The instance labels come from the config,
 /// not from geectl (geectl exposes no OBS base-URL accessor): the
 /// queue handle keys on them, so a second instance is a second
@@ -615,19 +616,19 @@ pub fn build_registry<'a>(
                     bugzilla_api_key.clone(),
                 )));
             }
-            ForgeKind::GitHub => register_direct_source(
-                &mut sources,
-                &mut seen_hosts,
-                Box::new(GitHubSource::new(
-                    http,
-                    &entry.instance,
-                    &config.github_repos,
-                    github_tokens
-                        .get(&crate::sources::github::normalize_host(&entry.instance))
-                        .cloned()
-                        .flatten(),
-                )),
-            ),
+            ForgeKind::GitHub => {
+                let host = crate::sources::github::normalize_host(&entry.instance);
+                register_direct_source(
+                    &mut sources,
+                    &mut seen_hosts,
+                    Box::new(GitHubSource::new(
+                        http,
+                        &entry.instance,
+                        config.github_repos_for_host(&host),
+                        github_tokens.get(&host).cloned().flatten(),
+                    )),
+                )
+            }
             ForgeKind::GitLab => register_direct_source(
                 &mut sources,
                 &mut seen_hosts,
@@ -1482,12 +1483,13 @@ mod tests {
     #[test]
     fn two_github_hosts_poll_with_their_own_tokens() {
         // Two hosts are two sources, each polling with its own
-        // token: the same repo list on both hosts returns both
-        // hosts' items, keyed by host. with_bearer pins the binding
-        // on the wire: each host's reads require its own token, so
-        // a swapped map reads an auth rejection instead of polling.
+        // token: the same repo on both hosts, each through its own
+        // list, returns both hosts' items, keyed by host. with_bearer
+        // pins the binding on the wire: each host's reads require
+        // its own token, so a swapped map reads an auth rejection
+        // instead of polling.
         let config = load_config_text(
-            "forges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - geckonia/freshcrab\n",
+            "forges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - geckonia/freshcrab\ngithub_repos_GHE_EXAMPLE_COM:\n  - geckonia/freshcrab\n",
         )
         .unwrap();
         let http = FakeHttpClient::new()
@@ -1546,6 +1548,64 @@ mod tests {
         assert_eq!(
             report.items[1].handle,
             "github:ghe.example.com:geckonia/freshcrab#34"
+        );
+    }
+
+    #[test]
+    fn two_github_hosts_poll_only_their_own_repos() {
+        // Each host polls its own list: the default host reads
+        // `github_repos`, the second host reads its suffixed key,
+        // and a repo listed for one host never polls on the other.
+        let config = load_config_text(
+            "forges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - geckonia/freshcrab\ngithub_repos_GHE_EXAMPLE_COM:\n  - geckonia/other\n",
+        )
+        .unwrap();
+        let http = FakeHttpClient::new()
+            .with_bearer(
+                "https://api.github.com/user",
+                "tok-default",
+                r#"{"login": "octocat"}"#,
+            )
+            .with_bearer(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                "tok-default",
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            )
+            .with_bearer(
+                "https://ghe.example.com/api/v3/user",
+                "tok-ghe",
+                r#"{"login": "octocat"}"#,
+            )
+            .with_bearer(
+                "https://ghe.example.com/api/v3/repos/geckonia/other/pulls?state=open&per_page=100",
+                "tok-ghe",
+                r#"[{"number": 34, "title": "fix the other thing", "state": "open", "user": {"login": "bob"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            );
+        let mut github_tokens = HostTokens::new();
+        github_tokens.insert("github.com".to_string(), Some("tok-default".to_string()));
+        github_tokens.insert("ghe.example.com".to_string(), Some("tok-ghe".to_string()));
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            &github_tokens,
+            &HostTokens::new(),
+        );
+        assert_eq!(
+            registry.forges(),
+            vec![ForgeKind::GitHub, ForgeKind::GitHub]
+        );
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(report.items.len(), 2);
+        assert_eq!(
+            report.items[0].handle,
+            "github:github.com:geckonia/freshcrab#12"
+        );
+        assert_eq!(
+            report.items[1].handle,
+            "github:ghe.example.com:geckonia/other#34"
         );
     }
 

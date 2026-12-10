@@ -1786,7 +1786,7 @@ fn poll_forge_rows<S: ForgeSource>(
 
 /// The GitHub source reviewer discovery polls, when the config
 /// lists a GitHub forge: the first `github` forges entry, on its
-/// instance host, over the configured `github_repos`. `None` when
+/// instance host, over that host's `github_repos` list. `None` when
 /// no GitHub forge is configured: the leg stays at its default
 /// `Known`, it is not an arm of this deployment. A listed forge
 /// without a token still builds: its poll reads `NotConfigured`
@@ -1822,7 +1822,7 @@ fn github_discovery_source_with<'a>(
     Some(GitHubSource::new(
         http,
         &entry.instance,
-        &config.github_repos,
+        config.github_repos_for_host(&host),
         token,
     ))
 }
@@ -5071,6 +5071,8 @@ mod discovery_tests {
     fn github_discovery_source_reads_the_per_host_token() {
         // A second host reads its own variable, never the plain
         // token — the plain token serves the default host only.
+        // The host also reads its own repo list: the default list
+        // never serves a second host.
         let http = FakeHttpClient::new();
         let config = Config {
             forges: vec![crate::config::ForgeEntry {
@@ -5078,6 +5080,12 @@ mod discovery_tests {
                 instance: "ghe.example.com".to_string(),
             }],
             github_repos: vec!["geckonia/freshcrab".to_string()],
+            github_repos_by_host: [(
+                "ghe.example.com".to_string(),
+                vec!["geckonia/freshcrab".to_string()],
+            )]
+            .into_iter()
+            .collect(),
             ..Config::default()
         };
         let read = |name: &str| {
@@ -5095,6 +5103,47 @@ mod discovery_tests {
                 .iter()
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| value.to_string())
+        };
+        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        assert!(!source.is_configured());
+    }
+
+    #[test]
+    fn github_discovery_source_reads_the_per_host_repo_list() {
+        // A second host reads its own suffixed list, never the
+        // default list; a host with no list builds unconfigured,
+        // even when the default list is set.
+        let http = FakeHttpClient::new();
+        let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "github".to_string(),
+                instance: "ghe.example.com".to_string(),
+            }],
+            github_repos: vec!["geckonia/freshcrab".to_string()],
+            github_repos_by_host: [(
+                "ghe.example.com".to_string(),
+                vec!["geckonia/other".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+            ..Config::default()
+        };
+        let read = |name: &str| {
+            [("GITHUB_TOKEN_GHE_EXAMPLE_COM", "per-host-token")]
+                .iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        };
+        let source = github_discovery_source_with(&http, &config, &read).unwrap();
+        assert!(source.is_configured());
+        assert_eq!(source.repos(), ["geckonia/other"]);
+        let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "github".to_string(),
+                instance: "ghe.example.com".to_string(),
+            }],
+            github_repos: vec!["geckonia/freshcrab".to_string()],
+            ..Config::default()
         };
         let source = github_discovery_source_with(&http, &config, &read).unwrap();
         assert!(!source.is_configured());
