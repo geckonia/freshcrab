@@ -2015,11 +2015,7 @@ mod tests {
             ),
             ("api.opensuse.org".to_string(), "default".to_string()),
         ]);
-        let set = [
-            "GITHUB_TOKEN_GHE_EXAMPLE_COM",
-            "GITLAB_TOKEN",
-            "GEECTL_OBS_APIKEY",
-        ];
+        let set = ["GITHUB_TOKEN", "GITLAB_TOKEN", "GEECTL_OBS_APIKEY"];
         let is_set = |name: &str| set.contains(&name);
         let report = ingest_poll_items_with_vars(
             &mut review,
@@ -2037,7 +2033,7 @@ mod tests {
                 .record("ghe.example.com", "github:geckonia/freshcrab#12")
                 .unwrap()
                 .credential_ref,
-            "github:ghe.example.com:GITHUB_TOKEN_GHE_EXAMPLE_COM"
+            "github:ghe.example.com:GITHUB_TOKEN"
         );
         assert_eq!(
             review
