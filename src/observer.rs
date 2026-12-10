@@ -10,11 +10,12 @@
 //!
 //! Rules, all enforced here:
 //!
-//! - Pacing is a daily allowance: the month's budget divided into a
-//!   daily allowance, so the budget lasts the month instead of being
-//!   spent in a day or a week. The division deals its remainder to
-//!   the first days of the month, so the daily allowances sum to
-//!   the month's cap exactly — no tokens of the cap are stranded by
+//! - Pacing is a daily allowance: the month's remaining budget
+//!   over the days remaining in the month, so the budget lasts
+//!   the month instead of being spent in a day or a week. The
+//!   division deals its remainder to today, so unspent allowance
+//!   banks into later days and on the last day the allowance is
+//!   exactly what remains — no tokens of the cap are stranded by
 //!   integer division.
 //! - The observer reserves budget to finish or roll back an action
 //!   unit before starting it (`Observer::check`); spend is recorded
@@ -342,25 +343,28 @@ fn civil_from_days(z: i64) -> (u32, u32, u32) {
     (year as u32, m, d)
 }
 
-/// One day's share of a month's cap: the cap divided by the days
-/// in the month, with the division's remainder dealt to the first
-/// `remainder` days (`+1` each). The daily allowances over the
-/// month then sum to the cap exactly: a cap of 1000 over a 30-day
-/// month reads 34 on days 1–10 and 33 after, never a stranded
-/// remainder. A month with no days (an invalid month) reads the
-/// whole cap.
-fn daily_allowance(cap: u64, year: u32, month: u32, day: u32) -> u64 {
+/// One day's share of the month's remaining budget: the unspent
+/// remainder of the cap (`cap - spent`) divided by the days
+/// remaining in the month (today included), with the division's
+/// remainder dealt to today (`+1` when the division leaves a
+/// remainder). Unspent allowance banks: a quiet day leaves its
+/// share in the remainder, so later days read more, and on the
+/// last day the allowance is exactly what remains. A month with
+/// no days (an invalid month) reads the whole remainder.
+fn daily_allowance(cap: u64, spent: u64, year: u32, month: u32, day: u32) -> u64 {
+    let remaining = cap.saturating_sub(spent);
     let days = days_in_month(year, month);
     if days == 0 {
-        return cap;
+        return remaining;
     }
-    let days = u64::from(days);
-    let base = cap / days;
-    let remainder = cap % days;
-    if u64::from(day) <= remainder {
-        base + 1
-    } else {
+    // Days remaining, today included; a day past the end of the
+    // month reads the whole remainder.
+    let days_remaining = u64::from(days.saturating_sub(day)) + 1;
+    let base = remaining / days_remaining;
+    if remaining.is_multiple_of(days_remaining) {
         base
+    } else {
+        base + 1
     }
 }
 
@@ -582,14 +586,16 @@ impl Observer {
         Ok(())
     }
 
-    /// The daily token allowance: the month's raw-token cap divided
-    /// into a daily allowance, or `None` when uncapped. The
-    /// division's remainder is dealt to the first days of the month
-    /// (see `daily_allowance`), so the allowances sum to the cap.
+    /// The daily token allowance: the unspent remainder of the
+    /// month's raw-token cap over the days remaining in the month
+    /// (see `daily_allowance`), or `None` when uncapped. The
+    /// allowance is recomputed from what remains, so unspent
+    /// allowance banks into later days.
     pub fn daily_allowance_tokens(&self) -> Option<u64> {
         let cap = self.settings.token_cap?;
         let (year, month, day) = today_utc();
-        Some(daily_allowance(cap, year, month, day))
+        let (spent, _) = self.spent_in_current_month();
+        Some(daily_allowance(cap, spent, year, month, day))
     }
 
     /// The daily monetary allowance in micro-dollars, or `None`
@@ -597,7 +603,8 @@ impl Observer {
     pub fn daily_allowance_micros(&self) -> Option<u64> {
         let cap = self.settings.money_cap_micros?;
         let (year, month, day) = today_utc();
-        Some(daily_allowance(cap, year, month, day))
+        let (_, spent) = self.spent_in_current_month();
+        Some(daily_allowance(cap, spent, year, month, day))
     }
 
     /// Spend today: (raw tokens, micro-dollars), across clients.
@@ -620,6 +627,22 @@ impl Observer {
     /// Spend in the ledger's month: (raw tokens, micro-dollars).
     pub fn spent_this_month(&self) -> (u64, u64) {
         self.ledger.spent_in_month()
+    }
+
+    /// Spend in the current month: (raw tokens, micro-dollars).
+    /// When the ledger month is stale — a UTC month boundary
+    /// crossed with no live path run since — this month's spend
+    /// is zero: no live path records spend without rolling over
+    /// first, so a stale ledger can hold no current-month spend.
+    /// The allowance methods read through here so a stale month
+    /// never understates the allowance.
+    fn spent_in_current_month(&self) -> (u64, u64) {
+        let (year, month, _) = today_utc();
+        if self.ledger.month == month_key(year, month) {
+            self.spent_this_month()
+        } else {
+            (0, 0)
+        }
     }
 
     /// Reserved but not yet spent: (raw tokens, micro-dollars).
@@ -1097,8 +1120,9 @@ mod tests {
             panic!("expected a reservation");
         };
         assert_eq!(observer.remaining_daily_tokens(), Some(allowance - 30));
-        // Committing converts the hold into spend: the remainder
-        // is unchanged by the conversion itself.
+        // Committing converts the hold into spend. The allowance
+        // itself is recomputed from the smaller remainder, so the
+        // remainder is the current allowance minus spend today.
         observer
             .commit(
                 reservation.id,
@@ -1111,7 +1135,10 @@ mod tests {
             .unwrap();
         assert_eq!(observer.reserved(), (0, 0));
         assert_eq!(observer.spent_today().0, 30);
-        assert_eq!(observer.remaining_daily_tokens(), Some(allowance - 30));
+        assert_eq!(
+            observer.remaining_daily_tokens(),
+            Some(observer.daily_allowance_tokens().unwrap() - 30)
+        );
         // Uncapped: no allowance, no remainder.
         let mut uncapped = settings(31_000, u64::MAX);
         uncapped.token_cap = None;
@@ -1140,35 +1167,121 @@ mod tests {
     }
 
     #[test]
-    fn daily_allowance_deals_the_remainder_to_the_first_days() {
-        // A 30-day month: cap 1000 reads 34 on days 1-10, 33 after,
-        // and the month sums to the cap exactly — no stranded remainder.
-        let days: Vec<u64> = (1..=30)
-            .map(|day| daily_allowance(1000, 2026, 11, day))
-            .collect();
-        assert!(days[..10].iter().all(|allowance| *allowance == 34));
-        assert!(days[10..].iter().all(|allowance| *allowance == 33));
-        assert_eq!(days.iter().sum::<u64>(), 1000);
-        // A cap that divides evenly reads the same every day.
-        assert!((1..=30).all(|day| daily_allowance(300_000, 2026, 11, day) == 10_000));
-        // A 31-day month: cap 1000 reads 33 on days 1-8, 32 after.
-        let days: Vec<u64> = (1..=31)
-            .map(|day| daily_allowance(1000, 2026, 1, day))
-            .collect();
-        assert!(days[..8].iter().all(|allowance| *allowance == 33));
-        assert!(days[8..].iter().all(|allowance| *allowance == 32));
-        assert_eq!(days.iter().sum::<u64>(), 1000);
-        // The live methods agree with the rule for today.
+    fn daily_allowance_is_remaining_over_remaining_days() {
+        // November 2026 has 30 days. With nothing spent, day 1
+        // reads the cap over 30 days, remainder dealt to today.
+        assert_eq!(daily_allowance(1000, 0, 2026, 11, 1), 34);
+        // A cap that divides evenly reads the even share on day 1;
+        // the last day reads exactly what remains.
+        assert_eq!(daily_allowance(900, 0, 2026, 11, 1), 30);
+        assert_eq!(daily_allowance(900, 0, 2026, 11, 30), 900);
+        // Banking: ten quiet days leave the whole cap for the
+        // remaining twenty, so day 11 reads more than the strict
+        // slice of 34 would allow.
+        assert_eq!(daily_allowance(1000, 0, 2026, 11, 11), 50);
+        // Spend lowers the remainder: 100 spent by day 11 leaves
+        // 900 over 20 days.
+        assert_eq!(daily_allowance(1000, 100, 2026, 11, 11), 45);
+        // The last day reads exactly what remains.
+        assert_eq!(daily_allowance(1000, 967, 2026, 11, 30), 33);
+        assert_eq!(daily_allowance(1000, 0, 2026, 11, 30), 1000);
+        // Spend past the cap reads zero, never a negative allowance.
+        assert_eq!(daily_allowance(1000, 1001, 2026, 11, 15), 0);
+        assert_eq!(daily_allowance(1000, 1000, 2026, 11, 15), 0);
+        // An invalid month reads the whole remainder.
+        assert_eq!(daily_allowance(1000, 100, 2026, 13, 1), 900);
+    }
+
+    #[test]
+    fn daily_allowance_spent_in_full_each_day_sums_to_the_cap() {
+        // Spending each day's full allowance from day 1 spends
+        // the cap exactly by month end: the remainder rule strands
+        // nothing, and the last day takes exactly what is left.
+        let mut spent = 0;
+        for day in 1..=30 {
+            spent += daily_allowance(1000, spent, 2026, 11, day);
+        }
+        assert_eq!(spent, 1000);
+    }
+
+    #[test]
+    fn daily_allowance_methods_follow_remaining_spend() {
+        // The live methods agree with the rule for today, and the
+        // allowance falls as spend is recorded: unspent allowance
+        // banks, spent allowance does not come back.
         let dir = tmpdir();
         let (year, month, day) = today_utc();
-        let observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
         assert_eq!(
             observer.daily_allowance_tokens(),
-            Some(daily_allowance(300_000, year, month, day))
+            Some(daily_allowance(300_000, 0, year, month, day))
         );
         assert_eq!(
             observer.daily_allowance_micros(),
-            Some(daily_allowance(3_000_000_000, year, month, day))
+            Some(daily_allowance(3_000_000_000, 0, year, month, day))
+        );
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 150_000,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(
+            observer.daily_allowance_tokens(),
+            Some(daily_allowance(300_000, 150_000, year, month, day))
+        );
+        // The money allowance falls by the recorded cost: 150,000
+        // input tokens at 1.00 per million cost 150,000 micros.
+        assert_eq!(
+            observer.daily_allowance_micros(),
+            Some(daily_allowance(3_000_000_000, 150_000, year, month, day))
+        );
+    }
+
+    #[test]
+    fn daily_allowance_ignores_a_stale_ledger_month() {
+        // A UTC month boundary crossed mid-run leaves the ledger
+        // month stale until a live path rolls it over: the
+        // allowance must read this month's spend (zero — no live
+        // path records spend without rolling over first), not last
+        // month's spend.
+        let dir = tmpdir();
+        let (year, month, day) = today_utc();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 150_000,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(observer.spent_this_month().0, 150_000);
+        // Backdate the ledger month: last month's spend is not
+        // this month's.
+        let (past_year, past_month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        observer.ledger.month = month_key(past_year, past_month);
+        assert_eq!(
+            observer.daily_allowance_tokens(),
+            Some(daily_allowance(300_000, 0, year, month, day))
+        );
+        assert_eq!(
+            observer.daily_allowance_micros(),
+            Some(daily_allowance(3_000_000_000, 0, year, month, day))
         );
     }
 
@@ -1411,10 +1524,9 @@ mod tests {
     #[test]
     fn month_cap_spent_signals_budget_exhausted() {
         let dir = tmpdir();
-        // A token cap of 1000 in a 30-day month: the day allowance
-        // is 33 (34 on the first ten days), so spending 1000 tokens
-        // in one day must read as
-        // month exhaustion (checked first), not throttling.
+        // A token cap of 1000: spending the whole cap in one day
+        // must read as month exhaustion (checked first), not
+        // throttling.
         let mut observer = observer_in(dir.path(), settings(1_000, u64::MAX / 2));
         let dry = DryRun::new(false);
         observer
