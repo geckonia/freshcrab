@@ -2006,8 +2006,11 @@ impl<'a> ReviewQueue<'a> {
     /// record terminal (the ref left the server). Server-derived
     /// fields (title, author, binding, last_checked) refresh on
     /// every sighting. Two exceptions: a human decision is final
-    /// (a human-decided record is never reopened or refreshed),
-    /// and a changed binding resets the classification explicitly
+    /// (a human-decided record is never reopened and its triage
+    /// state is never refreshed — only the server-derived
+    /// Bugzilla status still refreshes, so the record shows the
+    /// bug as it stands), and a changed binding resets the
+    /// classification explicitly
     /// (tier, action, rule, ruleset version, snapshot, escalation,
     /// the lock, and the attempt count are cleared, with an audit
     /// event). An alias
@@ -2068,8 +2071,17 @@ impl<'a> ReviewQueue<'a> {
                 // A human decision is final: never reopen a
                 // human-decided record, and never refresh its
                 // triage state — the decision was made on the
-                // binding it was recorded for.
+                // binding it was recorded for. The one exception
+                // is the server-derived Bugzilla status: it is
+                // display state, not triage, so a re-polled bug
+                // still carries its current status (an empty
+                // incoming status never clobbers a known one).
+                // The classification, the queue status, and the
+                // decision itself never move here.
                 if existing.human_decision.is_some() {
+                    if !record.bugzilla_status.is_empty() {
+                        existing.bugzilla_status = record.bugzilla_status;
+                    }
                     existing.last_checked = now.clone();
                     existing.updated_at = now;
                     return false;
