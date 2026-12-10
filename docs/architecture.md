@@ -253,6 +253,21 @@ flowchart TD
   that cannot be built from its binding (no revision, a git SHA, an
   unparsable revision, no changes entry) escalates: the binding
   revision is immutable, so retrying fails the same way.
+- Testing mode holds filings instead of filing them: the dispatcher
+  runs past the daily SR cap, the worker hands its filing over, and
+  the submitter holds the direct filing (the entry carries a
+  `testing` mark, so a later live run holds it again — a held
+  filing never files itself) and
+  holds the forward evaluations (the records stay DUE, no verdict
+  is stamped, no retry is set). The held-then-live forward path:
+  a forward held in a testing run is evaluated again from the
+  forge in the next live run — the record's DUE verdict stands,
+  the live evaluation decides fresh, and a DUE with proof files
+  then. A held direct filing has no such path: it is held again
+  in every live run and never re-evaluated for filing. Its mark
+  clears only when the filing is dropped. A dropped filing is
+  rebuilt by the worker when the entry runs again, and a live
+  run files the fresh filing.
 - The autoforward gate's first leg reads maintainership from both
   sides: the OBS package-scoped owners and the git
   `_maintainership.json` package entry for the package — a package
@@ -702,6 +717,8 @@ the would-do plan is printed (to stderr) and recorded; in live mode,
 the operation proceeds. The effective mode resolves as CLI flag
 (`--dry-run` / `--live`) > env var (`FRESHCRAB_DRY_RUN`) > config
 (`dry_run`, default `true`) and is logged loudly at startup.
+Testing mode has no effect under dry-run: dry-run plans, never
+holds — the hold engages only in a live run.
 
 ## Project hygiene
 
