@@ -16,7 +16,9 @@
 //!   division deals its remainder to today, so unspent allowance
 //!   banks into later days and on the last day the allowance is
 //!   exactly what remains — no tokens of the cap are stranded by
-//!   integer division.
+//!   integer division. Each allowance path captures today once and
+//!   threads it through, so the date and the spend it divides
+//!   cannot straddle a midnight boundary.
 //! - The observer reserves budget to finish or roll back an action
 //!   unit before starting it (`Observer::check`); spend is recorded
 //!   against the reservation when the unit finishes
@@ -539,6 +541,14 @@ impl Observer {
     /// corrupt `month` (not `YYYY-MM`) fails closed instead of
     /// resetting the spend.
     fn maybe_rollover(&mut self) -> Result<bool, BudgetError> {
+        self.maybe_rollover_at(today_utc())
+    }
+
+    /// The rollover for one captured date: the single-date-read
+    /// seam — `check` captures today once and threads it through,
+    /// so the rollover and the allowance it guards cannot
+    /// straddle a midnight boundary.
+    fn maybe_rollover_at(&mut self, today: (u32, u32, u32)) -> Result<bool, BudgetError> {
         if !valid_month(&self.ledger.month) {
             return Err(BudgetError(format!(
                 "invalid budget ledger month {:?} in {}: expected YYYY-MM (refusing to run unbounded)",
@@ -546,7 +556,7 @@ impl Observer {
                 self.ledger_path.display()
             )));
         }
-        let (year, month, _) = today_utc();
+        let (year, month, _) = today;
         let current = month_key(year, month);
         if self.ledger.month == current {
             return Ok(false);
@@ -650,24 +660,46 @@ impl Observer {
     /// allowance is recomputed from what remains, so unspent
     /// allowance banks into later days.
     pub fn daily_allowance_tokens(&self) -> Option<u64> {
+        self.daily_allowance_tokens_at(today_utc())
+    }
+
+    /// The daily token allowance for one captured date: the
+    /// single-date-read seam — the caller captures today once,
+    /// so the allowance and the spend it divides cannot straddle
+    /// a midnight boundary.
+    fn daily_allowance_tokens_at(&self, today: (u32, u32, u32)) -> Option<u64> {
         let cap = self.settings.token_cap?;
-        let (year, month, day) = today_utc();
-        let (spent, _) = self.spent_in_current_month();
+        let (year, month, day) = today;
+        let (spent, _) = self.spent_in_current_month_at(today);
         Some(daily_allowance(cap, spent, year, month, day))
     }
 
     /// The daily monetary allowance in micro-dollars, or `None`
     /// when uncapped. The remainder rule is the same as for tokens.
     pub fn daily_allowance_micros(&self) -> Option<u64> {
+        self.daily_allowance_micros_at(today_utc())
+    }
+
+    /// The daily monetary allowance for one captured date: the
+    /// single-date-read seam, as for `daily_allowance_tokens_at`.
+    fn daily_allowance_micros_at(&self, today: (u32, u32, u32)) -> Option<u64> {
         let cap = self.settings.money_cap_micros?;
-        let (year, month, day) = today_utc();
-        let (_, spent) = self.spent_in_current_month();
+        let (year, month, day) = today;
+        let (_, spent) = self.spent_in_current_month_at(today);
         Some(daily_allowance(cap, spent, year, month, day))
     }
 
     /// Spend today: (raw tokens, micro-dollars), across clients.
     pub fn spent_today(&self) -> (u64, u64) {
-        let (year, month, day) = today_utc();
+        self.spent_today_at(today_utc())
+    }
+
+    /// Spend on one captured date: the single-date-read seam —
+    /// the caller captures today once, so the day key and the
+    /// allowance it is compared against cannot straddle a
+    /// midnight boundary.
+    fn spent_today_at(&self, today: (u32, u32, u32)) -> (u64, u64) {
+        let (year, month, day) = today;
         self.ledger.spent_on(&day_key(year, month, day))
     }
 
@@ -676,8 +708,9 @@ impl Observer {
     /// The handoff record carries this remainder, so the dispatcher
     /// can refuse a re-spawn that cannot fit it.
     pub fn remaining_daily_tokens(&self) -> Option<u64> {
-        let allowance = self.daily_allowance_tokens()?;
-        let (spent, _) = self.spent_today();
+        let today = today_utc();
+        let allowance = self.daily_allowance_tokens_at(today)?;
+        let (spent, _) = self.spent_today_at(today);
         let (reserved, _) = self.reserved();
         Some(allowance.saturating_sub(spent.saturating_add(reserved)))
     }
@@ -690,13 +723,16 @@ impl Observer {
     /// The status snapshot: the money control for the current
     /// month (see `BudgetSnapshot`).
     pub fn snapshot(&self) -> BudgetSnapshot {
-        let (year, month, _) = today_utc();
+        let today = today_utc();
         BudgetSnapshot {
-            month: month_key(year, month),
-            spent_month: self.spent_in_current_month(),
+            month: month_key(today.0, today.1),
+            spent_month: self.spent_in_current_month_at(today),
             month_caps: (self.settings.token_cap, self.settings.money_cap_micros),
-            spent_today: self.spent_today(),
-            daily_allowances: (self.daily_allowance_tokens(), self.daily_allowance_micros()),
+            spent_today: self.spent_today_at(today),
+            daily_allowances: (
+                self.daily_allowance_tokens_at(today),
+                self.daily_allowance_micros_at(today),
+            ),
             reserved: self.reserved(),
         }
     }
@@ -708,8 +744,12 @@ impl Observer {
     /// first, so a stale ledger can hold no current-month spend.
     /// The allowance methods read through here so a stale month
     /// never understates the allowance.
-    fn spent_in_current_month(&self) -> (u64, u64) {
-        let (year, month, _) = today_utc();
+    /// Spend in the current month for one captured date: the
+    /// single-date-read seam — the caller captures today once,
+    /// so the month check and the spend it gates cannot straddle
+    /// a midnight boundary.
+    fn spent_in_current_month_at(&self, today: (u32, u32, u32)) -> (u64, u64) {
+        let (year, month, _) = today;
         if self.ledger.month == month_key(year, month) {
             self.spent_this_month()
         } else {
@@ -795,7 +835,11 @@ impl Observer {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
-        self.maybe_rollover()?;
+        // Today, captured once for the whole check: the rollover,
+        // the spend read, and both allowances all see the same
+        // date, so the gate cannot straddle a midnight boundary.
+        let today = today_utc();
+        self.maybe_rollover_at(today)?;
         self.prune_expired_reservations();
         let estimate_micros = self.cost_of(model, estimate)?;
         let (spent_tokens, spent_micros) = self.spent_this_month();
@@ -826,14 +870,14 @@ impl Observer {
                 });
             }
         }
-        let (today_tokens, today_micros) = self.spent_today();
+        let (today_tokens, today_micros) = self.spent_today_at(today);
         let day_tokens = today_tokens
             .saturating_add(reserved_tokens)
             .saturating_add(estimate.total());
         let day_micros = today_micros
             .saturating_add(reserved_micros)
             .saturating_add(estimate_micros);
-        if let Some(allowance) = self.daily_allowance_tokens() {
+        if let Some(allowance) = self.daily_allowance_tokens_at(today) {
             if day_tokens > allowance {
                 return Ok(BudgetDecision::Throttled {
                     reason: format!(
@@ -842,7 +886,7 @@ impl Observer {
                 });
             }
         }
-        if let Some(allowance) = self.daily_allowance_micros() {
+        if let Some(allowance) = self.daily_allowance_micros_at(today) {
             if day_micros > allowance {
                 return Ok(BudgetDecision::Throttled {
                     reason: format!(
@@ -1447,6 +1491,42 @@ mod tests {
         assert_eq!(
             observer.daily_allowance_micros(),
             Some(daily_allowance(3_000_000_000, 0, year, month, day))
+        );
+    }
+
+    #[test]
+    fn allowance_paths_read_today_once() {
+        // The allowance paths capture today once and thread it
+        // through: the snapshot agrees with the single-date
+        // computation, so date and spend cannot straddle a
+        // midnight boundary mid-path. The `_at` variants are the
+        // seam: a path that reads through them cannot re-read
+        // the clock.
+        let dir = tmpdir();
+        let observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let today = today_utc();
+        let snapshot = observer.snapshot();
+        assert_eq!(snapshot.month, month_key(today.0, today.1));
+        assert_eq!(
+            snapshot.spent_month,
+            observer.spent_in_current_month_at(today)
+        );
+        assert_eq!(snapshot.spent_today, observer.spent_today_at(today));
+        assert_eq!(
+            snapshot.daily_allowances,
+            (
+                observer.daily_allowance_tokens_at(today),
+                observer.daily_allowance_micros_at(today)
+            )
+        );
+        assert_eq!(
+            observer.remaining_daily_tokens(),
+            Some(
+                observer
+                    .daily_allowance_tokens_at(today)
+                    .unwrap()
+                    .saturating_sub(observer.spent_today_at(today).0)
+            )
         );
     }
 
