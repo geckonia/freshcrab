@@ -86,6 +86,20 @@ impl ForgeKind {
         matches!(self, ForgeKind::Jira)
     }
 
+    /// True for the forges whose records the terminal sweep retires
+    /// when a complete poll did not list them: GitHub, GitLab, and
+    /// Bugwarden. OBS and Gitea re-check their records through
+    /// `discover()` instead, so absence from a poll never retires
+    /// one; Jira polls nothing. Both the complete-poll filter and
+    /// the sweep itself read this one predicate, so the covered set
+    /// cannot drift apart again.
+    pub fn is_swept_on_absence(&self) -> bool {
+        matches!(
+            self,
+            ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::Bugwarden
+        )
+    }
+
     /// Normalize a login for comparison on this forge: the case
     /// rule is the forge's identity rule, not a caller choice.
     /// GitHub, Gitea and GitLab logins are case-insensitive —
@@ -583,6 +597,16 @@ mod tests {
         assert!(!ForgeKind::GitHub.is_inert());
         assert!(!ForgeKind::GitLab.is_inert());
         assert!(ForgeKind::Jira.is_inert());
+    }
+
+    #[test]
+    fn swept_on_absence_covers_github_gitlab_and_bugwarden() {
+        assert!(ForgeKind::GitHub.is_swept_on_absence());
+        assert!(ForgeKind::GitLab.is_swept_on_absence());
+        assert!(ForgeKind::Bugwarden.is_swept_on_absence());
+        assert!(!ForgeKind::Obs.is_swept_on_absence());
+        assert!(!ForgeKind::Gitea.is_swept_on_absence());
+        assert!(!ForgeKind::Jira.is_swept_on_absence());
     }
 
     #[test]
