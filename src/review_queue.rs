@@ -8798,10 +8798,18 @@ impl ActionBudget {
     /// the reference string. Empty when the canary size is zero
     /// or no action of the kind landed today.
     pub fn canary_actions(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> Vec<CanaryAction> {
+        self.take_canary_actions(self.canary_candidates(kind, queue))
+    }
+
+    /// The first `canary_size` actions from a candidate list,
+    /// earliest first; empty when the canary size is zero.
+    fn take_canary_actions(
+        &self,
+        mut actions: Vec<(u64, usize, usize, CanaryAction)>,
+    ) -> Vec<CanaryAction> {
         if self.canary_size == 0 {
             return Vec::new();
         }
-        let mut actions = self.canary_candidates(kind, queue);
         actions.truncate(self.canary_size);
         actions
             .into_iter()
@@ -8823,15 +8831,7 @@ impl ActionBudget {
         kind: ReviewActionKind,
         queue: &ReviewQueue,
     ) -> Vec<CanaryAction> {
-        if self.canary_size == 0 {
-            return Vec::new();
-        }
-        let mut actions = self.canary_candidates_filtered(kind, queue, false);
-        actions.truncate(self.canary_size);
-        actions
-            .into_iter()
-            .map(|(_, _, _, action)| action)
-            .collect()
+        self.take_canary_actions(self.canary_candidates_filtered(kind, queue, false))
     }
 
     /// The kind's canary candidates this UTC day: its actions on
