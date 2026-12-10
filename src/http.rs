@@ -321,6 +321,11 @@ pub struct FakeHttpClient {
     /// answering, modelling a forge whose response read never
     /// returns inside the deadline.
     stalled: Mutex<HashSet<String>>,
+    /// Fired once when a stalled GET starts sleeping, if a test
+    /// registered a signal: the handshake that proves the
+    /// stalled thread entered the stall, so a test timing another
+    /// call need not guess from a settle sleep.
+    stall_signal: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     posted: Mutex<Vec<(String, String)>>,
     posted_json: Mutex<Vec<(String, String)>>,
     posted_auth: Mutex<Vec<bool>>,
@@ -387,14 +392,30 @@ impl FakeHttpClient {
         self
     }
 
+    /// Register a signal fired when a stalled GET starts sleeping:
+    /// a test that spawns a stalled GET waits on the matching
+    /// receiver instead of sleeping a fixed settle, so the test
+    /// fails loudly if the thread never starts instead of passing
+    /// vacuously over a GET that was never stalled.
+    pub fn with_stall_signal(self, signal: std::sync::mpsc::Sender<()>) -> Self {
+        *self.stall_signal.lock().unwrap() = Some(signal);
+        self
+    }
+
     /// Sleep 60 s when `url` is stalled, modelling a response read
     /// that never returns inside the deadline.
     fn stall_if_stalled(&self, url: &str) {
         // Copy the check out before the sleep: the sleep must
         // never run with the stalled-set lock held, or every
-        // other fake call would block for the whole stall.
+        // other GET-family call would block for the whole stall.
+        // Only get/get_auth/get_bearer consult the stalled set;
+        // post/put/delete never take the lock, so they are
+        // unaffected either way.
         let stalled = self.stalled.lock().unwrap().contains(url);
         if stalled {
+            if let Some(signal) = self.stall_signal.lock().unwrap().as_ref() {
+                let _ = signal.send(());
+            }
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
     }
@@ -1025,17 +1046,20 @@ mod tests {
         // copied out before the sleep, so a GET to another URL
         // answers while the stall is in progress instead of
         // blocking on the stalled-set lock for the full minute.
-        // The 1 s settle lets the spawned thread enter the stall:
-        // thread start plus the set lookup is microseconds, so
-        // the margin is wide, and the 10 s bound is far above a
-        // local fake round trip.
+        // The handshake proves the spawned thread entered the
+        // stall before the other GET is timed: without it the
+        // test could pass vacuously if the thread never started.
+        // The 10 s bound is far above a local fake round trip.
+        use std::sync::mpsc;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
         let stalled_url = "https://example.invalid/stalled";
         let other_url = "https://example.invalid/other";
+        let (stall_tx, stall_rx) = mpsc::channel();
         let http = Arc::new(
             FakeHttpClient::new()
                 .with_stalled(stalled_url)
+                .with_stall_signal(stall_tx)
                 .with(other_url, "body"),
         );
         let stalled_http = Arc::clone(&http);
@@ -1044,7 +1068,9 @@ mod tests {
         let _ = std::thread::spawn(move || {
             let _ = stalled_http.get(stalled_url);
         });
-        std::thread::sleep(Duration::from_secs(1));
+        stall_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stalled thread never entered the stall");
         let start = Instant::now();
         let body = http.get(other_url).unwrap();
         assert_eq!(body, "body".to_string());
