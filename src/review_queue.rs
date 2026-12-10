@@ -8777,9 +8777,11 @@ impl ActionBudget {
 
     /// Install this run's live arms from the stage driver's
     /// enumeration: every (instance, backend) pair the scan
-    /// names, including unscannable instances — an instance with
-    /// no usable credentials still counts, so its canary keeps
-    /// blocking until the credentials are fixed; only an
+    /// names that carries credentials for that backend. An
+    /// instance with no usable credentials on a backend has no
+    /// live arm there — the stage driver skips that arm, so no
+    /// run ever re-reads its canary — and an unscannable
+    /// instance has no live arm on either backend; only an
     /// instance gone from the config entirely drops out. A
     /// canary action on a dropped arm is noted once per run: the
     /// kind no longer pauses on it, and the note names the arm
@@ -8787,13 +8789,17 @@ impl ActionBudget {
     pub fn set_live_arms(&self, scan: &InstanceScan, queue: &ReviewQueue) {
         let mut live: HashSet<(String, String)> = HashSet::new();
         for instance in &scan.instances {
-            for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
-                live.insert((instance.alias.clone(), backend.as_str().to_string()));
+            if instance.obs_credentials.is_some() {
+                live.insert((
+                    instance.alias.clone(),
+                    PullRequestBackend::Obs.as_str().to_string(),
+                ));
             }
-        }
-        for (alias, _) in &scan.unscannable {
-            for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
-                live.insert((alias.clone(), backend.as_str().to_string()));
+            if instance.gitea_credentials.is_some() {
+                live.insert((
+                    instance.alias.clone(),
+                    PullRequestBackend::Gitea.as_str().to_string(),
+                ));
             }
         }
         for kind in [
@@ -24690,6 +24696,73 @@ mod tests {
         // notes nothing again.
         budget.set_live_arms(&third_scan, &queue);
         assert_eq!(budget.retired_arms_noted.borrow().len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn canary_pending_ignores_a_credential_less_arm() {
+        // A canary action on a backend arm with no credentials
+        // never verifies — the stage driver skips that arm, so
+        // no run ever re-reads it — so it must not keep the kind
+        // paused for the rest of the day. Only credentialed
+        // arms are live: an instance with OBS credentials only
+        // keeps its OBS canary pausing, an instance with Gitea
+        // credentials only drops the OBS canary, and an
+        // unscannable instance drops both arms.
+        let path = tmp_path("canary-credential-less-arm");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        // The control: OBS credentials only, so the OBS arm is
+        // live and its unverified canary pauses the kind.
+        let mut obs_only = test_instance();
+        obs_only.gitea_credentials = None;
+        let obs_scan = InstanceScan {
+            instances: vec![obs_only],
+            unscannable: vec![],
+        };
+        budget.set_live_arms(&obs_scan, &queue);
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        // Gitea credentials only: the OBS arm has no
+        // credentials, so its canary does not pause the kind.
+        let mut gitea_only = test_instance();
+        gitea_only.obs_credentials = None;
+        let gitea_scan = InstanceScan {
+            instances: vec![gitea_only],
+            unscannable: vec![],
+        };
+        budget.set_live_arms(&gitea_scan, &queue);
+        assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        // Unscannable: no usable credentials on either backend,
+        // so neither arm is live and the canary does not pause
+        // the kind.
+        let unscannable_scan = InstanceScan {
+            instances: vec![],
+            unscannable: vec![(
+                "default".to_string(),
+                "no OBS credentials and no Gitea token configured for this instance".to_string(),
+            )],
+        };
+        budget.set_live_arms(&unscannable_scan, &queue);
+        assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
