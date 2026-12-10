@@ -1593,6 +1593,9 @@ pub fn run_daemon(
                 if effective { "dry-run" } else { "live" }
             );
             dry_run.log_mode();
+            // A flip to dry-run while testing is on leaves the
+            // testing hold inert: warn, like at startup.
+            testing.warn_if_dry_run(dry_run);
         }
         // The testing mode follows the reloaded config the same way:
         // flipping `testing` in the config flips the daemon from
@@ -1609,6 +1612,9 @@ pub fn run_daemon(
                 }
             );
             testing.log_mode();
+            // A flip to testing under dry-run leaves the hold inert:
+            // warn, like at startup.
+            testing.warn_if_dry_run(dry_run);
         }
         maybe_reload_queue(&mut queue, queue_clean, dry_run);
         let (outcome, clean) = cycle(

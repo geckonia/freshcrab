@@ -20,7 +20,7 @@
 //! itself is a live-mode check in the submitter — a dry-run plans,
 //! never holds.
 
-use crate::dry_run::parse_env_bool;
+use crate::dry_run::{parse_env_bool, DryRun};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The global testing mode.
@@ -57,6 +57,18 @@ impl Testing {
     pub fn log_mode(&self) {
         if self.enabled() {
             eprintln!("=== freshcrab TESTING mode: work is real, nothing will be filed ===");
+        }
+    }
+
+    /// Warn when testing runs under dry-run: dry-run plans, never
+    /// holds, so the testing hold never engages — the operator must
+    /// pass `--live` for a testing run to hold anything. Silent
+    /// otherwise.
+    pub fn warn_if_dry_run(&self, dry_run: &DryRun) {
+        if self.enabled() && dry_run.enabled() {
+            eprintln!(
+                "warning: testing mode has no effect under dry-run: the run plans every filing and holds nothing; pass --live for the testing hold to engage"
+            );
         }
     }
 }
