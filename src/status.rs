@@ -724,17 +724,21 @@ fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
 /// the operator view. An entry without a reason renders the
 /// package alone (no escalation writes one, so this is
 /// defensive).
-fn escalated_row(entry: &QueueEntry) -> String {
-    let reason = entry
-        .escalation_reason
-        .as_deref()
-        .map(strip_newlines)
-        .unwrap_or_default();
-    let reason = if reason.is_empty() {
+/// The escalation reason as a row suffix: ` — <reason>` when the
+/// row carries one, empty otherwise. Store-controlled fields render
+/// stripped, like the row fields: a newline in a reason would forge
+/// rows in the operator view.
+fn escalation_reason_suffix(reason: Option<&str>) -> String {
+    let reason = reason.map(strip_newlines).unwrap_or_default();
+    if reason.is_empty() {
         String::new()
     } else {
         format!(" — {reason}")
-    };
+    }
+}
+
+fn escalated_row(entry: &QueueEntry) -> String {
+    let reason = escalation_reason_suffix(entry.escalation_reason.as_deref());
     format!("{} escalated{}", strip_newlines(&entry.package), reason)
 }
 
@@ -745,16 +749,7 @@ fn escalated_row(entry: &QueueEntry) -> String {
 /// without a reason renders the instance and reference alone
 /// (no escalation writes one, so this is defensive).
 fn escalated_record_row(record: &ReviewRecord) -> String {
-    let reason = record
-        .escalation_reason
-        .as_deref()
-        .map(strip_newlines)
-        .unwrap_or_default();
-    let reason = if reason.is_empty() {
-        String::new()
-    } else {
-        format!(" — {reason}")
-    };
+    let reason = escalation_reason_suffix(record.escalation_reason.as_deref());
     format!(
         "{} {} escalated{}",
         strip_newlines(&record.instance),
