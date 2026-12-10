@@ -823,9 +823,9 @@ fn main() -> ExitCode {
     // worker holds the lock and the report is what keeps it alive.
     // The target resolves as an updater entry by package first,
     // then as a review record by reference; `--instance` pins the
-    // record lookup to one instance, and an ambiguous reference
-    // without one is refused, never guessed. Dry-run by default:
-    // pass --live before heartbeat to write.
+    // lookup to one instance, and an ambiguous target without one
+    // is refused, never guessed. Dry-run by default: pass --live
+    // before heartbeat to write.
     if let Some((target, step, branch_project, gate_stamp_tree, pending_filing, instance)) =
         heartbeat_args
     {
@@ -838,18 +838,51 @@ fn main() -> ExitCode {
         match Queue::open(&queue_path) {
             Ok(mut store) => {
                 // An updater entry by package first: the live
-                // An updater entry by package first: the live
                 // executor reports the update it is running. The
-                // report records the instance of the entry it
-                // landed on: the entry identity is (package,
-                // instance), so the same package on two instances
-                // is two items.
-                if let Some(instance) = store
+                // entry identity is (package, instance), so a
+                // package on several instances needs `--instance`
+                // to pin one — an ambiguous package without one is
+                // refused, never guessed, like the review-record
+                // path below.
+                let updater_instances: Vec<&str> = store
                     .entries()
                     .iter()
-                    .find(|e| e.package == target)
-                    .map(|e| e.instance.clone())
-                {
+                    .filter(|e| e.package == target)
+                    .map(|e| e.instance.as_str())
+                    .collect();
+                let updater_instance: Option<String> = match updater_instances.as_slice() {
+                    [] => None,
+                    [one] => match &instance {
+                        // The sole entry does not make the pin
+                        // optional: an explicit --instance naming
+                        // no entry is refused, like the
+                        // multi-match arm, never silently reported
+                        // against the one entry that exists.
+                        Some(pinned) if pinned.as_str() == *one => Some((*one).to_string()),
+                        Some(pinned) => {
+                            eprintln!("no queue entry for {target} on {pinned}");
+                            return ExitCode::from(1);
+                        }
+                        None => Some((*one).to_string()),
+                    },
+                    several => match &instance {
+                        Some(pinned) if several.contains(&pinned.as_str()) => {
+                            Some(pinned.clone())
+                        }
+                        Some(pinned) => {
+                            eprintln!("no queue entry for {target} on {pinned}");
+                            return ExitCode::from(1);
+                        }
+                        None => {
+                            eprintln!(
+                                "cannot heartbeat {target}: the package exists on several instances ({}); name the instance",
+                                several.join(", ")
+                            );
+                            return ExitCode::from(1);
+                        }
+                    },
+                };
+                if let Some(updater_instance) = updater_instance {
                     // The store call logs the would-do and returns Ok
                     // in dry-run without checking the lock, so the
                     // arm checks it first: a dry-run report on an
@@ -858,15 +891,20 @@ fn main() -> ExitCode {
                     if store
                         .entries()
                         .iter()
-                        .find(|e| e.package == target)
+                        .find(|e| e.matches_identity(&target, &updater_instance))
                         .is_some_and(|e| e.lock.is_none())
                     {
                         eprintln!("cannot heartbeat {target}: entry is not locked");
                         return ExitCode::from(1);
                     }
-                    if let Err(e) =
-                        store.heartbeat_entry(&target, step.clone(), progress, now, &dry_run)
-                    {
+                    if let Err(e) = store.heartbeat_entry_for(
+                        &target,
+                        &updater_instance,
+                        step.clone(),
+                        progress,
+                        now,
+                        &dry_run,
+                    ) {
                         eprintln!("{e}");
                         return ExitCode::from(1);
                     }
@@ -880,7 +918,7 @@ fn main() -> ExitCode {
                             "target": target,
                             "store": "queue",
                             "step": step,
-                            "instance": instance,
+                            "instance": updater_instance,
                             "dry_run": dry_run.enabled(),
                         })
                     );

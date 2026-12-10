@@ -242,7 +242,7 @@ pub enum Commands {
         #[arg(long)]
         pending_filing: bool,
 
-        /// the instance the reference lives on (review records only): the reference carries no host, so the same ref on two instances is two records — without this, an ambiguous reference is refused
+        /// the instance the item lives on: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused
         #[arg(long, value_name = "instance")]
         instance: Option<String>,
     },
