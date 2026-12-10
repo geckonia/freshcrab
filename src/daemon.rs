@@ -1598,7 +1598,10 @@ fn cycle(
             }
             // The last-cycle record is what the status view shows:
             // record it even when the pass dispatched and skipped
-            // nothing, so the view never reads the cycle before.
+            // nothing, so the view never reads the cycle before. A
+            // pass with the same counts as the stored one reports
+            // unchanged and skips the cycle-end save (see
+            // `record_last_cycle_dispatch`).
             last_cycle_changed =
                 queue.record_last_cycle_dispatch(crate::queue::now_iso(), report.dispatch_by_forge);
             (false, report.save_failed)
