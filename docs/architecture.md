@@ -416,14 +416,26 @@ flowchart TD
 - Forge assignment: an item's forge is where it was discovered — an
   OBS SR is OBS, a bug is bugwarden, and so on. All forges feed the
   same one queue: OBS, Gitea, bugwarden, Jira, GitHub, GitLab, any
-  forge. An item does not move forges; work that moves to another
-  forge is a new item. A down forge is no problem: the daemon skips
-  anything from that forge's queue until the forge returns, and keeps
-  working on the other forges. Capability differences are per forge:
+  forge. One shared pool: the dispatcher composes the batch across
+  all forges in one global priority order; the observer gates it on
+  budget and assigns nothing. An item does not move forges; work
+  that moves to another forge is a new item. A down forge is
+  skipped, never reassigned: the poll's down set — (forge, instance)
+  pairs plus the wrong-response set — is threaded into dispatch, so
+  an entry from a down forge skips without a gate read or a save,
+  recorded as `skipped (forge down)`, and the daemon keeps working
+  on the other forges. A skipped entry dispatches again on a later
+  cycle once the forge returns. Each cycle prints the per-forge
+  dispatch counts alongside the poll line — `pipeline by forge:
+  obs/default dispatched 2 skipped 1; ...` — one `forge/instance
+  dispatched D skipped S` segment per pair; `freshcrab status`
+  carries the same counts in its last-cycle dispatch section, with
+  the cycle time. The counts are a breakdown of the cycle's
+  dispatched/skipped totals. Capability differences are per forge:
   OBS decline is human-only; Gitea labels are Gitea-only library
   operations, not part of the queue surface. A newly configured
   forge is picked up on the next cycle, no restart; existing items
-  are re-evaluated against it.
+  are re-evaluated by the re-poll.
 - One scope module defines which repo and arch counts, shared by the
   observer and the queues: Factory and Leap 16 repos on x86_64 and
   aarch64; `disabled` is the only off state — an `excluded` repo or
