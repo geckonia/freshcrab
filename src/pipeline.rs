@@ -44,7 +44,7 @@ use crate::review_queue::{
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
     post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
     review_stage_ready, route_hotfix_fix_work, ActionBudget, Instance, InstanceScan,
-    PullRequestSource, ReviewStage,
+    PullRequestSource, ReviewActionKind, ReviewStage,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -898,14 +898,17 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} skipped, {} not refreshed, {} failed",
+                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} failed (comment cap {}/run, {}/day)",
                 report.posted,
                 report.skipped_unchanged,
                 report.skipped_adopted,
                 report.planned,
                 report.skipped,
                 report.skipped_not_refreshed,
-                report.failed
+                report.cap_stopped,
+                report.failed,
+                action_budget.per_kind_run_limit(ReviewActionKind::Comment),
+                action_budget.per_kind_day_limit(ReviewActionKind::Comment)
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -966,14 +969,17 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} skipped, {} not refreshed, {} failed",
+                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} failed (request-changes cap {}/run, {}/day)",
                 report.requested,
                 report.skipped_unchanged,
                 report.skipped_already_requested,
                 report.planned,
                 report.skipped,
                 report.skipped_not_refreshed,
-                report.failed
+                report.cap_stopped,
+                report.failed,
+                action_budget.per_kind_run_limit(ReviewActionKind::RequestChanges),
+                action_budget.per_kind_day_limit(ReviewActionKind::RequestChanges)
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -1031,7 +1037,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} failed",
+                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} failed (comment cap {}/run, {}/day)",
                 report.graces_started,
                 report.posted,
                 report.skipped_unchanged,
@@ -1040,7 +1046,10 @@ pub fn run_pipeline_once(
                 report.planned,
                 report.skipped,
                 report.skipped_not_refreshed,
-                report.failed
+                report.cap_stopped,
+                report.failed,
+                action_budget.per_kind_run_limit(ReviewActionKind::Comment),
+                action_budget.per_kind_day_limit(ReviewActionKind::Comment)
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -1094,7 +1103,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} skipped, {} not refreshed, {} escalated, {} failed",
+                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} skipped, {} not refreshed, {} escalated, {} cap-stopped, {} failed (follow-up cap {}/run, {}/day)",
                 report.followed_up,
                 report.skipped_unchanged,
                 report.awaiting_approval,
@@ -1102,7 +1111,10 @@ pub fn run_pipeline_once(
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.escalated,
-                report.failed
+                report.cap_stopped,
+                report.failed,
+                action_budget.per_kind_run_limit(ReviewActionKind::FollowUp),
+                action_budget.per_kind_day_limit(ReviewActionKind::FollowUp)
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
