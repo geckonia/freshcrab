@@ -497,6 +497,8 @@ fn run_direct_filings(
                 report.direct_skipped += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: instance.clone(),
                     outcome: "skipped".to_string(),
                     reason,
                     sr_id: None,
