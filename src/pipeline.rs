@@ -101,8 +101,12 @@ pub struct PipelineReport {
 /// A filing the submitter skips (retry backoff, direct cap stop)
 /// is replaced the same way, by the submitter's `skipped` row:
 /// both stages record the same event, so the fold counts it once.
-/// A forward cap stop is appended as a `cap-stopped` row and
-/// counted apart, in `cap_stopped`.
+/// A direct outcome that supersedes a different dispatcher row
+/// counts once too: the fold takes back the superseded row's
+/// count, so a package the dispatcher skipped and the submitter
+/// then held is held once, never skipped and held. A forward cap
+/// stop is appended as a `cap-stopped` row and counted apart, in
+/// `cap_stopped`.
 fn fold_submitter_report(
     report: &mut crate::dispatcher::DispatchReport,
     submitter: &crate::submitter::SubmitterReport,
@@ -135,21 +139,23 @@ fn fold_submitter_report(
             // marker, whatever order the submitter listed them in.
             !existing.forward && existing.package == outcome.package
         }) {
-            // The same event recorded by both stages (a retry
-            // backoff the dispatcher skips pre-worker and the
-            // submitter skips again over its pending filing, or a
-            // cap stop both stages record): the counts above added
-            // it twice, so take one back when the row matches —
-            // the outcome list already holds it once.
-            if existing.outcome == mapped.outcome && existing.reason == mapped.reason {
-                match mapped.outcome.as_str() {
-                    "filed" => report.filed = report.filed.saturating_sub(1),
-                    "planned" => report.planned = report.planned.saturating_sub(1),
-                    "skipped" => report.skipped = report.skipped.saturating_sub(1),
-                    "escalated" => report.escalated = report.escalated.saturating_sub(1),
-                    "held" => report.held = report.held.saturating_sub(1),
-                    _ => {}
-                }
+            // The submitter's outcome supersedes the dispatcher's
+            // row for the package: the row reports the new outcome,
+            // so the counts must too. The counts above added the
+            // submitter's outcome already; take back the
+            // dispatcher's count for the superseded outcome when
+            // it was a counted one — a `pending-filing` row carries
+            // no count. Without this, one package counts twice: a
+            // cap skip the dispatcher recorded and a hold the
+            // submitter recorded for the same filing, or a backoff
+            // skip both stages recorded.
+            match existing.outcome.as_str() {
+                "filed" => report.filed = report.filed.saturating_sub(1),
+                "planned" => report.planned = report.planned.saturating_sub(1),
+                "skipped" => report.skipped = report.skipped.saturating_sub(1),
+                "escalated" => report.escalated = report.escalated.saturating_sub(1),
+                "held" => report.held = report.held.saturating_sub(1),
+                _ => {}
             }
             *existing = mapped;
         } else {
@@ -5703,6 +5709,58 @@ mod gate_tests {
             .expect("foo outcome");
         assert_eq!(foo.outcome, "pending-filing");
         assert!(!foo.forward);
+    }
+
+    #[test]
+    fn fold_submitter_report_counts_a_cap_skip_then_hold_once() {
+        // A package the dispatcher cap-skipped and the submitter
+        // then held (a stale pending filing on a testing-marked
+        // entry) counts once, in held: the held row supersedes the
+        // skipped row, so the skipped count goes back too.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 1,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            held: 0,
+            cap_remaining: 0,
+            outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
+                package: "foo".to_string(),
+                outcome: "skipped".to_string(),
+                reason: "daily SR cap reached".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 0,
+            direct_planned: 0,
+            direct_skipped: 0,
+            direct_held: 1,
+            forwards_evaluated: 0,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            forwards_cap_stopped: 0,
+            forwards_held: 0,
+            outcomes: vec![crate::submitter::SubmitterEntryOutcome {
+                package: "foo".to_string(),
+                outcome: "held".to_string(),
+                reason: "testing mode: filing held for human review".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.held, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "held");
     }
 
     #[test]

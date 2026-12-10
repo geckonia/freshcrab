@@ -885,8 +885,12 @@ impl<'a> Dispatcher<'a> {
                 );
             // A testing run files nothing, so the cap never stops
             // it: the worker must still run and hand the filing
-            // over, or the submitter has nothing to hold.
-            if remaining_cap == 0 && sr_bound && !self.testing {
+            // over, or the submitter has nothing to hold. A live
+            // run skips the same way for an entry marked testing
+            // in an earlier run: its filing is held, never filed,
+            // so it spends no cap — skipping it would count the
+            // package skipped while the submitter counts it held.
+            if remaining_cap == 0 && sr_bound && !self.testing && !entry.testing {
                 report.skipped += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -6690,6 +6694,55 @@ mod tests {
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_none());
         assert!(!found.testing);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_live_marked_entry_runs_past_spent_cap() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("filed-pkg", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.mark_filed("filed-pkg", "1400001", &live).unwrap();
+        assert_eq!(queue.srs_filed_today(), 1);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        // Marked in an earlier testing run: the submitter will hold
+        // this filing, so the cap must not stop the worker — the
+        // entry would otherwise count skipped here and held there.
+        queue.mark_testing_for("foo", "", &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker;
+        // Daily cap 1, already spent by the filed entry: an
+        // unmarked live run would skip foo, but a marked entry's
+        // filing spends no cap, so the worker still runs and hands
+        // the filing over to hold.
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.cap_remaining, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_some());
+        assert!(found.testing);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
