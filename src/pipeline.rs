@@ -4413,6 +4413,7 @@ mod discovery_tests {
         InstanceScan {
             instances: vec![Instance {
                 alias: "api".to_string(),
+                alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
                 obs_credentials: None,
                 gitea_credentials: None,
@@ -4682,6 +4683,7 @@ mod discovery_tests {
     fn gitea_instance(alias: &str, url: &str) -> Instance {
         Instance {
             alias: alias.to_string(),
+            alias_configured: false,
             url: url.to_string(),
             obs_credentials: None,
             gitea_credentials: Some(Credentials::Bearer {
@@ -4695,6 +4697,7 @@ mod discovery_tests {
     fn obs_only_instance(alias: &str, url: &str) -> Instance {
         Instance {
             alias: alias.to_string(),
+            alias_configured: false,
             url: url.to_string(),
             obs_credentials: Some(Credentials::Basic {
                 username: "scarabeusiv".to_string(),
@@ -4776,6 +4779,7 @@ mod discovery_tests {
             instances: vec![
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://staging.opensuse.org".to_string(),
                     obs_credentials: Some(Credentials::Basic {
                         username: "scarabeusiv".to_string(),
@@ -4787,6 +4791,7 @@ mod discovery_tests {
                 },
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://src.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
@@ -4871,6 +4876,7 @@ mod discovery_tests {
             instances: vec![
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
                     obs_credentials: Some(Credentials::Basic {
                         username: "scarabeusiv".to_string(),
@@ -4882,6 +4888,7 @@ mod discovery_tests {
                 },
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://src.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
@@ -4941,6 +4948,7 @@ mod discovery_tests {
             instances: vec![
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
                     obs_credentials: Some(Credentials::Basic {
                         username: "scarabeusiv".to_string(),
@@ -4952,6 +4960,7 @@ mod discovery_tests {
                 },
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://src.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
@@ -5390,6 +5399,7 @@ mod discovery_tests {
             instances: vec![
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
                     obs_credentials: Some(Credentials::Basic {
                         username: "scarabeusiv".to_string(),
@@ -5401,6 +5411,7 @@ mod discovery_tests {
                 },
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://src.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
@@ -5411,6 +5422,7 @@ mod discovery_tests {
                 },
                 Instance {
                     alias: "other".to_string(),
+                    alias_configured: false,
                     url: "https://gitea.example.com".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
@@ -5616,6 +5628,7 @@ mod discovery_tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
                 obs_credentials: Some(Credentials::Basic {
                     username: "scarabeusiv".to_string(),
@@ -5675,6 +5688,7 @@ mod discovery_tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
                 obs_credentials: Some(Credentials::Basic {
                     username: "scarabeusiv".to_string(),
@@ -5731,6 +5745,7 @@ mod discovery_tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
                 obs_credentials: Some(Credentials::Basic {
                     username: "scarabeusiv".to_string(),
@@ -5782,6 +5797,7 @@ mod discovery_tests {
             instances: vec![
                 Instance {
                     alias: "default".to_string(),
+                    alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: None,
@@ -5790,6 +5806,7 @@ mod discovery_tests {
                 },
                 Instance {
                     alias: "api".to_string(),
+                    alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
                     obs_credentials: Some(Credentials::Basic {
                         username: "scarabeusiv".to_string(),

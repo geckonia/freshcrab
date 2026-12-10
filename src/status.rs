@@ -1466,6 +1466,7 @@ mod tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
                 obs_credentials: Some(geectl::auth::Credentials::Basic {
                     username: "freshcrab".to_string(),
@@ -1507,6 +1508,7 @@ mod tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "bad\nalias".to_string(),
+                alias_configured: false,
                 url: "https://example.invalid\nforged".to_string(),
                 obs_credentials: None,
                 gitea_credentials: None,
@@ -1573,6 +1575,7 @@ mod tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "gitea".to_string(),
+                alias_configured: false,
                 url: "https://src.opensuse.org".to_string(),
                 obs_credentials: None,
                 gitea_credentials: Some(geectl::auth::Credentials::Bearer {
@@ -1618,6 +1621,7 @@ mod tests {
         InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
                 obs_credentials: Some(geectl::auth::Credentials::Basic {
                     username: "freshcrab".to_string(),
@@ -1720,6 +1724,7 @@ mod tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 url: "not a url".to_string(),
                 obs_credentials: Some(geectl::auth::Credentials::Basic {
                     username: "freshcrab".to_string(),
@@ -1763,6 +1768,7 @@ mod tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "gitea".to_string(),
+                alias_configured: false,
                 url: "https://src.opensuse.org".to_string(),
                 obs_credentials: None,
                 gitea_credentials: Some(geectl::auth::Credentials::Bearer {
@@ -1814,6 +1820,7 @@ mod tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "gitea".to_string(),
+                alias_configured: false,
                 url: "https://src.opensuse.org".to_string(),
                 obs_credentials: None,
                 gitea_credentials: Some(geectl::auth::Credentials::Bearer {
@@ -1899,6 +1906,7 @@ mod tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "gitea".to_string(),
+                alias_configured: false,
                 url: "https://src.opensuse.org".to_string(),
                 obs_credentials: None,
                 gitea_credentials: Some(geectl::auth::Credentials::Bearer {
@@ -2659,6 +2667,7 @@ mod tests {
         InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
                 obs_credentials: None,
                 gitea_credentials: None,
@@ -2740,6 +2749,7 @@ mod tests {
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
                 obs_credentials: None,
                 gitea_credentials: None,
