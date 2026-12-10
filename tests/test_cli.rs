@@ -259,6 +259,44 @@ fn live_before_hygiene_is_rejected() {
 }
 
 #[test]
+fn testing_before_hygiene_is_rejected() {
+    // `--testing` before `hygiene` is refused: the sweeps file
+    // nothing, so testing mode changes nothing. No config is read.
+    let out = freshcrab()
+        .args(["--testing", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--testing has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_testing_before_hygiene_is_rejected() {
+    // `--no-testing` is refused the same way: the sweeps take no
+    // testing mode at all, so neither direction may pass silently.
+    let out = freshcrab()
+        .args(["--no-testing", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--no-testing has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn queue_before_hygiene_is_rejected() {
     // `--queue` before `hygiene` is refused like `--live`: hygiene
     // keeps no queue state, so a queue path must not silently drop.
@@ -539,6 +577,44 @@ fn status_top_level_config_is_refused() {
     assert!(
         stderr.contains("--config has no effect on status"),
         "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn testing_before_status_is_rejected() {
+    // `--testing` before `status` is refused: the view is
+    // read-only, so testing mode changes nothing. No config is read.
+    let out = freshcrab()
+        .args(["--testing", "status"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--testing has no effect on status"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_testing_before_status_is_rejected() {
+    // `--no-testing` is refused the same way: the view takes no
+    // testing mode at all, so neither direction may pass silently.
+    let out = freshcrab()
+        .args(["--no-testing", "status"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--no-testing has no effect on status"),
+        "{stderr}"
     );
 }
 
@@ -962,6 +1038,267 @@ fn heartbeat_review_decide_flag_is_refused() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
         stderr.contains("--review-decide has no effect on heartbeat"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn testing_before_clear_backoff_is_rejected() {
+    // `--testing` before `clear-backoff` is refused: clearing a
+    // wait files nothing, so testing mode changes nothing. The
+    // refusal happens before any config load, so no fixtures.
+    let out = freshcrab()
+        .args(["--testing", "clear-backoff", "--package", "foo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--testing has no effect on clear-backoff"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_testing_before_clear_backoff_is_rejected() {
+    // `--no-testing` is refused the same way: clearing a wait
+    // takes no testing mode at all, so neither direction may pass
+    // silently. No fixtures: the refusal precedes the config load.
+    let out = freshcrab()
+        .args(["--no-testing", "clear-backoff", "--package", "foo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--no-testing has no effect on clear-backoff"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn testing_before_decide_is_rejected() {
+    // `--testing` before `decide` is refused: the decision files
+    // nothing, so testing mode changes nothing. The refusal happens
+    // before any config load, so no fixtures.
+    let out = freshcrab()
+        .args([
+            "--testing",
+            "decide",
+            "foo",
+            "--fingerprint",
+            "f",
+            "--decision",
+            "approve",
+            "--decided-by",
+            "alice",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--testing has no effect on decide"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_testing_before_decide_is_rejected() {
+    // `--no-testing` is refused the same way: the decision takes
+    // no testing mode at all, so neither direction may pass
+    // silently. No fixtures: the refusal precedes the config load.
+    let out = freshcrab()
+        .args([
+            "--no-testing",
+            "decide",
+            "foo",
+            "--fingerprint",
+            "f",
+            "--decision",
+            "approve",
+            "--decided-by",
+            "alice",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--no-testing has no effect on decide"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn testing_before_record_verdict_is_rejected() {
+    // `--testing` before `record-verdict` is refused: the grade
+    // files nothing, so testing mode changes nothing. The refusal
+    // happens before any config load, so no fixtures.
+    let out = freshcrab()
+        .args([
+            "--testing",
+            "record-verdict",
+            "default",
+            "obs:1",
+            "own-change",
+            "PASS",
+            "alice",
+            "--stamp-key",
+            "k",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--testing has no effect on record-verdict"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_testing_before_record_verdict_is_rejected() {
+    // `--no-testing` is refused the same way: the grade takes no
+    // testing mode at all, so neither direction may pass silently.
+    // No fixtures: the refusal precedes the config load.
+    let out = freshcrab()
+        .args([
+            "--no-testing",
+            "record-verdict",
+            "default",
+            "obs:1",
+            "own-change",
+            "PASS",
+            "alice",
+            "--stamp-key",
+            "k",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--no-testing has no effect on record-verdict"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn testing_before_heartbeat_is_rejected() {
+    // `--testing` before `heartbeat` is refused: the report files
+    // nothing, so testing mode changes nothing. The refusal happens
+    // before any config load, so no fixtures.
+    let out = freshcrab()
+        .args(["--testing", "heartbeat", "foo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--testing has no effect on heartbeat"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_testing_before_heartbeat_is_rejected() {
+    // `--no-testing` is refused the same way: the report takes no
+    // testing mode at all, so neither direction may pass silently.
+    let out = freshcrab()
+        .args(["--no-testing", "heartbeat", "foo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--no-testing has no effect on heartbeat"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn testing_with_review_decide_is_rejected() {
+    // `--testing` with `--review-decide` is refused: the decision
+    // files nothing, so testing mode changes nothing. The run is
+    // cwd-based (a minimal config, no queue file): the refusal
+    // happens in the review-decide arm, before the queue opens.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-review-decide-testing-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    let out = freshcrab()
+        .args(["--testing", "--review-decide", "api", "obs:42", "approve"])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--testing has no effect on --review-decide"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_testing_with_review_decide_is_rejected() {
+    // `--no-testing` is refused the same way: the decision takes
+    // no testing mode at all, so neither direction may pass silently.
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-review-decide-no-testing-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    let out = freshcrab()
+        .args([
+            "--no-testing",
+            "--review-decide",
+            "api",
+            "obs:42",
+            "approve",
+        ])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--no-testing has no effect on --review-decide"),
         "{stderr}"
     );
 }
