@@ -169,7 +169,11 @@ pub fn forge_dispatch_key(forge: &str, instance: &str) -> String {
 
 /// Render per-forge dispatch counts the way the cycle log and the
 /// status view print them: one `forge/instance dispatched D
-/// skipped S` segment per pair, sorted, joined with `; `.
+/// skipped S` segment per pair, sorted, joined with `; `. The key
+/// renders stripped: a newline in a forge or instance name must
+/// not forge an extra line in the cycle log or the status view
+/// (see `crate::notify::strip_newlines`), so no call site has to
+/// remember to strip it.
 pub fn format_dispatch_by_forge(
     by_forge: &std::collections::BTreeMap<String, ForgeDispatchCounts>,
 ) -> String {
@@ -177,8 +181,10 @@ pub fn format_dispatch_by_forge(
         .iter()
         .map(|(key, counts)| {
             format!(
-                "{key} dispatched {} skipped {}",
-                counts.dispatched, counts.skipped
+                "{} dispatched {} skipped {}",
+                crate::notify::strip_newlines(key),
+                counts.dispatched,
+                counts.skipped
             )
         })
         .collect::<Vec<_>>()
@@ -1974,6 +1980,25 @@ mod tests {
 
     fn entry(package: &str, kind: UpdateKind) -> QueueEntry {
         QueueEntry::new(package, "1.9", "2.0", "repology", &Target::Factory, kind)
+    }
+
+    #[test]
+    fn format_dispatch_by_forge_strips_newlines_from_the_key() {
+        // A newline in a forge or instance name must not forge an
+        // extra line in the cycle log or the status view: the
+        // shared formatter strips the key itself, so no call site
+        // has to remember to.
+        let by_forge = std::collections::BTreeMap::from([(
+            "obs/bad\ninstance".to_string(),
+            ForgeDispatchCounts {
+                dispatched: 1,
+                skipped: 2,
+            },
+        )]);
+        assert_eq!(
+            format_dispatch_by_forge(&by_forge),
+            "obs/badinstance dispatched 1 skipped 2"
+        );
     }
 
     /// A gate source returning a canned input and a canned

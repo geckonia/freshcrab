@@ -1370,9 +1370,7 @@ fn last_cycle_dispatch_section(queue_path: &str) -> String {
     }
     out.push_str(&format!(
         "{}\n",
-        strip_newlines(&crate::dispatcher::format_dispatch_by_forge(
-            &record.by_forge
-        ))
+        crate::dispatcher::format_dispatch_by_forge(&record.by_forge)
     ));
     out
 }
