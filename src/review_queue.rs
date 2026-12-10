@@ -2981,6 +2981,54 @@ impl<'a> ReviewQueue<'a> {
         report
     }
 
+    /// Escalate records whose lock's content has not advanced for
+    /// the reclaim window while heartbeats continue (see
+    /// `ItemLock::content_silent`): the record escalates for
+    /// human judgment with the frozen step and refs in the
+    /// reason, parked under the reclaim fingerprint so the next
+    /// classify run keeps it parked, and never auto-requeues.
+    /// Runs alongside `reclaim_stale_records` at each arm. In
+    /// dry-run nothing moves and the count is zero.
+    pub fn escalate_content_silence_records(&mut self, now: u64, dry_run: &DryRun) -> usize {
+        let silent: Vec<(String, String, String, String, Option<String>)> = self
+            .records
+            .iter()
+            .filter(|r| r.status != "terminal")
+            .filter_map(|r| {
+                r.lock
+                    .as_ref()
+                    .filter(|lock| lock.content_silent(now))
+                    .map(|lock| {
+                        (
+                            r.instance.clone(),
+                            r.reference.clone(),
+                            lock.content_silence_reason(),
+                            Self::reclaim_fingerprint(r),
+                            r.pending_action_intent.clone(),
+                        )
+                    })
+            })
+            .collect();
+        let mut escalated = 0;
+        for (instance, reference, reason, fingerprint, intent) in silent {
+            // The escalation consumes the pending intent (see
+            // `escalate`), so the reason carries it: without the
+            // text, no record survives that a mutating action may
+            // already have landed.
+            let reason = match &intent {
+                Some(intent) => format!("{reason}; unreconciled action intent: {intent}"),
+                None => reason,
+            };
+            if dry_run.allow(&format!(
+                "escalate {reference}: content unchanged for the reclaim window while heartbeating"
+            )) {
+                self.escalate(&instance, &reference, &reason, None, &fingerprint);
+                escalated += 1;
+            }
+        }
+        escalated
+    }
+
     /// The fingerprint a reclaimed record is parked under: the
     /// fingerprint `classify_records` would compute over the stored
     /// snapshot and the stored ruleset version, so the next
@@ -8490,6 +8538,15 @@ pub fn comment_on(
             reclaimed.parked
         );
     }
+    // Content silence, like reclaim, runs before the arm acts: a
+    // lock heartbeating with frozen content escalates for human
+    // judgment (see `ReviewQueue::escalate_content_silence_records`).
+    let silenced = queue.escalate_content_silence_records(now, dry_run);
+    if dry_run.live() && silenced > 0 {
+        eprintln!(
+            "escalated {silenced} record locks with content unchanged for the reclaim window while heartbeating"
+        );
+    }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     // The acting identity is resolved once per arm, not once per
     // record, so a flaky `whoami` cannot change the adoption
@@ -9057,6 +9114,15 @@ pub fn request_changes_on(
             reclaimed.requeued + reclaimed.parked,
             reclaimed.requeued,
             reclaimed.parked
+        );
+    }
+    // Content silence, like reclaim, runs before the arm acts: a
+    // lock heartbeating with frozen content escalates for human
+    // judgment (see `ReviewQueue::escalate_content_silence_records`).
+    let silenced = queue.escalate_content_silence_records(now, dry_run);
+    if dry_run.live() && silenced > 0 {
+        eprintln!(
+            "escalated {silenced} record locks with content unchanged for the reclaim window while heartbeating"
         );
     }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
@@ -9847,6 +9913,15 @@ pub fn accept_trivial_on(
             reclaimed.parked
         );
     }
+    // Content silence, like reclaim, runs before the arm acts: a
+    // lock heartbeating with frozen content escalates for human
+    // judgment (see `ReviewQueue::escalate_content_silence_records`).
+    let silenced = queue.escalate_content_silence_records(now, dry_run);
+    if dry_run.live() && silenced > 0 {
+        eprintln!(
+            "escalated {silenced} record locks with content unchanged for the reclaim window while heartbeating"
+        );
+    }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     // The acting identity is resolved once per arm, not once per
     // record, so a flaky `whoami` cannot change the adoption
@@ -10445,6 +10520,15 @@ pub fn follow_up_trivial_on(
             reclaimed.requeued + reclaimed.parked,
             reclaimed.requeued,
             reclaimed.parked
+        );
+    }
+    // Content silence, like reclaim, runs before the arm acts: a
+    // lock heartbeating with frozen content escalates for human
+    // judgment (see `ReviewQueue::escalate_content_silence_records`).
+    let silenced = queue.escalate_content_silence_records(now, dry_run);
+    if dry_run.live() && silenced > 0 {
+        eprintln!(
+            "escalated {silenced} record locks with content unchanged for the reclaim window while heartbeating"
         );
     }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
@@ -27603,6 +27687,167 @@ mod tests {
         assert_eq!(lock.progress, progress);
         assert_eq!(lock.progress_at, "2000");
         assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_escalates_record_with_frozen_content() {
+        let path = tmp_path("record-content-silence");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        // Content reported at take time, then bare heartbeats:
+        // alive for the full reclaim window, never advancing.
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("build".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:fluff:branches:obs:123".to_string()),
+                gate_stamp_tree: Some("def456".to_string()),
+                pending_filing: false,
+            },
+            1000,
+            &live()
+        ));
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            HandoffProgress::default(),
+            4600,
+            &live()
+        ));
+        let escalated = q.escalate_content_silence_records(4600, &live());
+        assert_eq!(escalated, 1);
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "escalated");
+        let reason = record.escalation_reason.as_ref().unwrap();
+        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(
+            reason.contains("branch project home:fluff:branches:obs:123"),
+            "{reason}"
+        );
+        assert!(record.lock.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_escalation_keeps_the_pending_intent() {
+        // The escalation consumes the pending intent, so the
+        // reason carries it: without the text, no record survives
+        // that a mutating action may already have landed.
+        let path = tmp_path("record-content-silence-intent");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        assert!(q.record_action_intent(
+            "default",
+            "obs:123",
+            "follow-up write on obs:123",
+            &live()
+        ));
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("build".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:fluff:branches:obs:123".to_string()),
+                gate_stamp_tree: Some("def456".to_string()),
+                pending_filing: false,
+            },
+            1000,
+            &live()
+        ));
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            HandoffProgress::default(),
+            4600,
+            &live()
+        ));
+        let escalated = q.escalate_content_silence_records(4600, &live());
+        assert_eq!(escalated, 1);
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "escalated");
+        let reason = record.escalation_reason.as_ref().unwrap();
+        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(
+            reason.contains("unreconciled action intent: follow-up write on obs:123"),
+            "{reason}"
+        );
+        assert!(record.lock.is_none());
+        assert_eq!(record.pending_action_intent, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_skips_record_with_advancing_content() {
+        let path = tmp_path("record-content-advancing");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        // Content advanced at 4000: 600s old at 4600, inside the
+        // window — working, not stuck.
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("build".to_string()),
+            HandoffProgress::default(),
+            4000,
+            &live()
+        ));
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            HandoffProgress::default(),
+            4600,
+            &live()
+        ));
+        let escalated = q.escalate_content_silence_records(4600, &live());
+        assert_eq!(escalated, 0);
+        let record = q.find("default", "obs:123").unwrap();
+        assert_ne!(record.status, "escalated");
+        assert!(record.lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_skips_stale_record_and_reports_nothing_in_dry_run() {
+        // Stale: no heartbeat since take, reclaim owns it.
+        let path = tmp_path("record-content-stale-dry");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        assert_eq!(q.escalate_content_silence_records(4600, &live()), 0);
+        assert!(q.find("default", "obs:123").unwrap().lock.is_some());
+        // Dry-run: a silent lock moves nothing.
+        assert!(q.heartbeat_record(
+            "default",
+            "obs:123",
+            None,
+            HandoffProgress::default(),
+            4600,
+            &live()
+        ));
+        assert_eq!(q.escalate_content_silence_records(4600, &dry()), 0);
+        let record = q.find("default", "obs:123").unwrap();
+        assert_ne!(record.status, "escalated");
+        assert!(record.lock.is_some());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

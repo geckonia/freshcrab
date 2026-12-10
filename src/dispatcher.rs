@@ -557,6 +557,16 @@ impl<'a> Dispatcher<'a> {
                 reclaimed.parked
             );
         }
+        // Content silence, like reclaim, runs before the reset
+        // below: a lock heartbeating with frozen content escalates
+        // for human judgment (see `Queue::escalate_content_silence`),
+        // and the reset would drop the lock first.
+        let silenced = queue.escalate_content_silence(now, self.dry_run)?;
+        if self.dry_run.live() && silenced > 0 {
+            eprintln!(
+                "escalated {silenced} locks with content unchanged for the reclaim window while heartbeating"
+            );
+        }
         // Crash recovery: entries stranded in `in_progress` by a
         // crashed earlier run go back to `pending` before the batch
         // is taken, so this run retries them. Runs after reclaim,
@@ -4856,6 +4866,65 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("file SR 1401757 for foo"));
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_escalates_content_silent_lock_before_resetting_in_progress() {
+        // Escalation order, like reclaim: the content-silence
+        // escalation runs before the `in_progress` reset, so a
+        // heartbeating lock with frozen content escalates instead
+        // of being stripped by the reset and requeued.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.set_status("foo", "in_progress", &live).unwrap();
+        // Locked long ago, content reported at take time, then a
+        // bare heartbeat at dispatch time: alive, never advancing.
+        queue.lock_entry("foo", "worker-1", 1000, &live).unwrap();
+        queue
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                HandoffProgress::default(),
+                1000,
+                &live,
+            )
+            .unwrap();
+        let now = now_unix();
+        queue
+            .heartbeat_entry("foo", None, HandoffProgress::default(), now, &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let mut gateway = gateway_for("foo", "1.9", false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.filed, 0);
+        assert!(report.outcomes.is_empty());
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("frozen at step 'build'"));
         assert!(entry.lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

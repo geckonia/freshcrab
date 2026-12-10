@@ -6,7 +6,10 @@
 //! submitter held for human review (testing-operation leaf 3):
 //! that section reads the queue store, never the forges, and is
 //! labelled store-read so it is never mistaken for live forge
-//! state.
+//! state. Below it, an escalated-entries section lists the
+//! entries the daemon parked for human triage, with the
+//! escalation reason — so a content-silence escalation shows
+//! its frozen step there.
 //!
 //! The live section is live, never store-read: it searches the forges on
 //! every run, so a stale store cannot present an old request as
@@ -393,6 +396,7 @@ pub fn run_status_on_with_search_deadline(
         }
     }
     out.push_str(&held_filings_section(queue_path, packages));
+    out.push_str(&escalated_section(queue_path, packages));
     Ok(out)
 }
 
@@ -516,6 +520,79 @@ fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
         strip_newlines(branch),
         description
     )
+}
+
+/// The escalated-entries section: entries the daemon parked for
+/// human triage, read from the queue store (never the forges).
+/// Each row is the package and the escalation reason, one line:
+/// a content-silence escalation carries the frozen step and refs
+/// in its reason, so the frozen step shows here. The section
+/// renders whenever the store reads, with its count, so an empty
+/// store reads as "none escalated" instead of a missing section.
+/// `--packages` scopes the rows to those packages, like the live
+/// rows; the row cap does not apply here — escalated entries are
+/// the triage surface, and they accumulate until a human clears
+/// them. A store that cannot be read warns in the view (and on
+/// stderr) and the live view still renders, like the
+/// held-filings section.
+fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
+    let mut out = String::new();
+    let queue = match Queue::open_read(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("status: cannot read queue store {queue_path}: {e}");
+            out.push_str(&format!(
+                "warning: escalated entries unreadable: {} (store-read from {})\n",
+                strip_newlines(&e.to_string()),
+                strip_newlines(queue_path)
+            ));
+            return out;
+        }
+    };
+    let escalated: Vec<&QueueEntry> = queue
+        .entries()
+        .iter()
+        .filter(|entry| entry.status == "escalated")
+        .filter(|entry| {
+            packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package))
+        })
+        .collect();
+    if escalated.is_empty() {
+        out.push_str(&format!(
+            "== escalated (store-read from {}): none escalated\n",
+            strip_newlines(queue_path)
+        ));
+        return out;
+    }
+    out.push_str(&format!(
+        "== escalated (store-read from {}): {} escalated\n",
+        strip_newlines(queue_path),
+        escalated.len()
+    ));
+    for entry in escalated {
+        out.push_str(&format!("{}\n", escalated_row(entry)));
+    }
+    out
+}
+
+/// One escalated entry, one line: package and the escalation
+/// reason. Store-controlled fields render stripped, like the
+/// held-filings rows: a newline in a reason would forge rows in
+/// the operator view. An entry without a reason renders the
+/// package alone (no escalation writes one, so this is
+/// defensive).
+fn escalated_row(entry: &QueueEntry) -> String {
+    let reason = entry
+        .escalation_reason
+        .as_deref()
+        .map(strip_newlines)
+        .unwrap_or_default();
+    let reason = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" — {reason}")
+    };
+    format!("{} escalated{}", strip_newlines(&entry.package), reason)
 }
 
 fn stale_string(stale: &StaleState) -> String {
@@ -648,7 +725,10 @@ mod tests {
         };
         let http = FakeHttpClient::new();
         let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
-        assert_eq!(view.lines().count(), 2, "view was: {view}");
+        // Three lines: the live header, the held-filings section,
+        // and the escalated-entries section (both store-read
+        // sections render even for a missing store).
+        assert_eq!(view.lines().count(), 3, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -1088,6 +1168,110 @@ mod tests {
             instances: Vec::new(),
             unscannable: Vec::new(),
         }
+    }
+
+    /// A canned store holding one entry for `foo` escalated for
+    /// content silence, frozen at step build with refs, saved to
+    /// `path`.
+    fn store_with_escalated_foo(path: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.0",
+                    "1.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        queue.set_status("foo", "in_progress", &live()).unwrap();
+        queue.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        queue
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                crate::queue::HandoffProgress {
+                    branch_project: Some("home:foo:branches:bar".to_string()),
+                    gate_stamp_tree: Some("deadbeef".to_string()),
+                    pending_filing: false,
+                },
+                1000,
+                &live(),
+            )
+            .unwrap();
+        queue
+            .heartbeat_entry(
+                "foo",
+                None,
+                crate::queue::HandoffProgress::default(),
+                4600,
+                &live(),
+            )
+            .unwrap();
+        assert_eq!(queue.escalate_content_silence(4600, &live()).unwrap(), 1);
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    #[test]
+    fn escalated_section_lists_a_content_silence_escalation() {
+        // The section pins against a canned store: one entry
+        // escalated for content silence renders with its frozen
+        // step and refs in the reason.
+        let path = missing_queue_path();
+        store_with_escalated_foo(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("== escalated (store-read from"),
+            "escalated section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("foo escalated"),
+            "escalated row missing; view was: {view}"
+        );
+        assert!(
+            view.contains("frozen at step 'build'"),
+            "frozen step missing; view was: {view}"
+        );
+        assert!(
+            view.contains("branch project home:foo:branches:bar"),
+            "frozen refs missing; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn escalated_section_renders_none_when_empty() {
+        let path = missing_queue_path();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("== escalated (store-read from"),
+            "escalated section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("none escalated"),
+            "empty escalated section missing; view was: {view}"
+        );
     }
 
     #[test]
