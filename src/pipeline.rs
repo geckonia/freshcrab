@@ -1513,6 +1513,13 @@ fn leg_string(outcome: &LegOutcome) -> String {
     }
 }
 
+/// True when a stored per-host leg string reads Known: the
+/// per-host maps record `leg_string` values, and only "known" is
+/// complete — "unknown: ..." and "truncated: ..." are not.
+fn leg_string_is_known(value: &str) -> bool {
+    value == "known"
+}
+
 /// The stored bucket items for a leg's summaries: the reference
 /// plus the target package the gate matches on. The package comes
 /// from the strict `split_repository`: the loose last-segment
@@ -2283,7 +2290,15 @@ fn run_reviewer_discovery_with(
             gitlab_buckets.insert(strip_newlines(host), bucket_items);
         }
         discovery.user = user.clone();
-        let complete = discovery.is_complete();
+        // The single leg fields stay the primary host's legs, so
+        // `is_complete` alone cannot see a secondary host fail:
+        // fold the per-host leg outcomes already recorded in the
+        // maps into completeness — any secondary host UNKNOWN or
+        // truncated makes the run incomplete, as a single-host
+        // failure did before per-host discovery.
+        let complete = discovery.is_complete()
+            && github_legs.values().all(|leg| leg_string_is_known(leg))
+            && gitlab_legs.values().all(|leg| leg_string_is_known(leg));
         // The warnings already carry their own `WARNING: `
         // prefix — no second one — and the leg reasons are
         // forge-influenced, so every line is stripped.
@@ -5703,6 +5718,158 @@ mod discovery_tests {
             .values()
             .flatten()
             .any(|item| item.reference == "github:geckonia/freshcrab#14"));
+    }
+
+    #[test]
+    fn discovery_secondary_github_poll_failure_fails_the_gate() {
+        // A secondary host's poll failure must fail the gate: the
+        // primary host's leg stays Known, but the run is
+        // incomplete — previously any GitHub failure failed the
+        // leg, and per-host discovery must not let a secondary
+        // host's outage pass as complete.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab", "other"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        let forge_http = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://ghe.example.com/api/v3/user",
+                "{\"login\": \"enterprise-user\"}",
+            )
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                r#"[
+                    {"number": 12, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "octocat"}], "requested_teams": []}
+                ]"#,
+            )
+            .with_status(
+                "https://ghe.example.com/api/v3/repos/geckonia/other/pulls?state=open&per_page=51",
+                500,
+                "server error",
+            );
+        let github_default = GitHubSource::new(
+            &forge_http,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let github_enterprise = GitHubSource::new(
+            &forge_http,
+            "ghe.example.com",
+            &["geckonia/other".to_string()],
+            Some("test-token".to_string()),
+        );
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            &[github_default, github_enterprise],
+            &[],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        let instance = &fresh.instances[0];
+        // The primary host's leg stays Known; the secondary
+        // host's leg reads UNKNOWN from the failed poll.
+        assert_eq!(instance.github_leg, "known");
+        assert!(
+            instance
+                .github_legs
+                .get("ghe.example.com")
+                .map(String::as_str)
+                .is_some_and(|leg| leg.starts_with("unknown")),
+            "secondary leg: {:?}",
+            instance.github_legs.get("ghe.example.com")
+        );
+        assert!(!instance.complete);
+        assert!(
+            instance
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("UNKNOWN")),
+            "warnings: {:?}",
+            instance.warnings
+        );
+    }
+
+    #[test]
+    fn discovery_secondary_github_truncation_fails_the_gate() {
+        // A secondary host's truncated poll must fail the gate:
+        // the primary host's leg stays Known, but the run is
+        // incomplete — the secondary host's list may omit open
+        // items, so "nothing pending" cannot be read from it.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab", "other"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        let pulls: Vec<String> = (1..=51)
+            .map(|number| {
+                format!(
+                    r#"{{"number": {number}, "state": "open", "user": {{"login": "author{number}"}}, "assignees": [], "requested_reviewers": [{{"login": "enterprise-user"}}], "requested_teams": []}}"#
+                )
+            })
+            .collect();
+        let forge_http = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://ghe.example.com/api/v3/user",
+                "{\"login\": \"enterprise-user\"}",
+            )
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                r#"[
+                    {"number": 12, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "octocat"}], "requested_teams": []}
+                ]"#,
+            )
+            .with(
+                "https://ghe.example.com/api/v3/repos/geckonia/other/pulls?state=open&per_page=51",
+                &format!("[{}]", pulls.join(",")),
+            );
+        let github_default = GitHubSource::new(
+            &forge_http,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let github_enterprise = GitHubSource::new(
+            &forge_http,
+            "ghe.example.com",
+            &["geckonia/other".to_string()],
+            Some("test-token".to_string()),
+        );
+        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+            &http,
+            &[github_default, github_enterprise],
+            &[],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        let instance = &fresh.instances[0];
+        // The primary host's leg stays Known; the secondary
+        // host's leg reads Truncated from the capped poll.
+        assert_eq!(instance.github_leg, "known");
+        assert_eq!(
+            instance
+                .github_legs
+                .get("ghe.example.com")
+                .map(String::as_str),
+            Some("truncated: 50")
+        );
+        assert!(!instance.complete);
+        // The truncation warning names the host it came from:
+        // the primary host's poll was fine, so a host-less
+        // warning could not say which leg truncated.
+        assert!(instance
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("truncated") && warning.contains("ghe.example.com")));
     }
 
     #[test]
