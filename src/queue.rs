@@ -3276,14 +3276,30 @@ impl Queue {
         intent: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.record_action_intent_for(package, "", intent, dry_run)
+    }
+
+    /// Record the mutating action on the entry for the (package,
+    /// instance) pair. Matches strictly (see
+    /// `QueueEntry::matches_identity`), so an intent lands on the
+    /// entry that will take the action, never another instance's
+    /// entry for the same package — a package-only lookup would
+    /// attach to the first match, a guess.
+    pub fn record_action_intent_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        intent: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("record action intent for {package}: {intent}")) {
             return Ok(());
         }
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         match &mut entry.lock {
             Some(lock) => lock.action_intent = Some(intent.to_string()),
             None => {
@@ -3294,6 +3310,26 @@ impl Queue {
         }
         entry.updated_at = now_iso();
         Ok(())
+    }
+
+    /// Clear the action intent on the entry for the (package,
+    /// instance) pair, in memory only: the caller recorded an
+    /// intent for an action that never happened (a failed persist,
+    /// a refused filing) and must not let a later save persist it
+    /// — a stale intent would park the entry for escalation
+    /// instead of letting the next run retry it. Silent when the
+    /// entry has no lock or no such entry: clearing is a repair
+    /// step, never a store operation.
+    pub fn clear_action_intent_for(&mut self, package: &str, instance: &str) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        {
+            if let Some(lock) = &mut entry.lock {
+                lock.action_intent = None;
+            }
+        }
     }
 
     /// Reclaim locks that are old and stale (see
@@ -8450,6 +8486,110 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("file SR 1401757 for foo"));
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_action_intent_for_is_instance_scoped() {
+        // Two entries for one package on different instances: the
+        // intent lands on the entry that will take the action,
+        // never the first match for the package.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.add(
+            hotfix_entry("foo", "gitlab:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.lock_entry_for("foo", "github:example", "worker-1", 1000, &live())
+            .unwrap();
+        q.lock_entry_for("foo", "gitlab:example", "worker-2", 1000, &live())
+            .unwrap();
+        q.record_action_intent_for("foo", "github:example", "file SR for foo", &live())
+            .unwrap();
+        let github = q.find_for("foo", "github:example").unwrap();
+        assert_eq!(
+            github.lock.as_ref().unwrap().action_intent.as_deref(),
+            Some("file SR for foo")
+        );
+        let gitlab = q.find_for("foo", "gitlab:example").unwrap();
+        assert!(gitlab.lock.as_ref().unwrap().action_intent.is_none());
+        assert!(q
+            .record_action_intent_for("foo", "nowhere:example", "file SR for foo", &live())
+            .is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn crash_between_post_and_save_parks_instead_of_refiling() {
+        // The crash window leaf 6 closes: the submitter recorded
+        // the intent and persisted it, the POST landed, and the
+        // run died before `mark_filed` saved. The next run reloads
+        // the durable intent and parks the entry instead of
+        // re-filing it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        q.lock_entry_for("foo", "", "submitter", 1000, &live())
+            .unwrap();
+        q.record_action_intent_for("foo", "", "file SR for foo", &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        let mut q = Queue::open(&path).unwrap();
+        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 0,
+                parked: 1
+            }
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("file SR for foo"));
+        assert!(entry.lock.is_none());
+        // The escalation drops the filing (an escalated entry
+        // keeps no pending filing: the human owns the triage now),
+        // and the submitter files pending entries only — so the
+        // escalated entry is never re-filed. The intent survives
+        // in the escalation reason for the triage.
+        assert!(entry.pending_filing.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn mark_filed_for_clears_intent_with_lock() {
+        // The success path: the filed id is marked, the lock
+        // drops, and the intent it carried drops with it — a
+        // later run never escalates over a landed filing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_action_intent("foo", "file SR for foo", &live())
+            .unwrap();
+        q.mark_filed_for("foo", "", "1400001", &live()).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

@@ -689,6 +689,10 @@ pub struct FakeObsGateway {
     pub source_files_at_rev_err_by_key: BTreeMap<(String, String, String), GeectlError>,
     pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
+    /// Hook run at POST time inside `file_submit`: tests pin
+    /// pre-POST state through it (e.g. that the filing intent is
+    /// already durable on disk when the POST runs).
+    pub file_submit_hook: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
     /// The canned `file_forward` answer, separate from
     /// `file_submit`: forwards file through `file_forward`
     /// only, so a test that cans only `file_submit` proves the
@@ -771,6 +775,7 @@ impl FakeObsGateway {
             source_files_at_rev_err_by_key: BTreeMap::new(),
             maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
+            file_submit_hook: std::cell::RefCell::new(None),
             file_forward: Ok(None),
             file_maintenance_update: Ok(None),
             maintenance_pool: Err(missing_gitea_arm()),
@@ -1056,6 +1061,9 @@ impl ObsGateway for FakeObsGateway {
         _payload: &SrPayload,
         _dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, GeectlError> {
+        if let Some(hook) = self.file_submit_hook.borrow().as_ref() {
+            hook();
+        }
         Self::canned_filed(&self.file_submit)
     }
 

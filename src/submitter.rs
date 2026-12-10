@@ -66,6 +66,10 @@ use std::collections::BTreeMap;
 /// filing every cycle while the cycle still moves on.
 const RETRY_DELAY_SECS: u64 = 3600;
 
+/// The lock owner the submitter files under: the filing lock it
+/// takes before recording the filing intent (gap 8 leaf 6).
+const SUBMITTER_LOCK_OWNER: &str = "submitter";
+
 /// Persist a mutated review view back into the queue store.
 /// `ReviewQueue::new` clones the records, so a mutation is lost
 /// unless the view is saved — every block that mutates records
@@ -514,6 +518,19 @@ fn malformed_filing_reason(entry: &QueueEntry, filing: &PendingFiling) -> Option
     None
 }
 
+/// The durable intent the submitter records before a filing POST
+/// (gap 8 leaf 6): what may have landed if the run crashes after
+/// the POST. The filed id does not exist yet, so the intent names
+/// the filing kind and the package; the landed id is recorded by
+/// `mark_filed` on success.
+fn filing_intent(package: &str, filing: &PendingFiling) -> String {
+    match filing.kind.as_str() {
+        "maintenance-obs" => format!("file maintenance incident for {package}"),
+        "maintenance-gitea" => format!("file maintenance pull request for {package}"),
+        _ => format!("file SR for {package}"),
+    }
+}
+
 fn file_pending_filing(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -597,7 +614,58 @@ fn file_pending_filing(
             };
         }
     }
-    match filing.kind.as_str() {
+    // No write without a durable intent (gap 8 leaf 6): the
+    // re-checks above passed, so the POST is next. Take the filing
+    // lock, record the intent, and persist it — a crash after the
+    // POST then leaves a parked entry the next run escalates
+    // instead of re-filing (see `Queue::reclaim_stale`). A lock
+    // the submitter cannot take means the entry is held
+    // elsewhere: the filing waits an hour for the retry, never
+    // files without the intent.
+    if let Err(err) = queue.lock_entry_for(
+        &entry.package,
+        &entry.instance,
+        SUBMITTER_LOCK_OWNER,
+        now_unix(),
+        dry_run,
+    ) {
+        return FileOutcome::Retryable {
+            reason: format!("cannot take the filing lock for {}: {err}", entry.package),
+        };
+    }
+    if let Err(err) = queue.record_action_intent_for(
+        &entry.package,
+        &entry.instance,
+        &filing_intent(&entry.package, filing),
+        dry_run,
+    ) {
+        let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+        return FileOutcome::Retryable {
+            reason: format!(
+                "cannot record the filing intent for {}: {err}",
+                entry.package
+            ),
+        };
+    }
+    if let Err(err) = queue.save(dry_run) {
+        eprintln!(
+            "warning: cannot persist the filing intent for {}; skipping (no write without a durable intent)",
+            entry.package
+        );
+        // The intent was recorded in memory: clear it, or a later
+        // save would persist an intent for a filing that never
+        // happened, parking the entry for escalation instead of
+        // letting the next run retry it.
+        queue.clear_action_intent_for(&entry.package, &entry.instance);
+        let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+        return FileOutcome::Retryable {
+            reason: format!(
+                "cannot persist the filing intent for {}: {err}",
+                entry.package
+            ),
+        };
+    }
+    let outcome = match filing.kind.as_str() {
         "submit" => file_submit(gateway, entry, filing, dry_run),
         "maintenance-obs" => file_maintenance_obs(gateway, entry, filing, dry_run),
         "maintenance-gitea" => file_maintenance_gitea(queue, gateway, entry, filing, dry_run),
@@ -607,7 +675,22 @@ fn file_pending_filing(
                 entry.package
             ),
         },
+    };
+    match &outcome {
+        // Filed: the caller marks it filed, which drops the lock
+        // and the intent with it.
+        FileOutcome::Filed(_) => {}
+        // Nothing landed: the intent must not outlive the
+        // attempt, or reclaim would park an entry whose filing
+        // never happened. Clear it and release the lock; the
+        // filing itself stays for the caller's outcome handling
+        // (drop, escalate, or retry).
+        _ => {
+            queue.clear_action_intent_for(&entry.package, &entry.instance);
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+        }
     }
+    outcome
 }
 
 /// What the exact-tree check proved about a pending filing: the
@@ -3068,6 +3151,166 @@ mod tests {
             err.to_string().contains("cannot save"),
             "the error names the failed save: {err}"
         );
+    }
+
+    /// A queue in its own temp dir, for tests that need the queue
+    /// path (a gateway hook reading the file at POST time). The
+    /// caller removes the dir.
+    fn temp_queue_dir(name: &str) -> (std::path::PathBuf, String) {
+        let dir =
+            std::env::temp_dir().join(format!("freshcrab-leaf6-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("queue.json");
+        (dir, path.to_str().expect("temp path").to_string())
+    }
+
+    #[test]
+    fn filing_intent_names_the_filing_kind() {
+        assert_eq!(
+            filing_intent("foo", &submit_filing("a".repeat(64))),
+            "file SR for foo"
+        );
+        assert_eq!(
+            filing_intent("foo", &maintenance_obs_filing("a".repeat(64))),
+            "file maintenance incident for foo"
+        );
+        assert_eq!(
+            filing_intent("foo", &maintenance_gitea_filing("a".repeat(64))),
+            "file maintenance pull request for foo"
+        );
+    }
+
+    #[test]
+    fn submitter_records_filing_intent_before_post() {
+        // The intent is durable on disk when the POST runs: a
+        // gateway hook reads the queue file at POST time and the
+        // intent is already there.
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let dry = live();
+        let (dir, path) = temp_queue_dir("intent-before-post");
+        let mut queue = Queue::open(&path).expect("open queue in temp dir");
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let observed = Rc::new(Cell::new(false));
+        let observed_hook = observed.clone();
+        let path_hook = path.clone();
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        *gateway.file_submit_hook.borrow_mut() = Some(Rc::new(move || {
+            if let Ok(contents) = std::fs::read_to_string(&path_hook) {
+                if contents.contains("file SR for foo") {
+                    observed_hook.set(true);
+                }
+            }
+        }) as Rc<dyn Fn()>);
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert!(observed.get(), "the intent was durable before the POST");
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
+        assert!(entry.lock.is_none());
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitter_clears_intent_when_post_fails_transiently() {
+        // The POST fails transiently: nothing landed, so the
+        // intent must not outlive the attempt — the entry is
+        // unlocked with no intent, and the filing stays for the
+        // retry backoff instead of parking on reclaim.
+        let dry = live();
+        let (dir, path) = temp_queue_dir("intent-post-fails");
+        let mut queue = Queue::open(&path).expect("open queue in temp dir");
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "connection reset",
+        ));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_none());
+        let filing = entry.pending_filing.as_ref().expect("filing kept");
+        assert!(filing.retry_after.is_some());
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitter_skips_filing_when_lock_held() {
+        // The entry is held by a worker: the submitter cannot
+        // take the filing lock, so it never files without the
+        // durable intent — the filing waits for the retry instead.
+        // (The retry backoff recording releases the holder's lock:
+        // pre-existing Retryable-arm behavior, the worker re-locks
+        // when it records its fresh filing.)
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue
+            .lock_entry_for("foo", "", "worker-1", now_unix(), &dry)
+            .expect("lock entry");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("cannot take the filing lock"),
+            "the skip names the lock: {}",
+            report.outcomes[0].reason
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.lock.is_none());
+    }
+
+    #[test]
+    fn stale_filing_records_no_intent() {
+        // The re-checks precede the intent: a filing the stamp
+        // no longer proves drops without ever taking the lock or
+        // recording an intent for it.
+        let dry = live();
+        let mut queue = test_queue();
+        add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing("0".repeat(64)), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        let entry = queue.find("foo").unwrap();
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_none());
     }
 
     #[test]
