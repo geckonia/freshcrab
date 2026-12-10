@@ -7211,8 +7211,8 @@ pub struct FixWorkRouteReport {
     /// stamp key (the verdict cannot match the routed marker
     /// until a key is recorded), and OBS records whose stamp key
     /// the snapshot's held inputs do not re-derive (no inputs
-    /// held, or the re-derived key differs — the graded content
-    /// moved since the grade).
+    /// held, so the key cannot be re-derived, or the re-derived
+    /// key differs — the graded content moved since the grade).
     pub deferred: usize,
     /// FIXABLE records the queue refused to enqueue (an
     /// in-flight race between the pre-check and the add).
@@ -7268,10 +7268,11 @@ pub struct FixWorkRouteReport {
 /// lists no trees) while its binding already covers the key's
 /// moving parts — and for an OBS record only when the snapshot
 /// holds inputs and the key they re-derive equals the recorded
-/// key. No held inputs, or a key that differs, is a deferral,
-/// never a route: the request's actions or the target files
-/// moved since the grade without moving the binding, so the
-/// graded content is no longer what the server holds.
+/// key. No held inputs is a deferral because the key cannot be
+/// re-derived, never a route; a key that differs is a deferral
+/// because the request's actions or the target files moved since
+/// the grade without moving the binding, so the graded content is
+/// no longer what the server holds.
 fn stamp_key_revalidates(record: &ReviewRecord) -> bool {
     if record.backend != "obs" {
         return true;
