@@ -16,7 +16,11 @@
 //! and a parked section lists the escalated review records with
 //! their reconciliation state.
 //! Below it, an orphaned section lists the review records whose
-//! instance left the config, grouped under the missing instance.
+//! instance left the config, grouped under the missing instance
+//! with the orphan count and the credential source each missing
+//! instance's records name. Each live instance names its
+//! credential source under its header, from its records'
+//! credential references.
 //! Below it, a budget section shows the money control from the
 //! budget ledger: month spend against the month caps, today
 //! against the day's allowances, and the live reservations the
@@ -203,6 +207,15 @@ pub fn run_status_on_with_search_deadline(
     queue_path: &str,
     config_path: &str,
 ) -> Result<String, String> {
+    // The review records the per-instance credential-source rows
+    // read: one store read here, so the live loop never re-reads
+    // per instance. A store that cannot be read leaves no
+    // records: the source rows read unknown, and the orphaned
+    // section below carries the store warning.
+    let records: Vec<ReviewRecord> = match Queue::open_read(queue_path) {
+        Ok(queue) => queue.reviews().to_vec(),
+        Err(_) => Vec::new(),
+    };
     for (alias, reason) in &scan.unscannable {
         eprintln!(
             "status: instance {} unscannable: {}",
@@ -383,6 +396,23 @@ pub fn run_status_on_with_search_deadline(
                 total
             ));
         }
+        // The credential source this instance's records name: the
+        // source component of their credential references, so the
+        // operator sees which variable supplies the instance's
+        // credentials with no secret material ever printing. An
+        // instance with no record naming a source reads unknown —
+        // its records predate the reference, or it holds none yet.
+        let sources = credential_sources(
+            &records
+                .iter()
+                .filter(|record| record.instance == instance.alias)
+                .collect::<Vec<_>>(),
+        );
+        if sources.is_empty() {
+            out.push_str("credential source: unknown\n");
+        } else {
+            out.push_str(&format!("credential source: {}\n", sources.join(", ")));
+        }
         for row in &view.rows {
             // Fresh rows carry no STALE text: the stale segment is
             // omitted entirely, never rendered as an empty field
@@ -426,7 +456,7 @@ pub fn run_status_on_with_search_deadline(
     out.push_str(&escalated_section(queue_path, packages));
     out.push_str(&in_progress_section(queue_path, packages));
     out.push_str(&parked_section(queue_path));
-    out.push_str(&orphaned_section(scan, queue_path));
+    out.push_str(&orphaned_section(scan, queue_path, config_path));
     out.push_str(&review_action_caps_section(queue_path, config_path));
     out.push_str(&last_cycle_dispatch_section(queue_path));
     out.push_str(&budget_section(queue_path, config_path));
@@ -1075,6 +1105,75 @@ fn parked_section(queue_path: &str) -> String {
     out
 }
 
+/// The credential source a stored credential reference names:
+/// the source component of "<forge>:<instance>:<source>" — the
+/// environment variable name, never the value. A malformed or
+/// empty reference names nothing.
+fn credential_ref_source(credential_ref: &str) -> Option<(&str, &str)> {
+    let mut parts = credential_ref.split(':');
+    let forge = parts.next()?;
+    let _instance = parts.next()?;
+    let source = parts.next()?;
+    if forge.is_empty() || source.is_empty() {
+        return None;
+    }
+    Some((forge, source))
+}
+
+/// The distinct credential sources a set of records names, as
+/// `backend source` pairs sorted by backend then source, so the
+/// same records always render the same line. A record with no
+/// source (empty or malformed reference) names nothing.
+fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
+    let mut sources: Vec<(String, String)> = records
+        .iter()
+        .filter_map(|record| {
+            credential_ref_source(&record.credential_ref)
+                .map(|(forge, source)| (forge.to_string(), source.to_string()))
+        })
+        .collect();
+    sources.sort();
+    sources.dedup();
+    sources
+        .into_iter()
+        .map(|(forge, source)| format!("{forge} {source}"))
+        .collect()
+}
+
+/// The instance names the current scan covers: the geectl aliases
+/// the scan enumerates — scannable and unscannable both, since an
+/// unscannable instance is still configured, only unreadable —
+/// plus the GitHub/GitLab hosts and the Bugzilla host the config
+/// names, the way `poll_and_ingest` maps them in
+/// `label_to_alias` (a GitHub record is keyed by its host, not by
+/// a geectl alias). A record whose instance is absent from this
+/// set is orphaned: its instance left the configuration. The
+/// scan alone would orphan every GitHub, GitLab, and bug record,
+/// whose instances are hosts, never geectl aliases.
+fn present_instance_names(
+    scan: &InstanceScan,
+    config: &Config,
+) -> std::collections::HashSet<String> {
+    let mut present: std::collections::HashSet<String> = scan
+        .instances
+        .iter()
+        .map(|instance| instance.alias.clone())
+        .collect();
+    for (alias, _) in &scan.unscannable {
+        present.insert(alias.clone());
+    }
+    for entry in &config.forges {
+        let label = match entry.forge.as_str() {
+            "github" => crate::sources::github::normalize_host(&entry.instance),
+            "gitlab" => crate::sources::gitlab::normalize_host(&entry.instance),
+            "bugwarden" => crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
+            _ => continue,
+        };
+        present.insert(label);
+    }
+    present
+}
+
 fn orphaned_row(record: &ReviewRecord) -> String {
     format!(
         "{} orphaned \u{2014} instance {} not in the current scan",
@@ -1083,23 +1182,47 @@ fn orphaned_row(record: &ReviewRecord) -> String {
     )
 }
 
+/// One missing instance's orphan line: its orphan count and the
+/// credential source its records name, so the operator reads how
+/// much is stranded on the instance and which variable supplied
+/// its credentials, before the record rows underneath.
+fn orphaned_instance_row(instance: &str, records: &[&ReviewRecord]) -> String {
+    let sources = credential_sources(records);
+    let sources = if sources.is_empty() {
+        "unknown".to_string()
+    } else {
+        sources.join(", ")
+    };
+    format!(
+        "orphaned instance {}: {} record(s), credential source: {}",
+        strip_newlines(instance),
+        records.len(),
+        strip_newlines(&sources)
+    )
+}
+
 /// The orphaned section: review records whose instance left the
 /// config, read from the queue store (never the forges). A record
 /// whose instance is absent from the current scan — neither
-/// scannable nor unscannable — is orphaned: it stays stored with
-/// its last-known state, it is never re-checked, and it never
-/// terminalizes by absence, so the view lists it under the missing
-/// instance until the instance returns or the operator clears it.
-/// Terminal records are not orphaned: they are decided, and the
-/// section is the watch over records still waiting on an
-/// instance. The section renders whenever the store reads, with
-/// its count, so an empty store reads as "none orphaned" instead
-/// of a missing section. `--packages` does not scope it: review
-/// records carry no package (like the parked section, which is
-/// also unscoped). A store that cannot be read warns in the view
-/// (and on stderr) and the live view still renders, like the
-/// parked section.
-fn orphaned_section(scan: &InstanceScan, queue_path: &str) -> String {
+/// scannable nor unscannable, nor a GitHub/GitLab host or the
+/// Bugzilla host the config still names — is orphaned: it stays
+/// stored with its last-known state, it is never re-checked, and
+/// it never terminalizes by absence, so the view lists it under
+/// the missing instance until the instance returns or the
+/// operator clears it. Terminal records are not orphaned: they
+/// are decided, and the section is the watch over records still
+/// waiting on an instance. The section renders whenever the store
+/// reads, with its count, so an empty store reads as "none
+/// orphaned" instead of a missing section. `--packages` does not
+/// scope it: review records carry no package (like the parked
+/// section, which is also unscoped). A store that cannot be read
+/// warns in the view (and on stderr) and the live view still
+/// renders, like the parked section. A config that cannot be read
+/// warns and renders no section: without the configured hosts the
+/// orphan call cannot be made — a GitHub record would read as
+/// orphaned on the defaults' empty forges — so a wrong section
+/// is worse than none.
+fn orphaned_section(scan: &InstanceScan, queue_path: &str, config_path: &str) -> String {
     let mut out = String::new();
     let queue = match Queue::open_read(queue_path) {
         Ok(queue) => queue,
@@ -1113,6 +1236,20 @@ fn orphaned_section(scan: &InstanceScan, queue_path: &str) -> String {
             return out;
         }
     };
+    let config = match load_config(config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            // No stderr line: like the caps section, a missing
+            // config must not surface as a config-read error on
+            // stderr — the warning in the view is the disclosure.
+            out.push_str(&format!(
+                "warning: orphaned unreadable: config unreadable: {} (showing no orphan section)\n",
+                strip_newlines(&e.to_string())
+            ));
+            return out;
+        }
+    };
+    let present = present_instance_names(scan, &config);
     // Grouped by missing instance, aliases sorted: the operator
     // reads which instance is gone first, then what it held.
     let mut orphaned: std::collections::BTreeMap<&str, Vec<&ReviewRecord>> =
@@ -1121,12 +1258,7 @@ fn orphaned_section(scan: &InstanceScan, queue_path: &str) -> String {
         if record.status == "terminal" {
             continue;
         }
-        if scan.instances.iter().any(|i| i.alias == record.instance)
-            || scan
-                .unscannable
-                .iter()
-                .any(|(alias, _)| alias == &record.instance)
-        {
+        if present.contains(&record.instance) {
             continue;
         }
         orphaned
@@ -1148,7 +1280,8 @@ fn orphaned_section(scan: &InstanceScan, queue_path: &str) -> String {
         total,
         orphaned.len()
     ));
-    for (_instance, records) in orphaned {
+    for (instance, records) in &orphaned {
+        out.push_str(&format!("{}\n", orphaned_instance_row(instance, records)));
         for record in records {
             out.push_str(&format!("{}\n", orphaned_row(record)));
         }
@@ -1371,14 +1504,15 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Ten lines: the live header, the held-filings,
-        // escalated-entries, in-progress, parked, and orphaned
-        // sections (all store-read sections render even for a
-        // missing store), the caps usage line, the last-cycle
-        // dispatch line, the budget warning line (no ledger beside
-        // the missing store), and the config warning (no config
-        // file, so the default caps show).
-        assert_eq!(view.lines().count(), 10, "view was: {view}");
+        // Eleven lines: the live header, its credential-source
+        // row (unknown: the missing store names no source), the
+        // held-filings, escalated-entries, in-progress, parked,
+        // and orphaned sections (all store-read sections render
+        // even for a missing store), the caps usage line, the
+        // last-cycle dispatch line, the budget warning line (no
+        // ledger beside the missing store), and the config warning
+        // (no config file, so the default caps show).
+        assert_eq!(view.lines().count(), 11, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -2521,13 +2655,18 @@ mod tests {
         // instance, while a record on a present instance does not.
         let path = missing_queue_path();
         store_with_orphaned_record(&path);
+        // A real (empty) config: the orphan call needs the
+        // configured hosts, so a missing config warns and renders
+        // no section instead of listing.
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, "").unwrap();
         let view = run_status_on(
             Arc::new(FakeHttpClient::new()),
             None,
             40,
             &scan_with_default(),
             &path,
-            &missing_config_path(),
+            &config_path,
         )
         .unwrap();
         assert!(
@@ -2544,6 +2683,7 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_file(&config_path);
     }
 
     #[test]
@@ -2590,13 +2730,18 @@ mod tests {
                 "no OBS credentials and no Gitea token configured for this instance".to_string(),
             )],
         };
+        // A real (empty) config: the orphan call needs the
+        // configured hosts, so a missing config warns and renders
+        // no section instead of listing.
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, "").unwrap();
         let view = run_status_on(
             Arc::new(FakeHttpClient::new()),
             None,
             40,
             &scan,
             &path,
-            &missing_config_path(),
+            &config_path,
         )
         .unwrap();
         assert!(
@@ -2613,18 +2758,24 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_file(&config_path);
     }
 
     #[test]
     fn orphaned_section_renders_none_when_empty() {
         let path = missing_queue_path();
+        // A real (empty) config: the orphan call needs the
+        // configured hosts, so a missing config warns and renders
+        // no section instead of "none orphaned".
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, "").unwrap();
         let view = run_status_on(
             Arc::new(FakeHttpClient::new()),
             None,
             40,
             &empty_scan(),
             &path,
-            &missing_config_path(),
+            &config_path,
         )
         .unwrap();
         assert!(
@@ -2635,6 +2786,230 @@ mod tests {
             view.contains("none orphaned"),
             "empty orphaned section missing; view was: {view}"
         );
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    /// A canned store holding review records with credential
+    /// references: two OBS records on `gone` (one naming its
+    /// source, one with an empty reference), one GitHub record on
+    /// the removed host `ghe.example.com`, one GitHub record on
+    /// the configured host `github.com`, one bug record on
+    /// `bugzilla.opensuse.org`, and one OBS record on the present
+    /// instance `default`.
+    fn store_with_credential_refs(path: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        let mut records = ReviewQueue::new(&mut queue);
+        let mut obs_gone = ReviewRecord::new("obs:42", "gone", "obs", "Gone title", "author", None);
+        obs_gone.credential_ref = "obs:gone:GEECTL_OBS_USERNAME_GONE".to_string();
+        records.upsert(obs_gone);
+        let mut obs_gone_empty =
+            ReviewRecord::new("obs:43", "gone", "obs", "Gone title two", "author", None);
+        obs_gone_empty.credential_ref = String::new();
+        records.upsert(obs_gone_empty);
+        let mut github_gone = ReviewRecord::new(
+            "github:org/repo#7",
+            "ghe.example.com",
+            "github",
+            "Gone GitHub title",
+            "author",
+            None,
+        );
+        github_gone.credential_ref =
+            "github:ghe.example.com:GITHUB_TOKEN_GHE_EXAMPLE_COM".to_string();
+        records.upsert(github_gone);
+        let mut github_kept = ReviewRecord::new(
+            "github:org/other#8",
+            "github.com",
+            "github",
+            "Kept GitHub title",
+            "author",
+            None,
+        );
+        github_kept.credential_ref = "github:github.com:GITHUB_TOKEN".to_string();
+        records.upsert(github_kept);
+        let mut bug_kept = ReviewRecord::new(
+            "bugzilla:1234567",
+            "bugzilla.opensuse.org",
+            "bugwarden",
+            "Kept bug title",
+            "author",
+            None,
+        );
+        bug_kept.credential_ref = String::new();
+        records.upsert(bug_kept);
+        let mut obs_kept =
+            ReviewRecord::new("obs:44", "default", "obs", "Kept title", "author", None);
+        obs_kept.credential_ref = "obs:default:GEECTL_OBS_USERNAME".to_string();
+        records.upsert(obs_kept);
+        records.save(&live()).unwrap();
+        drop(records);
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    #[test]
+    fn status_shows_credential_source_per_live_instance() {
+        // The live header names the credential source its
+        // records' references name, per backend, sorted — and
+        // nothing when no record names one.
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut records = ReviewQueue::new(&mut queue);
+        let mut obs = ReviewRecord::new("obs:42", "default", "obs", "Some title", "author", None);
+        obs.credential_ref = "obs:default:GEECTL_OBS_USERNAME".to_string();
+        records.upsert(obs);
+        let mut gitea = ReviewRecord::new(
+            "gitea:org/repo#7",
+            "default",
+            "gitea",
+            "Gitea title",
+            "author",
+            None,
+        );
+        gitea.credential_ref = "gitea:default:GEECTL_GITEA_TOKEN".to_string();
+        records.upsert(gitea);
+        let mut stale =
+            ReviewRecord::new("obs:43", "default", "obs", "Stale title", "author", None);
+        stale.credential_ref = String::new();
+        records.upsert(stale);
+        records.save(&live()).unwrap();
+        drop(records);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, "").unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan_with_default(),
+            &path,
+            &config_path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("credential source: gitea GEECTL_GITEA_TOKEN, obs GEECTL_OBS_USERNAME"),
+            "credential source row missing; view was: {view}"
+        );
+        assert!(
+            !view.contains("credential source: unknown"),
+            "a named source must not read as unknown; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn status_shows_unknown_credential_source_without_records() {
+        // An instance with no records names no source: the row
+        // reads unknown instead of guessing.
+        let config_path = missing_config_path();
+        std::fs::write(&config_path, "").unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan_with_default(),
+            &missing_queue_path(),
+            &config_path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("credential source: unknown"),
+            "unknown credential source row missing; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn orphaned_section_counts_per_missing_instance_with_sources() {
+        // The orphan line per missing instance carries its orphan
+        // count and the credential source its records name. A
+        // GitHub record on a configured host is not orphaned, nor
+        // is a bug record on the configured Bugzilla host — only
+        // hosts that left the config orphan.
+        let path = missing_queue_path();
+        store_with_credential_refs(&path);
+        let config_path = missing_config_path();
+        std::fs::write(
+            &config_path,
+            "forges:\n  - github:github.com\n  - bugwarden\n",
+        )
+        .unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan_with_default(),
+            &path,
+            &config_path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("== orphaned (store-read from"),
+            "orphaned section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("3 orphaned on 2 missing instance(s)"),
+            "orphan header count missing; view was: {view}"
+        );
+        assert!(
+            view.contains(
+                "orphaned instance ghe.example.com: 1 record(s), credential source: github GITHUB_TOKEN_GHE_EXAMPLE_COM"
+            ),
+            "removed-host orphan line missing; view was: {view}"
+        );
+        assert!(
+            view.contains(
+                "orphaned instance gone: 2 record(s), credential source: obs GEECTL_OBS_USERNAME_GONE"
+            ),
+            "gone-instance orphan line missing; view was: {view}"
+        );
+        assert!(
+            !view.contains("orphaned instance github.com"),
+            "configured-host record must not read as orphaned; view was: {view}"
+        );
+        assert!(
+            !view.contains("orphaned instance bugzilla.opensuse.org"),
+            "configured-Bugzilla record must not read as orphaned; view was: {view}"
+        );
+        assert!(
+            !view.contains("orphaned instance default"),
+            "present-instance record must not read as orphaned; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn orphaned_section_with_missing_config_warns_without_false_orphans() {
+        // Without a config the orphan call cannot be made: the
+        // section warns and renders no orphan lines, instead of
+        // reading every GitHub record as orphaned on the
+        // defaults' empty forges.
+        let path = missing_queue_path();
+        store_with_credential_refs(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan_with_default(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("orphaned unreadable: config unreadable"),
+            "missing-config warning missing; view was: {view}"
+        );
+        assert!(
+            !view.contains("orphaned instance "),
+            "no orphan lines may render without a config; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 
     /// A canned store holding a last-cycle dispatch record:
