@@ -36,6 +36,7 @@ pub mod jira;
 pub mod registry;
 
 use crate::http::HttpError;
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -393,6 +394,69 @@ pub(crate) fn env_token(var: &str) -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+/// Per-host tokens for one forge, keyed by normalized host: the
+/// token for a host, or `None` when the host carries no token. The
+/// plain token serves the default host only; a host without its own
+/// token is unconfigured, never served by another host's token.
+pub(crate) type HostTokens = HashMap<String, Option<String>>;
+
+/// The environment variable naming the token for `host` on a forge
+/// whose plain token variable is `base` (`GITHUB_TOKEN` /
+/// `GITLAB_TOKEN`): the host suffixed onto the plain variable,
+/// uppercased, with every character that is not a letter, digit, or
+/// underscore mapped to an underscore — the same rule geectl uses
+/// for its per-alias credential variables, so operators learn one
+/// rule. `GITHUB_TOKEN` + `ghe.example.com` reads
+/// `GITHUB_TOKEN_GHE_EXAMPLE_COM`. A `:` maps to `_` too, so a raw
+/// label carrying one cannot silently compute an un-settable name
+/// (validated config rejects `:` in labels, so the mapping is
+/// unreachable from a loaded config).
+pub(crate) fn host_token_var(base: &str, host: &str) -> String {
+    let suffix: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{base}_{suffix}")
+}
+
+/// The token variable for `host` on a forge with plain variable
+/// `base` and default host `default_host`: the plain variable on
+/// the default host, the host-suffixed variable otherwise. The plain
+/// token never serves a second host: a host without its own variable
+/// reads unconfigured, never falls back.
+pub(crate) fn token_var_for_host(base: &str, default_host: &str, host: &str) -> String {
+    if host == default_host {
+        base.to_string()
+    } else {
+        host_token_var(base, host)
+    }
+}
+
+/// The per-host tokens for `hosts`, read through `read` — production
+/// passes the process environment, tests pass a canned map — so the
+/// covered path never depends on ambient environment. One entry per
+/// host, first-seen wins on a repeated host: the token for the host,
+/// or `None` when the host carries no token.
+pub(crate) fn tokens_for_hosts(
+    base: &str,
+    default_host: &str,
+    hosts: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> HostTokens {
+    let mut tokens = HostTokens::new();
+    for host in hosts {
+        let var = token_var_for_host(base, default_host, host);
+        tokens.entry(host.clone()).or_insert_with(|| read(&var));
+    }
+    tokens
+}
+
 /// The scope one poll covers, as the daemon core passes it. The
 /// core decides the scope (from the config's watch list) and the
 /// limit; the sources only apply them — a source never decides
@@ -678,5 +742,67 @@ mod tests {
             jira_handle("jira.opensuse.org", "OBS-123"),
             "jira:jira.opensuse.org:OBS-123"
         );
+    }
+
+    #[test]
+    fn host_token_var_uppercases_and_underscores() {
+        assert_eq!(
+            host_token_var("GITHUB_TOKEN", "ghe.example.com"),
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM"
+        );
+        assert_eq!(
+            host_token_var("GITLAB_TOKEN", "gitlab-example.org"),
+            "GITLAB_TOKEN_GITLAB_EXAMPLE_ORG"
+        );
+        // A colon maps to an underscore too, so no character in a
+        // raw label can produce an un-settable variable name.
+        assert_eq!(
+            host_token_var("GITHUB_TOKEN", "ghe.example.com:8443"),
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM_8443"
+        );
+    }
+
+    #[test]
+    fn token_var_for_host_is_plain_on_the_default_host_only() {
+        assert_eq!(
+            token_var_for_host("GITHUB_TOKEN", "github.com", "github.com"),
+            "GITHUB_TOKEN"
+        );
+        assert_eq!(
+            token_var_for_host("GITHUB_TOKEN", "github.com", "ghe.example.com"),
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM"
+        );
+        assert_eq!(
+            token_var_for_host("GITLAB_TOKEN", "gitlab.com", "gitlab.example.com"),
+            "GITLAB_TOKEN_GITLAB_EXAMPLE_COM"
+        );
+    }
+
+    #[test]
+    fn tokens_for_hosts_reads_plain_for_default_and_suffixed_for_second_host() {
+        // The reader is canned, so the covered path never depends
+        // on ambient environment: the plain token serves the
+        // default host, the suffixed token the second host, and a
+        // host with neither reads None — never the plain token.
+        let read = |var: &str| match var {
+            "GITHUB_TOKEN" => Some("tok-default".to_string()),
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM" => Some("tok-ghe".to_string()),
+            _ => None,
+        };
+        let hosts = [
+            "github.com".to_string(),
+            "ghe.example.com".to_string(),
+            "other.example.com".to_string(),
+        ];
+        let tokens = tokens_for_hosts("GITHUB_TOKEN", "github.com", &hosts, &read);
+        assert_eq!(
+            tokens.get("github.com"),
+            Some(&Some("tok-default".to_string()))
+        );
+        assert_eq!(
+            tokens.get("ghe.example.com"),
+            Some(&Some("tok-ghe".to_string()))
+        );
+        assert_eq!(tokens.get("other.example.com"), Some(&None));
     }
 }

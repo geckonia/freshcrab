@@ -50,7 +50,7 @@ use crate::review_queue::{
     credential_ref_for, enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
 };
 use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
-use crate::sources::{env_token, ForgeKind, PollScope, SourceItem};
+use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollScope, SourceItem};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
 use geectl::auth::Credentials;
@@ -607,9 +607,12 @@ fn fold_poll_outcomes(outcomes: &[ForgePoll]) -> OutcomeCounts {
 /// the other forges still poll; a down or unconfigured forge is a
 /// skip and the other forges still poll. The Bugzilla key comes from
 /// `BUGZILLA_API_KEY` (empty or unset means public reads); the
-/// GitHub and GitLab tokens come from `GITHUB_TOKEN` and
-/// `GITLAB_TOKEN` the same way (empty or unset reads the forge
-/// unconfigured).
+/// GitHub and GitLab tokens come from the environment per host:
+/// `GITHUB_TOKEN` / `GITLAB_TOKEN` serve the default host, and
+/// `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` serve a non-default host
+/// (host uppercased, dots and dashes to underscores). A host with
+/// no token reads unconfigured: the poll report names the gap and
+/// nothing is polled for it.
 pub fn poll_and_ingest(
     geectl_http: &UreqClient,
     http: &dyn crate::http::HttpClient,
@@ -623,23 +626,55 @@ pub fn poll_and_ingest(
         config,
         queue,
         dry_run,
-        env_token("GITHUB_TOKEN"),
-        env_token("GITLAB_TOKEN"),
+        &tokens_for_hosts(
+            "GITHUB_TOKEN",
+            crate::sources::github::DEFAULT_HOST,
+            &hosts_for(config, "github"),
+            &env_token,
+        ),
+        &tokens_for_hosts(
+            "GITLAB_TOKEN",
+            crate::sources::gitlab::DEFAULT_HOST,
+            &hosts_for(config, "gitlab"),
+            &env_token,
+        ),
     )
 }
 
-/// Poll the forges and ingest the submissions, with the GitHub and
-/// GitLab tokens passed in explicitly. `poll_and_ingest` reads them
-/// from the environment; tests call this form directly, so the
-/// covered path never depends on ambient environment.
+/// The distinct normalized hosts for one forge in the config's
+/// `forges:` list, first-seen order: the hosts the per-host token
+/// map covers. A bare entry names the forge's default host.
+fn hosts_for(config: &Config, forge: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for entry in &config.forges {
+        if entry.forge != forge {
+            continue;
+        }
+        let host = if forge == "github" {
+            crate::sources::github::normalize_host(&entry.instance)
+        } else {
+            crate::sources::gitlab::normalize_host(&entry.instance)
+        };
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// Poll the forges and ingest the submissions, with the per-host
+/// GitHub and GitLab token maps passed in explicitly.
+/// `poll_and_ingest` reads them from the environment; tests call
+/// this form directly, so the covered path never depends on ambient
+/// environment.
 fn poll_and_ingest_with_tokens(
     geectl_http: &UreqClient,
     http: &dyn crate::http::HttpClient,
     config: &Config,
     queue: &mut Queue,
     dry_run: &DryRun,
-    github_token: Option<String>,
-    gitlab_token: Option<String>,
+    github_tokens: &HostTokens,
+    gitlab_tokens: &HostTokens,
 ) -> Result<PollSummary, String> {
     let scan =
         enumerate_instances().map_err(|e| format!("cannot enumerate geectl instances: {e}"))?;
@@ -733,8 +768,8 @@ fn poll_and_ingest_with_tokens(
         &gitea_pairs,
         http,
         bugzilla_api_key,
-        github_token,
-        gitlab_token,
+        github_tokens,
+        gitlab_tokens,
     );
     // Bugzilla's scope is the quicksearch, not the OBS package
     // list: the list names `project/package` repositories, a
@@ -1734,6 +1769,11 @@ mod tests {
         DryRun::new(false)
     }
 
+    /// One host's token as a per-host map, for the single-host fixtures.
+    fn token_map(host: &str, token: &str) -> HostTokens {
+        HostTokens::from([(host.to_string(), Some(token.to_string()))])
+    }
+
     fn tmp_queue(dir: &Path) -> Queue {
         let path = dir.join("queue.json");
         Queue::open(path.to_str().unwrap()).unwrap()
@@ -2112,7 +2152,13 @@ mod tests {
             ),
             ("api.opensuse.org".to_string(), "default".to_string()),
         ]);
-        let set = ["GITHUB_TOKEN", "GITLAB_TOKEN", "GEECTL_OBS_APIKEY"];
+        let set = [
+            "GITHUB_TOKEN",
+            "GITLAB_TOKEN",
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM",
+            "GITLAB_TOKEN_GITLAB_EXAMPLE_COM",
+            "GEECTL_OBS_APIKEY",
+        ];
         let is_set = |name: &str| set.contains(&name);
         let report = ingest_poll_items_with_vars(
             &mut review,
@@ -2130,14 +2176,14 @@ mod tests {
                 .record("ghe.example.com", "github:geckonia/freshcrab#12")
                 .unwrap()
                 .credential_ref,
-            "github:ghe.example.com:GITHUB_TOKEN"
+            "github:ghe.example.com:GITHUB_TOKEN_GHE_EXAMPLE_COM"
         );
         assert_eq!(
             review
                 .record("gitlab.example.com", "gitlab:group/project!7")
                 .unwrap()
                 .credential_ref,
-            "gitlab:gitlab.example.com:GITLAB_TOKEN"
+            "gitlab:gitlab.example.com:GITLAB_TOKEN_GITLAB_EXAMPLE_COM"
         );
         assert_eq!(
             review
@@ -3082,8 +3128,8 @@ mod tests {
             &config,
             &mut queue,
             &dry_run,
-            Some("tok-github".to_string()),
-            Some("tok-gitlab".to_string()),
+            &token_map("github.com", "tok-github"),
+            &token_map("gitlab.com", "tok-gitlab"),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
@@ -3117,8 +3163,8 @@ mod tests {
             &config,
             &mut queue,
             &dry_run,
-            Some("tok-github".to_string()),
-            Some("tok-gitlab".to_string()),
+            &token_map("github.com", "tok-github"),
+            &token_map("gitlab.com", "tok-gitlab"),
         )
         .unwrap();
         assert_eq!(summary.upserted, 2);
@@ -3145,8 +3191,8 @@ mod tests {
             &config,
             &mut queue,
             &dry_run,
-            Some("tok-github".to_string()),
-            Some("tok-gitlab".to_string()),
+            &token_map("github.com", "tok-github"),
+            &token_map("gitlab.com", "tok-gitlab"),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
@@ -3202,8 +3248,8 @@ mod tests {
             &config,
             &mut queue,
             &dry_run,
-            None,
-            None,
+            &HostTokens::new(),
+            &HostTokens::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 1);
@@ -3241,8 +3287,8 @@ mod tests {
             &config,
             &mut queue,
             &dry_run,
-            None,
-            None,
+            &HostTokens::new(),
+            &HostTokens::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 0);
@@ -3251,6 +3297,164 @@ mod tests {
         assert_eq!(summary.upserted, 0);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn poll_and_ingest_with_tokens_polls_two_github_hosts_with_different_tokens() {
+        // Two GitHub hosts poll with their own tokens: both hosts'
+        // items ingest, keyed by host, so the same repo on two
+        // hosts is two records.
+        let (config, http) = two_github_hosts_fixture();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-two-github-hosts-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(true);
+        let mut github_tokens = HostTokens::new();
+        github_tokens.insert("github.com".to_string(), Some("tok-default".to_string()));
+        github_tokens.insert("ghe.example.com".to_string(), Some("tok-ghe".to_string()));
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            &github_tokens,
+            &HostTokens::new(),
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 2);
+        assert_eq!(summary.skipped_not_configured, 0);
+        assert_eq!(summary.skipped_down, 0);
+        assert_eq!(summary.items, 2);
+        assert_eq!(summary.upserted, 2);
+        let review = ReviewQueue::new(&mut queue);
+        assert_eq!(
+            review
+                .record("github.com", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "open"
+        );
+        assert_eq!(
+            review
+                .record("ghe.example.com", "github:geckonia/freshcrab#34")
+                .unwrap()
+                .status,
+            "open"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn poll_and_ingest_with_tokens_second_host_without_token_is_inert_not_down() {
+        // A second host with no token registers inert, not down:
+        // the default host still polls and the gap is named as
+        // unconfigured, never as a forge outage.
+        let (config, http) = two_github_hosts_fixture();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-second-host-inert-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(true);
+        let mut github_tokens = HostTokens::new();
+        github_tokens.insert("github.com".to_string(), Some("tok-default".to_string()));
+        github_tokens.insert("ghe.example.com".to_string(), None);
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            &github_tokens,
+            &HostTokens::new(),
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 1);
+        assert_eq!(summary.skipped_not_configured, 1);
+        assert_eq!(summary.skipped_down, 0);
+        assert_eq!(summary.items, 1);
+        assert_eq!(summary.upserted, 1);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn poll_and_ingest_with_tokens_plain_token_serves_default_host_only() {
+        // The map carries only the default host: the plain token
+        // polls it, and the second host — absent from the map —
+        // reads unconfigured rather than borrowing the plain token.
+        let (config, http) = two_github_hosts_fixture();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = format!(
+            "{}/freshcrab-test-poll-plain-token-default-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(true);
+        let github_tokens = token_map("github.com", "tok-default");
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            &github_tokens,
+            &HostTokens::new(),
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 1);
+        assert_eq!(summary.skipped_not_configured, 1);
+        assert_eq!(summary.skipped_down, 0);
+        assert_eq!(summary.items, 1);
+        assert_eq!(summary.upserted, 1);
+        let review = ReviewQueue::new(&mut queue);
+        assert_eq!(
+            review
+                .record("github.com", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "open"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    fn two_github_hosts_fixture() -> (Config, FakeHttpClient) {
+        let config = load_config_text(
+            "forges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - geckonia/freshcrab\n",
+        )
+        .unwrap();
+        let http = FakeHttpClient::new()
+            .with_bearer(
+                "https://api.github.com/user",
+                "tok-default",
+                r#"{"login": "octocat"}"#,
+            )
+            .with_bearer(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                "tok-default",
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            )
+            .with_bearer(
+                "https://ghe.example.com/api/v3/user",
+                "tok-ghe",
+                r#"{"login": "octocat"}"#,
+            )
+            .with_bearer(
+                "https://ghe.example.com/api/v3/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                "tok-ghe",
+                r#"[{"number": 34, "title": "fix the other thing", "state": "open", "user": {"login": "bob"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            );
+        (config, http)
     }
 
     fn token_poll_fixture() -> (Config, FakeHttpClient) {

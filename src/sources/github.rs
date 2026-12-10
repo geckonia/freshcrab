@@ -38,6 +38,9 @@ use std::collections::HashMap;
 /// `https://<host>/api/v3` instead.
 const GITHUB_CLOUD_BASE: &str = "https://api.github.com";
 
+/// The default host: the cloud host, served by the plain `GITHUB_TOKEN`.
+pub(crate) const DEFAULT_HOST: &str = "github.com";
+
 /// The most pull requests one list page asks for. GitHub caps
 /// `per_page` at 100 and silently serves 100 for a larger value,
 /// so asking for more would read a full page as the last one: the
@@ -198,6 +201,18 @@ impl<'a> GitHubSource<'a> {
         }
     }
 
+    /// The reason a token-less source is unconfigured: the
+    /// variable that would serve this host — the plain variable on
+    /// the default host, the host-suffixed variable otherwise — so
+    /// the report names the variable to set, never a variable that
+    /// is set but serves another host.
+    fn no_token_reason(&self) -> String {
+        format!(
+            "no {} configured",
+            crate::sources::token_var_for_host("GITHUB_TOKEN", DEFAULT_HOST, &self.host)
+        )
+    }
+
     /// True when the source is configured to poll: a token and at
     /// least one repo. A GitHub entry with no repos polls nothing.
     pub fn is_configured(&self) -> bool {
@@ -322,9 +337,7 @@ impl<'a> GitHubSource<'a> {
         username: &str,
     ) -> Result<bool, SourceError> {
         let Some(token) = self.token.as_deref() else {
-            return Err(SourceError::NotConfigured(
-                "no GITHUB_TOKEN configured".to_string(),
-            ));
+            return Err(SourceError::NotConfigured(self.no_token_reason()));
         };
         let key = (org.to_string(), team.to_string(), username.to_string());
         if let Some(member) = self.memberships.borrow().get(&key) {
@@ -379,7 +392,7 @@ impl ForgeSource for GitHubSource<'_> {
     fn health(&self) -> SourceHealth {
         if self.token.is_none() {
             SourceHealth::NotConfigured {
-                reason: "no GITHUB_TOKEN configured".to_string(),
+                reason: self.no_token_reason(),
             }
         } else if self.repos.is_empty() {
             SourceHealth::NotConfigured {
@@ -392,9 +405,7 @@ impl ForgeSource for GitHubSource<'_> {
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
         let Some(token) = self.token.as_deref() else {
-            return Err(SourceError::NotConfigured(
-                "no GITHUB_TOKEN configured".to_string(),
-            ));
+            return Err(SourceError::NotConfigured(self.no_token_reason()));
         };
         if self.repos.is_empty() {
             return Err(SourceError::NotConfigured(

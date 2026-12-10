@@ -377,8 +377,9 @@ flowchart TD
   submission copied to an internal SUSE instance for security
   patching). Discovery runs across ALL configured instances — every
   OBS and every Gitea instance in the config, not just the default —
-  and one GitHub host and one GitLab host: a single instance per
-  forge, one token each.
+  and the first GitHub host and the first GitLab host. GitHub and
+  GitLab poll any number of hosts, one token per host; discovery
+  still reads the first host of each only.
   Bugs are a source of queue items too: the daemon polls bugwarden
   (Bugzilla) for bugs into the queue, like a forge; bugwarden pushes
   nothing. A bugwarden item is a queue item like any other: one entry
@@ -485,8 +486,10 @@ stays out. GitHub, GitLab, and Bugzilla are separate forges: they
 plug in directly, not through geectl, as `ForgeSource`
 implementations (`src/sources/github.rs`, `src/sources/gitlab.rs`,
 `src/sources/bugwarden.rs`) over the shared HTTP client
-(`src/http.rs`, sync direct REST, no client crate), with the bearer
-token read from the environment (`GITHUB_TOKEN`, `GITLAB_TOKEN`).
+(`src/http.rs`, sync direct REST, no client crate), with one bearer
+token per host read from the environment (`GITHUB_TOKEN` /
+`GITLAB_TOKEN` for the default host, `GITHUB_TOKEN_<HOST>` /
+`GITLAB_TOKEN_<HOST>` per host).
 The direct sources read only: they poll open submissions into the
 queue and carry the identity and team-membership reads the
 discovery legs need. They add no geectl leaf and no OBS behaviour.
@@ -809,8 +812,9 @@ unchecked dedup. The credentials are read from the `OSC_USERNAME` /
 `OSC_PASSWORD` environment variables; the search uses them (HTTP Basic
 auth) when present, and filing a submit request requires them (the OBS
 API accepts HTTP Basic auth with oscrc credentials). The GitHub and
-GitLab tokens come from `GITHUB_TOKEN` and `GITLAB_TOKEN`; empty or
-unset reads the forge unconfigured, and the tokens are never stored
+GitLab tokens come from `GITHUB_TOKEN` and `GITLAB_TOKEN` for the
+default host, and `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` per
+host; empty or unset reads that host unconfigured, and the tokens are never stored
 in the queue and never appear in an error. The values are
 never logged.
 

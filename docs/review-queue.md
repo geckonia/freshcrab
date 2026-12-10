@@ -16,7 +16,7 @@ system overview is in `docs/architecture.md`.
   OBS submit requests and Gitea pull requests through geectl's
   pull-request surface, GitHub pull requests and GitLab merge
   requests through the direct sources, on the configured instances
-  (one GitHub host and one GitLab host).
+  (any number of GitHub and GitLab hosts, one token per host).
 - It covers freshcrab's own filings and incoming submissions to
   watched packages. The two are the same queue: a submission is
   identified by its handle, not by who filed it.

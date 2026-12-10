@@ -326,6 +326,11 @@ pub struct FakeHttpClient {
     posted_auth: Mutex<Vec<bool>>,
     authed_gets: Mutex<Vec<String>>,
     bearer_gets: Mutex<Vec<String>>,
+    /// URLs whose bearer reads require one token: the token a test
+    /// supplies as the fixture for that URL. Only the fixture value
+    /// is stored — a presented token is never recorded, so nothing
+    /// a caller sends can leak into test output.
+    bearer_required: Mutex<HashMap<String, String>>,
     gets: Mutex<Vec<String>>,
     puts: Mutex<Vec<(String, String)>>,
     deletes: Mutex<Vec<String>>,
@@ -345,6 +350,21 @@ impl FakeHttpClient {
         self.responses
             .insert(url.to_string(), (status, body.to_string()));
         self
+    }
+
+    /// Add a canned response served only to the bearer token
+    /// `token`: any other token reads an auth rejection (401), the
+    /// way the real forge rejects a token that does not belong to
+    /// it. A test that needs the token-to-host binding pins it this
+    /// way — a swapped token fails the poll instead of passing
+    /// silently. The required token is a fixture value the test
+    /// supplies, never a presented token recorded from a request.
+    pub fn with_bearer(self, url: &str, token: &str, body: &str) -> Self {
+        self.bearer_required
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), token.to_string());
+        self.with(url, body)
     }
 
     /// Mark `url` as a non-UTF-8 body for the header read: a
@@ -569,10 +589,18 @@ impl HttpClient for FakeHttpClient {
         // credential, and a recorded token would leak into test
         // output on a failure. The canned status mapping is the
         // credentialed one, like `get_auth`: a 401/403 is an auth
-        // rejection.
-        let _ = token;
+        // rejection. A URL with a required token rejects any other
+        // token first: the required token is a fixture the test
+        // supplied, not a presented token recorded here.
         self.stall_if_stalled(url);
         self.bearer_gets.lock().unwrap().push(url.to_string());
+        if let Some(required) = self.bearer_required.lock().unwrap().get(url) {
+            if required != token {
+                return Err(HttpError::AuthRejected(format!(
+                    "http status: 401 for {url}"
+                )));
+            }
+        }
         canned(&self.responses, url, "no canned response", true)
     }
 
