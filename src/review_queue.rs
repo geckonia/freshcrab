@@ -20595,7 +20595,7 @@ mod tests {
     }
 
     #[test]
-    fn parked_follow_up_intent_names_both_markers() {
+    fn parked_follow_up_intent_names_three_markers() {
         let mut reclaimed =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
         reclaimed.escalation_reason = Some(
