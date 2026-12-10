@@ -1825,7 +1825,8 @@ fn poll_forge_rows<S: ForgeSource>(
 }
 
 /// The GitHub sources reviewer discovery polls, when the config
-/// lists GitHub forges: one source per `github` forges entry, on
+/// lists GitHub forges: one source per configured host — a host
+/// spelled twice in forges polls once, first spelling wins — on
 /// its instance host, over that host's `github_repos` list. Empty
 /// when no GitHub forge is configured: the legs stay at their
 /// default `Known`, it is not an arm of this deployment. A listed
@@ -1852,30 +1853,37 @@ fn github_discovery_sources_with<'a>(
     config: &Config,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<GitHubSource<'a>> {
-    config
-        .forges
-        .iter()
-        .filter(|entry| entry.forge == "github")
-        .map(|entry| {
-            let host = crate::sources::github::normalize_host(&entry.instance);
-            let var = crate::sources::token_var_for_host(
-                "GITHUB_TOKEN",
-                crate::sources::github::DEFAULT_HOST,
-                &host,
-            );
-            let token = read(&var);
-            GitHubSource::new(
-                http,
-                &entry.instance,
-                config.github_repos_for_host(&host),
-                token,
-            )
-        })
-        .collect()
+    // One source per host, first spelling wins: the config layer
+    // allows the same host spelled twice (github:GHE.EXAMPLE.COM
+    // plus github:ghe.example.com/), and a doubled source would
+    // poll the host twice, classify its rows twice, and spend the
+    // shared detail budget twice.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sources = Vec::new();
+    for entry in config.forges.iter().filter(|entry| entry.forge == "github") {
+        let host = crate::sources::github::normalize_host(&entry.instance);
+        if !seen.insert(host.clone()) {
+            continue;
+        }
+        let var = crate::sources::token_var_for_host(
+            "GITHUB_TOKEN",
+            crate::sources::github::DEFAULT_HOST,
+            &host,
+        );
+        let token = read(&var);
+        sources.push(GitHubSource::new(
+            http,
+            &entry.instance,
+            config.github_repos_for_host(&host),
+            token,
+        ));
+    }
+    sources
 }
 
 /// The GitLab sources reviewer discovery polls, when the config
-/// lists GitLab forges: one source per `gitlab` forges entry, on
+/// lists GitLab forges: one source per configured host — a host
+/// spelled twice in forges polls once, first spelling wins — on
 /// its instance host. Empty when no GitLab forge is configured,
 /// and a listed forge without a token still builds, like GitHub.
 fn gitlab_discovery_sources<'a>(
@@ -1895,21 +1903,25 @@ fn gitlab_discovery_sources_with<'a>(
     config: &Config,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<GitLabSource<'a>> {
-    config
-        .forges
-        .iter()
-        .filter(|entry| entry.forge == "gitlab")
-        .map(|entry| {
-            let host = crate::sources::gitlab::normalize_host(&entry.instance);
-            let var = crate::sources::token_var_for_host(
-                "GITLAB_TOKEN",
-                crate::sources::gitlab::DEFAULT_HOST,
-                &host,
-            );
-            let token = read(&var);
-            GitLabSource::new(http, &entry.instance, token)
-        })
-        .collect()
+    // One source per host, first spelling wins, as for GitHub
+    // above: a doubled entry would poll the host twice and spend
+    // the shared detail budget twice.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sources = Vec::new();
+    for entry in config.forges.iter().filter(|entry| entry.forge == "gitlab") {
+        let host = crate::sources::gitlab::normalize_host(&entry.instance);
+        if !seen.insert(host.clone()) {
+            continue;
+        }
+        let var = crate::sources::token_var_for_host(
+            "GITLAB_TOKEN",
+            crate::sources::gitlab::DEFAULT_HOST,
+            &host,
+        );
+        let token = read(&var);
+        sources.push(GitLabSource::new(http, &entry.instance, token));
+    }
+    sources
 }
 
 /// The repos a hoisted GitHub scope admits: the configured repos
@@ -5455,6 +5467,35 @@ mod discovery_tests {
     }
 
     #[test]
+    fn gitlab_discovery_sources_dedupe_a_host_spelled_twice() {
+        // Same host spelled twice (gitlab:GITLAB.EXAMPLE.ORG plus
+        // gitlab:gitlab.example.org/): one source, first spelling
+        // wins, as for GitHub above.
+        let http = FakeHttpClient::new();
+        let config = Config {
+            forges: vec![
+                crate::config::ForgeEntry {
+                    forge: "gitlab".to_string(),
+                    instance: "GITLAB.EXAMPLE.ORG".to_string(),
+                },
+                crate::config::ForgeEntry {
+                    forge: "gitlab".to_string(),
+                    instance: "gitlab.example.org/".to_string(),
+                },
+            ],
+            ..Config::default()
+        };
+        let read = |name: &str| match name {
+            "GITLAB_TOKEN_GITLAB_EXAMPLE_ORG" => Some("per-host-token".to_string()),
+            _ => None,
+        };
+        let sources = gitlab_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0].is_configured());
+        assert_eq!(sources[0].host(), "gitlab.example.org");
+    }
+
+    #[test]
     fn github_discovery_sources_build_one_source_per_configured_host() {
         // Two `github` forges entries build two sources, each on
         // its own host's token and repo list — the first-entry-only
@@ -5493,6 +5534,44 @@ mod discovery_tests {
         assert!(sources[1].is_configured());
         assert_eq!(sources[1].host(), "ghe.example.com");
         assert_eq!(sources[1].repos(), ["geckonia/other"]);
+    }
+
+    #[test]
+    fn github_discovery_sources_dedupe_a_host_spelled_twice() {
+        // The config layer allows the same host spelled twice
+        // (github:GHE.EXAMPLE.COM plus github:ghe.example.com/):
+        // discovery polls the host once, first spelling wins, so a
+        // doubled entry never spends the shared detail budget twice.
+        let http = FakeHttpClient::new();
+        let config = Config {
+            forges: vec![
+                crate::config::ForgeEntry {
+                    forge: "github".to_string(),
+                    instance: "GHE.EXAMPLE.COM".to_string(),
+                },
+                crate::config::ForgeEntry {
+                    forge: "github".to_string(),
+                    instance: "ghe.example.com/".to_string(),
+                },
+            ],
+            github_repos: vec!["geckonia/freshcrab".to_string()],
+            github_repos_by_host: [(
+                "ghe.example.com".to_string(),
+                vec!["geckonia/other".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+            ..Config::default()
+        };
+        let read = |name: &str| match name {
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM" => Some("per-host-token".to_string()),
+            _ => None,
+        };
+        let sources = github_discovery_sources_with(&http, &config, &read);
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0].is_configured());
+        assert_eq!(sources[0].host(), "ghe.example.com");
+        assert_eq!(sources[0].repos(), ["geckonia/other"]);
     }
 
     #[test]
