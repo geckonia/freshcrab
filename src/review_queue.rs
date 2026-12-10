@@ -8191,12 +8191,13 @@ fn verify_canary(
 /// the recorded binding, and the server shows the action with
 /// the identity the acting arm recorded. A failed read fails
 /// closed. A merged request verifies: the write landed and the
-/// item completed, so a merge never pauses the kind. A closed
-/// (declined) request does not verify: the item was rejected,
-/// which is new review state since the action landed. A record
-/// that reached terminal verifies only through the same re-read:
-/// terminal covers a submission gone from the server, whose id
-/// no longer exists, as well as a merged one.
+/// item completed, so a merge never pauses the kind. A request
+/// in any other status — Declined, Withdrawn, Closed,
+/// Superseded, or Deleted — does not verify: the item left the
+/// open lifecycle, which is new review state since the action
+/// landed. A record that reached terminal verifies only through
+/// the same re-read: terminal covers a submission gone from the
+/// server, whose id no longer exists, as well as a merged one.
 fn verify_canary_action(
     source: &dyn PullRequestSource,
     kind: ReviewActionKind,
@@ -21505,6 +21506,81 @@ mod tests {
         );
         assert_eq!(report.posted, 0);
         assert_eq!(source.posted().len(), 2);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_defers_adoption_while_canary_pending() {
+        // The canary (gap 9 leaf 3): with K = 2, the third
+        // record already carries its comment on the server — but
+        // the kind's canary is outstanding when the loop reaches
+        // it, so the adoption is not recorded: recording it would
+        // push the count past the canary and open the gate
+        // without any verification. The record waits; a later
+        // run verifies the canary and adopts it then.
+        let path = tmp_path("comment-canary-defer-adopt");
+        let live_run = live();
+        comment_queue_three(&path);
+        let ruleset = shipped_ruleset();
+        let snapshot = base_snapshot();
+        let body = triage_comment_body(&snapshot, &classify(&ruleset, &snapshot));
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body,
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = comment_canary_source().with_comments("obs:125", vec![server_comment]);
+        let config = Config {
+            review_canary_size: 2,
+            ..test_config()
+        };
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        // Two posted, the third neither posted nor adopted: the
+        // adoption was deferred, so the count stays at the canary.
+        assert_eq!(report.posted, 2);
+        assert_eq!(report.skipped_adopted, 0);
+        assert_eq!(report.skipped_other, 1);
+        let record = queue.find("default", "obs:125").unwrap();
+        assert!(record.action_history.is_empty());
+        assert_eq!(record.status, "triaged");
+        // A later run verifies the canary and adopts the comment.
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_adopted, 1);
+        let record = queue.find("default", "obs:125").unwrap();
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].id, "200");
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
