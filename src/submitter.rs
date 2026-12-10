@@ -632,6 +632,50 @@ fn filing_intent(package: &str, filing: &PendingFiling) -> String {
     }
 }
 
+/// Record the filing intent and persist it, immediately before
+/// the filing POST (gap 8 leaf 6): a crash after the POST leaves
+/// a parked entry the next run escalates instead of re-filing
+/// (see `Queue::reclaim_stale`). The filing never goes out
+/// without the intent.
+///
+/// The record runs here — after the pre-POST validation in the
+/// `file_*` functions, never before it — so a validation failure
+/// (an open SR, an unbuildable payload, a refused pool route)
+/// never leaves a durable intent for a filing that never went
+/// out. On a failed persist the intent is cleared again in
+/// memory, so a later save cannot persist an intent for a filing
+/// that never happened.
+fn record_filing_intent(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+    dry_run: &DryRun,
+) -> Result<(), String> {
+    if let Err(err) = queue.record_action_intent_for(
+        &entry.package,
+        &entry.instance,
+        &filing_intent(&entry.package, filing),
+        dry_run,
+    ) {
+        return Err(format!(
+            "cannot record the filing intent for {}: {err}",
+            entry.package
+        ));
+    }
+    if let Err(err) = queue.save(dry_run) {
+        eprintln!(
+            "warning: cannot persist the filing intent for {}; skipping (no write without a durable intent)",
+            entry.package
+        );
+        queue.clear_action_intent_for(&entry.package, &entry.instance);
+        return Err(format!(
+            "cannot persist the filing intent for {}: {err}",
+            entry.package
+        ));
+    }
+    Ok(())
+}
+
 fn file_pending_filing(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -793,48 +837,13 @@ fn file_pending_filing(
             };
         }
     }
-    // No write without a durable intent (gap 8 leaf 6): the
-    // re-checks above passed, so the POST is next. The lock was
-    // taken before the re-checks; record the intent and persist
-    // it — a crash after the POST then leaves a parked entry the
-    // next run escalates instead of re-filing (see
-    // `Queue::reclaim_stale`). The filing never goes out without
-    // the intent.
-    if let Err(err) = queue.record_action_intent_for(
-        &entry.package,
-        &entry.instance,
-        &filing_intent(&entry.package, filing),
-        dry_run,
-    ) {
-        let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-        return FileOutcome::Retryable {
-            reason: format!(
-                "cannot record the filing intent for {}: {err}",
-                entry.package
-            ),
-        };
-    }
-    if let Err(err) = queue.save(dry_run) {
-        eprintln!(
-            "warning: cannot persist the filing intent for {}; skipping (no write without a durable intent)",
-            entry.package
-        );
-        // The intent was recorded in memory: clear it, or a later
-        // save would persist an intent for a filing that never
-        // happened, parking the entry for escalation instead of
-        // letting the next run retry it.
-        queue.clear_action_intent_for(&entry.package, &entry.instance);
-        let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-        return FileOutcome::Retryable {
-            reason: format!(
-                "cannot persist the filing intent for {}: {err}",
-                entry.package
-            ),
-        };
-    }
+    // The dispatch: each `file_*` validates first, then records
+    // the filing intent and persists it immediately before its
+    // POST (see `record_filing_intent`) — a validation failure
+    // never leaves a durable intent behind.
     let outcome = match filing.kind.as_str() {
-        "submit" => file_submit(gateway, entry, filing, dry_run),
-        "maintenance-obs" => file_maintenance_obs(gateway, entry, filing, dry_run),
+        "submit" => file_submit(queue, gateway, entry, filing, dry_run),
+        "maintenance-obs" => file_maintenance_obs(queue, gateway, entry, filing, dry_run),
         "maintenance-gitea" => file_maintenance_gitea(queue, gateway, entry, filing, dry_run),
         other => FileOutcome::Fatal {
             reason: format!(
@@ -997,6 +1006,7 @@ fn ocr_nogo_reason(entry: &QueueEntry, verdict: &OcrVerdict) -> String {
 }
 
 fn file_submit(
+    queue: &mut Queue,
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
@@ -1032,6 +1042,9 @@ fn file_submit(
         Ok(payload) => payload,
         Err(reason) => return FileOutcome::Fatal { reason },
     };
+    if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
+        return FileOutcome::Retryable { reason };
+    }
     match gateway.file_submit(&payload, dry_run) {
         Ok(Some(filed)) => FileOutcome::Filed(filed.id),
         Ok(None) => FileOutcome::Planned,
@@ -1082,6 +1095,7 @@ fn build_submit_payload(filing: &PendingFiling) -> Result<SrPayload, String> {
 }
 
 fn file_maintenance_obs(
+    queue: &mut Queue,
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
@@ -1091,6 +1105,9 @@ fn file_maintenance_obs(
         Ok(payload) => payload,
         Err(reason) => return FileOutcome::Fatal { reason },
     };
+    if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
+        return FileOutcome::Retryable { reason };
+    }
     match gateway.file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
         Ok(None) => FileOutcome::Planned,
@@ -1242,6 +1259,9 @@ fn file_maintenance_gitea(
         repo: repo.clone(),
         options,
     };
+    if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
+        return FileOutcome::Retryable { reason };
+    }
     match gateway.file_maintenance_update(&target, dry_run) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
         Ok(None) => FileOutcome::Planned,
@@ -3242,6 +3262,7 @@ mod tests {
         // filing: the SR targets the renamed package, so the
         // Factory name misses it.
         let dry = live();
+        let mut queue = test_queue();
         let mut gateway = FakeObsGateway::new();
         gateway.has_open_sr = Ok(true);
         let filing = submit_filing_for("foo-renamed", "tree".to_string());
@@ -3255,7 +3276,7 @@ mod tests {
         );
         assert!(
             matches!(
-                file_submit(&gateway, &entry, &filing, &dry),
+                file_submit(&mut queue, &gateway, &entry, &filing, &dry),
                 FileOutcome::Duplicate { .. }
             ),
             "expected Duplicate"
@@ -3411,6 +3432,42 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.lock.is_none());
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitter_records_no_intent_when_open_sr_check_refuses() {
+        // Pre-POST validation runs before the intent is recorded:
+        // an open SR refuses the filing, so no durable intent may
+        // exist for a filing that never went out. The queue file
+        // is read without a further save: a later save would mask
+        // the residue, which is exactly the crash window the
+        // ordering must close.
+        let dry = live();
+        let (dir, path) = temp_queue_dir("intent-validation-refusal");
+        let mut queue = Queue::open(&path).expect("open queue in temp dir");
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.save(&dry).expect("save baseline");
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(true);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
+        assert!(
+            matches!(outcome, FileOutcome::Duplicate { .. }),
+            "expected Duplicate, got a filing attempt"
+        );
+        let contents = std::fs::read_to_string(&path).expect("read queue file");
+        assert!(
+            !contents.contains("file SR for foo"),
+            "no durable intent for a refused filing: {contents}"
+        );
         drop(queue);
         let _ = std::fs::remove_dir_all(&dir);
     }
