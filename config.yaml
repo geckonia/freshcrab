@@ -76,8 +76,12 @@ home_project: ""
 # The Bugzilla search the bugwarden source polls (quicksearch text)
 # and the assignee emails it selects for (issue #74): only bugs
 # assigned to one of these enter the queue; unassigned bugs never
-# enter. Both empty (the default) leaves the source unconfigured.
-# bugzilla_search: product:openSUSE Tumbleweed
+# enter. The search is the confirmed initial search; the assignees
+# seed with the operator's own Bugzilla account only, expanding to
+# the lab reviewers once bug records flow end to end. Empty (the
+# default) leaves the source unconfigured, and a search without
+# assignees polls nothing.
+bugzilla_search: product:openSUSE Tumbleweed
 # bugzilla_assignees:
 #   - someone@example.com
 

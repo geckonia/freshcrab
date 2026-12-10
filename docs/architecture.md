@@ -382,14 +382,22 @@ flowchart TD
   still reads the first host of each only.
   Bugs are a source of queue items too: the daemon polls bugwarden
   (Bugzilla) for bugs into the queue, like a forge; bugwarden pushes
-  nothing. A bugwarden item is a queue item like any other: one entry
-  per package behind in the queue store, with the same states
+  nothing. A bug becomes a review record like any other submission:
+  backend `bugwarden`, reference `bugzilla:<id>`, instance
+  `bugzilla.opensuse.org`, binding-less and triage-only — the acting
+  stages refuse binding-less records, so a bug record is visible for
+  overview and triage and never acted on. It carries the same states
   (pending / in_progress / done / blocked / escalated) and the same
-  locking; its forge is bugwarden, discovered by polling. Bugwarden
-  configures assignee email(s); the bugwarden poll selects
-  bugs assigned to those emails (Bugzilla `assigned_to`). Every
-  matching item enters the queue for overview and triage; the
-  planner decides what gets worked. The GitHub poll lists every open
+  locking. The bugwarden poll selects bugs assigned to the configured
+  assignee emails (Bugzilla `assigned_to`); unassigned bugs never
+  enter. The quicksearch is the bug scope: the OBS package list
+  never filters bugs, and the only scope filter is the exclusions
+  predicate on the component name. The poll asks the server for the
+  pinned open statuses (`UNCONFIRMED`, `CONFIRMED`, `IN_PROGRESS`,
+  `REOPENED`) and drops anything outside the set client-side before
+  counting; the record carries the Bugzilla status, refreshed on
+  re-poll, and a bug absent from a complete poll is swept terminal.
+  The GitHub poll lists every open
   pull request in the configured repos and the GitLab poll every open
   merge request on the instance; selection happens in the reviewer
   discovery legs, which bucket an item asked of the acting user by
