@@ -4893,6 +4893,26 @@ mod discovery_tests {
     }
 
     #[test]
+    fn gitlab_discovery_source_reads_the_plain_token_on_the_default_host() {
+        let http = FakeHttpClient::new();
+        let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "gitlab".to_string(),
+                instance: "gitlab.com".to_string(),
+            }],
+            ..Config::default()
+        };
+        let read = |name: &str| {
+            [("GITLAB_TOKEN", "plain-token")]
+                .iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        };
+        let source = gitlab_discovery_source_with(&http, &config, &read).unwrap();
+        assert!(source.is_configured());
+    }
+
+    #[test]
     fn github_and_gitlab_arms_run_alongside_obs_and_gitea() {
         // The GitHub/GitLab arms run in the same per-alias record
         // as the OBS/Gitea arms, with per-leg identity from the
