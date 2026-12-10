@@ -10,15 +10,17 @@
 //!
 //! Rules, all enforced here:
 //!
-//! - Pacing is a daily allowance: the month's remaining budget
-//!   over the days remaining in the month, so the budget lasts
-//!   the month instead of being spent in a day or a week. The
-//!   division deals its remainder to today, so unspent allowance
-//!   banks into later days and on the last day the allowance is
-//!   exactly what remains — no tokens of the cap are stranded by
-//!   integer division. Each allowance path captures today once and
-//!   threads it through, so the date and the spend it divides
-//!   cannot straddle a midnight boundary.
+//! - Pacing is a daily allowance: the month's budget minus spend
+//!   before today, over the days remaining in the month, so the
+//!   budget lasts the month instead of being spent in a day or a
+//!   week. Today's spend is excluded from the remainder, so the
+//!   full allowance is spendable today; the gate subtracts
+//!   today's spend from it. The division deals its remainder to
+//!   today, so unspent allowance banks into later days and on the
+//!   last day the allowance is exactly what remains — no tokens
+//!   of the cap are stranded by integer division. Each allowance
+//!   path captures today once and threads it through, so the date
+//!   and the spend it divides cannot straddle a midnight boundary.
 //! - The observer reserves budget to finish or roll back an action
 //!   unit before starting it (`Observer::check`); spend is recorded
 //!   against the reservation when the unit finishes
@@ -349,10 +351,14 @@ fn civil_from_days(z: i64) -> (u32, u32, u32) {
 /// remainder of the cap (`cap - spent`) divided by the days
 /// remaining in the month (today included), with the division's
 /// remainder dealt to today (`+1` when the division leaves a
-/// remainder). Unspent allowance banks: a quiet day leaves its
-/// share in the remainder, so later days read more, and on the
-/// last day the allowance is exactly what remains. A month with
-/// no days (an invalid month) reads the whole remainder.
+/// remainder). `spent` is the month's spend before today: today's
+/// spend is excluded, so the full allowance is spendable today
+/// and the gate subtracts today's spend from it — counting today
+/// twice would throttle early and strand allowance. Unspent
+/// allowance banks: a quiet day leaves its share in the
+/// remainder, so later days read more, and on the last day the
+/// allowance is exactly what remains. A month with no days (an
+/// invalid month) reads the whole remainder.
 fn daily_allowance(cap: u64, spent: u64, year: u32, month: u32, day: u32) -> u64 {
     let remaining = cap.saturating_sub(spent);
     let days = days_in_month(year, month);
@@ -654,11 +660,13 @@ impl Observer {
         Ok(())
     }
 
-    /// The daily token allowance: the unspent remainder of the
-    /// month's raw-token cap over the days remaining in the month
-    /// (see `daily_allowance`), or `None` when uncapped. The
-    /// allowance is recomputed from what remains, so unspent
-    /// allowance banks into later days.
+    /// The daily token allowance: the month's raw-token cap minus
+    /// spend before today, over the days remaining in the month
+    /// (see `daily_allowance`), or `None` when uncapped. Today's
+    /// spend does not shrink today's allowance, so the full
+    /// allowance is spendable today; the allowance is recomputed
+    /// from what remains, so unspent allowance banks into later
+    /// days.
     pub fn daily_allowance_tokens(&self) -> Option<u64> {
         self.daily_allowance_tokens_at(today_utc())
     }
@@ -671,11 +679,20 @@ impl Observer {
         let cap = self.settings.token_cap?;
         let (year, month, day) = today;
         let (spent, _) = self.spent_in_current_month_at(today);
-        Some(daily_allowance(cap, spent, year, month, day))
+        let (spent_today, _) = self.spent_today_at(today);
+        Some(daily_allowance(
+            cap,
+            spent.saturating_sub(spent_today),
+            year,
+            month,
+            day,
+        ))
     }
 
     /// The daily monetary allowance in micro-dollars, or `None`
-    /// when uncapped. The remainder rule is the same as for tokens.
+    /// when uncapped. The remainder rule is the same as for tokens:
+    /// today's spend is excluded, so the full allowance is
+    /// spendable today.
     pub fn daily_allowance_micros(&self) -> Option<u64> {
         self.daily_allowance_micros_at(today_utc())
     }
@@ -686,7 +703,14 @@ impl Observer {
         let cap = self.settings.money_cap_micros?;
         let (year, month, day) = today;
         let (_, spent) = self.spent_in_current_month_at(today);
-        Some(daily_allowance(cap, spent, year, month, day))
+        let (_, spent_today) = self.spent_today_at(today);
+        Some(daily_allowance(
+            cap,
+            spent.saturating_sub(spent_today),
+            year,
+            month,
+            day,
+        ))
     }
 
     /// Spend today: (raw tokens, micro-dollars), across clients.
@@ -1329,9 +1353,9 @@ mod tests {
             panic!("expected a reservation");
         };
         assert_eq!(observer.remaining_daily_tokens(), Some(allowance - 30));
-        // Committing converts the hold into spend. The allowance
-        // itself is recomputed from the smaller remainder, so the
-        // remainder is the current allowance minus spend today.
+        // Committing converts the hold into spend. Today's spend
+        // does not shrink today's allowance, so the remainder is
+        // the (unchanged) allowance minus spend today.
         observer
             .commit(
                 reservation.id,
@@ -1414,20 +1438,23 @@ mod tests {
     }
 
     #[test]
-    fn daily_allowance_methods_follow_remaining_spend() {
-        // The live methods agree with the rule for today, and the
-        // allowance falls as spend is recorded: unspent allowance
-        // banks, spent allowance does not come back.
+    fn daily_allowance_excludes_today_spend() {
+        // Today's spend does not shrink today's allowance: the
+        // remainder is the month's spend before today over the
+        // days remaining, so the full allowance is spendable
+        // today and only the remainder falls as spend lands.
+        // (Before, today was counted twice — once inside the
+        // remainder, once in the gate — so the allowance
+        // throttled early and could never be spent in full.)
         let dir = tmpdir();
         let (year, month, day) = today_utc();
         let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let allowance = observer.daily_allowance_tokens().unwrap();
+        assert_eq!(allowance, daily_allowance(300_000, 0, year, month, day));
+        let money_allowance = observer.daily_allowance_micros().unwrap();
         assert_eq!(
-            observer.daily_allowance_tokens(),
-            Some(daily_allowance(300_000, 0, year, month, day))
-        );
-        assert_eq!(
-            observer.daily_allowance_micros(),
-            Some(daily_allowance(3_000_000_000, 0, year, month, day))
+            money_allowance,
+            daily_allowance(3_000_000_000, 0, year, month, day)
         );
         let dry = DryRun::new(false);
         observer
@@ -1435,21 +1462,44 @@ mod tests {
                 BudgetClient::Obs,
                 "test-model",
                 TokenUsage {
-                    input: 150_000,
+                    input: 5_000,
                     output: 0,
                 },
                 &dry,
             )
             .unwrap();
-        assert_eq!(
-            observer.daily_allowance_tokens(),
-            Some(daily_allowance(300_000, 150_000, year, month, day))
-        );
-        // The money allowance falls by the recorded cost: 150,000
-        // input tokens at 1.00 per million cost 150,000 micros.
-        assert_eq!(
-            observer.daily_allowance_micros(),
-            Some(daily_allowance(3_000_000_000, 150_000, year, month, day))
+        assert_eq!(observer.daily_allowance_tokens(), Some(allowance));
+        assert_eq!(observer.daily_allowance_micros(), Some(money_allowance));
+        assert_eq!(observer.remaining_daily_tokens(), Some(allowance - 5_000));
+        // The gate spends the full allowance: exactly the
+        // remainder proceeds, one token over throttles.
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: allowance - 5_000,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected Proceed at exactly the remainder, got {decision:?}");
+        };
+        assert!(observer.release(reservation.id));
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: allowance - 5_000 + 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(decision, BudgetDecision::Throttled { .. }),
+            "expected Throttled one token past the remainder, got {decision:?}"
         );
     }
 
