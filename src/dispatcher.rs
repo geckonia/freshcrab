@@ -1035,6 +1035,16 @@ impl<'a> Dispatcher<'a> {
                     )
                 };
                 eprintln!("dispatch: {} {}", strip_newlines(&entry.package), reason);
+                // Like the five sibling skip arms: the pending
+                // filing was recorded under a previous attempt, and
+                // the submitter re-checks filings after dispatch in
+                // this cycle - it must not see a stale filing for
+                // a forge that is down. The worker rebuilds it next
+                // cycle if the forge reads then. The clear only
+                // mutates in memory and lands with the cycle-end
+                // save, like the siblings' clears land with their
+                // outcome saves.
+                queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
                 report.count_skipped(forge.as_str(), &instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -2459,6 +2469,56 @@ mod tests {
         assert_eq!(*gate_calls.lock().unwrap(), 0);
         assert!(queue.decisions().is_empty());
         // The entry stays pending for the next cycle.
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn down_skip_entry_drops_its_pending_filing() {
+        // Like the five sibling skip arms: a down-skipped entry's
+        // pending filing was recorded under a previous attempt, and
+        // the submitter re-checks filings after dispatch in this
+        // cycle - it must not see a stale filing for a forge that
+        // is down. The worker rebuilds it next cycle if the forge
+        // reads then.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let down = DownSet::from_outcomes(&[ForgePoll {
+            forge: ForgeKind::Obs,
+            instance: "obs".to_string(),
+            outcome: PollOutcome::SkippedDown {
+                reason: "down".to_string(),
+            },
+        }]);
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate).with_down_set(down);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "a down-skipped entry keeps no pending filing for the submitter"
+        );
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
