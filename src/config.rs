@@ -2207,6 +2207,11 @@ mod tests {
         assert_eq!(cfg.targets, vec![Target::Factory]);
         assert!(cfg.report_only);
         assert!(!cfg.kill_switch);
+        // Gap 3 leaf 5: the shipped example carries the confirmed
+        // initial search; the assignees stay empty — addresses are
+        // deployment config, seeded with the operator account only.
+        assert_eq!(cfg.bugzilla_search, "product:openSUSE Tumbleweed");
+        assert!(cfg.bugzilla_assignees.is_empty());
     }
 
     #[test]

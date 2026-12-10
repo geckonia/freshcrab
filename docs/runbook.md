@@ -169,6 +169,39 @@ host only, so the plain token alone leaves that host unconfigured.
 The tokens are never logged, never stored in the queue, and never
 appear in an error.
 
+## Bug records (bugwarden)
+
+The daemon polls Bugzilla through the bugwarden source once per poll
+cycle (`planner.poll_interval_seconds`, 600 seconds by default). A
+bug becomes a review record like any other submission: backend
+`bugwarden`, reference `bugzilla:<id>`, instance
+`bugzilla.opensuse.org`. The record is binding-less and triage-only:
+the acting stages refuse binding-less records, so a bug record is
+visible for overview and triage and never acted on. Bugzilla writes
+stay human-authorized, through the bugwarden helper; the daemon
+never writes to Bugzilla.
+
+Scope: the quicksearch is the bug scope. The OBS package list never
+filters bugs — a bug's target is `product/component`, which the
+package list never names — and the only scope filter is the
+exclusions predicate on the component name (`Config::watched_bug`):
+a bug whose component is excluded never enters. The poll selects
+bugs assigned to one of the configured assignee emails (Bugzilla
+`assigned_to`); unassigned bugs never enter. Seed the assignees
+with the operator's own Bugzilla account only, expanding to the lab
+reviewers once bug records flow end to end.
+
+Status: the poll asks the server for the pinned open statuses
+(`UNCONFIRMED`, `CONFIRMED`, `IN_PROGRESS`, `REOPENED` — the one
+shared `OPEN_STATUSES` constant), so a bug outside the set never
+reaches the client; the client-side open-status check runs at
+ingest, after the poll counted the item. The record carries the
+Bugzilla status (`bugzilla_status`), refreshed on re-poll. A bug
+record absent from a complete bugwarden poll is swept terminal; a
+truncated, down, or unconfigured poll never sweeps, and
+human-decided records are never swept. No severity, priority, or
+keyword selection: the queue does not triage by them.
+
 ## GitHub and GitLab discovery
 
 The daemon polls GitHub and GitLab directly over the shared HTTP
