@@ -9,7 +9,10 @@
 //! state. Below it, an escalated-entries section lists the
 //! entries the daemon parked for human triage, with the
 //! escalation reason — so a content-silence escalation shows
-//! its frozen step there.
+//! its frozen step there. Below it, an in-progress section
+//! lists the items holding a live assignment lock with the
+//! lock's step and refs, and a parked section lists the
+//! escalated review records with their reconciliation state.
 //!
 //! The live section is live, never store-read: it searches the forges on
 //! every run, so a stale store cannot present an old request as
@@ -34,10 +37,10 @@ use crate::discovery::{
     status_view, SourceHead, SourceListing, StaleState, StatusOpts, STATUS_DETAIL_DEADLINE_SECS,
 };
 use crate::notify::strip_newlines;
-use crate::queue::{PendingFiling, Queue, QueueEntry, VerdictProof};
+use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
-    enumerate_instances, instance_clients, target_package, today_action_usage, Instance,
-    InstanceScan, ReviewActionKind,
+    enumerate_instances, instance_clients, parked_follow_up_intent, target_package,
+    today_action_usage, Instance, InstanceScan, ReviewActionKind, ReviewRecord,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
@@ -412,6 +415,8 @@ pub fn run_status_on_with_search_deadline(
     }
     out.push_str(&held_filings_section(queue_path, packages));
     out.push_str(&escalated_section(queue_path, packages));
+    out.push_str(&in_progress_section(queue_path, packages));
+    out.push_str(&parked_section(queue_path));
     out.push_str(&review_action_caps_section(queue_path, config_path));
     Ok(out)
 }
@@ -716,6 +721,199 @@ fn escalated_row(entry: &QueueEntry) -> String {
     format!("{} escalated{}", strip_newlines(&entry.package), reason)
 }
 
+/// The lock's progress signal as one line: the step reached
+/// and the artifact refs produced. A lock that reached no step
+/// yet reads "no step yet"; a lock with no refs reads "no refs
+/// yet". Store-controlled fields render stripped, like the row
+/// fields: a newline in a step or a ref would forge rows in the
+/// operator view. The gate-stamp tree truncates to its first 12
+/// hex, like the held-filings rows.
+fn lock_progress_text(lock: &ItemLock) -> String {
+    let step = match &lock.step {
+        Some(step) => format!("step {}", strip_newlines(step)),
+        None => "no step yet".to_string(),
+    };
+    let mut refs = Vec::new();
+    if let Some(branch) = &lock.progress.branch_project {
+        refs.push(format!("branch {}", strip_newlines(branch)));
+    }
+    if let Some(tree) = &lock.progress.gate_stamp_tree {
+        let tree = tree.get(..12).unwrap_or(tree);
+        refs.push(format!("tree {}", strip_newlines(tree)));
+    }
+    if lock.progress.pending_filing {
+        refs.push("filing pending".to_string());
+    }
+    let refs = if refs.is_empty() {
+        "no refs yet".to_string()
+    } else {
+        refs.join(", ")
+    };
+    format!("{step}, {refs}")
+}
+
+/// One in-progress updater entry, one line: the package, the lock
+/// holder, and the lock's step and refs.
+fn in_progress_entry_row(entry: &QueueEntry, lock: &ItemLock) -> String {
+    format!(
+        "{} in progress \u{2014} held by {} \u{2014} {}",
+        strip_newlines(&entry.package),
+        strip_newlines(&lock.locked_by),
+        lock_progress_text(lock)
+    )
+}
+
+/// One in-progress review record, one line: the record's
+/// location, the lock holder, and the lock's step and refs.
+fn in_progress_record_row(record: &ReviewRecord, lock: &ItemLock) -> String {
+    format!(
+        "{} in progress \u{2014} held by {} \u{2014} {}",
+        strip_newlines(&record.location()),
+        strip_newlines(&lock.locked_by),
+        lock_progress_text(lock)
+    )
+}
+
+/// The in-progress section: items holding a live assignment lock,
+/// read from the queue store (never the forges). Each row is the
+/// item, the lock holder, and the lock's step and refs — the
+/// progress signal the holder reported — so a human sees what a
+/// running worker reached and what it produced, instead of the
+/// lock staying invisible until it goes stale. Updater entries
+/// scope by `--packages`; review records carry no package, so
+/// they always show (like the caps section, which is also
+/// unscoped). The section renders whenever the store reads, with
+/// its count, so an empty store reads as "none in progress"
+/// instead of a missing section. A store that cannot be read
+/// warns in the view (and on stderr) and the live view still
+/// renders, like the held-filings section.
+fn in_progress_section(queue_path: &str, packages: Option<&[String]>) -> String {
+    let mut out = String::new();
+    let queue = match Queue::open_read(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("status: cannot read queue store {queue_path}: {e}");
+            out.push_str(&format!(
+                "warning: in progress unreadable: {} (store-read from {})\n",
+                strip_newlines(&e.to_string()),
+                strip_newlines(queue_path)
+            ));
+            return out;
+        }
+    };
+    let mut rows: Vec<String> = Vec::new();
+    for entry in queue.entries() {
+        if let Some(lock) = &entry.lock {
+            if packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package)) {
+                rows.push(in_progress_entry_row(entry, lock));
+            }
+        }
+    }
+    for record in queue.reviews() {
+        if let Some(lock) = &record.lock {
+            rows.push(in_progress_record_row(record, lock));
+        }
+    }
+    if rows.is_empty() {
+        out.push_str(&format!(
+            "== in progress (store-read from {}): none in progress\n",
+            strip_newlines(queue_path)
+        ));
+        return out;
+    }
+    out.push_str(&format!(
+        "== in progress (store-read from {}): {} in progress\n",
+        strip_newlines(queue_path),
+        rows.len()
+    ));
+    for row in rows {
+        out.push_str(&format!("{row}\n"));
+    }
+    out
+}
+
+/// One parked review record, one line: the record's location and
+/// its reconciliation state. A reconcile candidate names its
+/// intent; any other parked record names its escalation reason
+/// (or that none was recorded), so the human sees why it stays
+/// parked instead of a bare ref. Store-controlled fields render
+/// stripped, like the held-filings rows: a newline in a reason
+/// would forge rows in the operator view.
+fn parked_row(record: &ReviewRecord) -> String {
+    let location = strip_newlines(&record.location());
+    match parked_follow_up_intent(record) {
+        Some(intent) => format!(
+            "{location} parked \u{2014} intent {} (reconcile candidate)",
+            strip_newlines(&intent)
+        ),
+        None => {
+            let reason = record
+                .escalation_reason
+                .as_deref()
+                .map(strip_newlines)
+                .unwrap_or_default();
+            let reason = if reason.is_empty() {
+                "no reason recorded".to_string()
+            } else {
+                reason
+            };
+            format!("{location} parked \u{2014} no follow-up intent: {reason}")
+        }
+    }
+}
+
+/// The parked section: review records the daemon parked for
+/// human triage, read from the queue store (never the forges).
+/// Each row is the record and its reconciliation state: a record
+/// carrying a follow-up intent the reconcile pass can name reads
+/// as a reconcile candidate with the intent, so the human sees
+/// what the pass will re-read the server for; any other parked
+/// record reads with its escalation reason. The reconcile pass
+/// itself reports per cycle; this section is the durable state it
+/// works from. The section renders whenever the store reads, with
+/// its count, so an empty store reads as "none parked" instead of
+/// a missing section. `--packages` does not scope it: review
+/// records carry no package (like the caps section, which is
+/// also unscoped). A store that cannot be read warns in the view
+/// (and on stderr) and the live view still renders, like the
+/// held-filings section.
+fn parked_section(queue_path: &str) -> String {
+    let mut out = String::new();
+    let queue = match Queue::open_read(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("status: cannot read queue store {queue_path}: {e}");
+            out.push_str(&format!(
+                "warning: parked unreadable: {} (store-read from {})\n",
+                strip_newlines(&e.to_string()),
+                strip_newlines(queue_path)
+            ));
+            return out;
+        }
+    };
+    let parked: Vec<&ReviewRecord> = queue
+        .reviews()
+        .iter()
+        .filter(|record| record.status == "escalated")
+        .collect();
+    if parked.is_empty() {
+        out.push_str(&format!(
+            "== parked (store-read from {}): none parked\n",
+            strip_newlines(queue_path)
+        ));
+        return out;
+    }
+    out.push_str(&format!(
+        "== parked (store-read from {}): {} parked\n",
+        strip_newlines(queue_path),
+        parked.len()
+    ));
+    for record in parked {
+        out.push_str(&format!("{}\n", parked_row(record)));
+    }
+    out
+}
+
 fn stale_string(stale: &StaleState) -> String {
     match stale {
         StaleState::Fresh => String::new(),
@@ -730,7 +928,7 @@ mod tests {
     use crate::dry_run::DryRun;
     use crate::http::FakeHttpClient;
     use crate::queue::{DedupChecks, UpdateKind};
-    use crate::review_queue::{Instance, ReviewAction, ReviewRecord};
+    use crate::review_queue::{Instance, ReviewAction, ReviewQueue, ReviewRecord};
     use crate::target::Target;
     use crate::worker::{OcrFinding, OcrGrade, OcrVerdict};
     use std::collections::BTreeMap;
@@ -864,12 +1062,12 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Five lines: the live header, the held-filings section,
-        // the escalated-entries section (both store-read sections
-        // render even for a missing store), the caps usage line,
-        // and the config warning (no config file, so the default
-        // caps show).
-        assert_eq!(view.lines().count(), 5, "view was: {view}");
+        // Seven lines: the live header, the held-filings,
+        // escalated-entries, in-progress, and parked sections (all
+        // store-read sections render even for a missing store),
+        // the caps usage line, and the config warning (no config
+        // file, so the default caps show).
+        assert_eq!(view.lines().count(), 7, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -1527,6 +1725,329 @@ mod tests {
         assert!(
             view.contains("none escalated"),
             "empty escalated section missing; view was: {view}"
+        );
+    }
+
+    /// A canned store holding one locked updater entry for
+    /// `foo` (step build, branch + tree refs, filing pending) and
+    /// one locked review record (step review, tree ref), saved to
+    /// `path`.
+    fn store_with_in_progress(path: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.0",
+                    "1.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        queue.set_status("foo", "in_progress", &live()).unwrap();
+        queue.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        queue
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                crate::queue::HandoffProgress {
+                    branch_project: Some("home:foo:branches:bar".to_string()),
+                    gate_stamp_tree: Some("deadbeefcafebabe".to_string()),
+                    pending_filing: true,
+                },
+                1000,
+                &live(),
+            )
+            .unwrap();
+        let mut records = ReviewQueue::new(&mut queue);
+        records.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "Some title",
+            "author",
+            None,
+        ));
+        records
+            .lock_record("default", "obs:42", "worker-2", 1000, &live())
+            .unwrap();
+        records.heartbeat_record(
+            "default",
+            "obs:42",
+            Some("review".to_string()),
+            crate::queue::HandoffProgress {
+                branch_project: None,
+                gate_stamp_tree: Some("0123456789abcdef".to_string()),
+                pending_filing: false,
+            },
+            1000,
+            &live(),
+        );
+        records.save(&live()).unwrap();
+        drop(records);
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    /// A canned store holding one locked updater entry for `foo`
+    /// that reached no step and produced no refs, saved to `path`.
+    fn store_with_locked_no_progress(path: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.0",
+                    "1.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        queue.set_status("foo", "in_progress", &live()).unwrap();
+        queue.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    /// A canned store holding one escalated review record for
+    /// `obs:42` with `reason`, saved to `path`.
+    fn store_with_parked_record(path: &str, reason: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        let mut records = ReviewQueue::new(&mut queue);
+        records.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "Some title",
+            "author",
+            None,
+        ));
+        records.escalate("default", "obs:42", reason, None, "fp-1");
+        records.save(&live()).unwrap();
+        drop(records);
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    #[test]
+    fn in_progress_section_lists_locked_items_with_step_and_refs() {
+        // The section pins against a canned store: a locked entry
+        // and a locked record render with the holder, the step
+        // reached, and the refs produced.
+        let path = missing_queue_path();
+        store_with_in_progress(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== in progress (store-read from"),
+            "in progress section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("foo in progress"),
+            "in-progress entry row missing; view was: {view}"
+        );
+        assert!(
+            view.contains("held by worker-1"),
+            "lock holder missing; view was: {view}"
+        );
+        assert!(
+            view.contains("step build"),
+            "entry step missing; view was: {view}"
+        );
+        assert!(
+            view.contains("branch home:foo:branches:bar"),
+            "entry branch ref missing; view was: {view}"
+        );
+        assert!(
+            view.contains("tree deadbeefcafe"),
+            "entry tree ref missing or untruncated; view was: {view}"
+        );
+        assert!(
+            view.contains("filing pending"),
+            "pending filing missing; view was: {view}"
+        );
+        assert!(
+            view.contains("default obs:42 in progress"),
+            "in-progress record row missing; view was: {view}"
+        );
+        assert!(
+            view.contains("held by worker-2"),
+            "record lock holder missing; view was: {view}"
+        );
+        assert!(
+            view.contains("step review"),
+            "record step missing; view was: {view}"
+        );
+        assert!(
+            view.contains("tree 0123456789ab"),
+            "record tree ref missing or untruncated; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn in_progress_section_names_a_lock_with_no_step_or_refs() {
+        // A lock that reached no step and produced no refs reads
+        // as such, never as an empty step or an empty refs field.
+        let path = missing_queue_path();
+        store_with_locked_no_progress(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("foo in progress"),
+            "in-progress entry row missing; view was: {view}"
+        );
+        assert!(
+            view.contains("no step yet"),
+            "missing step not named; view was: {view}"
+        );
+        assert!(
+            view.contains("no refs yet"),
+            "missing refs not named; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn in_progress_section_renders_none_when_empty() {
+        let path = missing_queue_path();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== in progress (store-read from"),
+            "in progress section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("none in progress"),
+            "empty in progress section missing; view was: {view}"
+        );
+    }
+
+    #[test]
+    fn parked_section_lists_a_reconcile_candidate_with_its_intent() {
+        // The section pins against a canned store: a record parked
+        // over a crash-window intent renders as a reconcile
+        // candidate with the intent the pass will re-read for.
+        let path = missing_queue_path();
+        store_with_parked_record(
+            &path,
+            "unreconciled action intent: follow-up write on obs:42",
+        );
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== parked (store-read from"),
+            "parked section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("default obs:42 parked"),
+            "parked record row missing; view was: {view}"
+        );
+        assert!(
+            view.contains("intent follow-up write on obs:42"),
+            "parked intent missing; view was: {view}"
+        );
+        assert!(
+            view.contains("reconcile candidate"),
+            "reconcile candidacy missing; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn parked_section_lists_a_non_candidate_with_its_reason() {
+        // A deterministic pre-write failure carries no follow-up
+        // intent, so the record is no reconcile candidate: the row
+        // names that and shows the reason it stays parked.
+        let path = missing_queue_path();
+        store_with_parked_record(&path, "follow-up write invalid: comment body too long");
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("default obs:42 parked"),
+            "parked record row missing; view was: {view}"
+        );
+        assert!(
+            view.contains("no follow-up intent"),
+            "non-candidate not named; view was: {view}"
+        );
+        assert!(
+            view.contains("follow-up write invalid: comment body too long"),
+            "park reason missing; view was: {view}"
+        );
+        assert!(
+            !view.contains("reconcile candidate"),
+            "non-candidate must not read as a candidate; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn parked_section_renders_none_when_empty() {
+        let path = missing_queue_path();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== parked (store-read from"),
+            "parked section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("none parked"),
+            "empty parked section missing; view was: {view}"
         );
     }
 

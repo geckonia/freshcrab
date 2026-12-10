@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-status 1  "freshcrab-status 0.1.2" 
 .SH NAME
-freshcrab\-status \- print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the held\-filings section read from the queue store (testing\-mode filings held for human review)
+freshcrab\-status \- print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the store\-read sections from the queue store (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps)
 .SH SYNOPSIS
 \fBfreshcrab status\fR [\fB\-\-limit\fR] [\fB\-\-packages\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
-print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the held\-filings section read from the queue store (testing\-mode filings held for human review)
+print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the store\-read sections from the queue store (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps)
 .SH OPTIONS
 .TP
 \fB\-\-limit\fR \fI<n>\fR [default: 40]
