@@ -1672,10 +1672,13 @@ struct QueueStoreFile {
 /// leaf 3): what the cycle log printed and the status view shows.
 /// Persisted with the store (see `QueueStoreFile`), so a separate
 /// `freshcrab status` invocation reads the last daemon cycle's
-/// counts. None before the first pipeline pass has recorded.
+/// counts. None before the first pipeline pass has recorded. The
+/// time is the last pass that changed the counts: a pass with
+/// identical counts leaves the stored time alone (see
+/// `Queue::record_last_cycle_dispatch`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastCycleDispatch {
-    /// When the cycle ran, as epoch seconds (see `now_iso`).
+    /// When the counts-changing cycle ran, as epoch seconds (see `now_iso`).
     pub at: String,
     /// Per-forge dispatched/skipped counts, keyed
     /// `"{forge}/{instance}"` (see
@@ -2558,17 +2561,25 @@ impl Queue {
     /// Record one pipeline pass's per-forge dispatch counts with
     /// the time it ran (gap 10, leaf 3). Returns true when the
     /// record changed, so the cycle-end save persists a new record
-    /// even when nothing else in the cycle mutated the store.
+    /// even when nothing else in the cycle mutated the store. The
+    /// change is in the counts, never the timestamp alone: a pass
+    /// with the same counts as the stored one reports unchanged,
+    /// so identical passes do not rewrite the store every cycle —
+    /// the stored time is the last pass that changed the counts.
     pub fn record_last_cycle_dispatch(
         &mut self,
         at: String,
         by_forge: std::collections::BTreeMap<String, crate::dispatcher::ForgeDispatchCounts>,
     ) -> bool {
-        let next = LastCycleDispatch { at, by_forge };
-        if self.last_cycle_dispatch.as_ref() == Some(&next) {
+        if self
+            .last_cycle_dispatch
+            .as_ref()
+            .map(|record| &record.by_forge)
+            == Some(&by_forge)
+        {
             return false;
         }
-        self.last_cycle_dispatch = Some(next);
+        self.last_cycle_dispatch = Some(LastCycleDispatch { at, by_forge });
         true
     }
 
@@ -5042,7 +5053,15 @@ mod tests {
         assert_eq!(record.at, "1700000000");
         assert_eq!(record.by_forge, by_forge);
         // Re-recording the identical pass changes nothing.
-        assert!(!q2.record_last_cycle_dispatch("1700000000".to_string(), by_forge));
+        assert!(!q2.record_last_cycle_dispatch("1700000000".to_string(), by_forge.clone()));
+        // A pass with the same counts but a newer timestamp changes
+        // nothing either: the timestamp alone never forces a save,
+        // so identical passes do not rewrite the store every cycle.
+        assert!(!q2.record_last_cycle_dispatch("1700000001".to_string(), by_forge));
+        assert_eq!(
+            q2.last_cycle_dispatch().expect("last-cycle record kept").at,
+            "1700000000"
+        );
         let _ = fs::remove_file(&path);
         // A store file without the field loads with none, never a
         // fabricated record.

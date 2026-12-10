@@ -1338,9 +1338,9 @@ fn format_cycle_time(at: &str) -> String {
 /// printed, so the operator reads the assignment where they
 /// already read cycle output — and in the status view, which is
 /// the durable read of the last cycle. The section renders
-/// whenever the store reads, with the cycle time, so a store
-/// with no recorded pass reads as "none recorded" instead of a
-/// missing section. A store that cannot be read warns in the
+/// whenever the store reads, with the time of the last pass that
+/// changed the counts, so a store with no recorded pass reads as
+/// "none recorded" instead of a missing section. A store that cannot be read warns in the
 /// view (and on stderr) and the live view still renders, like
 /// the held-filings section.
 fn last_cycle_dispatch_section(queue_path: &str) -> String {
