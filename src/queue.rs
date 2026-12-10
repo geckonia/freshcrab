@@ -266,8 +266,8 @@ impl ItemLock {
     /// renders an empty field. A lock carrying an unreconciled
     /// action intent names it: the escalation drops the lock,
     /// so the reason is the only record that a mutating action
-    /// may already have landed — the same survival reclaim's
-    /// park path gives the intent (see `reclaim_stale`).
+    /// may already have landed. The survival reclaim's park path
+    /// names the same intent (see `reclaim_stale`).
     pub fn content_silence_reason(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         match &self.step {
