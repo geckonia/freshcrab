@@ -413,6 +413,13 @@ fn ingest_poll_items_with_vars(
             binding,
         );
         record.credential_ref = credential_ref_for(item.forge.as_str(), &instance, vars);
+        // The Bugzilla status rides on the record beside the queue
+        // status: a triage queue that cannot show whether a bug is
+        // UNCONFIRMED or IN_PROGRESS cannot triage. Only bugs
+        // carry one; every other forge leaves it empty.
+        if item.forge == ForgeKind::Bugwarden {
+            record.bugzilla_status = item.status.clone();
+        }
         if !item_is_open(item) {
             record.status = "terminal".to_string();
         }
@@ -1995,6 +2002,7 @@ mod tests {
         assert_eq!(stored.title, "a bug");
         assert_eq!(stored.author, "reporter");
         assert_eq!(stored.status, "open");
+        assert_eq!(stored.bugzilla_status, "CONFIRMED");
         assert!(stored.binding.is_none());
         // A second ingest of the same items refreshes, never dupes;
         // a changed title updates the record in place.
@@ -2039,6 +2047,61 @@ mod tests {
             .record("bugzilla.opensuse.org", "bugzilla:1234567")
             .unwrap();
         assert_eq!(stored.status, "terminal");
+        assert_eq!(stored.bugzilla_status, "RESOLVED");
+    }
+
+    #[test]
+    fn ingest_refreshes_bugzilla_status_without_resetting_classification() {
+        // A status change on re-poll updates the record's Bugzilla
+        // status in place; the classification the record already
+        // carries (tier, action, rule) survives the refresh.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
+        ingest_poll_items(
+            &mut review,
+            &[item],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert!(review.set_classification(
+            "bugzilla.opensuse.org",
+            "bugzilla:1234567",
+            "human",
+            "escalate-human",
+            Some("bug-needs-human"),
+            "1",
+        ));
+        let stored = review
+            .record("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.bugzilla_status, "CONFIRMED");
+        assert_eq!(stored.status, "triaged");
+        let mut item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
+        item.status = "IN_PROGRESS".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[item],
+            &labels(),
+            &Config::default(),
+            &[],
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("bugzilla.opensuse.org", "bugzilla:1234567")
+            .unwrap();
+        assert_eq!(stored.bugzilla_status, "IN_PROGRESS");
+        assert_eq!(stored.tier, "human");
+        assert_eq!(stored.action.as_deref(), Some("escalate-human"));
+        assert_eq!(stored.matched_rule.as_deref(), Some("bug-needs-human"));
+        assert_eq!(stored.ruleset_version.as_deref(), Some("1"));
+        assert_eq!(stored.status, "triaged");
     }
 
     #[test]

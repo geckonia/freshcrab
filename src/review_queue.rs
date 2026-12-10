@@ -480,6 +480,16 @@ pub struct ReviewRecord {
     pub author: String,
     /// `open` | `triaged` | `actioned` | `escalated` | `terminal`.
     pub status: String,
+    /// The Bugzilla status of this bug (`UNCONFIRMED`,
+    /// `CONFIRMED`, `IN_PROGRESS`, `REOPENED`, …) when the record
+    /// is a bugwarden bug; empty for non-bug records and for
+    /// records written before the field existed. Set at ingest
+    /// from the polled status and refreshed on re-poll; it rides
+    /// beside the queue `status`, which stays the queue
+    /// vocabulary (`open` | `triaged` | `actioned` | `escalated` |
+    /// `terminal`).
+    #[serde(default)]
+    pub bugzilla_status: String,
     /// The triage tier: empty means unclassified (steps 2-3 set it);
     /// `auto` | `mid` | `human` once classified.
     #[serde(default)]
@@ -888,6 +898,7 @@ impl ReviewRecord {
             title: title.to_string(),
             author: author.to_string(),
             status: "open".to_string(),
+            bugzilla_status: String::new(),
             tier: String::new(),
             signal_snapshot: None,
             ruleset_version: None,
@@ -2203,6 +2214,16 @@ impl<'a> ReviewQueue<'a> {
                 // incoming reference never clobbers a known one.
                 if !record.credential_ref.is_empty() {
                     existing.credential_ref = record.credential_ref;
+                }
+                // The Bugzilla status refreshes the same way: a
+                // bug re-polled with a new status carries it, and
+                // an empty incoming status never clobbers a known
+                // one. Non-bug upserts carry none, so their records
+                // keep the empty default. The refresh touches only
+                // this field — the classification (tier, action,
+                // rule) is never reset here.
+                if !record.bugzilla_status.is_empty() {
+                    existing.bugzilla_status = record.bugzilla_status;
                 }
                 existing.last_checked = now.clone();
                 existing.updated_at = now.clone();
@@ -13466,6 +13487,7 @@ mod tests {
         }"#;
         let record: ReviewRecord = serde_json::from_str(old).unwrap();
         assert_eq!(record.backend, "");
+        assert_eq!(record.bugzilla_status, "");
         assert_eq!(record.tier, "");
         assert_eq!(record.instance_url, "");
         assert!(record.audit_log.is_empty());
@@ -13506,6 +13528,34 @@ mod tests {
         assert_eq!(q.entries().len(), 1);
         assert_eq!(q.entries()[0].reference, "obs:123");
         assert_eq!(q.entries()[0].status, "open");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn bugzilla_status_roundtrips_through_save_and_load() {
+        // The Bugzilla status survives a queue save and reload.
+        let path = tmp_path("bugzilla-status");
+        let live_run = live();
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut q = ReviewQueue::new(&mut store);
+            let mut record = ReviewRecord::new(
+                "bugzilla:1234567",
+                "bugzilla.opensuse.org",
+                "bugwarden",
+                "a bug",
+                "reporter",
+                None,
+            );
+            record.bugzilla_status = "CONFIRMED".to_string();
+            q.upsert(record);
+            q.save(&live_run).unwrap();
+        }
+        let mut store = Queue::open(&path).unwrap();
+        let q = ReviewQueue::new(&mut store);
+        assert_eq!(q.entries().len(), 1);
+        assert_eq!(q.entries()[0].bugzilla_status, "CONFIRMED");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
