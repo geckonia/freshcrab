@@ -860,10 +860,23 @@ fn file_pending_filing(
         // attempt, or reclaim would park an entry whose filing
         // never happened. Clear it and release the lock; the
         // filing itself stays for the caller's outcome handling
-        // (drop, escalate, or retry).
+        // (drop, escalate, or retry). Persist the clear here,
+        // with the outcome: the end-of-phase save is not the
+        // backstop for it — a crash between the two would leave
+        // the durable intent behind and park the entry on the
+        // next run for a filing that never went out. A failed
+        // save only warns: the outcome stands, and the
+        // end-of-phase save retries the same write (and fails
+        // the run loudly if it fails too).
         _ => {
             queue.clear_action_intent_for(&entry.package, &entry.instance);
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            if let Err(err) = queue.save(dry_run) {
+                eprintln!(
+                    "warning: cannot persist the cleared filing intent for {}; the durable intent may park the entry on the next run: {err}",
+                    entry.package
+                );
+            }
         }
     }
     outcome
@@ -3467,6 +3480,44 @@ mod tests {
         assert!(
             !contents.contains("file SR for foo"),
             "no durable intent for a refused filing: {contents}"
+        );
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitter_persists_intent_clear_when_post_fails() {
+        // The epilogue clears the intent with the outcome and
+        // persists the clear: a crash after the POST failure must
+        // not leave the durable intent behind to park the entry
+        // on the next run for a filing that never went out. The
+        // queue file is read without a further save: the
+        // end-of-phase save would mask the residue.
+        let dry = live();
+        let (dir, path) = temp_queue_dir("intent-clear-persisted");
+        let mut queue = Queue::open(&path).expect("open queue in temp dir");
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.save(&dry).expect("save baseline");
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "connection reset",
+        ));
+        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
+        assert!(
+            matches!(outcome, FileOutcome::Retryable { .. }),
+            "expected Retryable for a transient POST failure"
+        );
+        let contents = std::fs::read_to_string(&path).expect("read queue file");
+        assert!(
+            !contents.contains("file SR for foo"),
+            "the cleared intent must not survive on disk: {contents}"
         );
         drop(queue);
         let _ = std::fs::remove_dir_all(&dir);
