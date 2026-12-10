@@ -315,6 +315,9 @@ flowchart TD
   shared pool: one global priority order, one global concurrency, one
   global budget. The dispatcher composes the batch; the observer gates
   it on budget — the observer assigns nothing.
+- No per-client caps: spend is recorded per client in the ledger, but
+  the only caps are those of the shared pool. A per-client cap would
+  attach at the cap lookup in `Observer::check` (`src/observer.rs`).
 - Token budget: LLM/agent token spend — real money. A lab has a token
   budget for the month; the observer paces spending so the month's
   budget lasts the month. The daemon must not spend it in a day or a
