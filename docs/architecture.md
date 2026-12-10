@@ -335,16 +335,31 @@ flowchart TD
   action-unit estimate needs a priced model, and at cost time,
   when a nonzero spend has no price; zero-token records cost
   nothing and need no price. The pacing mechanism is
-  a daily allowance: the month's budget is divided into a daily
-  allowance. The initial setup is 'unlimited' by default.
-- The observer's pacing counts the worker's brief and tool output as
-  spend: a worker's brief is bounded and a worker hands back a short
-  report, not a transcript.
+  a daily allowance: today's allowance is the remaining month
+  budget over the days remaining in the month, today included,
+  with the division remainder dealt to today — so unspent
+  allowance stays usable later in the month, and on the last
+  day the allowance is exactly what remains. The initial setup
+  is 'unlimited' by default.
+- The recorded spend is the estimate, not metered usage: nothing
+  measures the worker's brief or tool output, and the dispatcher
+  commits the configured action-unit estimate as the spend. The
+  metering seam is `commit`'s `actual` argument — the estimate
+  today, the metered actual once the live executor reports one.
   'Unlimited' is never the live acting
   default: a queue goes live only with a finite budget configured —
   unlimited is valid only for report-only and dry-run — and a live
   run that acts on submissions carries a finite budget. The observer reserves budget to finish or roll back an
-  action unit. If the observer dies or cannot read budget state,
+  action unit: one flat configured estimate
+  (`action_unit_estimate_input_tokens` /
+  `action_unit_estimate_output_tokens`) for every unit kind, with
+  no separate rollback provision, held on a 1-hour lease. When
+  the lease runs out while a unit works, `commit` finds no
+  reservation — it prunes expired holds first, silently — and
+  fails with "no such reservation", recording no spend; the
+  dispatcher stops the batch on the failure. A reservation that
+  never existed fails `commit` the same way. If the observer dies
+  or cannot read budget state,
   the queues stop new mutations (fail-closed), never run
   unbounded.
 - Clients that exist: the forge clients — OBS and Gitea through
@@ -360,7 +375,15 @@ flowchart TD
   the queue lock (one writer at a time). The observer's budget
   values are per-lab config, default unlimited.
 - Exhaustion: when the token budget is out, the daemon finishes: it
-  stops processing and exits.
+  stops processing and exits. An in-flight unit is never
+  interrupted: `commit` records its spend even past the cap, and
+  the next check stops the daemon with the overage named in the
+  exhaustion reason (`month token budget spent: <spent> of <cap>
+  tokens accounted for`).
+- Budget surface: the money control has no `freshcrab status`
+  section: the observer enforces the caps, and the only spend the
+  operator sees is the daemon's exhaustion note (`budget exhausted
+  (<reason>): daemon finishing`) when the month budget runs out.
 - Coherent queue: one queue across forges, in one store for the whole
   queue — not the union of the per-queue state files. An item is
   identified by its handle, not by who filed it; one record per ref,

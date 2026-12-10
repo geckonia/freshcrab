@@ -241,6 +241,10 @@ Dry-run is the default, like the one-shot path: the daemon polls and plans but f
 
 Each dispatched action unit also reserves observer budget before the worker runs, and commits its estimated spend when the unit finishes — so the budget covers the work, not just the per-cycle headroom probe. The estimate comes from the `observer:` section: `action_unit_model` (the model the unit runs on, priced under `prices`) plus `action_unit_estimate_input_tokens` / `action_unit_estimate_output_tokens` (the tokens one unit is estimated to cost). A nonzero estimate needs a priced model, or the config fails at load. The `prices:` values are hand-written by the lab, copied from the provider's published pricing page — there is no price table in the repo, no provider fetch, and no default price. A nonzero spend for a model with no price fails at cost time as well; zero-token records cost nothing and need no price. With no estimate configured the reservations are still taken, but hold nothing and record no spend.
 
+Today's allowance is the remaining month budget over the days remaining in the month, today included, with the division remainder dealt to today — quiet days leave their budget usable later in the month, and on the last day the allowance is exactly what remains. The reservation is one flat estimate for every unit, held on a 1-hour lease; if the lease runs out while a unit works, `commit` finds no reservation — expired holds are pruned first, silently — and fails with "no such reservation", recording no spend, and the dispatcher stops the batch. A unit already running when the budget runs out is never interrupted: its spend is recorded even past the cap, and the daemon finishes on the next check with the overage named in the exhaustion reason (`month token budget spent: <spent> of <cap> tokens accounted for`).
+
+The money control has no `freshcrab status` section: the observer enforces the caps, and the only spend the operator sees is the daemon's exhaustion note (`budget exhausted (<reason>): daemon finishing`) when the month budget runs out.
+
 ```yaml
 observer:
   token_cap: 1000000
