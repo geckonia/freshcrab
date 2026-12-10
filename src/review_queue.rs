@@ -9245,25 +9245,27 @@ fn verify_canary_action(
             }
         }
         ReviewActionKind::FollowUp => {
-            // No server-side proof of the landed write exists
-            // through the pull-request source: the write's own
-            // intent/reconcile machinery, not the canary, owns
-            // whether the commit landed. The verification is the
-            // write path's own completion state — the action
-            // recorded under the fingerprint it was written
-            // with, from the history entry — plus the live
-            // re-read above. The fingerprint is the write-time
+            // The history entry alone cannot prove the write
+            // landed: the canary action is built from that very
+            // history, so asking it whether the action is
+            // recorded can only ever answer yes. The independent
+            // check is the forge diff — the same landing proof
+            // the reconcile pass uses: on an open or merged
+            // request with the recorded binding, an empty,
+            // fully-inspected diff means the fix content reached
+            // the target. The fingerprint is the write-time
             // content fingerprint: the write itself moves the
             // request content, so a fingerprint recomputed from
             // the record's current snapshot never matches the
-            // recorded action again. An empty fingerprint is an
-            // action recorded before fingerprints existed: it
-            // names no content, so the check fails closed rather
-            // than recomputing — the recomputed fingerprint could
-            // only match a later action's entry, never the
-            // recorded one. A write reverted after it landed has
-            // no server-side trace through this source, so the
-            // check cannot see it.
+            // recorded action again. A diff that still carries
+            // only the trivial fix means the write did not land,
+            // or was reverted; any other non-empty diff proves
+            // neither landing nor absence, so the kind stays
+            // paused. A request that left the lifecycle as
+            // withdrawn or superseded cannot carry the proof —
+            // an empty diff there is equally a source reset to
+            // the target, as the reconcile pass refuses it — so
+            // those rely on the history entry alone, and say so.
             let Some(stored) = &record.signal_snapshot else {
                 return Some("snapshot missing".to_string());
             };
@@ -9278,17 +9280,34 @@ fn verify_canary_action(
             if action.fingerprint.is_empty() {
                 return Some("no fingerprint recorded".to_string());
             }
-            let fingerprint = action.fingerprint.clone();
-            if queue.action_recorded(
+            if !queue.action_recorded(
                 &action.instance,
                 &action.reference,
                 "follow-up",
-                &fingerprint,
+                &action.fingerprint,
             ) {
-                None
-            } else {
-                Some("follow-up not recorded".to_string())
+                return Some("follow-up not recorded".to_string());
             }
+            if matches!(
+                fresh.status,
+                PullRequestStatus::Open | PullRequestStatus::Merged
+            ) {
+                let text = match source.diff(&reference) {
+                    Ok(text) => text,
+                    Err(e) => return Some(format!("diff read failed: {e}")),
+                };
+                let signal = parse_diff(&text);
+                if !signal.files.is_empty() {
+                    if signal.trivial_only {
+                        return Some("follow-up not landed".to_string());
+                    }
+                    return Some("follow-up landing inconclusive".to_string());
+                }
+                if signal.truncated || signal.tarball_changed || signal.reason.is_some() {
+                    return Some("follow-up landing inconclusive".to_string());
+                }
+            }
+            None
         }
     }
 }
@@ -24042,11 +24061,12 @@ mod tests {
 
     #[test]
     fn verify_canary_follow_up_reads_the_request() {
-        // The canary verification for follow-up: the source
-        // carries no read for the landed revision, so the
-        // verification is the write path's own completion state
-        // — the action recorded under the content fingerprint of
-        // the record's snapshot — plus the live re-read.
+        // The canary verification for follow-up: the write
+        // path's own completion state — the action recorded
+        // under the content fingerprint of the record's snapshot
+        // — plus the live re-read, and the forge diff proving
+        // the fix reached the target: an empty diff on an open
+        // request with the recorded binding is the landing.
         let path = tmp_path("canary-verify-follow-up");
         let live_run = live();
         let config = Config {
@@ -24067,7 +24087,9 @@ mod tests {
         ));
         queue.save(&live_run).unwrap();
         let acting = Some("freshcrab".to_string());
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_diff("obs:123", Ok(String::new()));
         assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
         verify_canary(
             &source,
@@ -24165,7 +24187,9 @@ mod tests {
         ));
         queue.save(&live_run).unwrap();
         let acting = Some("freshcrab".to_string());
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_diff("obs:123", Ok(String::new()));
         assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
         verify_canary(
             &source,
@@ -24293,7 +24317,9 @@ mod tests {
         let acting = Some("freshcrab".to_string());
         let mut pr = obs_pr_with_reviews(vec![]);
         pr.source.commit = Some("newmd5".to_string());
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(pr))
+            .with_diff("obs:123", Ok(String::new()));
         assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
         verify_canary(
             &source,
@@ -24308,6 +24334,156 @@ mod tests {
         );
         assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
         assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_stays_paused_when_the_fix_is_still_in_the_diff() {
+        // The follow-up leg's independent check: the recorded
+        // history alone cannot prove the write landed — the
+        // canary action is built from that very history. The
+        // forge diff is the proof: when it still carries only
+        // the trivial fix, the write did not land (or was
+        // reverted), so the kind stays paused.
+        let path = tmp_path("canary-verify-follow-up-still-waiting");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &CanaryAction {
+                    instance: "default".to_string(),
+                    reference: "obs:123".to_string(),
+                    backend: "obs".to_string(),
+                    id: "r123".to_string(),
+                    fingerprint: follow_up_fingerprint(),
+                },
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("follow-up not landed")
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_stays_paused_on_an_inconclusive_diff() {
+        // A diff that moved past the trivial fix proves neither
+        // landing nor absence — the submission changed under
+        // the canary — so the kind stays paused instead of
+        // verifying on the history alone.
+        let path = tmp_path("canary-verify-follow-up-inconclusive-diff");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &CanaryAction {
+                    instance: "default".to_string(),
+                    reference: "obs:123".to_string(),
+                    backend: "obs".to_string(),
+                    id: "r123".to_string(),
+                    fingerprint: follow_up_fingerprint(),
+                },
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("follow-up landing inconclusive")
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_stays_paused_on_a_failed_diff_read() {
+        // A diff the forge will not serve fails closed and
+        // names its error: the leg cannot prove the landing
+        // without the read.
+        let path = tmp_path("canary-verify-follow-up-diff-unread");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_diff(
+                "obs:123",
+                Err(GeectlError::new(ErrorKind::ServerError, "forge down")),
+            );
+        let cause = verify_canary_action(
+            &source,
+            ReviewActionKind::FollowUp,
+            &queue,
+            &CanaryAction {
+                instance: "default".to_string(),
+                reference: "obs:123".to_string(),
+                backend: "obs".to_string(),
+                id: "r123".to_string(),
+                fingerprint: follow_up_fingerprint(),
+            },
+            &acting,
+            &ruleset,
+            None,
+        )
+        .expect("a failed diff read names its cause");
+        assert!(
+            cause.starts_with("diff read failed: "),
+            "cause names the leg: {cause}"
+        );
+        assert!(
+            cause.contains("forge down"),
+            "cause names the error: {cause}"
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -24528,7 +24704,9 @@ mod tests {
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
         let acting = Some("freshcrab".to_string());
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_diff("obs:123", Ok(String::new()));
         let action = |reference: &str, fingerprint: &str| CanaryAction {
             instance: "default".to_string(),
             reference: reference.to_string(),
