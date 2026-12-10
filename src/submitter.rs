@@ -1967,12 +1967,16 @@ fn build_forward_input(
         gateway,
         gateway.owners(&candidate.devel_project, &candidate.package)?,
     )?;
-    // The OBS project maintainers: the devel project's own
-    // project-level maintainer persons (an ancestor project's
-    // maintainers are not this project's).
+    // The OBS project maintainers: the project-level maintainer
+    // persons of the devel project and its ancestors. The owner
+    // search walks the ancestry, so an ancestor project's
+    // maintainers maintain this project too (issue #274: the
+    // ancestor-inclusive definition is canonical, matching
+    // geectl's `ObsClient::project_maintainers` and discovery's
+    // `ProjectMetaRead::project_maintainers`).
     let mut project_maintainers: Vec<String> = owners
         .iter()
-        .filter(|owner| owner.package.is_none() && owner.project == candidate.devel_project)
+        .filter(|owner| owner.package.is_none())
         .flat_map(|owner| owner.persons.iter())
         .filter(|role| role.role == "maintainer")
         .map(|role| role.name.clone())
@@ -5442,6 +5446,72 @@ mod tests {
         // set for the whole 24h cooldown.
         assert_eq!(record.forward_verdict.as_deref(), None);
         assert!(record.self_filed);
+    }
+
+    #[test]
+    fn forward_eligible_on_ancestor_project_maintainership() {
+        // The project-maintainer definition is ancestor-inclusive
+        // (issue #274): the owner search walks the devel ancestry,
+        // so a maintainer of the ancestor project maintains this
+        // project too. The package has no maintainer of its own, so
+        // the second eligibility leg turns on the caller holding
+        // project maintainership — through the ancestor entry.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.owners = Ok(vec![Owner {
+            root_project: "devel:languages:python".to_string(),
+            project: "devel:languages".to_string(),
+            package: None,
+            persons: vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+            groups: Vec::new(),
+        }]);
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("carol"),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "filed");
     }
 
     #[test]
