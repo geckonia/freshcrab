@@ -9171,8 +9171,9 @@ fn verify_canary_action(
     let Ok(reference) = action.reference.parse::<PullRequestRef>() else {
         return Some("reference unparsable".to_string());
     };
-    let Ok(fresh) = source.show(&reference) else {
-        return Some("pull-request read failed".to_string());
+    let fresh = match source.show(&reference) {
+        Ok(fresh) => fresh,
+        Err(e) => return Some(format!("pull-request read failed: {e}")),
     };
     if !matches!(
         fresh.status,
@@ -9202,7 +9203,7 @@ fn verify_canary_action(
                     Some("comment not on server".to_string())
                 }
             }
-            Err(_) => Some("comment read failed".to_string()),
+            Err(e) => Some(format!("comment read failed: {e}")),
         },
         ReviewActionKind::RequestChanges => {
             // The recorded id is the reviewer's server-side name
@@ -13331,6 +13332,9 @@ mod tests {
         maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
         project_maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
         comments_answers: Vec<(String, Vec<ReviewComment>)>,
+        /// Canned comment-read errors, as (ref, error) pairs: a
+        /// comment read the verifier performs that fails.
+        comments_errors: Vec<(String, GeectlError)>,
         obs_request_answers: Vec<(u64, Result<Request, GeectlError>)>,
         /// Canned listing answers, as ((project, package, rev),
         /// answer) triples: the listings a refresh reads to hold
@@ -13382,6 +13386,7 @@ mod tests {
                 maintainers_answers: Vec::new(),
                 project_maintainers_answers: Vec::new(),
                 comments_answers: Vec::new(),
+                comments_errors: Vec::new(),
                 obs_request_answers: Vec::new(),
                 list_files_answers: Vec::new(),
                 whoami_login: "freshcrab".to_string(),
@@ -13523,6 +13528,11 @@ mod tests {
         fn with_comments(mut self, reference: &str, comments: Vec<ReviewComment>) -> Self {
             self.comments_answers
                 .push((reference.to_string(), comments));
+            self
+        }
+
+        fn with_comments_error(mut self, reference: &str, error: GeectlError) -> Self {
+            self.comments_errors.push((reference.to_string(), error));
             self
         }
 
@@ -13715,6 +13725,11 @@ mod tests {
 
         fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
             let key = reference.to_string();
+            for (stored, error) in &self.comments_errors {
+                if *stored == key {
+                    return Err(GeectlError::new(error.kind(), error.to_string()));
+                }
+            }
             let mut comments: Vec<ReviewComment> = self
                 .comments_answers
                 .iter()
@@ -24608,6 +24623,100 @@ mod tests {
             )
             .as_deref(),
             Some("record escalated")
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_action_names_the_underlying_read_error() {
+        // The pause message carries the forge read's own error,
+        // not just the leg it failed in: an operator can tell a
+        // forge outage from a bad action without re-running the
+        // read. A failed show names its error, and a failed
+        // comment read names its error.
+        let path = tmp_path("canary-verify-read-error-show");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![]).with_show(
+            "obs:123",
+            Err(GeectlError::new(ErrorKind::ServerError, "forge down")),
+        );
+        let cause = verify_canary_action(
+            &source,
+            ReviewActionKind::FollowUp,
+            &queue,
+            &CanaryAction {
+                instance: "default".to_string(),
+                reference: "obs:123".to_string(),
+                backend: "obs".to_string(),
+                id: "r123".to_string(),
+                fingerprint: follow_up_fingerprint(),
+            },
+            &acting,
+            &ruleset,
+            None,
+        )
+        .expect("a failed show names its cause");
+        assert!(
+            cause.starts_with("pull-request read failed: "),
+            "cause names the leg: {cause}"
+        );
+        assert!(
+            cause.contains("forge down"),
+            "cause names the error: {cause}"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        let path = tmp_path("canary-verify-read-error-comments");
+        let live_run = live();
+        comment_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "comment", "1", "fp0"));
+        queue.save(&live_run).unwrap();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments_error(
+                "obs:123",
+                GeectlError::new(ErrorKind::ServerError, "forge down"),
+            );
+        let cause = verify_canary_action(
+            &source,
+            ReviewActionKind::Comment,
+            &queue,
+            &CanaryAction {
+                instance: "default".to_string(),
+                reference: "obs:123".to_string(),
+                backend: "obs".to_string(),
+                id: "1".to_string(),
+                fingerprint: "fp0".to_string(),
+            },
+            &acting,
+            &ruleset,
+            None,
+        )
+        .expect("a failed comment read names its cause");
+        assert!(
+            cause.starts_with("comment read failed: "),
+            "cause names the leg: {cause}"
+        );
+        assert!(
+            cause.contains("forge down"),
+            "cause names the error: {cause}"
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
