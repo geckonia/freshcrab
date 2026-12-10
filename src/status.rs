@@ -1,9 +1,14 @@
 //! The live unified status view (issue #40, component 4, from
 //! `sr-status.py`): open OBS submit requests and Gitea pull
 //! requests across all configured instances, declines first, with
-//! STALE checks on the OBS rows.
+//! STALE checks on the OBS rows. Below the live view, a
+//! held-filings section lists the testing-mode filings the
+//! submitter held for human review (testing-operation leaf 3):
+//! that section reads the queue store, never the forges, and is
+//! labelled store-read so it is never mistaken for live forge
+//! state.
 //!
-//! The view is live, never store-read: it searches the forges on
+//! The live section is live, never store-read: it searches the forges on
 //! every run, so a stale store cannot present an old request as
 //! open. The row cap keeps all declines and drops excess
 //! non-decline rows, announcing the cut (`N of M shown`) — the
@@ -25,6 +30,7 @@ use crate::discovery::{
     status_view, SourceHead, SourceListing, StaleState, StatusOpts, STATUS_DETAIL_DEADLINE_SECS,
 };
 use crate::notify::strip_newlines;
+use crate::queue::{PendingFiling, Queue, QueueEntry};
 use crate::review_queue::{
     enumerate_instances, instance_clients, target_package, Instance, InstanceScan,
 };
@@ -54,6 +60,8 @@ impl SourceHead for NoHeads {
 }
 
 /// Render the live status view over all configured instances.
+/// `queue_path` is the queue store the held-filings section reads
+/// (the top-level `--queue`, default `queue.json`).
 ///
 /// `packages` scopes the rows to those packages (by target
 /// package, both backends); `None` shows everything. `limit` is
@@ -125,9 +133,10 @@ pub fn run_status(
     geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
     packages: Option<&[String]>,
     limit: usize,
+    queue_path: &str,
 ) -> Result<String, String> {
     let scan = enumerate_instances().map_err(|e| format!("cannot enumerate instances: {e}"))?;
-    run_status_on(geectl_http, packages, limit, &scan)
+    run_status_on(geectl_http, packages, limit, &scan, queue_path)
 }
 
 /// Render the live status view over a pre-enumerated instance
@@ -141,6 +150,7 @@ pub fn run_status_on(
     packages: Option<&[String]>,
     limit: usize,
     scan: &InstanceScan,
+    queue_path: &str,
 ) -> Result<String, String> {
     run_status_on_with_search_deadline(
         geectl_http,
@@ -148,6 +158,7 @@ pub fn run_status_on(
         limit,
         scan,
         STATUS_SEARCH_DEADLINE_SECS,
+        queue_path,
     )
 }
 
@@ -160,6 +171,7 @@ pub fn run_status_on_with_search_deadline(
     limit: usize,
     scan: &InstanceScan,
     search_deadline_secs: u64,
+    queue_path: &str,
 ) -> Result<String, String> {
     for (alias, reason) in &scan.unscannable {
         eprintln!(
@@ -380,7 +392,130 @@ pub fn run_status_on_with_search_deadline(
             out.push_str(&format!("warning: {}\n", strip_newlines(warning)));
         }
     }
+    out.push_str(&held_filings_section(queue_path, packages));
     Ok(out)
+}
+
+/// The held-filings section: testing-mode filings the submitter
+/// held for human review, read from the queue store (never the
+/// forges). A held filing is an entry whose `testing` mark is set
+/// and whose pending filing is still recorded; a live filing
+/// (unmarked) never appears here, and a held filing whose filing
+/// was filed or dropped leaves the section with it.
+///
+/// The section renders whenever the store reads, with its count,
+/// so an empty store reads as "none held" instead of a missing
+/// section.
+/// `--packages` scopes the rows to those packages, like the live
+/// rows; the row cap does not apply here — held filings are the
+/// review surface, and the queue bounds them. The gate verdict is
+/// judged from the store alone (see `held_gate_verdict`): the
+/// submitter re-checks the live branch tree before filing, so a
+/// GREEN here is the stored stamp's verdict, not a live re-hash.
+///
+/// A store that cannot be read warns in the view (and on stderr)
+/// and the live view still renders: a broken store must not take
+/// the live view down with it.
+fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String {
+    let mut out = String::new();
+    let queue = match Queue::open_read(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("status: cannot read queue store {queue_path}: {e}");
+            out.push_str(&format!(
+                "warning: held filings unreadable: {} (store-read from {})\n",
+                strip_newlines(&e.to_string()),
+                strip_newlines(queue_path)
+            ));
+            return out;
+        }
+    };
+    let held: Vec<(&QueueEntry, &PendingFiling)> = queue
+        .entries()
+        .iter()
+        .filter(|entry| entry.testing)
+        .filter_map(|entry| entry.pending_filing.as_ref().map(|filing| (entry, filing)))
+        .filter(|(entry, _)| {
+            packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package))
+        })
+        .collect();
+    if held.is_empty() {
+        out.push_str(&format!(
+            "== held filings (store-read from {}): none held\n",
+            strip_newlines(queue_path)
+        ));
+        return out;
+    }
+    out.push_str(&format!(
+        "== held filings (store-read from {}): {} held\n",
+        strip_newlines(queue_path),
+        held.len()
+    ));
+    for (entry, filing) in held {
+        out.push_str(&format!("{}\n", held_row(entry, filing)));
+    }
+    out
+}
+
+/// The gate verdict for a held filing, judged from the store
+/// alone: the entry's gate stamp names the filing's tree and
+/// carries a GREEN build and a PASS review. GREEN means the stored
+/// stamp proves the tree; STALE means a stamp exists but does not
+/// prove this filing's tree (moved tree, or a missing build/review
+/// leg); "no stamp" means the entry carries no gate stamp at all.
+/// The stored legs are shared with the submitter
+/// (`QueueEntry::stored_stamp_proves_tree`): the live branch
+/// re-hash is the submitter's leg, not checked here — this section
+/// is store-read, and a GREEN here is the stored stamp's verdict.
+fn held_gate_verdict(entry: &QueueEntry, filing: &PendingFiling) -> &'static str {
+    if entry.gate_stamp.is_none() {
+        return "no stamp";
+    }
+    if entry.stored_stamp_proves_tree(filing) {
+        "GREEN"
+    } else {
+        "STALE"
+    }
+}
+
+/// One held filing, one line: package, kind, target, tree (first
+/// 12 hex), gate verdict, branch project, and the filing
+/// description's first line. Store-controlled fields render
+/// stripped, like the forge-controlled live rows: a newline in a
+/// description or project name would forge rows in the operator
+/// view.
+fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
+    let tree = filing.tree.get(..12).unwrap_or(&filing.tree);
+    // The branch project names the branch for OBS filings; a
+    // Gitea filing has no branch project, so the fork head label
+    // names the branch instead. A filing with neither renders the
+    // branch as unknown, never as an empty field.
+    let branch = if filing.source_project.is_empty() {
+        filing.gitea_head.as_deref().unwrap_or("—")
+    } else {
+        filing.source_project.as_str()
+    };
+    let description = filing
+        .description
+        .lines()
+        .next()
+        .map(strip_newlines)
+        .unwrap_or_default();
+    let description = if description.is_empty() {
+        String::new()
+    } else {
+        format!(" — {description}")
+    };
+    format!(
+        "{} {} {} tree {} gate {} branch {}{}",
+        strip_newlines(&entry.package),
+        strip_newlines(&filing.kind),
+        strip_newlines(&filing.target_project),
+        strip_newlines(tree),
+        held_gate_verdict(entry, filing),
+        strip_newlines(branch),
+        description
+    )
 }
 
 fn stale_string(stale: &StaleState) -> String {
@@ -394,8 +529,12 @@ fn stale_string(stale: &StaleState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dry_run::DryRun;
     use crate::http::FakeHttpClient;
+    use crate::queue::{DedupChecks, UpdateKind};
     use crate::review_queue::Instance;
+    use crate::target::Target;
+    use std::collections::BTreeMap;
 
     #[test]
     fn run_status_accepts_a_fake_http_client() {
@@ -407,7 +546,14 @@ mod tests {
             instances: Vec::new(),
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(FakeHttpClient::new()), None, 40, &scan).unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+        )
+        .unwrap();
         assert!(!view.is_empty());
     }
 
@@ -470,7 +616,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
         assert!(view.contains("11 row(s)"), "view was: {view}");
         assert!(
             !view.contains("(not fetched: detail budget reached)"),
@@ -501,11 +647,15 @@ mod tests {
             unscannable: Vec::new(),
         };
         let http = FakeHttpClient::new();
-        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
-        assert_eq!(view.lines().count(), 1, "view was: {view}");
+        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
+        assert_eq!(view.lines().count(), 2, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
+        );
+        assert!(
+            view.contains("== held filings (store-read from"),
+            "held-filings section missing; view was: {view}"
         );
     }
 
@@ -548,7 +698,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
         assert!(view.contains("2 row(s)"), "view was: {view}");
         assert!(
             view.contains("gitea:openSUSE/geectl#122"),
@@ -593,7 +743,14 @@ mod tests {
         let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
         let http =
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
-        let view = run_status_on(Arc::new(http), None, 40, &obs_only_scan(None, None)).unwrap();
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &obs_only_scan(None, None),
+            &missing_queue_path(),
+        )
+        .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(!view.contains("warning:"), "view was: {view}");
     }
@@ -608,6 +765,7 @@ mod tests {
             None,
             40,
             &obs_only_scan(None, Some("gitea credentials half-configured")),
+            &missing_queue_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -625,7 +783,14 @@ mod tests {
         // view must say so on stdout — a bare `0 row(s)` with
         // exit 0 would read as an empty view, not a failed leg.
         let http = FakeHttpClient::new();
-        let view = run_status_on(Arc::new(http), None, 40, &obs_only_scan(None, None)).unwrap();
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &obs_only_scan(None, None),
+            &missing_queue_path(),
+        )
+        .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: default obs search failed:"),
@@ -654,7 +819,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: default obs arm unavailable:"),
@@ -688,7 +853,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
         assert!(view.contains("1 row(s)"), "view was: {view}");
         // The title's newline is stripped, not rendered: the row
         // is one line carrying both halves.
@@ -731,7 +896,7 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on(Arc::new(http), None, 40, &scan).unwrap();
+        let view = run_status_on(Arc::new(http), None, 40, &scan, &missing_queue_path()).unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: gitea gitea skipped search items: 1"),
@@ -754,6 +919,7 @@ mod tests {
                 None,
                 Some("gitea credentials half-configured\ninjected line"),
             ),
+            &missing_queue_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -796,7 +962,15 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let view = run_status_on_with_search_deadline(Arc::new(http), None, 40, &scan, 1).unwrap();
+        let view = run_status_on_with_search_deadline(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            1,
+            &missing_queue_path(),
+        )
+        .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
             view.contains("warning: gitea gitea search failed:"),
@@ -811,5 +985,300 @@ mod tests {
         // of its value: a drifted literal would silently re-split
         // the two deadlines the doc claims are the same.
         assert_eq!(STATUS_SEARCH_DEADLINE_SECS, STATUS_DETAIL_DEADLINE_SECS);
+    }
+
+    fn live() -> DryRun {
+        DryRun::new(false)
+    }
+
+    /// A queue path no store exists at: the held section reads an
+    /// empty queue, so the live-view tests above keep asserting on
+    /// the live view alone. Unique per call so parallel tests never
+    /// share it.
+    fn missing_queue_path() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        format!(
+            "{}/freshcrab-status-test-queue-{}-{n}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )
+    }
+
+    fn gate_files() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "foo.spec".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+            (
+                "foo.changes".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+        ])
+    }
+
+    /// A stamped entry for `foo`: a GREEN gate stamp (build `obs`
+    /// + PASS review) over `gate_files`.
+    fn stamped_entry() -> QueueEntry {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(entry.record_gate_build("obs"));
+        assert!(entry.record_gate_review(&tree[..12], &"0123456789abcdef".repeat(4)));
+        entry
+    }
+
+    fn submit_filing(tree: String) -> PendingFiling {
+        PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:alice:branches:devel:languages:python".to_string(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "devel:languages:python".to_string(),
+            target_releaseproject: None,
+            description: "Update foo to 2.0".to_string(),
+            changes_entry: "- Update to 2.0".to_string(),
+            cves: Vec::new(),
+            tree,
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+        }
+    }
+
+    /// Add `entry` to `queue`, record `filing` for it, and mark it
+    /// a testing entry, like the dispatcher + submitter do in a
+    /// testing run. Returns the filing's tree.
+    fn add_held(queue: &mut Queue, entry: QueueEntry, filing: PendingFiling) -> String {
+        let package = entry.package.clone();
+        let tree = filing.tree.clone();
+        queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        queue
+            .record_pending_filing(&package, filing, &live())
+            .unwrap();
+        queue.mark_testing_for(&package, "", &live()).unwrap();
+        tree
+    }
+
+    /// A canned store holding one GREEN held filing for `foo`,
+    /// saved to `path`. Returns the filing's tree.
+    fn store_with_held_foo(path: &str) -> String {
+        let mut queue = Queue::open(path).unwrap();
+        let entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let tree = add_held(&mut queue, entry, submit_filing(tree));
+        queue.save(&live()).unwrap();
+        drop(queue);
+        tree
+    }
+
+    fn empty_scan() -> InstanceScan {
+        InstanceScan {
+            instances: Vec::new(),
+            unscannable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn held_filings_section_lists_a_green_filing() {
+        // The section pins against a canned store: one GREEN held
+        // filing for foo, one live (unmarked) filing for bar, and
+        // one testing-marked entry with no filing for baz. Only
+        // foo is held, so only foo renders.
+        let path = missing_queue_path();
+        let tree = store_with_held_foo(&path);
+        let mut queue = Queue::open(&path).unwrap();
+        let bar = QueueEntry::new(
+            "bar",
+            "1.0",
+            "1.1",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        queue.add(bar, DedupChecks::none(), &live()).unwrap();
+        let mut bar_filing = submit_filing(tree.clone());
+        bar_filing.source_packages = vec!["bar".to_string()];
+        queue
+            .record_pending_filing("bar", bar_filing, &live())
+            .unwrap();
+        let baz = QueueEntry::new(
+            "baz",
+            "1.0",
+            "1.1",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        queue.add(baz, DedupChecks::none(), &live()).unwrap();
+        queue.mark_testing_for("baz", "", &live()).unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!("== held filings (store-read from {path}): 1 held")),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "foo submit devel:languages:python tree {} gate GREEN branch home:alice:branches:devel:languages:python — Update foo to 2.0",
+                &tree[..12]
+            )),
+            "view was: {view}"
+        );
+        assert!(!view.contains("bar submit"), "view was: {view}");
+        assert!(!view.contains("baz"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_marks_a_moved_tree_stale_and_a_missing_stamp() {
+        // A filing whose tree the stamp does not name is STALE; an
+        // entry with a filing and a testing mark but no stamp at
+        // all reads "no stamp".
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let entry = stamped_entry();
+        let mut stale_filing = submit_filing("0".repeat(64));
+        stale_filing.source_packages = vec!["foo".to_string()];
+        add_held(&mut queue, entry, stale_filing);
+        let unstamped = QueueEntry::new(
+            "bar",
+            "1.0",
+            "1.1",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let mut bar_filing = submit_filing("a".repeat(64));
+        bar_filing.source_packages = vec!["bar".to_string()];
+        bar_filing.target_project = "devel:bar".to_string();
+        bar_filing.description = "Update bar to 1.1".to_string();
+        add_held(&mut queue, unstamped, bar_filing);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("== held filings (store-read from"),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("foo submit devel:languages:python tree 000000000000 gate STALE"),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("bar submit devel:bar tree aaaaaaaaaaaa gate no stamp"),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_respects_the_packages_filter() {
+        // `--packages` scopes the held rows like the live rows.
+        let path = missing_queue_path();
+        let tree = store_with_held_foo(&path);
+        let mut queue = Queue::open(&path).unwrap();
+        let mut bar_entry = stamped_entry();
+        bar_entry.package = "bar".to_string();
+        let mut bar_filing = submit_filing(tree.clone());
+        bar_filing.source_packages = vec!["bar".to_string()];
+        bar_filing.description = "Update bar to 1.1".to_string();
+        add_held(&mut queue, bar_entry, bar_filing);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&["bar".to_string()]),
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("== held filings (store-read from"),
+            "view was: {view}"
+        );
+        assert!(view.contains("bar submit"), "view was: {view}");
+        assert!(!view.contains("foo submit"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_strips_hostile_description() {
+        // A newline in a store-controlled description must not
+        // forge a row: the row renders the description's first
+        // line only, on one line, and the second line appears
+        // nowhere in the view.
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let mut filing = submit_filing(tree);
+        filing.description = "line1\nline2".to_string();
+        add_held(&mut queue, entry, filing);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        let row_lines: Vec<&str> = view.lines().filter(|line| line.contains("line1")).collect();
+        assert_eq!(row_lines.len(), 1, "view was: {view}");
+        assert!(row_lines[0].ends_with("— line1"), "view was: {view}");
+        assert!(!view.contains("line2"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_warns_on_unreadable_store() {
+        // A corrupt store warns in the view and the live view
+        // still renders: a broken store must not take the live
+        // view down with it.
+        let path = missing_queue_path();
+        std::fs::write(&path, "not json").unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+        )
+        .unwrap();
+        assert!(view.contains("no scannable instances"), "view was: {view}");
+        assert!(
+            view.contains("warning: held filings unreadable:"),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

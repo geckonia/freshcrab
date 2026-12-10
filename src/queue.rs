@@ -1084,6 +1084,32 @@ impl QueueEntry {
             .collect()
     }
 
+    /// The stored legs of the submitter's exact-tree check
+    /// (`stamp_proves_tree`): the entry's gate stamp exists, names
+    /// the filing's tree, and carries a GREEN build and a PASS
+    /// review. The live branch re-hash is NOT checked here — it is
+    /// the submitter's leg, read through the gateway. The
+    /// held-filings listing on `status` shares this check (it is
+    /// store-read and cannot check the live leg), so the two
+    /// verdicts cannot drift apart: a leg added here reaches both.
+    pub fn stored_stamp_proves_tree(&self, filing: &PendingFiling) -> bool {
+        let Some(stamp) = self.gate_stamp.as_ref() else {
+            return false;
+        };
+        if stamp.tree != filing.tree {
+            return false;
+        }
+        let build_green = stamp
+            .build
+            .as_ref()
+            .is_some_and(|build| GateBuild::is_valid_kind(&build.kind));
+        let review_pass = stamp
+            .review
+            .as_ref()
+            .is_some_and(|review| review.verdict == "PASS");
+        build_green && review_pass
+    }
+
     /// Record a GREEN run's tree (gate.sh `stamp()`): the files the
     /// run judged, with `_link` and `_service:*` dropped (they are
     /// not part of the tree). Returns false — and stamps nothing —
@@ -1620,7 +1646,34 @@ impl Queue {
                 "cannot lock queue file {path} (another writer holds it?): {e}"
             ))
         })?;
-        let mut queue = Queue {
+        let mut queue = Self::empty(path, Some(lock_file));
+        if Path::new(path).exists() {
+            queue.load()?;
+        }
+        Ok(queue)
+    }
+
+    /// Open the queue at `path` read-only: no lock is taken and no
+    /// lock file is created, so a read never blocks or fails behind
+    /// a running daemon holding the writer lock. A missing file is
+    /// an empty queue, like `open`. The returned queue must never
+    /// be saved: it holds no lock, so a save would race a writer's
+    /// read-modify-write. The held-filings listing on `status` is
+    /// the reader: the live view stays readable while the daemon
+    /// runs.
+    pub fn open_read(path: &str) -> Result<Self, QueueError> {
+        let mut queue = Self::empty(path, None);
+        if Path::new(path).exists() {
+            queue.load()?;
+        }
+        Ok(queue)
+    }
+
+    /// A queue at `path` with nothing loaded yet and the given lock
+    /// file: `Some` for a writer (`open`), `None` for a read-only
+    /// open (`open_read`).
+    fn empty(path: &str, lock_file: Option<std::fs::File>) -> Self {
+        Queue {
             path: path.to_string(),
             entries: Vec::new(),
             reviews: Vec::new(),
@@ -1633,13 +1686,9 @@ impl Queue {
             cleanup_hygiene_first_seen: BTreeMap::new(),
             llm_backend_outage: None,
             llm_outage_packages: std::collections::HashSet::new(),
-            lock_file: Some(lock_file),
+            lock_file,
             notifier: Notifier::disabled(),
-        };
-        if Path::new(path).exists() {
-            queue.load()?;
         }
-        Ok(queue)
     }
 
     /// The notification sink attached to this store.
@@ -1710,6 +1759,14 @@ impl Queue {
     /// terminal pruning, like the skill's prune keeps a FIXABLE stamp
     /// while it may hold the forward.
     pub fn save(&self, dry_run: &DryRun) -> Result<(), QueueError> {
+        // A read-only queue (`open_read`) holds no lock: refusing
+        // the save keeps a read from racing a writer's
+        // read-modify-write.
+        if self.lock_file.is_none() {
+            return Err(QueueError(
+                "cannot save a read-only queue: open_read takes no lock".to_string(),
+            ));
+        }
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
             return Ok(());
         }
@@ -4118,6 +4175,44 @@ mod tests {
         assert_eq!(foo.factory_version, "1.9");
         assert_eq!(foo.upstream_version, "2.0");
         assert_eq!(q2.find("bar").unwrap().status, "blocked");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_read_reads_behind_the_writer_lock() {
+        // A read-only open takes no lock: it reads the file while
+        // the writer still holds the flock, and it creates no
+        // `.lock` file of its own. A missing file is an empty
+        // queue, like `open`.
+        let path = tmp_path();
+        let missing_path = format!("{path}-missing");
+        let missing = Queue::open_read(&missing_path).unwrap();
+        assert!(missing.entries().is_empty());
+        assert!(!std::path::Path::new(&format!("{missing_path}.lock")).exists());
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        // The writer still holds the lock here: a second `open`
+        // would fail, but the read-only open succeeds.
+        let reader = Queue::open_read(&path).unwrap();
+        assert_eq!(reader.entries().len(), 1);
+        assert_eq!(reader.find("foo").unwrap().status, "pending");
+        // A read-only queue holds no lock, so its save is refused:
+        // a save would race the writer's read-modify-write.
+        assert!(reader.save(&live()).is_err());
+        drop(q);
         let _ = fs::remove_file(&path);
     }
 

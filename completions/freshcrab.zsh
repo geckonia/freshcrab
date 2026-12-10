@@ -173,7 +173,7 @@ _freshcrab_commands() {
     local commands; commands=(
 'hygiene:run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce' \
 'daemon:run the daemon loop\: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent' \
-'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows' \
+'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the held-filings section read from the queue store (testing-mode filings held for human review)' \
 'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)' \
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
 'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
@@ -207,7 +207,7 @@ _freshcrab__subcmd__help_commands() {
     local commands; commands=(
 'hygiene:run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce' \
 'daemon:run the daemon loop\: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent' \
-'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows' \
+'status:print the live unified status view\: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the held-filings section read from the queue store (testing-mode filings held for human review)' \
 'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)' \
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
 'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
