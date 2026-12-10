@@ -104,10 +104,10 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (heartbeat)
 _arguments "${_arguments_options[@]}" : \
-'--step=[the pipeline step reached (branch, bump, build, validate, file; review stages use their stage names)]:step:_default' \
+'--step=[the pipeline step reached\: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records]:step:_default' \
 '--branch-project=[the branch project the worker resolved]:project:_default' \
 '--gate-stamp-tree=[the gate-stamp tree key for the tree under work]:tree:_default' \
-'--instance=[the instance the reference lives on (review records only)\: the reference carries no host, so the same ref on two instances is two records — without this, an ambiguous reference is refused]:instance:_default' \
+'--instance=[the instance the item lives on\: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused]:instance:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
 '--pending-filing[a filing is pending for this item]' \
 '-h[Print help]' \

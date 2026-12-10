@@ -10,7 +10,7 @@ report progress on a locked queue item: the live executor calls this per step (a
 .SH OPTIONS
 .TP
 \fB\-\-step\fR \fI<step>\fR
-the pipeline step reached (branch, bump, build, validate, file; review stages use their stage names)
+the pipeline step reached: branch, bump, build, validate, file for updater entries; comment, request\-changes, accept, follow\-up for review records
 .TP
 \fB\-\-branch\-project\fR \fI<project>\fR
 the branch project the worker resolved
@@ -25,7 +25,7 @@ the gate\-stamp tree key for the tree under work
 a filing is pending for this item
 .TP
 \fB\-\-instance\fR \fI<instance>\fR
-the instance the reference lives on (review records only): the reference carries no host, so the same ref on two instances is two records — without this, an ambiguous reference is refused
+the instance the item lives on: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
