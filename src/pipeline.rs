@@ -269,7 +269,9 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
 
 /// Choose the Gitea client for the maintenance Gitea arm from an
 /// instance scan: the pool host named in config when it is set and
-/// buildable, else the one instance whose Gitea client builds.
+/// buildable (matched case-insensitively: a miscased name still
+/// selects the instance, since config validation only rejects
+/// whitespace), else the one instance whose Gitea client builds.
 /// Logged loudly, because the choice is silent otherwise: a run
 /// that files a Gitea maintenance pull request must say which
 /// instance it files to. None when no instance carries buildable
@@ -315,7 +317,7 @@ fn select_maintenance_gitea_client<'a>(
     if let Some(name) = pool_host.filter(|name| !name.is_empty()) {
         if let Some((instance, gitea)) = buildable
             .into_iter()
-            .find(|(instance, _)| instance.alias == name)
+            .find(|(instance, _)| instance.alias.eq_ignore_ascii_case(name))
         {
             eprintln!(
                 "maintenance Gitea client: using pool host {} ({})",
@@ -324,7 +326,7 @@ fn select_maintenance_gitea_client<'a>(
             );
             return Some((instance.alias.clone(), gitea));
         }
-        match scan.instances.iter().find(|instance| instance.alias == name) {
+        match scan.instances.iter().find(|instance| instance.alias.eq_ignore_ascii_case(name)) {
             None => eprintln!(
                 "maintenance Gitea client: pool host {} matches no configured instance; the maintenance Gitea arm is unavailable",
                 strip_newlines(name)
@@ -4964,6 +4966,25 @@ mod discovery_tests {
         };
         let (alias, client) = select_maintenance_gitea_client(&scan, &http, Some("other"))
             .expect("named pool host is buildable");
+        assert_eq!(alias, "other");
+        assert_eq!(client.base_url(), "https://gitea.example.com");
+    }
+
+    #[test]
+    fn maintenance_gitea_client_matches_the_pool_host_case_insensitively() {
+        // A miscased maintenance_gitea_host still selects the
+        // instance: the alias match is case-insensitive, since
+        // config validation only rejects whitespace.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![
+                gitea_instance("default", "https://src.opensuse.org"),
+                gitea_instance("other", "https://gitea.example.com"),
+            ],
+            unscannable: Vec::new(),
+        };
+        let (alias, client) = select_maintenance_gitea_client(&scan, &http, Some("OTHER"))
+            .expect("miscased pool host still matches the instance");
         assert_eq!(alias, "other");
         assert_eq!(client.base_url(), "https://gitea.example.com");
     }
