@@ -82,13 +82,14 @@ forge and run no timed or threshold cleanup.
 # `gitlab` take an instance; the GitHub label is the host
 # (`github.com` by default, an Enterprise host otherwise) and the
 # GitLab label is the host (`gitlab.com` by default). Any number
-# of GitHub and GitLab hosts per deployment: each host polls with
-# its own token. Discovery reads the first GitHub host and the first
-# GitLab host only. A label never contains a colon, so an
+# of GitHub and GitLab hosts per deployment: each host has its own
+# token (`GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`), and
+# discovery reads one source per forge, from the first configured
+# entry for it. A label never contains a colon, so an
 # instance whose URL carries a port is addressed by its geectl
 # alias, or by a bare entry. Empty (the default) polls no forge; a
-# newly listed forge is picked up on the next poll cycle, no
-# restart.
+# newly listed forge or instance is picked up on the next poll
+# cycle, no restart.
 forges:
   - obs:api.opensuse.org
   - gitea:src.opensuse.org
@@ -115,8 +116,19 @@ bugzilla_assignees:
 # no repos polls nothing. Each entry is validated at load; an
 # entry that is not `owner/repo` fails the config. GitLab needs no
 # list: it polls the instance-wide open merge request list.
+# One shared list for every GitHub host: there are no per-host
+# lists, and a `github_repos_<HOST>` key is unknown — config load
+# rejects unknown top-level keys. The GitHub source polls the
+# first `github` forges entry on its host over this list; entries
+# are validated at load and duplicates dropped first-seen wins.
 github_repos:
   - geckonia/freshcrab
+
+# Maintenance writes go through one Gitea instance, and no config
+# key picks it: pool-host selection is not implemented. The
+# maintenance client uses the single buildable Gitea instance and
+# refuses with a named log when there is none or more than one,
+# rather than guessing.
 
 # The cleanup timer interval in hours. 168 (the default) runs it
 # weekly; 0 disables the timer; the threshold trigger still works.
