@@ -221,6 +221,10 @@ enum FileOutcome {
     /// The server refused transiently: keep the filing, retry after
     /// an hour.
     Retryable { reason: String },
+    /// The entry is held by another executor: skip without touching
+    /// the filing, the lock, or any backoff — the owner rebuilds
+    /// the filing when its worker hands one over.
+    Skipped { reason: String },
     /// Authentication failed: stop the whole run.
     AuthFailed { forge: &'static str },
 }
@@ -424,6 +428,25 @@ fn run_direct_filings(
                     forward: false,
                 });
             }
+            FileOutcome::Skipped { reason } => {
+                // A lock held by another executor means a
+                // concurrent run owns the item: skip without
+                // recording anything — no backoff, no lock touch.
+                // Recording a backoff here would drop the owner's
+                // lock (`record_pending_filing_for` clears it) and
+                // delay the owner's fresh filing by the retry
+                // hour; the owner rebuilds the filing when its
+                // worker hands one over.
+                eprintln!("submitter: skipping the filing for {package}: {reason}");
+                report.direct_skipped += 1;
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: package.clone(),
+                    outcome: "skipped".to_string(),
+                    reason,
+                    sr_id: None,
+                    forward: false,
+                });
+            }
             FileOutcome::Retryable { reason } => {
                 eprintln!("submitter: deferring the filing for {package}: {reason}");
                 let until = (now_unix() + RETRY_DELAY_SECS).to_string();
@@ -525,9 +548,12 @@ fn malformed_filing_reason(entry: &QueueEntry, filing: &PendingFiling) -> Option
 /// `mark_filed` on success.
 fn filing_intent(package: &str, filing: &PendingFiling) -> String {
     match filing.kind.as_str() {
+        "submit" => format!("file SR for {package}"),
         "maintenance-obs" => format!("file maintenance incident for {package}"),
         "maintenance-gitea" => format!("file maintenance pull request for {package}"),
-        _ => format!("file SR for {package}"),
+        // An unknown kind is not a submit: name it, so a crash
+        // recovery reads what was actually attempted.
+        other => format!("file {other} for {package}"),
     }
 }
 
@@ -620,8 +646,10 @@ fn file_pending_filing(
     // POST then leaves a parked entry the next run escalates
     // instead of re-filing (see `Queue::reclaim_stale`). A lock
     // the submitter cannot take means the entry is held
-    // elsewhere: the filing waits an hour for the retry, never
-    // files without the intent.
+    // elsewhere: skip it without recording anything — the owner
+    // rebuilds the filing when its worker hands one over, and a
+    // recorded backoff would drop the owner's lock. The filing
+    // never goes out without the intent.
     if let Err(err) = queue.lock_entry_for(
         &entry.package,
         &entry.instance,
@@ -629,7 +657,7 @@ fn file_pending_filing(
         now_unix(),
         dry_run,
     ) {
-        return FileOutcome::Retryable {
+        return FileOutcome::Skipped {
             reason: format!("cannot take the filing lock for {}: {err}", entry.package),
         };
     }
@@ -3179,6 +3207,9 @@ mod tests {
             filing_intent("foo", &maintenance_gitea_filing("a".repeat(64))),
             "file maintenance pull request for foo"
         );
+        let mut unknown = submit_filing("a".repeat(64));
+        unknown.kind = "frobnicate".to_string();
+        assert_eq!(filing_intent("foo", &unknown), "file frobnicate for foo");
     }
 
     #[test]
@@ -3256,10 +3287,10 @@ mod tests {
     fn submitter_skips_filing_when_lock_held() {
         // The entry is held by a worker: the submitter cannot
         // take the filing lock, so it never files without the
-        // durable intent — the filing waits for the retry instead.
-        // (The retry backoff recording releases the holder's lock:
-        // pre-existing Retryable-arm behavior, the worker re-locks
-        // when it records its fresh filing.)
+        // durable intent — and it records nothing for the skip:
+        // no backoff, no lock touch. The owner's lock stays, so
+        // no concurrent dispatcher assigns the entry twice, and
+        // the owner's fresh filing inherits no hour-long wait.
         let dry = live();
         let mut queue = test_queue();
         let tree = add_stamped_entry(&mut queue);
@@ -3286,7 +3317,38 @@ mod tests {
         let entry = queue.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert!(entry.pending_filing.is_some());
-        assert!(entry.lock.is_none());
+        assert_eq!(
+            entry.lock.as_ref().map(|lock| lock.locked_by.as_str()),
+            Some("worker-1"),
+            "the skip leaves the owner's lock alone"
+        );
+        assert!(
+            entry
+                .pending_filing
+                .as_ref()
+                .is_some_and(|filing| filing.retry_after.is_none()),
+            "the skip records no backoff"
+        );
+        // The owner rebuilds the filing when its worker hands one
+        // over — and the rebuild inherits no wait from the skip.
+        // (Recording the fresh filing clears the lock: the
+        // dispatcher's assignment marker is released by the
+        // handoff, not re-taken by the record.)
+        queue
+            .record_pending_filing("foo", submit_filing("a".repeat(64)), &dry)
+            .expect("owner records its fresh filing");
+        let entry = queue.find("foo").unwrap();
+        assert!(
+            entry
+                .pending_filing
+                .as_ref()
+                .is_some_and(|filing| filing.retry_after.is_none()),
+            "the owner's fresh filing waits for nothing the skip recorded"
+        );
+        assert!(
+            entry.lock.is_none(),
+            "recording the fresh filing clears the lock"
+        );
     }
 
     #[test]
