@@ -4901,7 +4901,7 @@ mod tests {
         queue
             .heartbeat_entry(
                 "foo",
-                Some("build".to_string()),
+                Some("validate".to_string()),
                 HandoffProgress::default(),
                 1000,
                 &live,
@@ -4931,7 +4931,7 @@ mod tests {
             .escalation_reason
             .as_ref()
             .unwrap()
-            .contains("frozen at step 'build'"));
+            .contains("frozen at step 'validate'"));
         assert!(entry.lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

@@ -107,7 +107,17 @@ pub const RECLAIM_AFTER_SECS: u64 = 60 * 60;
 /// daemon reclaims a lock after 1 hour — but staleness is judged by
 /// progress, not wall-clock: an item whose worker reported progress
 /// recently is working, not stuck, however long it has held the
-/// lock (a long OBS build is working, not stuck). A lock whose
+/// lock (a long OBS build is working, not stuck). Content silence
+/// is the same judgment on content instead of liveness: a lock
+/// heartbeating with content unchanged for the reclaim window
+/// escalates for human judgment — except while an updater entry
+/// waits on the build step, which reports once when the OBS
+/// build is submitted and has no content to report until the
+/// build finishes (see `ItemLock::content_silent_updater`).
+/// The exemption is updater-only: a review record never
+/// legitimately waits on a build, so a review lock recorded
+/// at the build step escalates like any other frozen step.
+/// A lock whose
 /// worker recorded a mutating action intent is never auto-reclaimed
 /// into the queue: reclaim parks it for manual handling instead
 /// (see `Queue::reclaim_stale`). A lock also carries the content
@@ -252,9 +262,33 @@ impl ItemLock {
     /// changed for the full reclaim window. A stale lock is not
     /// content-silent — reclaim owns it — and a lock whose content
     /// advanced recently is working, not stuck, however long the
-    /// step runs.
+    /// step runs. The recorded step is not exempt here: a lock
+    /// frozen at the build step is content-silent under this
+    /// predicate — the build wait is a legitimate wait only for
+    /// an updater entry, never for a review record, so the
+    /// exemption lives in `content_silent_updater`, not in this
+    /// shared predicate (a review lock recorded at the build
+    /// step, which the global heartbeat step validation
+    /// accepts, must not evade escalation). The watchdog for a
+    /// build waiter that died is liveness, not content: its
+    /// heartbeats stop, the lock goes stale, reclaim owns it.
     pub fn content_silent(&self, now: u64) -> bool {
         !self.is_stale(now) && now.saturating_sub(self.progress_at_secs()) >= RECLAIM_AFTER_SECS
+    }
+
+    /// True when an updater entry's lock is alive but not
+    /// advancing, with the build wait exempted: the build is
+    /// reported once when the OBS build is submitted and the
+    /// worker has no content to report until it finishes, so a
+    /// healthy build longer than the window is working, not
+    /// stuck. Updater-only: review stages never legitimately
+    /// wait on a build, so review records read the shared
+    /// `content_silent` without the exemption.
+    pub fn content_silent_updater(&self, now: u64) -> bool {
+        if self.step.as_deref() == Some("build") {
+            return false;
+        }
+        self.content_silent(now)
     }
 
     /// The escalation reason for a lock whose content has not
@@ -3367,7 +3401,10 @@ impl Queue {
     /// reports, an executor heartbeating on a timer — escalates
     /// for human judgment with the frozen step and refs in the
     /// reason, and never auto-reclaims (auto-reclaim would break
-    /// the long-build rule). Runs alongside `reclaim_stale` in
+    /// the long-build rule). A lock waiting on the build step is
+    /// never content-silent (see `ItemLock::content_silent_updater`), so
+    /// a healthy build longer than the window never escalates.
+    /// Runs alongside `reclaim_stale` in
     /// the daemon cycle, before the `in_progress` reset (see
     /// `Dispatcher::dispatch`): the reset drops locks, so
     /// escalating after it would see nothing. Only `in_progress`
@@ -3386,7 +3423,7 @@ impl Queue {
             .filter_map(|e| {
                 e.lock
                     .as_ref()
-                    .filter(|lock| lock.content_silent(now))
+                    .filter(|lock| lock.content_silent_updater(now))
                     .map(|lock| {
                         (
                             e.package.clone(),
@@ -8605,11 +8642,29 @@ mod tests {
         // owns it, not the escalation.
         let lock = ItemLock::new("worker-1", 1000);
         assert!(!lock.content_silent(1000 + WORKER_LIMIT_SECS));
-        // Content advanced recently: working, not stuck.
+        // Content advanced recently, at a non-build step:
+        // working, not stuck.
         let mut lock = ItemLock::new("worker-1", 1000);
-        lock.report_content(Some("build".to_string()), HandoffProgress::default(), 4000);
+        lock.report_content(
+            Some("validate".to_string()),
+            HandoffProgress::default(),
+            4000,
+        );
         lock.heartbeat(4600);
         assert!(!lock.content_silent(4600));
+        // Waiting on the build step: the build is reported once
+        // at submission and the worker has no content to report
+        // until it finishes, so a healthy build heartbeating
+        // past the window — past two windows here — is working,
+        // not stuck — for an updater entry. The shared
+        // predicate has no exemption: a review lock recorded at
+        // the build step is content-silent, so it escalates
+        // instead of evading forever.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.report_content(Some("build".to_string()), HandoffProgress::default(), 1000);
+        lock.heartbeat(10000);
+        assert!(!lock.content_silent_updater(10000));
+        assert!(lock.content_silent(10000));
     }
 
     #[test]
@@ -8659,7 +8714,7 @@ mod tests {
             .unwrap();
         q.heartbeat_entry(
             "foo",
-            Some("build".to_string()),
+            Some("validate".to_string()),
             HandoffProgress {
                 branch_project: Some("home:foo:branches:bar".to_string()),
                 gate_stamp_tree: Some("deadbeef".to_string()),
@@ -8676,7 +8731,7 @@ mod tests {
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
         let reason = entry.escalation_reason.as_ref().unwrap();
-        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(reason.contains("frozen at step 'validate'"), "{reason}");
         assert!(
             reason.contains("unreconciled action intent: file SR 1401757 for foo"),
             "{reason}"
@@ -8697,7 +8752,7 @@ mod tests {
         // alive for the full reclaim window, never advancing.
         q.heartbeat_entry(
             "foo",
-            Some("build".to_string()),
+            Some("validate".to_string()),
             HandoffProgress {
                 branch_project: Some("home:foo:branches:bar".to_string()),
                 gate_stamp_tree: Some("deadbeef".to_string()),
@@ -8714,7 +8769,7 @@ mod tests {
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
         let reason = entry.escalation_reason.as_ref().unwrap();
-        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(reason.contains("frozen at step 'validate'"), "{reason}");
         assert!(
             reason.contains("branch project home:foo:branches:bar"),
             "{reason}"
@@ -8726,17 +8781,51 @@ mod tests {
     }
 
     #[test]
+    fn content_silence_skips_healthy_long_build() {
+        // A healthy OBS build longer than the reclaim window:
+        // the build step is reported once at submission, then
+        // bare heartbeats past two windows — working, not
+        // stuck, so nothing escalates and the lock survives.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.heartbeat_entry(
+            "foo",
+            Some("build".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:foo:branches:bar".to_string()),
+                gate_stamp_tree: Some("deadbeef".to_string()),
+                pending_filing: false,
+            },
+            1000,
+            &live(),
+        )
+        .unwrap();
+        q.heartbeat_entry("foo", None, HandoffProgress::default(), 10000, &live())
+            .unwrap();
+        let escalated = q.escalate_content_silence(10000, &live()).unwrap();
+        assert_eq!(escalated, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn content_silence_skips_lock_with_advancing_content() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
         q.set_status("foo", "in_progress", &live()).unwrap();
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
-        // Content advanced at 4000: 600s old at 4600, inside the
-        // window — working, not stuck.
+        // Content advanced at 4000, at a non-build step: 600s
+        // old at 4600, inside the window — working, not stuck.
         q.heartbeat_entry(
             "foo",
-            Some("build".to_string()),
+            Some("validate".to_string()),
             HandoffProgress::default(),
             4000,
             &live(),

@@ -81,7 +81,9 @@ another worker redoes it.
 - Report at least every 10 minutes inside a long step, even when
   nothing new exists to report — a step that never reports reads
   as a hung worker, and content that never advances escalates for
-  human judgment. The daemon never auto-reclaims on content
+  human judgment, except while an updater waits on a build: the
+  build step is reported once at submission and a long OBS build
+  is working, not stuck. The daemon never auto-reclaims on content
   silence alone.
 - A failed report fails the step: if the lock is gone (reclaimed
   mid-run, or never taken), stop and escalate instead of working
