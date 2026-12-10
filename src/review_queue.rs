@@ -8890,13 +8890,6 @@ impl ActionBudget {
         budget
     }
 
-    /// The canary size: the first that many actions of a kind per
-    /// UTC day are the canary (gap 9 leaf 3 verifies them before
-    /// the kind continues to its cap).
-    pub fn canary_size(&self) -> usize {
-        self.canary_size
-    }
-
     /// Today's actions from the queue's history, with the record
     /// they landed on, the record's position in the queue, and
     /// the action's position in that record's history: the shared
@@ -8955,7 +8948,7 @@ impl ActionBudget {
     /// count comes from the queue's action history, like the
     /// per-day cap, over live arms only once the run installed
     /// them.
-    pub fn canary_outstanding(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
+    pub(crate) fn canary_outstanding(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
         if self.canary_size == 0 {
             return false;
         }
@@ -8972,7 +8965,7 @@ impl ActionBudget {
     /// count cannot pass the canary unverified either: the arms
     /// never record an adoption while the kind's canary is
     /// pending, so the only way past it is a verified spend.
-    pub fn canary_pending(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
+    pub(crate) fn canary_pending(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
         // One history read, not two: the candidates are the
         // canary exactly when `canary_size` of them landed
         // today, so the outstanding check and the action list
@@ -9006,7 +8999,7 @@ impl ActionBudget {
     /// every canary action it holds landed cleanly, false when
     /// any failed. The stage sets it from its own verification
     /// pass, per arm; a fresh budget starts unverified.
-    pub fn set_canary_verified(
+    pub(crate) fn set_canary_verified(
         &self,
         kind: ReviewActionKind,
         instance: &str,
@@ -9084,7 +9077,11 @@ impl ActionBudget {
     /// closest the history carries to landing order — never by
     /// the reference string. Empty when the canary size is zero
     /// or no action of the kind landed today.
-    pub fn canary_actions(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> Vec<CanaryAction> {
+    pub(crate) fn canary_actions(
+        &self,
+        kind: ReviewActionKind,
+        queue: &ReviewQueue,
+    ) -> Vec<CanaryAction> {
         self.take_canary_actions(self.canary_candidates(kind, queue))
     }
 
@@ -9338,7 +9335,7 @@ impl Default for ActionBudget {
 /// fingerprint recomputed from the record's current snapshot is
 /// the write-time content moved on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CanaryAction {
+pub(crate) struct CanaryAction {
     pub instance: String,
     pub reference: String,
     pub backend: String,
@@ -32038,7 +32035,8 @@ mod tests {
         // a configured comment run cap of 1 binds after one
         // spend while request-changes room remains, a configured
         // comment day cap of 1 binds on one comment today, and
-        // the configured canary size is carried on the budget.
+        // the configured canary of two fills on the second
+        // comment today.
         let config = Config {
             max_comment_actions_per_run: 1,
             max_comment_actions_per_day: 1,
@@ -32046,7 +32044,6 @@ mod tests {
             ..Config::default()
         };
         let budget = ActionBudget::from_config(&config);
-        assert_eq!(budget.canary_size(), 2);
         let path = tmp_path("budget-from-config-day");
         let live_run = live();
         let now = crate::queue::now_unix();
@@ -32065,6 +32062,12 @@ mod tests {
         // One comment today already spent the configured day cap.
         assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
         assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        // The configured canary size is carried on the budget:
+        // one comment today leaves the canary of two unfilled,
+        // a second fills it.
+        assert!(!budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        assert!(queue.record_action("default", "obs:123", "comment", "c1", "fpc1"));
+        assert!(budget.canary_outstanding(ReviewActionKind::Comment, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         // The run cap binds the same way on an empty history.
@@ -32077,9 +32080,29 @@ mod tests {
         assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
-        // The default budget carries the current constants.
+        // The default budget carries the current constants: its
+        // canary is three — two comments today leave it
+        // unfilled, a third fills it.
         let budget = ActionBudget::for_tests();
-        assert_eq!(budget.canary_size(), 3);
+        let path = tmp_path("budget-from-config-canary");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.save(&live_run).unwrap();
+        for i in 0..2 {
+            assert!(queue.record_action(
+                "default",
+                "obs:123",
+                "comment",
+                &format!("c{i}"),
+                &format!("fp{i}")
+            ));
+        }
+        assert!(!budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        assert!(queue.record_action("default", "obs:123", "comment", "c2", "fp2"));
+        assert!(budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
