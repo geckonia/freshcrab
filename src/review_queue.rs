@@ -8915,16 +8915,22 @@ impl ActionBudget {
     }
 
     /// True when the kind's canary is outstanding this UTC day:
-    /// exactly the first `canary_size` actions of the kind on
+    /// at least the first `canary_size` actions of the kind on
     /// live arms landed today, so the kind pauses until a run
-    /// verifies them. A retired arm's action never consumes the
-    /// canary slot: the window is chosen over live actions, so
-    /// the live arm's first action is the canary. Once the kind
-    /// acts past the canary the gate is open for the rest of the
-    /// day: verification is once per day, not every run, so a
+    /// verifies them. At least, not exactly: a count above the
+    /// canary — the config shrank it after the actions landed,
+    /// or the history predates the canary — is outstanding too,
+    /// so a kind that already passed its canary unverified still
+    /// pauses until the first actions verify. A retired arm's
+    /// action never consumes the canary slot: the window is
+    /// chosen over live actions, so the live arm's first action
+    /// is the canary. Once the kind acts past the canary the
+    /// gate re-arms on the next run: verification past the
+    /// canary is once per run, not once per day, so every run
+    /// re-reads the first actions before acting further — a
     /// canary record's lifecycle after it verifies (merge, close)
-    /// never re-pauses the kind. The count cannot pass the
-    /// canary without verification: the arms never record an
+    /// still verifies on the re-read. The count cannot be spent
+    /// past without verification: the arms never record an
     /// adoption while the kind's canary is pending. A canary size
     /// of zero means no canary: the kind never pauses on it. The
     /// count comes from the queue's action history, like the
@@ -8934,7 +8940,7 @@ impl ActionBudget {
         if self.canary_size == 0 {
             return false;
         }
-        self.canary_candidates(kind, queue).len() == self.canary_size
+        self.canary_candidates(kind, queue).len() >= self.canary_size
     }
 
     /// True when the kind's canary is outstanding and some arm
@@ -8944,9 +8950,10 @@ impl ActionBudget {
     /// arm with no canary record of the kind neither verifies
     /// nor unblocks: only a holding arm's pass sets its key, so
     /// a vacuous pass can never mark the kind verified. The
-    /// count cannot pass the canary unverified either: the arms
-    /// never record an adoption while the kind's canary is
-    /// pending, so the only way past it is a verified spend.
+    /// A count above the canary stays pending until the first
+    /// actions verify: the arms never record an adoption while
+    /// the kind's canary is pending, so the only way past it is
+    /// a verified spend.
     pub(crate) fn canary_pending(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
         // One history read, not two: the candidates are the
         // canary exactly when `canary_size` of them landed
@@ -9338,8 +9345,9 @@ pub(crate) struct CanaryAction {
 /// spends nothing past its canary until every holding arm
 /// verified, so a failure on one arm pauses the kind on every
 /// arm until that arm verifies. The pass runs at the start of
-/// every arm while the canary is outstanding; once the kind acts
-/// past the canary the gate opens for the rest of the day.
+/// every arm while the canary is outstanding; past the canary
+/// it runs again on the next run, so a kind that acted past it
+/// re-verifies the first actions before acting further.
 #[allow(clippy::too_many_arguments)]
 fn verify_canary(
     source: &dyn PullRequestSource,
@@ -10443,6 +10451,15 @@ pub fn comment_on(
                 continue;
             }
         }
+        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
+            eprintln!(
+                "warning: {reason}; skipping comment on {} on {instance_alias}",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.cap_stopped += 1;
+            continue;
+        }
         if budget.canary_pending(ReviewActionKind::Comment, queue) {
             // Canary (gap 9 leaf 3): the kind pauses until the
             // run verifies the canary — skip without acting,
@@ -10455,15 +10472,6 @@ pub fn comment_on(
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.canary_stopped += 1;
-            continue;
-        }
-        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
-            eprintln!(
-                "warning: {reason}; skipping comment on {} on {instance_alias}",
-                record.reference
-            );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.cap_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -11134,6 +11142,15 @@ pub fn request_changes_on(
                 continue;
             }
         }
+        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::RequestChanges, queue) {
+            eprintln!(
+                "warning: {reason}; skipping request-changes on {} on {instance_alias}",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.cap_stopped += 1;
+            continue;
+        }
         if budget.canary_pending(ReviewActionKind::RequestChanges, queue) {
             // Canary (gap 9 leaf 3): the kind pauses until the
             // run verifies the canary — skip without acting,
@@ -11146,15 +11163,6 @@ pub fn request_changes_on(
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.canary_stopped += 1;
-            continue;
-        }
-        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::RequestChanges, queue) {
-            eprintln!(
-                "warning: {reason}; skipping request-changes on {} on {instance_alias}",
-                record.reference
-            );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.cap_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -12012,6 +12020,15 @@ pub fn accept_trivial_on(
                     continue;
                 }
             }
+            if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
+                eprintln!(
+                    "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
+                    record.reference
+                );
+                queue.unlock_record(instance_alias, &record.reference, dry_run);
+                report.cap_stopped += 1;
+                continue;
+            }
             if budget.canary_pending(ReviewActionKind::Comment, queue) {
                 // Canary (gap 9 leaf 3): the kind pauses until the
                 // run verifies the canary — skip without acting,
@@ -12024,15 +12041,6 @@ pub fn accept_trivial_on(
                 );
                 queue.unlock_record(instance_alias, &record.reference, dry_run);
                 report.canary_stopped += 1;
-                continue;
-            }
-            if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
-                eprintln!(
-                    "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
-                    record.reference
-                );
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
-                report.cap_stopped += 1;
                 continue;
             }
             if !dry_run.allow(&format!(
@@ -12729,6 +12737,15 @@ pub fn follow_up_trivial_on(
                 continue;
             }
         }
+        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::FollowUp, queue) {
+            eprintln!(
+                "warning: {reason}; skipping follow-up on {} on {instance_alias}",
+                record.reference
+            );
+            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            report.cap_stopped += 1;
+            continue;
+        }
         if budget.canary_pending(ReviewActionKind::FollowUp, queue) {
             // Canary (gap 9 leaf 3): the kind pauses until the
             // run verifies the canary — skip without acting,
@@ -12741,15 +12758,6 @@ pub fn follow_up_trivial_on(
             );
             queue.unlock_record(instance_alias, &record.reference, dry_run);
             report.canary_stopped += 1;
-            continue;
-        }
-        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::FollowUp, queue) {
-            eprintln!(
-                "warning: {reason}; skipping follow-up on {} on {instance_alias}",
-                record.reference
-            );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.cap_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -32668,6 +32676,122 @@ mod tests {
         assert_eq!(report.cap_stopped, 0);
         assert_eq!(report.skipped_other, 0);
         queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_canary_outstanding_above_size_after_shrink() {
+        // The canary gate (issue #285): the count is above the
+        // canary when the config shrinks it — three comments
+        // today under a canary of two — so the gate must still
+        // be outstanding: exact equality would never pause the
+        // kind again, and the kind would act on without any
+        // verification of the actions that passed it.
+        let config = Config {
+            review_canary_size: 2,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let path = tmp_path("budget-canary-shrink");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.save(&live_run).unwrap();
+        for i in 0..3 {
+            assert!(queue.record_action(
+                "default",
+                "obs:123",
+                "comment",
+                &format!("c{i}"),
+                &format!("fp{i}")
+            ));
+        }
+        assert!(budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        assert!(budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        budget.set_canary_verified(ReviewActionKind::Comment, "default", "obs", true);
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_canary_outstanding_with_legacy_history_above_canary() {
+        // The same gate on legacy history (issue #285): five
+        // comments today predate the canary — recorded while its
+        // size was zero — so the count already passed it. The
+        // kind must still pause until the first two verify, not
+        // act freely because the count never sat exactly on the
+        // canary.
+        let config = Config {
+            review_canary_size: 2,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let path = tmp_path("budget-canary-legacy");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.save(&live_run).unwrap();
+        for i in 0..5 {
+            assert!(queue.record_action(
+                "default",
+                "obs:123",
+                "comment",
+                &format!("c{i}"),
+                &format!("fp{i}")
+            ));
+        }
+        assert!(budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        assert!(budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        budget.set_canary_verified(ReviewActionKind::Comment, "default", "obs", true);
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_budget_canary_reverifies_each_run_above_canary() {
+        // Once the kind acts past the canary, the gate re-arms
+        // on the next run: a fresh budget pauses again until the
+        // first two actions re-verify. Verification past the
+        // canary is once per run, not once per day — the count
+        // sitting above the canary is no proof any run verified
+        // it.
+        let config = Config {
+            review_canary_size: 2,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let path = tmp_path("budget-canary-reverify");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.save(&live_run).unwrap();
+        for i in 0..3 {
+            assert!(queue.record_action(
+                "default",
+                "obs:123",
+                "comment",
+                &format!("c{i}"),
+                &format!("fp{i}")
+            ));
+        }
+        budget.set_canary_verified(ReviewActionKind::Comment, "default", "obs", true);
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let fresh = ActionBudget::from_config(&config);
+        assert!(fresh.canary_outstanding(ReviewActionKind::Comment, &queue));
+        assert!(fresh.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(!fresh.can_spend(ReviewActionKind::Comment, &queue));
+        fresh.set_canary_verified(ReviewActionKind::Comment, "default", "obs", true);
+        assert!(fresh.can_spend(ReviewActionKind::Comment, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
