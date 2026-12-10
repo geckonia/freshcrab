@@ -246,6 +246,55 @@ impl ItemLock {
             .parse::<u64>()
             .unwrap_or_else(|_| self.locked_at.parse::<u64>().unwrap_or(0))
     }
+
+    /// True when the holder is alive but not advancing: heartbeats
+    /// continue (the lock is not stale) yet the content has not
+    /// changed for the full reclaim window. A stale lock is not
+    /// content-silent — reclaim owns it — and a lock whose content
+    /// advanced recently is working, not stuck, however long the
+    /// step runs.
+    pub fn content_silent(&self, now: u64) -> bool {
+        !self.is_stale(now) && now.saturating_sub(self.progress_at_secs()) >= RECLAIM_AFTER_SECS
+    }
+
+    /// The escalation reason for a lock whose content has not
+    /// advanced for the reclaim window while heartbeats continue:
+    /// the frozen step and the artifact refs the holder last
+    /// reported, so the human triaging the escalation sees what
+    /// the worker was doing and what it had produced. A lock
+    /// that reached no step and produced no refs says so, never
+    /// renders an empty field. A lock carrying an unreconciled
+    /// action intent names it: the escalation drops the lock,
+    /// so the reason is the only record that a mutating action
+    /// may already have landed — the same survival reclaim's
+    /// park path gives the intent (see `reclaim_stale`).
+    pub fn content_silence_reason(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        match &self.step {
+            Some(step) => parts.push(format!("frozen at step '{step}'")),
+            None => parts.push("frozen before any step".to_string()),
+        }
+        if let Some(project) = &self.progress.branch_project {
+            parts.push(format!("branch project {project}"));
+        }
+        if let Some(tree) = &self.progress.gate_stamp_tree {
+            parts.push(format!("gate stamp tree {tree}"));
+        }
+        if self.progress.pending_filing {
+            parts.push("filing pending".to_string());
+        }
+        if parts.len() == 1 {
+            // Only the frozen-step part: no refs were recorded.
+            parts.push("no refs recorded".to_string());
+        }
+        if let Some(intent) = &self.action_intent {
+            parts.push(format!("unreconciled action intent: {intent}"));
+        }
+        format!(
+            "content unchanged for the reclaim window while heartbeating: {}",
+            parts.join("; ")
+        )
+    }
 }
 
 /// Per-source state on a queue item: the values
@@ -3281,6 +3330,51 @@ impl Queue {
             }
         }
         Ok(report)
+    }
+
+    /// Escalate locks whose content has not advanced for the
+    /// reclaim window while heartbeats continue: a worker alive
+    /// and not advancing — a hung build, a step that never
+    /// reports, an executor heartbeating on a timer — escalates
+    /// for human judgment with the frozen step and refs in the
+    /// reason, and never auto-reclaims (auto-reclaim would break
+    /// the long-build rule). Runs alongside `reclaim_stale` in
+    /// the daemon cycle, before the `in_progress` reset (see
+    /// `Dispatcher::dispatch`): the reset drops locks, so
+    /// escalating after it would see nothing. Only `in_progress`
+    /// and `pending` entries carry locks; a stale lock is not
+    /// content-silent (reclaim owns it). Returns the escalated
+    /// count; in dry-run nothing moves and the count is zero.
+    pub fn escalate_content_silence(
+        &mut self,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<usize, QueueError> {
+        let silent: Vec<(String, String, String)> = self
+            .entries
+            .iter()
+            .filter(|e| e.status == "in_progress" || e.status == "pending")
+            .filter_map(|e| {
+                e.lock
+                    .as_ref()
+                    .filter(|lock| lock.content_silent(now))
+                    .map(|lock| {
+                        (
+                            e.package.clone(),
+                            e.instance.clone(),
+                            lock.content_silence_reason(),
+                        )
+                    })
+            })
+            .collect();
+        let mut escalated = 0;
+        for (package, instance, reason) in silent {
+            self.escalate_for(&package, &instance, &reason, dry_run)?;
+            if dry_run.live() {
+                escalated += 1;
+            }
+        }
+        Ok(escalated)
     }
 
     /// Apply one per-source state update (see
@@ -8411,6 +8505,210 @@ mod tests {
         );
         assert!(q.find("fresh").unwrap().lock.is_some());
         assert!(q.find("busy").unwrap().lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn lock_content_silent_boundaries() {
+        // Alive but not advancing: heartbeats continue, content
+        // frozen for the full reclaim window. A stale lock is
+        // reclaim's, not the escalation's, and fresh content is
+        // working, not stuck.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        // Content as old as the lock, heartbeat fresh at 4600.
+        lock.heartbeat(4600);
+        assert!(lock.content_silent(4600));
+        // One second short of the window: not silent yet.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.heartbeat(4599);
+        assert!(!lock.content_silent(4599));
+        // Heartbeat a full worker limit old: stale, so reclaim
+        // owns it, not the escalation.
+        let lock = ItemLock::new("worker-1", 1000);
+        assert!(!lock.content_silent(1000 + WORKER_LIMIT_SECS));
+        // Content advanced recently: working, not stuck.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.report_content(Some("build".to_string()), HandoffProgress::default(), 4000);
+        lock.heartbeat(4600);
+        assert!(!lock.content_silent(4600));
+    }
+
+    #[test]
+    fn content_silence_reason_names_frozen_step_and_refs() {
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.report_content(
+            Some("build".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:foo:branches:bar".to_string()),
+                gate_stamp_tree: Some("deadbeef".to_string()),
+                pending_filing: true,
+            },
+            1000,
+        );
+        let reason = lock.content_silence_reason();
+        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(
+            reason.contains("branch project home:foo:branches:bar"),
+            "{reason}"
+        );
+        assert!(reason.contains("gate stamp tree deadbeef"), "{reason}");
+        assert!(reason.contains("filing pending"), "{reason}");
+        let bare = ItemLock::new("worker-1", 1000);
+        let reason = bare.content_silence_reason();
+        assert!(reason.contains("frozen before any step"), "{reason}");
+        assert!(reason.contains("no refs recorded"), "{reason}");
+        // An unreconciled intent survives in the reason: the
+        // escalation drops the lock, so the reason is the only
+        // record a mutating action may already have landed.
+        let mut intent = ItemLock::new("worker-1", 1000);
+        intent.action_intent = Some("file SR 1401757 for foo".to_string());
+        let reason = intent.content_silence_reason();
+        assert!(
+            reason.contains("unreconciled action intent: file SR 1401757 for foo"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn content_silence_escalation_keeps_the_unreconciled_intent() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_action_intent("foo", "file SR 1401757 for foo", &live())
+            .unwrap();
+        q.heartbeat_entry(
+            "foo",
+            Some("build".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:foo:branches:bar".to_string()),
+                gate_stamp_tree: Some("deadbeef".to_string()),
+                pending_filing: false,
+            },
+            1000,
+            &live(),
+        )
+        .unwrap();
+        q.heartbeat_entry("foo", None, HandoffProgress::default(), 4600, &live())
+            .unwrap();
+        let escalated = q.escalate_content_silence(4600, &live()).unwrap();
+        assert_eq!(escalated, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let reason = entry.escalation_reason.as_ref().unwrap();
+        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(
+            reason.contains("unreconciled action intent: file SR 1401757 for foo"),
+            "{reason}"
+        );
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_escalates_heartbeating_lock_with_frozen_content() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        // Content reported at take time, then bare heartbeats:
+        // alive for the full reclaim window, never advancing.
+        q.heartbeat_entry(
+            "foo",
+            Some("build".to_string()),
+            HandoffProgress {
+                branch_project: Some("home:foo:branches:bar".to_string()),
+                gate_stamp_tree: Some("deadbeef".to_string()),
+                pending_filing: false,
+            },
+            1000,
+            &live(),
+        )
+        .unwrap();
+        q.heartbeat_entry("foo", None, HandoffProgress::default(), 4600, &live())
+            .unwrap();
+        let escalated = q.escalate_content_silence(4600, &live()).unwrap();
+        assert_eq!(escalated, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let reason = entry.escalation_reason.as_ref().unwrap();
+        assert!(reason.contains("frozen at step 'build'"), "{reason}");
+        assert!(
+            reason.contains("branch project home:foo:branches:bar"),
+            "{reason}"
+        );
+        assert!(reason.contains("gate stamp tree deadbeef"), "{reason}");
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_skips_lock_with_advancing_content() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        // Content advanced at 4000: 600s old at 4600, inside the
+        // window — working, not stuck.
+        q.heartbeat_entry(
+            "foo",
+            Some("build".to_string()),
+            HandoffProgress::default(),
+            4000,
+            &live(),
+        )
+        .unwrap();
+        q.heartbeat_entry("foo", None, HandoffProgress::default(), 4600, &live())
+            .unwrap();
+        let escalated = q.escalate_content_silence(4600, &live()).unwrap();
+        assert_eq!(escalated, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_skips_stale_and_fresh_locks() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "stale", UpdateKind::Routine);
+        add_entry(&mut q, "fresh", UpdateKind::Routine);
+        q.set_status("stale", "in_progress", &live()).unwrap();
+        q.set_status("fresh", "in_progress", &live()).unwrap();
+        // Stale: no heartbeat since take, reclaim owns it.
+        q.lock_entry("stale", "worker-1", 1000, &live()).unwrap();
+        // Fresh: locked at 4000, content 600s old at 4600.
+        q.lock_entry("fresh", "worker-2", 4000, &live()).unwrap();
+        let escalated = q.escalate_content_silence(4600, &live()).unwrap();
+        assert_eq!(escalated, 0);
+        assert!(q.find("stale").unwrap().lock.is_some());
+        assert!(q.find("fresh").unwrap().lock.is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn content_silence_reports_nothing_in_dry_run() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.heartbeat_entry("foo", None, HandoffProgress::default(), 4600, &live())
+            .unwrap();
+        let escalated = q.escalate_content_silence(4600, &dry()).unwrap();
+        assert_eq!(escalated, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.lock.is_some());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

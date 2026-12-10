@@ -83,6 +83,12 @@ pub struct ReclaimSummary {
     pub review_requeued: usize,
     /// Review records parked.
     pub review_parked: usize,
+    /// Queue entries escalated for content silence (alive but
+    /// not advancing for the reclaim window — escalated for
+    /// human judgment, never auto-retried).
+    pub queue_content_silence: usize,
+    /// Review records escalated for content silence.
+    pub review_content_silence: usize,
 }
 
 /// Reclaim stale locks in both stores at run start, and persist
@@ -99,9 +105,16 @@ pub fn reclaim_at_startup(
     let queue_report = queue
         .reclaim_stale(now, dry_run)
         .map_err(|e| e.to_string())?;
-    let review_report = {
+    // Content silence, like reclaim, runs at run start: a lock
+    // heartbeating with frozen content escalates for human
+    // judgment (see `Queue::escalate_content_silence`).
+    let queue_silence = queue
+        .escalate_content_silence(now, dry_run)
+        .map_err(|e| e.to_string())?;
+    let (review_report, review_silence) = {
         let mut review = ReviewQueue::new(queue);
         let report = review.reclaim_stale_records(now, dry_run);
+        let silence = review.escalate_content_silence_records(now, dry_run);
         // The reclaim may have queued escalation notifications
         // (see `reclaim_stale_records`): flush them after the
         // save lands, like every pipeline stage — a save that
@@ -111,7 +124,7 @@ pub fn reclaim_at_startup(
         match review.save(dry_run) {
             Ok(()) => {
                 review.notifier().flush(dry_run);
-                report
+                (report, silence)
             }
             Err(e) => {
                 review.notifier().discard_pending();
@@ -124,6 +137,8 @@ pub fn reclaim_at_startup(
         queue_parked: queue_report.parked,
         review_requeued: review_report.requeued,
         review_parked: review_report.parked,
+        queue_content_silence: queue_silence,
+        review_content_silence: review_silence,
     })
 }
 
@@ -1588,11 +1603,13 @@ pub fn run_daemon(
     }
     match reclaim_at_startup(&mut queue, now_unix(), dry_run) {
         Ok(reclaim) => eprintln!(
-            "reclaim at startup: queue requeued {} parked {}, review requeued {} parked {}",
+            "reclaim at startup: queue requeued {} parked {} content-silence {}, review requeued {} parked {} content-silence {}",
             reclaim.queue_requeued,
             reclaim.queue_parked,
+            reclaim.queue_content_silence,
             reclaim.review_requeued,
-            reclaim.review_parked
+            reclaim.review_parked,
+            reclaim.review_content_silence
         ),
         Err(e) => {
             eprintln!("cannot reclaim stale locks at startup ({e})");
@@ -2789,6 +2806,93 @@ mod tests {
         assert_eq!(client.posted().len(), 2);
         assert!(client.posted()[0].1.contains("obs:1400001"));
         assert!(client.posted()[0].1.contains("file SR 1401757"));
+    }
+
+    #[test]
+    fn reclaim_at_startup_escalates_content_silence() {
+        // A lock heartbeating with frozen content escalates at
+        // run start, on both stores, and the escalation persists:
+        // reopen and the items are escalated, not merely requeued.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let path_str = path.to_str().unwrap();
+        let mut queue = Queue::open(path_str).unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        queue.set_status("foo", "in_progress", &live()).unwrap();
+        queue.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        queue
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                crate::queue::HandoffProgress {
+                    branch_project: Some("home:foo:branches:bar".to_string()),
+                    gate_stamp_tree: Some("deadbeef".to_string()),
+                    pending_filing: false,
+                },
+                1000,
+                &live(),
+            )
+            .unwrap();
+        // A bare heartbeat at 8200: alive, not advancing.
+        queue
+            .heartbeat_entry(
+                "foo",
+                None,
+                crate::queue::HandoffProgress::default(),
+                8200,
+                &live(),
+            )
+            .unwrap();
+        {
+            let mut review = ReviewQueue::new(&mut queue);
+            let mut record =
+                ReviewRecord::new("obs:1400001", "default", "obs", "title", "author", None);
+            let mut lock = crate::queue::ItemLock::new("worker", 1000);
+            lock.step = Some("build".to_string());
+            lock.last_progress_at = "8200".to_string();
+            record.lock = Some(lock);
+            review.upsert(record);
+            review.save(&live()).unwrap();
+        }
+        queue.save(&live()).unwrap();
+        let summary = reclaim_at_startup(&mut queue, 8200, &live()).unwrap();
+        assert_eq!(summary.queue_content_silence, 1);
+        assert_eq!(summary.review_content_silence, 1);
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.review_requeued, 0);
+        assert_eq!(summary.queue_parked, 0);
+        assert_eq!(summary.review_parked, 0);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("frozen at step 'build'"));
+        // The escalation persisted: reopen and both items are
+        // still escalated.
+        drop(queue);
+        let reopened = Queue::open(path_str).unwrap();
+        assert_eq!(reopened.entries()[0].status, "escalated");
+        let record = reopened
+            .reviews()
+            .iter()
+            .find(|r| r.reference == "obs:1400001")
+            .unwrap();
+        assert_eq!(record.status, "escalated");
     }
 
     #[test]
