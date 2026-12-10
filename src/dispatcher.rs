@@ -913,11 +913,20 @@ impl<'a> Dispatcher<'a> {
             // never as a persisted decision.
             if let Some((forge, instance)) = self.down_set.matching(ForgeKind::Obs, &entry.instance)
             {
-                let reason = format!(
-                    "skipped (forge down): {} on {} is down",
-                    forge.as_str(),
-                    strip_newlines(&instance)
-                );
+                // An unstamped entry names no instance: the matched
+                // down entry is the forge's own label or a placeholder
+                // alias, so the reason names the forge only. A stamped
+                // entry keeps its instance (the exact match makes it
+                // the matched one).
+                let reason = if entry.instance.is_empty() {
+                    format!("skipped (forge down): {} is down", forge.as_str())
+                } else {
+                    format!(
+                        "skipped (forge down): {} on {} is down",
+                        forge.as_str(),
+                        strip_newlines(&instance)
+                    )
+                };
                 eprintln!("dispatch: {} {}", strip_newlines(&entry.package), reason);
                 report.skipped += 1;
                 report.outcomes.push(DispatchEntryOutcome {
@@ -2256,12 +2265,9 @@ mod tests {
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].package, "foo");
         assert_eq!(report.outcomes[0].outcome, "skipped");
-        assert!(
-            report.outcomes[0]
-                .reason
-                .starts_with("skipped (forge down)"),
-            "reason was: {}",
-            report.outcomes[0].reason
+        assert_eq!(
+            report.outcomes[0].reason,
+            "skipped (forge down): obs is down"
         );
         // Zero gate reads — and no decision recorded, so no
         // per-entry save ran either.
@@ -2349,6 +2355,10 @@ mod tests {
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(report.skipped, 1);
+        assert_eq!(
+            report.outcomes[0].reason,
+            "skipped (forge down): obs on api.opensuse.org is down"
+        );
         assert_eq!(*gate_calls.lock().unwrap(), 0);
         assert!(queue.decisions().is_empty());
         let _ = fs::remove_file(&path);
