@@ -9147,15 +9147,18 @@ fn verify_canary(
 /// the server shows the action with the identity the acting arm
 /// recorded. A failed read fails closed. A merged request
 /// verifies: the write landed and the item completed, so a merge
-/// never pauses the kind. A request withdrawn, superseded, or
-/// closed without merging verifies too: the write landed and
-/// the presence checks below still read. A declined request does
-/// not verify: the item was rejected, which is new review state
-/// since the action landed. A deleted request does not verify
-/// either: its id no longer exists, so the re-read fails. A
-/// record that reached terminal verifies only through the same
-/// re-read: terminal covers a submission gone from the server,
-/// whose id no longer exists, as well as a merged one.
+/// never pauses the kind. A request withdrawn or superseded
+/// verifies too: the write landed and the presence checks below
+/// still read. A declined request does not verify: the item was
+/// rejected, which is new review state since the action landed.
+/// A close without merging is the same outcome on a forge with
+/// no declined state — Gitea closes, never declines, and OBS
+/// declines, never closes — so it fails the same way. A deleted
+/// request does not verify either: its id no longer exists, so
+/// the re-read fails. A record that reached terminal verifies
+/// only through the same re-read: terminal covers a submission
+/// gone from the server, whose id no longer exists, as well as
+/// a merged one.
 fn verify_canary_action(
     source: &dyn PullRequestSource,
     kind: ReviewActionKind,
@@ -9184,7 +9187,6 @@ fn verify_canary_action(
             | PullRequestStatus::Merged
             | PullRequestStatus::Withdrawn
             | PullRequestStatus::Superseded
-            | PullRequestStatus::Closed
     ) {
         return Some(format!("status {}", fresh.status.as_str()));
     }
@@ -24732,17 +24734,15 @@ mod tests {
     }
 
     #[test]
-    fn verify_canary_follow_up_verifies_on_withdrawn_superseded_and_closed() {
+    fn verify_canary_follow_up_verifies_on_withdrawn_and_superseded() {
         // A follow-up that landed verifies when the request
         // later leaves the open lifecycle without merging:
-        // withdrawn, superseded, or closed-not-merged still
-        // show the landed write. A declined request does not
-        // verify: the rejection is new review state.
-        for status in [
-            PullRequestStatus::Withdrawn,
-            PullRequestStatus::Superseded,
-            PullRequestStatus::Closed,
-        ] {
+        // withdrawn or superseded still show the landed write.
+        // A declined request does not verify: the rejection is
+        // new review state. A close without merging is the same
+        // outcome on a forge with no declined state — Gitea
+        // closes, never declines — so it stays paused too.
+        for status in [PullRequestStatus::Withdrawn, PullRequestStatus::Superseded] {
             let path = tmp_path(&format!("canary-verify-follow-up-{}", status.as_str()));
             let live_run = live();
             let config = Config {
@@ -24789,52 +24789,55 @@ mod tests {
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(format!("{path}.lock"));
         }
-        // The declined control: the same canary stays paused.
-        let path = tmp_path("canary-verify-follow-up-declined");
-        let live_run = live();
-        let config = Config {
-            review_canary_size: 1,
-            ..Config::default()
-        };
-        let budget = ActionBudget::from_config(&config);
-        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
-        let ruleset = shipped_ruleset();
-        let mut store = Queue::open(&path).unwrap();
-        let mut queue = ReviewQueue::new(&mut store);
-        assert!(queue.record_action(
-            "default",
-            "obs:123",
-            "follow-up",
-            "r123",
-            &follow_up_fingerprint()
-        ));
-        queue.save(&live_run).unwrap();
-        let acting = Some("freshcrab".to_string());
-        let source = FakeSource::new(vec![]).with_show(
-            "obs:123",
-            Ok(fake_pr(
-                PullRequestRef::Obs(123),
-                PullRequestStatus::Declined,
-                "devel:foo/foo",
+        // The declined control: the same canary stays paused,
+        // on a decline and on a close without merging alike.
+        for status in [PullRequestStatus::Declined, PullRequestStatus::Closed] {
+            let path = tmp_path(&format!("canary-verify-follow-up-{}", status.as_str()));
+            let live_run = live();
+            let config = Config {
+                review_canary_size: 1,
+                ..Config::default()
+            };
+            let budget = ActionBudget::from_config(&config);
+            follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+            let ruleset = shipped_ruleset();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue.record_action(
+                "default",
+                "obs:123",
+                "follow-up",
+                "r123",
+                &follow_up_fingerprint()
+            ));
+            queue.save(&live_run).unwrap();
+            let acting = Some("freshcrab".to_string());
+            let source = FakeSource::new(vec![]).with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    status,
+                    "devel:foo/foo",
+                    None,
+                )),
+            );
+            assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+            verify_canary(
+                &source,
+                PullRequestBackend::Obs,
+                &test_instance(),
+                &queue,
+                &budget,
+                ReviewActionKind::FollowUp,
+                &acting,
+                &ruleset,
                 None,
-            )),
-        );
-        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
-        verify_canary(
-            &source,
-            PullRequestBackend::Obs,
-            &test_instance(),
-            &queue,
-            &budget,
-            ReviewActionKind::FollowUp,
-            &acting,
-            &ruleset,
-            None,
-        );
-        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
-        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
+            );
+            assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+            assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
     }
 
     #[test]
