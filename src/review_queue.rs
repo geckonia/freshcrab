@@ -271,8 +271,8 @@ use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaClient, GiteaUser};
 use geectl::obs::{
-    BuildResults, CveId, DevelGuardBypass, NamedRole, ObsClient, Request, ResultsQuery,
-    RevisionSpec, OBS_API_BASE,
+    BuildResults, CveId, DevelGuardBypass, DirectoryListing, NamedRole, ObsClient, Request,
+    RequestAction, ResultsQuery, RevisionSpec, OBS_API_BASE,
 };
 use geectl::pull_request::{
     OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
@@ -945,12 +945,48 @@ fn canonical_json(value: &serde_json::Value) -> String {
 /// (`incoming-review.sh` `derive_obs`): the action type, the
 /// source and target attributes (sorted by key in the JSON), and
 /// the options as `[tag, text]` pairs in document order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObsStampAction {
     pub action_type: String,
     pub source: BTreeMap<String, String>,
     pub target: BTreeMap<String, String>,
     pub options: Vec<(String, String)>,
+}
+
+/// The OBS stamp-key inputs one refresh holds (see
+/// `SignalSnapshot::stamp_inputs`): the request id and creator,
+/// the actions, and the source and target file maps at the
+/// refresh's reads — exactly the inputs `obs_stamp_key` covers,
+/// so the fix-work router can re-derive the key from them and
+/// compare it with the recorded one. Held only when every input
+/// is exact: a listing that is a link carries the unexpanded
+/// files, not the expanded ones the key covers, and a file
+/// without an md5 has no key input at all — both hold nothing,
+/// never a stand-in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObsStampInputs {
+    /// The request id, as the key covers it.
+    #[serde(default)]
+    pub id: String,
+    /// The request creator, as the key covers it.
+    #[serde(default)]
+    pub creator: String,
+    /// The request's actions, as the key covers them.
+    #[serde(default)]
+    pub actions: Vec<ObsStampAction>,
+    /// The source listing's srcmd5 at the action's rev.
+    #[serde(default)]
+    pub source_srcmd5: String,
+    /// The source listing's files (name to md5).
+    #[serde(default)]
+    pub source_files: BTreeMap<String, String>,
+    /// Whether the target package exists.
+    #[serde(default)]
+    pub target_exists: bool,
+    /// The target listing's files (name to md5); empty when the
+    /// target does not exist.
+    #[serde(default)]
+    pub target_files: BTreeMap<String, String>,
 }
 
 /// One forge stamp key: sha256 over the canonical JSON of the
@@ -980,10 +1016,13 @@ fn stamp_key(kind: &str, payload: serde_json::Value) -> String {
 ///
 /// The forge reads that feed it — the source listing's srcmd5 and
 /// file md5s at the pinned rev, and the target's file md5s — come
-/// from geectl: `ObsClient::list_files` carries the file md5s but
-/// drops the listing's srcmd5, so the daemon cannot re-derive the
-/// key live until geectl exposes it (tracked as a geectl issue);
-/// until then the caller supplies the inputs it already holds.
+/// from geectl: `ObsClient::list_files` carries the file md5s and,
+/// since geectl 0.3.5, the listing's srcmd5, so a refresh can hold
+/// the inputs (see `ObsStampInputs`) and the router can re-derive
+/// the key from them. The listing is unexpanded, while the key
+/// covers the expanded files: a link source or target holds no
+/// inputs, and the caller supplies the inputs it already holds
+/// where the daemon holds none.
 pub fn obs_stamp_key(
     id: &str,
     creator: &str,
@@ -1012,6 +1051,161 @@ pub fn obs_stamp_key(
         "target": {"exists": target_exists, "files": target_files},
     });
     stamp_key("obs", payload)
+}
+
+/// One stamp-key action for a geectl request action, as
+/// `incoming-review.sh` `derive_obs` covers it: the action type,
+/// the source and target attributes, and the options as `[tag,
+/// text]` pairs. `None` when the action cannot be covered exactly
+/// — a non-submit action, or more than one option: the options
+/// keep their document order in the key, and the struct carries
+/// no order, so a single option converts exactly and several do
+/// not. The acceptinfo is not an option (it is a child of the
+/// action, and the key's payload carries no acceptinfo), so it is
+/// dropped, not converted. A `None` here holds no inputs and the
+/// router defers, never a faked re-derivation.
+fn obs_stamp_action(action: &RequestAction) -> Option<ObsStampAction> {
+    let RequestAction::Submit {
+        source_project,
+        source_package,
+        source_rev,
+        target_project,
+        target_package,
+        sourceupdate,
+        updatelink,
+        makeoriginolder,
+        ..
+    } = action
+    else {
+        return None;
+    };
+    let mut options: Vec<(String, String)> = Vec::new();
+    if let Some(sourceupdate) = sourceupdate {
+        options.push((
+            "sourceupdate".to_string(),
+            sourceupdate.as_str().to_string(),
+        ));
+    }
+    if *updatelink {
+        // The server writes `true`; the struct carries the bool,
+        // not the spelling — a request spelled `1` mismatches and
+        // defers, never routes on a guessed text.
+        options.push(("updatelink".to_string(), "true".to_string()));
+    }
+    if *makeoriginolder {
+        options.push(("makeoriginolder".to_string(), "true".to_string()));
+    }
+    // One option converts exactly: its order is vacuous. Several
+    // would need the server's document order, which the struct
+    // does not carry — decline them rather than guess it.
+    if options.len() > 1 {
+        return None;
+    }
+    let mut source = BTreeMap::new();
+    source.insert("project".to_string(), source_project.clone());
+    source.insert("package".to_string(), source_package.clone());
+    if let Some(rev) = source_rev {
+        source.insert("rev".to_string(), rev.clone());
+    }
+    let mut target = BTreeMap::new();
+    if let Some(project) = target_project {
+        target.insert("project".to_string(), project.clone());
+    }
+    if let Some(package) = target_package {
+        target.insert("package".to_string(), package.clone());
+    }
+    Some(ObsStampAction {
+        action_type: action.type_name().to_string(),
+        source,
+        target,
+        options,
+    })
+}
+
+/// The file map of one listing, or `None` when the listing
+/// cannot serve as a key input: a file without an md5 has no key
+/// input, so the whole listing is unheld rather than mapped with
+/// a stand-in.
+fn listing_file_map(listing: &DirectoryListing) -> Option<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    for entry in &listing.entries {
+        let Some(md5) = &entry.md5 else {
+            return None;
+        };
+        files.insert(entry.name.clone(), md5.clone());
+    }
+    Some(files)
+}
+
+/// The OBS stamp-key inputs the current forge state holds for
+/// `request`, or `None` when they cannot be held exactly (see
+/// `ObsStampInputs`): a request that is not a single submit, a
+/// target the action does not name, a listing read that fails, a
+/// source listing without a srcmd5 or with no files, a file
+/// without an md5, or a source or target that is a link — the
+/// listing `list_files` returns is unexpanded, and the key covers
+/// the expanded files, so a link's inputs are not held. A missing
+/// target is the one expected absence: the target does not exist
+/// yet, so the inputs hold `target_exists` false with no target
+/// files. Anything else holds nothing: the router defers the
+/// record rather than routing on a re-derivation from stand-in
+/// inputs.
+fn capture_obs_stamp_inputs(
+    source: &dyn PullRequestSource,
+    request: &Request,
+) -> Option<ObsStampInputs> {
+    let [action] = request.actions.as_slice() else {
+        return None;
+    };
+    let stamp_action = obs_stamp_action(action)?;
+    let RequestAction::Submit {
+        source_project,
+        source_package,
+        source_rev,
+        target_project,
+        target_package,
+        ..
+    } = action
+    else {
+        return None;
+    };
+    let Some(target_project) = target_project else {
+        return None;
+    };
+    // A target without a package takes the source package, as
+    // the skill does: the target defaults to the source package.
+    let target_package = target_package.as_deref().unwrap_or(source_package.as_str());
+    let source_listing = source
+        .list_files(source_project, source_package, source_rev.as_deref())
+        .ok()?;
+    if source_listing.linkinfo.is_some() {
+        return None;
+    }
+    let source_srcmd5 = source_listing.srcmd5.clone()?;
+    let source_files = listing_file_map(&source_listing)?;
+    if source_files.is_empty() {
+        return None;
+    }
+    let (target_exists, target_files) =
+        match source.list_files(target_project, target_package, None) {
+            Ok(listing) => {
+                if listing.linkinfo.is_some() {
+                    return None;
+                }
+                (true, listing_file_map(&listing)?)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
+            Err(_) => return None,
+        };
+    Some(ObsStampInputs {
+        id: request.id.to_string(),
+        creator: request.creator.clone(),
+        actions: vec![stamp_action],
+        source_srcmd5,
+        source_files,
+        target_exists,
+        target_files,
+    })
 }
 
 /// The Gitea stamp key (`incoming-review.sh` `derive_gitea`):
@@ -1133,6 +1327,18 @@ pub struct SignalSnapshot {
     /// Signal reads that failed, in the form `signal: error`.
     #[serde(default)]
     pub read_errors: Vec<String>,
+    /// The OBS stamp-key inputs held at this refresh (see
+    /// `ObsStampInputs`), or None when they are not held: a
+    /// Gitea record, a failed or refused capture, or a snapshot
+    /// written before inputs were held. The router re-derives the
+    /// OBS key from these and defers the record when they are
+    /// absent or the key differs — never a faked re-derivation.
+    /// Blanked from the classification fingerprint (see
+    /// `scrubbed_snapshot`): the held inputs refresh every cycle,
+    /// and the fingerprint is the classification identity, not
+    /// the routing check.
+    #[serde(default)]
+    pub stamp_inputs: Option<ObsStampInputs>,
 }
 
 impl SignalSnapshot {
@@ -1163,6 +1369,7 @@ impl SignalSnapshot {
             },
             server: ServerSignal::unknown(),
             read_errors,
+            stamp_inputs: None,
         }
     }
 }
@@ -3878,6 +4085,21 @@ pub trait PullRequestSource {
     /// on a request with anything but exactly one supported
     /// submit action (see `read_signals`).
     fn obs_request(&self, id: u64) -> Result<Request, GeectlError>;
+    /// The files of `package` in `project` at revision `rev`
+    /// (`None` reads the latest), through geectl's
+    /// `ObsClient::list_files`: the listing's srcmd5 and each
+    /// file's md5, in server order. The listing is unexpanded: a
+    /// package that is a link carries its linkinfo, so the caller
+    /// never mistakes the unexpanded files for the expanded ones
+    /// the stamp key covers. A package that does not exist is an
+    /// error — the caller reads `NotFound` off it when a missing
+    /// target is an expected answer.
+    fn list_files(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<DirectoryListing, GeectlError>;
     /// The Gitea token owner, through geectl's
     /// `GiteaClient::whoami` — the acting identity for the Gitea
     /// arm. The OBS arm has no such read: its acting identity is
@@ -3979,6 +4201,22 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
             )
         })?;
         obs.show_request(&id.to_string())
+    }
+
+    fn list_files(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<DirectoryListing, GeectlError> {
+        let obs = self.obs().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "list files needs the OBS arm: this client has no OBS backend",
+            )
+        })?;
+        let spec = rev.map(RevisionSpec::parse).transpose()?;
+        obs.list_files(project, package, spec.as_ref(), false)
     }
 
     fn whoami(&self) -> Result<GiteaUser, GeectlError> {
@@ -4805,6 +5043,10 @@ pub fn read_signals(
     // classified from the first action's endpoints. (A geectl
     // issue is owed for the unified surface silently taking the
     // first action.)
+    // The raw OBS request, kept when it carries exactly one
+    // submit action: the stamp-key inputs are captured from it
+    // below, after the other signals are read.
+    let mut obs_request: Option<Request> = None;
     if let PullRequestRef::Obs(id) = &reference {
         let action_error = match source.obs_request(*id) {
             Ok(request) => {
@@ -4814,6 +5056,7 @@ pub fn read_signals(
                     .map(|action| action.type_name())
                     .collect();
                 if request.actions.len() == 1 && types.first() == Some(&"submit") {
+                    obs_request = Some(request);
                     None
                 } else {
                     Some(format!(
@@ -4940,6 +5183,16 @@ pub fn read_signals(
         mergeable: pr.mergeable,
     };
 
+    // The OBS stamp-key inputs this refresh holds, or None
+    // when they cannot be held exactly (see
+    // `capture_obs_stamp_inputs`): a Gitea record, a link source
+    // or target, a listing without a srcmd5 or a file without an
+    // md5, or a failed listing read. Absent inputs defer the
+    // record at the router, never a faked re-derivation.
+    let stamp_inputs = obs_request
+        .as_ref()
+        .and_then(|request| capture_obs_stamp_inputs(source, request));
+
     SignalSnapshot {
         read_at: now_iso(),
         freshness: freshness.to_string(),
@@ -4952,6 +5205,7 @@ pub fn read_signals(
         package,
         server,
         read_errors,
+        stamp_inputs,
     }
 }
 
@@ -6722,6 +6976,11 @@ fn scrubbed_snapshot(snapshot: &SignalSnapshot) -> SignalSnapshot {
     let mut snapshot = snapshot.clone();
     snapshot.read_at = String::new();
     snapshot.freshness = String::new();
+    // The held stamp inputs refresh every cycle: they are the
+    // router's re-derivation input, not the classification
+    // identity — blank them, or every refresh flips the
+    // fingerprint and reposts every comment.
+    snapshot.stamp_inputs = None;
     snapshot
 }
 
@@ -11253,6 +11512,7 @@ mod tests {
     use crate::queue::{QueueEntry, UpdateKind};
     use crate::target::Target;
     use geectl::obs::{parse_request, BuildResult, PackageBuildStatus};
+    use geectl::obs::{AcceptInfo, SourceFile, SourceUpdate};
     use geectl::pull_request::{PullRequestEndpoint, ReviewOpinion};
     use std::env;
     use std::path::Path;
@@ -11414,6 +11674,12 @@ mod tests {
     /// post-read verification sees the review it posted.
     type RequestedChange = (String, Option<String>, Option<String>);
 
+    /// A canned `list_files` answer, as ((project, package, rev), answer).
+    type ListFilesAnswer = (
+        (String, String, Option<String>),
+        Result<DirectoryListing, GeectlError>,
+    );
+
     struct FakeSource {
         search_results: Vec<PullRequestSummary>,
         search_error: Option<GeectlError>,
@@ -11424,6 +11690,10 @@ mod tests {
         project_maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
         comments_answers: Vec<(String, Vec<ReviewComment>)>,
         obs_request_answers: Vec<(u64, Result<Request, GeectlError>)>,
+        /// Canned listing answers, as ((project, package, rev),
+        /// answer) triples: the listings a refresh reads to hold
+        /// the OBS stamp-key inputs.
+        list_files_answers: Vec<ListFilesAnswer>,
         whoami_login: String,
         /// Canned team-membership answers, as ((team id, login),
         /// answer) pairs: a member read the queue performs when
@@ -11469,6 +11739,7 @@ mod tests {
                 project_maintainers_answers: Vec::new(),
                 comments_answers: Vec::new(),
                 obs_request_answers: Vec::new(),
+                list_files_answers: Vec::new(),
                 whoami_login: "freshcrab".to_string(),
                 team_member_answers: Vec::new(),
                 group_members_answers: Vec::new(),
@@ -11511,6 +11782,24 @@ mod tests {
 
         fn with_obs_request(mut self, id: u64, answer: Result<Request, GeectlError>) -> Self {
             self.obs_request_answers.push((id, answer));
+            self
+        }
+
+        fn with_list_files(
+            mut self,
+            project: &str,
+            package: &str,
+            rev: Option<&str>,
+            answer: Result<DirectoryListing, GeectlError>,
+        ) -> Self {
+            self.list_files_answers.push((
+                (
+                    project.to_string(),
+                    package.to_string(),
+                    rev.map(str::to_string),
+                ),
+                answer,
+            ));
             self
         }
 
@@ -11869,6 +12158,29 @@ mod tests {
             Err(GeectlError::new(
                 ErrorKind::NotFound,
                 format!("fake source has no obs_request answer for {id}"),
+            ))
+        }
+
+        fn list_files(
+            &self,
+            project: &str,
+            package: &str,
+            rev: Option<&str>,
+        ) -> Result<DirectoryListing, GeectlError> {
+            for ((stored_project, stored_package, stored_rev), answer) in &self.list_files_answers {
+                if stored_project == project
+                    && stored_package == package
+                    && stored_rev.as_deref() == rev
+                {
+                    return match answer {
+                        Ok(listing) => Ok(listing.clone()),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("fake source has no list_files answer for {project}/{package}"),
             ))
         }
 
@@ -12287,6 +12599,128 @@ mod tests {
         assert_eq!(
             canonical_json(&serde_json::json!({"b": 1, "a": {"d": 2, "c": 3}})),
             r#"{"a":{"c":3,"d":2},"b":1}"#
+        );
+    }
+
+    /// One submit action as `obs_request` returns it: the source
+    /// pins a rev, the target names a package, one sourceupdate
+    /// option.
+    fn submit_action() -> RequestAction {
+        RequestAction::Submit {
+            source_project: "home:alice".to_string(),
+            source_package: "foo".to_string(),
+            source_rev: Some("5".to_string()),
+            target_project: Some("devel:foo".to_string()),
+            target_package: Some("foo".to_string()),
+            sourceupdate: Some(SourceUpdate::Cleanup),
+            updatelink: false,
+            makeoriginolder: false,
+            acceptinfo: None,
+        }
+    }
+
+    #[test]
+    fn obs_stamp_action_converts_a_single_submit() {
+        let action = obs_stamp_action(&submit_action()).unwrap();
+        assert_eq!(action.action_type, "submit");
+        assert_eq!(
+            action.source,
+            BTreeMap::from([
+                ("package".to_string(), "foo".to_string()),
+                ("project".to_string(), "home:alice".to_string()),
+                ("rev".to_string(), "5".to_string()),
+            ])
+        );
+        assert_eq!(
+            action.target,
+            BTreeMap::from([
+                ("package".to_string(), "foo".to_string()),
+                ("project".to_string(), "devel:foo".to_string()),
+            ])
+        );
+        assert_eq!(
+            action.options,
+            vec![("sourceupdate".to_string(), "cleanup".to_string())]
+        );
+    }
+
+    #[test]
+    fn obs_stamp_action_reproduces_the_skill_vector_key() {
+        // The converted action is the skill vector's action
+        // (same source, target and options), so the key it
+        // re-derives is the skill vector's key: the conversion is
+        // the skill's derivation, not a parallel one.
+        let action = obs_stamp_action(&RequestAction::Submit {
+            source_project: "home:alice/foo".to_string(),
+            source_package: "foo".to_string(),
+            source_rev: Some("5".to_string()),
+            target_project: Some("openSUSE:Factory".to_string()),
+            target_package: Some("foo".to_string()),
+            sourceupdate: Some(SourceUpdate::Cleanup),
+            updatelink: false,
+            makeoriginolder: false,
+            acceptinfo: None,
+        })
+        .unwrap();
+        assert_eq!(
+            obs_stamp_key(
+                "123",
+                "alice",
+                &[action],
+                &"a".repeat(32),
+                &BTreeMap::from([
+                    ("foo.spec".to_string(), "b".repeat(32)),
+                    ("foo.changes".to_string(), "c".repeat(32)),
+                ]),
+                true,
+                &BTreeMap::from([("foo.spec".to_string(), "d".repeat(32))]),
+            ),
+            "9ab76f0133befd242655f61d532e57ce546465ddad1198585a0d5b5ff21aaf15"
+        );
+    }
+
+    #[test]
+    fn obs_stamp_action_refuses_a_multi_option_submit() {
+        // Two options would need the server's document order,
+        // which the struct does not carry: decline rather than
+        // guess it.
+        let mut action = submit_action();
+        if let RequestAction::Submit { updatelink, .. } = &mut action {
+            *updatelink = true;
+        }
+        assert!(obs_stamp_action(&action).is_none());
+    }
+
+    #[test]
+    fn obs_stamp_action_refuses_a_non_submit_action() {
+        let action = RequestAction::Delete {
+            target_project: "devel:foo".to_string(),
+            target_package: Some("foo".to_string()),
+            target_repository: None,
+        };
+        assert!(obs_stamp_action(&action).is_none());
+    }
+
+    #[test]
+    fn obs_stamp_action_drops_acceptinfo() {
+        // The acceptinfo is a child of the action, not an option:
+        // the key's payload carries none, so the conversion drops
+        // it and the action equals the one without it.
+        let mut action = submit_action();
+        if let RequestAction::Submit { acceptinfo, .. } = &mut action {
+            *acceptinfo = Some(AcceptInfo {
+                rev: "5".to_string(),
+                srcmd5: "a".repeat(32),
+                oproject: None,
+                opackage: None,
+                osrcmd5: None,
+                xsrcmd5: None,
+                oxsrcmd5: None,
+            });
+        }
+        assert_eq!(
+            obs_stamp_action(&action).unwrap(),
+            obs_stamp_action(&submit_action()).unwrap()
         );
     }
 
@@ -17307,6 +17741,7 @@ mod tests {
                 mergeable: None,
             },
             read_errors: Vec::new(),
+            stamp_inputs: None,
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let back: SignalSnapshot = serde_json::from_str(&json).unwrap();
@@ -18170,6 +18605,225 @@ mod tests {
             .any(|e| e.contains("2 action(s) (submit, add_role)")));
     }
 
+    /// One directory listing as `list_files` returns it: the
+    /// entries carry md5s, the srcmd5 pins the revision.
+    fn test_listing(
+        srcmd5: Option<&str>,
+        files: &[(&str, &str)],
+        linkinfo: Option<(&str, &str)>,
+    ) -> DirectoryListing {
+        DirectoryListing {
+            entries: files
+                .iter()
+                .map(|(name, md5)| SourceFile {
+                    name: (*name).to_string(),
+                    size: Some(1),
+                    mtime: None,
+                    md5: Some((*md5).to_string()),
+                })
+                .collect(),
+            linkinfo: linkinfo.map(|(project, package)| (project.to_string(), package.to_string())),
+            serviceinfo: None,
+            srcmd5: srcmd5.map(str::to_string),
+        }
+    }
+
+    /// A FakeSource serving the single-submit OBS request with
+    /// the source and target listings answered: the reads a
+    /// refresh makes to hold the stamp-key inputs. The build and
+    /// maintainer reads are unanswered on purpose: they fail
+    /// into unknown signals, and the capture runs anyway.
+    fn capture_source(
+        source_listing: Result<DirectoryListing, GeectlError>,
+        target_listing: Result<DirectoryListing, GeectlError>,
+    ) -> FakeSource {
+        FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_list_files("home:alice", "foo", Some("srcmd5"), source_listing)
+            .with_list_files("devel:foo", "foo", None, target_listing)
+    }
+
+    #[test]
+    fn read_signals_holds_obs_stamp_inputs() {
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"b".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        );
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let inputs = snapshot.stamp_inputs.as_ref().expect("inputs held");
+        assert_eq!(inputs.id, "123");
+        assert_eq!(inputs.creator, "someone");
+        assert_eq!(inputs.actions.len(), 1);
+        assert_eq!(inputs.actions[0].action_type, "submit");
+        assert_eq!(
+            inputs.actions[0].source.get("rev").map(String::as_str),
+            Some("srcmd5")
+        );
+        assert!(inputs.actions[0].options.is_empty());
+        assert_eq!(inputs.source_srcmd5, "a".repeat(32));
+        assert_eq!(
+            inputs.source_files,
+            BTreeMap::from([
+                ("foo.spec".to_string(), "b".repeat(32)),
+                ("foo.changes".to_string(), "c".repeat(32)),
+            ])
+        );
+        assert!(inputs.target_exists);
+        assert_eq!(
+            inputs.target_files,
+            BTreeMap::from([("foo.spec".to_string(), "e".repeat(32))])
+        );
+        // The held inputs re-derive a well-formed key.
+        let key = obs_stamp_key(
+            &inputs.id,
+            &inputs.creator,
+            &inputs.actions,
+            &inputs.source_srcmd5,
+            &inputs.source_files,
+            inputs.target_exists,
+            &inputs.target_files,
+        );
+        assert_eq!(key.len(), 64);
+        assert!(key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    }
+
+    #[test]
+    fn read_signals_holds_no_stamp_inputs_for_a_link_source() {
+        // The listing `list_files` returns is unexpanded, and the
+        // key covers the expanded files: a link source holds no
+        // inputs, never the unexpanded ones.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[("foo.spec", &"b".repeat(32))],
+                Some(("devel:foo", "foo")),
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        );
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert!(snapshot.stamp_inputs.is_none());
+    }
+
+    #[test]
+    fn read_signals_holds_no_stamp_inputs_when_a_file_has_no_md5() {
+        let listing = DirectoryListing {
+            entries: vec![SourceFile {
+                name: "foo.spec".to_string(),
+                size: Some(1),
+                mtime: None,
+                md5: None,
+            }],
+            linkinfo: None,
+            serviceinfo: None,
+            srcmd5: Some("a".repeat(32)),
+        };
+        let source = capture_source(
+            Ok(listing),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        );
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert!(snapshot.stamp_inputs.is_none());
+    }
+
+    #[test]
+    fn read_signals_holds_no_stamp_inputs_without_a_source_srcmd5() {
+        let source = capture_source(
+            Ok(test_listing(None, &[("foo.spec", &"b".repeat(32))], None)),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        );
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert!(snapshot.stamp_inputs.is_none());
+    }
+
+    #[test]
+    fn read_signals_holds_target_absent_stamp_inputs() {
+        // A missing target is the one expected absence: the
+        // inputs hold `target_exists` false with no target files.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[("foo.spec", &"b".repeat(32))],
+                None,
+            )),
+            Err(GeectlError::new(ErrorKind::NotFound, "no such package")),
+        );
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let inputs = snapshot.stamp_inputs.as_ref().expect("inputs held");
+        assert!(!inputs.target_exists);
+        assert!(inputs.target_files.is_empty());
+    }
+
+    #[test]
+    fn read_signals_holds_no_stamp_inputs_for_a_multi_action_request() {
+        // A multi-action request is unknown: no inputs are held
+        // for it, so the router defers the record.
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_multi_action(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert!(snapshot.stamp_inputs.is_none());
+    }
+
+    #[test]
+    fn read_signals_holds_no_stamp_inputs_for_gitea() {
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "gitea:alice/foo#7",
+                Ok({
+                    let mut pr = fake_pr(
+                        PullRequestRef::Gitea {
+                            owner: "alice".to_string(),
+                            repo: "foo".to_string(),
+                            number: 7,
+                        },
+                        PullRequestStatus::Open,
+                        "alice/foo",
+                        Some("main"),
+                    );
+                    pr.author = "alice".to_string();
+                    pr
+                }),
+            )
+            .with_diff("gitea:alice/foo#7", Ok(BUMP_DIFF.to_string()));
+        let record = signal_record("gitea:alice/foo#7", "gitea");
+        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        assert!(snapshot.stamp_inputs.is_none());
+    }
+
     #[test]
     fn set_signal_snapshot_updates_only_snapshot() {
         let path = tmp_path("snapshot");
@@ -18535,6 +19189,7 @@ mod tests {
                 mergeable: None,
             },
             read_errors: Vec::new(),
+            stamp_inputs: None,
         }
     }
 
@@ -19322,6 +19977,28 @@ mod tests {
         assert_ne!(
             classification_fingerprint("1", &first, &None),
             classification_fingerprint("2", &first, &None)
+        );
+    }
+
+    #[test]
+    fn classification_fingerprint_ignores_stamp_inputs() {
+        // The held stamp inputs refresh every cycle: they are the
+        // router's re-derivation input, not the classification
+        // identity, so they must not move the fingerprint.
+        let first = base_snapshot();
+        let mut second = base_snapshot();
+        second.stamp_inputs = Some(ObsStampInputs {
+            id: "123".to_string(),
+            creator: "someone".to_string(),
+            actions: Vec::new(),
+            source_srcmd5: "a".repeat(32),
+            source_files: BTreeMap::from([("foo.spec".to_string(), "b".repeat(32))]),
+            target_exists: true,
+            target_files: BTreeMap::new(),
+        });
+        assert_eq!(
+            classification_fingerprint("1", &first, &None),
+            classification_fingerprint("1", &second, &None)
         );
     }
 

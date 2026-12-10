@@ -263,6 +263,18 @@ impl freshcrab::review_queue::PullRequestSource for FakeSource {
         ))
     }
 
+    fn list_files(
+        &self,
+        project: &str,
+        package: &str,
+        _rev: Option<&str>,
+    ) -> Result<geectl::obs::DirectoryListing, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no list_files answer for {project}/{package}"),
+        ))
+    }
+
     fn whoami(&self) -> Result<GiteaUser, GeectlError> {
         Ok(GiteaUser {
             login: "freshcrab".to_string(),

@@ -2484,7 +2484,7 @@ mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
     use geectl::gitea::GiteaUser;
-    use geectl::obs::{BuildResults, DryRun as GeectlDryRun, Request};
+    use geectl::obs::{BuildResults, DirectoryListing, DryRun as GeectlDryRun, Request};
     use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewComment, ReviewOpinion};
 
     // -- Fakes -------------------------------------------------------
@@ -2686,6 +2686,15 @@ mod tests {
                 .get(&id)
                 .cloned()
                 .ok_or_else(|| geectl_error("no such request"))
+        }
+
+        fn list_files(
+            &self,
+            _project: &str,
+            _package: &str,
+            _rev: Option<&str>,
+        ) -> Result<DirectoryListing, GeectlError> {
+            Err(geectl_error("fake source has no list_files answer"))
         }
 
         fn whoami(&self) -> Result<GiteaUser, GeectlError> {
