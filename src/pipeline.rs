@@ -201,9 +201,19 @@ fn fold_submitter_report(
                 "skipped" => {
                     report.skipped = report.skipped.saturating_sub(1);
                     // The superseded row's skipped count leaves the
-                    // per-forge map with the row.
-                    if let Some(counts) = report.dispatch_by_forge.get_mut(&old_key) {
+                    // per-forge map with the row — and when that was
+                    // the leg's only count, the entry goes away
+                    // instead of lingering as a zero-count entry
+                    // both the log line and the status view would
+                    // render as counts instead of their none branch.
+                    let zeroed = if let Some(counts) = report.dispatch_by_forge.get_mut(&old_key) {
                         counts.skipped = counts.skipped.saturating_sub(1);
+                        counts.dispatched == 0 && counts.skipped == 0
+                    } else {
+                        false
+                    };
+                    if zeroed {
+                        report.dispatch_by_forge.remove(&old_key);
                     }
                 }
                 "escalated" => report.escalated = report.escalated.saturating_sub(1),
@@ -6125,6 +6135,84 @@ mod gate_tests {
             .expect("instance-b outcome");
         assert_eq!(b.outcome, "filed");
         assert_eq!(b.sr_id.as_deref(), Some("1400001"));
+    }
+
+    #[test]
+    fn fold_submitter_report_prunes_a_zero_count_per_forge_entry() {
+        // A superseded skip takes its count back with its row: when
+        // that was the leg's only count, the per-forge entry goes
+        // away instead of lingering as `dispatched 0 skipped 0` —
+        // a zero entry would render counts where both the log line
+        // and the status view have a none branch for an empty map.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 1,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            held: 0,
+            cap_remaining: 10,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/instance-a".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 0,
+                    skipped: 1,
+                },
+            )]),
+            outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
+                package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "instance-a".to_string(),
+                outcome: "skipped".to_string(),
+                reason: "cap stop".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 0,
+            direct_planned: 0,
+            direct_skipped: 0,
+            direct_held: 1,
+            forwards_evaluated: 0,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            forwards_cap_stopped: 0,
+            forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::new(),
+            outcomes: vec![crate::submitter::SubmitterEntryOutcome {
+                package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "instance-a".to_string(),
+                outcome: "held".to_string(),
+                reason: "testing".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 7);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.held, 1);
+        assert!(
+            !report.dispatch_by_forge.contains_key("obs/instance-a"),
+            "zero-count entry lingers: {:?}",
+            report.dispatch_by_forge
+        );
+        // The map sums still equal the totals: nothing counted
+        // twice, nothing lost with the pruned entry.
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .values()
+                .map(|counts| counts.skipped)
+                .sum::<usize>(),
+            report.skipped
+        );
     }
 
     #[test]
