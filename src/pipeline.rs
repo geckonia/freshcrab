@@ -526,8 +526,9 @@ pub fn run_pipeline_once(
     let now = now_unix();
     // One action budget for this run, shared by the comment and
     // request-changes stages: the per-run and per-day caps bound
-    // both stages together, with pacing between posts.
-    let action_budget = ActionBudget::new();
+    // both stages together, with pacing between posts. The caps
+    // come from config, not constants (gap 9 leaf 2).
+    let action_budget = ActionBudget::from_config(config);
     match discover(config, &own_filings, geectl_http, &mut *queue, dry_run) {
         Ok(report) => {
             let scanned = report.instances.iter().filter(|i| !i.skipped).count();

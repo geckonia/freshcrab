@@ -7433,28 +7433,15 @@ fn check_body_size(body: &str) -> Result<(), ReviewQueueError> {
 pub struct ActionBudget {
     per_run_limit: usize,
     per_day_limit: usize,
+    per_kind_run_limits: [usize; 3],
+    per_kind_day_limits: [usize; 3],
+    canary_size: usize,
     delay_ms: u64,
     used_this_run: std::cell::Cell<usize>,
     used_this_run_by_kind: [std::cell::Cell<usize>; 3],
     consecutive_failures: std::cell::Cell<usize>,
 }
 
-/// The most review actions one run may post, across both stages.
-const MAX_REVIEW_ACTIONS_PER_RUN: usize = 25;
-/// The most review actions one day may post, across all runs.
-const MAX_REVIEW_ACTIONS_PER_DAY: usize = 100;
-/// The most comments one run may post.
-const MAX_COMMENT_ACTIONS_PER_RUN: usize = 15;
-/// The most comments one day may post, across all runs.
-const MAX_COMMENT_ACTIONS_PER_DAY: usize = 60;
-/// The most request-changes reviews one run may post.
-const MAX_REQUEST_CHANGES_ACTIONS_PER_RUN: usize = 10;
-/// The most request-changes reviews one day may post, across all runs.
-const MAX_REQUEST_CHANGES_ACTIONS_PER_DAY: usize = 40;
-/// The most trivial-fix follow-ups one run may post.
-const MAX_FOLLOW_UP_ACTIONS_PER_RUN: usize = 5;
-/// The most trivial-fix follow-ups one day may post, across all runs.
-const MAX_FOLLOW_UP_ACTIONS_PER_DAY: usize = 20;
 /// The pacing delay between two posted actions.
 const REVIEW_ACTION_PACING_MS: u64 = 250;
 /// Stop the arm after this many consecutive failed actions.
@@ -7491,71 +7478,64 @@ impl ReviewActionKind {
             ReviewActionKind::FollowUp => 2,
         }
     }
-
-    /// The most actions of this kind one run may post.
-    pub fn run_limit(&self) -> usize {
-        match self {
-            ReviewActionKind::Comment => MAX_COMMENT_ACTIONS_PER_RUN,
-            ReviewActionKind::RequestChanges => MAX_REQUEST_CHANGES_ACTIONS_PER_RUN,
-            ReviewActionKind::FollowUp => MAX_FOLLOW_UP_ACTIONS_PER_RUN,
-        }
-    }
-
-    /// The most actions of this kind one day may post, across all runs.
-    pub fn day_limit(&self) -> usize {
-        match self {
-            ReviewActionKind::Comment => MAX_COMMENT_ACTIONS_PER_DAY,
-            ReviewActionKind::RequestChanges => MAX_REQUEST_CHANGES_ACTIONS_PER_DAY,
-            ReviewActionKind::FollowUp => MAX_FOLLOW_UP_ACTIONS_PER_DAY,
-        }
-    }
 }
 
 impl ActionBudget {
-    /// The production budget: 25 actions per run, 100 per day —
+    /// The production budget from the loaded config: the totals,
+    /// per-kind caps and canary size come from `config.yaml`
+    /// (`Config`), defaulting to 25 actions per run, 100 per day —
     /// with per-kind caps of 15 comments, 10 request-changes,
-    /// and 5 follow-ups per run (60/40/20 per day) — and 250 ms
-    /// pacing between posts.
+    /// and 5 follow-ups per run (60/40/20 per day) — and a canary
+    /// of 3, with 250 ms pacing between posts.
+    pub fn from_config(config: &Config) -> Self {
+        Self::from_config_with_delay(config, REVIEW_ACTION_PACING_MS)
+    }
+
+    /// The production budget with the default limits: the same
+    /// values `from_config` reads from an empty config.
     pub fn new() -> Self {
-        ActionBudget {
-            per_run_limit: MAX_REVIEW_ACTIONS_PER_RUN,
-            per_day_limit: MAX_REVIEW_ACTIONS_PER_DAY,
-            delay_ms: REVIEW_ACTION_PACING_MS,
-            used_this_run: std::cell::Cell::new(0),
-            used_this_run_by_kind: [
-                std::cell::Cell::new(0),
-                std::cell::Cell::new(0),
-                std::cell::Cell::new(0),
-            ],
-            consecutive_failures: std::cell::Cell::new(0),
-        }
+        Self::from_config(&Config::default())
     }
 
-    /// A budget for tests: the same limits, no pacing delay.
+    /// A budget for tests: the default limits, no pacing delay.
     pub fn for_tests() -> Self {
-        ActionBudget {
-            per_run_limit: MAX_REVIEW_ACTIONS_PER_RUN,
-            per_day_limit: MAX_REVIEW_ACTIONS_PER_DAY,
-            delay_ms: 0,
-            used_this_run: std::cell::Cell::new(0),
-            used_this_run_by_kind: [
-                std::cell::Cell::new(0),
-                std::cell::Cell::new(0),
-                std::cell::Cell::new(0),
-            ],
-            consecutive_failures: std::cell::Cell::new(0),
-        }
+        Self::from_config_with_delay(&Config::default(), 0)
     }
 
-    /// A budget for tests with a chosen per-run limit: the same
-    /// per-day limit, no pacing delay. A one-unit budget lets a
-    /// test pin whether a dry-run plan spends — a spending plan
-    /// exhausts it, a free one leaves room for the next action.
+    /// A budget for tests with a chosen per-run limit: the default
+    /// per-day limit and per-kind caps, no pacing delay. A one-unit
+    /// budget lets a test pin whether a dry-run plan spends — a
+    /// spending plan exhausts it, a free one leaves room for the
+    /// next action.
     pub fn for_tests_with_run_limit(per_run_limit: usize) -> Self {
+        let mut budget = Self::for_tests();
+        budget.per_run_limit = per_run_limit;
+        budget
+    }
+
+    /// The canary size: the first that many actions of a kind per
+    /// UTC day are the canary (gap 9 leaf 3 verifies them before
+    /// the kind continues to its cap).
+    pub fn canary_size(&self) -> usize {
+        self.canary_size
+    }
+
+    fn from_config_with_delay(config: &Config, delay_ms: u64) -> Self {
         ActionBudget {
-            per_run_limit,
-            per_day_limit: MAX_REVIEW_ACTIONS_PER_DAY,
-            delay_ms: 0,
+            per_run_limit: config.max_review_actions_per_run as usize,
+            per_day_limit: config.max_review_actions_per_day as usize,
+            per_kind_run_limits: [
+                config.max_comment_actions_per_run as usize,
+                config.max_request_changes_actions_per_run as usize,
+                config.max_follow_up_actions_per_run as usize,
+            ],
+            per_kind_day_limits: [
+                config.max_comment_actions_per_day as usize,
+                config.max_request_changes_actions_per_day as usize,
+                config.max_follow_up_actions_per_day as usize,
+            ],
+            canary_size: config.review_canary_size as usize,
+            delay_ms,
             used_this_run: std::cell::Cell::new(0),
             used_this_run_by_kind: [
                 std::cell::Cell::new(0),
@@ -7577,7 +7557,8 @@ impl ActionBudget {
         if self.used_this_run.get() >= self.per_run_limit {
             return false;
         }
-        if self.used_this_run_by_kind[kind.index()].get() >= kind.run_limit() {
+        if self.used_this_run_by_kind[kind.index()].get() >= self.per_kind_run_limits[kind.index()]
+        {
             return false;
         }
         let now = now_unix();
@@ -7595,7 +7576,7 @@ impl ActionBudget {
                 today_kind += 1;
             }
         }
-        today < self.per_day_limit && today_kind < kind.day_limit()
+        today < self.per_day_limit && today_kind < self.per_kind_day_limits[kind.index()]
     }
 
     /// Record a spent action of `kind` (a posted comment,
@@ -25794,6 +25775,59 @@ mod tests {
         // A body past the cap is refused.
         assert!(check_body_size(&"x".repeat(8_000)).is_ok());
         assert!(check_body_size(&"x".repeat(8_001)).is_err());
+    }
+
+    #[test]
+    fn action_budget_from_config_uses_configured_caps() {
+        // The budget reads its caps from config (gap 9 leaf 2):
+        // a configured comment run cap of 1 binds after one
+        // spend while request-changes room remains, a configured
+        // comment day cap of 1 binds on one comment today, and
+        // the configured canary size is carried on the budget.
+        let config = Config {
+            max_comment_actions_per_run: 1,
+            max_comment_actions_per_day: 1,
+            review_canary_size: 2,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        assert_eq!(budget.canary_size(), 2);
+        let path = tmp_path("budget-from-config-day");
+        let live_run = live();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "c0".to_string(),
+            at: now.to_string(),
+            fingerprint: "fpc0".to_string(),
+        });
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        // One comment today already spent the configured day cap.
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // The run cap binds the same way on an empty history.
+        let path = tmp_path("budget-from-config-run");
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        budget.spend(ReviewActionKind::Comment);
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // The default budget carries the current constants.
+        let budget = ActionBudget::for_tests();
+        assert_eq!(budget.canary_size(), 3);
     }
 
     fn review_record(reference: &str) -> ReviewRecord {
