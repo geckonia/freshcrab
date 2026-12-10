@@ -7928,7 +7928,7 @@ impl ActionBudget {
                     continue;
                 }
                 let at = action.at.parse::<u64>().ok();
-                if at.map_or(true, |ts| ts >= day_start) {
+                if at.is_none_or(|ts| ts >= day_start) {
                     actions.push((
                         at.unwrap_or(0),
                         i,
