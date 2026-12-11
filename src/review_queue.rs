@@ -8949,6 +8949,18 @@ pub enum GateHit {
     CanaryPending,
 }
 
+/// True when the arm runs this run: it is in the installed live
+/// set, or no live set is installed yet and every arm counts. The
+/// live set is what `set_live_arms` installs from the stage
+/// driver's enumeration — an (instance, backend) pair whose
+/// instance carries credentials for that backend — and every
+/// live-arm read answers through this one predicate: the canary
+/// gate, the candidate window, and the retired-arm note. A dropped
+/// arm can never count in one place and not another.
+fn arm_is_live(live: Option<&HashSet<(String, String)>>, instance: &str, backend: &str) -> bool {
+    live.is_none_or(|live| live.contains(&(instance.to_string(), backend.to_string())))
+}
+
 impl ActionBudget {
     /// The production budget from the loaded config: the totals,
     /// per-kind caps and canary size come from `config.yaml`
@@ -9091,10 +9103,8 @@ impl ActionBudget {
             // instance left the config, so no arm runs for it.
             // Without an installed live set every holding arm
             // counts, like before.
-            if let Some(live) = live.as_ref() {
-                if !live.contains(&(a.instance.clone(), a.backend.clone())) {
-                    return false;
-                }
+            if !arm_is_live(live.as_ref(), &a.instance, &a.backend) {
+                return false;
             }
             !verified.contains(&(kind.index(), a.instance.clone(), a.backend.clone()))
         })
@@ -9173,7 +9183,7 @@ impl ActionBudget {
                     action.instance.clone(),
                     action.backend.clone(),
                 );
-                if !live.contains(&(action.instance.clone(), action.backend.clone()))
+                if !arm_is_live(Some(&live), &action.instance, &action.backend)
                     && self.retired_arms_noted.borrow_mut().insert(key)
                 {
                     eprintln!(
@@ -9284,10 +9294,9 @@ impl ActionBudget {
                 continue;
             }
             if filter_live {
-                if let Some(live) = self.live_arms.borrow().as_ref() {
-                    if !live.contains(&(record.instance.clone(), record.backend.clone())) {
-                        continue;
-                    }
+                let live = self.live_arms.borrow();
+                if !arm_is_live(live.as_ref(), &record.instance, &record.backend) {
+                    continue;
                 }
                 // An arm whose client failed to build cannot verify
                 // this run: its action neither consumes the canary
