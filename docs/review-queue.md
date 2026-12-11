@@ -727,11 +727,12 @@ kind inside them.
 | Kind | Per run | Per day |
 |---|---|---|
 | comment | 15 | 60 |
+| accept | 15 | 60 |
 | request-changes | 10 | 40 |
 | trivial-fix follow-up | 5 | 20 |
 | total, all kinds | 25 | 100 |
 
-The kind caps sum to 30 per run, above the 25 total, so a mixed
+The kind caps sum to 45 per run, above the 25 total, so a mixed
 run is still bound by the total and a kind cap bites exactly
 when one kind dominates. Request-changes is tightest because it
 blocks a human's submission; follow-up writes commits to other
