@@ -1311,6 +1311,16 @@ pub(crate) fn testing_hold_withholds(held: bool, approved: bool, released: bool)
     held && !approved && !released
 }
 
+/// Whether graduation releases a testing hold (R3-L2): a graduated
+/// package files live, unless its current tree was declined. The one
+/// graduation-release conjunction, read by the direct leg (whose
+/// graduation lives on the entry) and the forward leg (whose
+/// graduation lives on the entry found through the record), so the
+/// declined-tree carve-out changes once, in one place.
+pub(crate) fn graduation_releases(graduated: bool, declined: bool) -> bool {
+    graduated && !declined
+}
+
 impl QueueEntry {
     pub fn new(
         package: &str,
@@ -1509,7 +1519,7 @@ impl QueueEntry {
         testing_hold_withholds(
             testing || self.testing,
             self.testing_review_approved(),
-            self.testing_graduated && !self.testing_review_declined(),
+            graduation_releases(self.testing_graduated, self.testing_review_declined()),
         )
     }
 
