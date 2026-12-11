@@ -88,9 +88,13 @@ impl SourceHead for NoHeads {
 /// instead of re-reading it per section — a torn read, where the
 /// daemon saves per cycle while `open_read` reads lock-free, let
 /// section N render generation G and section N+1 generation G+1.
-/// The web-UI handlers render the same struct from the daemon's
-/// in-memory queue and observer, so the view and the API can never
-/// disagree about the store.
+/// The web UI reads the same store (the daemon's in-memory queue
+/// and observer) and the same config file, but builds its own
+/// snapshot: `Queue` holds the flock `File` and `Observer` is not
+/// `Clone`, so the handler cannot take this struct itself. What
+/// the two share is the config-load policy — an unreadable config
+/// falls back to the defaults with the error recorded — and the
+/// fallback warning wording, via `config_warning_for`.
 pub(crate) struct StatusData {
     /// The queue store path the sections name in their headers.
     pub(crate) queue_path: String,
@@ -177,23 +181,29 @@ impl StatusData {
         )
     }
 
-    /// The single config-fallback warning, in the view: one wording
-    /// for every section that renders on the defaults when the
-    /// config cannot be read. `None` when the config loaded. The
-    /// ledger path the default budget comes from is named by the
-    /// budget section's header (or its ledger warning when no
-    /// section renders), so the warning itself carries no path.
-    /// The orphaned section is the named exception: it renders no
-    /// section at all on an unreadable config, and says so in its
-    /// own wording (see `orphaned_section`) — a wrong section is
-    /// worse than none.
-    pub(crate) fn config_warning(&self) -> Option<String> {
-        self.config_error.as_ref().map(|e| {
+    /// The config-fallback warning for one config-load error, in
+    /// the view: one wording for every surface that renders on the
+    /// defaults when the config cannot be read. `None` when the
+    /// config loaded. The ledger path the default budget comes
+    /// from is named by the budget section's header (or its ledger
+    /// warning when no section renders), so the warning itself
+    /// carries no path.
+    pub(crate) fn config_warning_for(config_error: Option<&str>) -> Option<String> {
+        config_error.map(|e| {
             format!(
                 "config unreadable: {} (showing defaults)",
                 strip_newlines(e)
             )
         })
+    }
+
+    /// The single config-fallback warning, in the view, for this
+    /// run's config error. The orphaned section is the named
+    /// exception: it renders no section at all on an unreadable
+    /// config, and says so in its own wording (see
+    /// `orphaned_section`) — a wrong section is worse than none.
+    pub(crate) fn config_warning(&self) -> Option<String> {
+        Self::config_warning_for(self.config_error.as_deref())
     }
 }
 
