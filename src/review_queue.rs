@@ -9015,9 +9015,9 @@ pub fn route_hotfix_fix_work(
                 // The fix work ran for this stamp key: mark the
                 // record so the next cycle does not route it again
                 // for the same reviewed content.
-                if let Some(record) = queue.reviews_mut().iter_mut().find(|record| {
-                    record.reference == candidate.reference && record.instance == candidate.instance
-                }) {
+                if let Some(record) =
+                    queue.find_review_mut(&candidate.instance, &candidate.reference)
+                {
                     record.fix_work_routed_key = candidate.stamp_key.clone();
                 }
                 report.routed += 1;
