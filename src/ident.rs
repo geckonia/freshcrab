@@ -8,12 +8,14 @@
 //! `project`. The policy, stated once here:
 //!
 //! - OBS, Gitea, and GitHub name `project/package` with exactly
-//!   one `/`: a second slash, an empty half, or no slash at all
-//!   names no repository — never a silently wrong split.
+//!   one `/`: a second slash, an empty half, whitespace anywhere,
+//!   or no slash at all names no repository — never a silently
+//!   wrong split.
 //! - GitLab names a project path, `group[/subgroup]/project`: the
 //!   package is the last segment, the project is everything
 //!   before it. Empty segments (a leading or trailing slash, a
-//!   `//`) name no repository either.
+//!   `//`) name no repository either, and neither does whitespace
+//!   anywhere in the name.
 //! - A name that fits neither shape names no package:
 //!   [`package_of_target`] reads `""`, the fail-closed encoding
 //!   the scope checks match to every package (an unparsable
@@ -30,8 +32,16 @@ use crate::sources::ForgeKind;
 /// Split a repository into project + package, on the forge's
 /// rule: exactly one `/` for OBS, Gitea, and GitHub; the last `/`
 /// for GitLab, whose project paths nest. `None` when the name
-/// fits no shape for that forge — never a silently wrong split.
+/// fits no shape for that forge, or carries whitespace — never a
+/// silently wrong split.
 pub fn split_repository(forge: ForgeKind, repository: &str) -> Option<(&str, &str)> {
+    // Whitespace names no repository on either arm: a trailing
+    // space would otherwise split cleanly and the scope check
+    // would drop it as out-of-scope instead of the "" keep-encoding
+    // the module promises for unparsable targets.
+    if repository.chars().any(char::is_whitespace) {
+        return None;
+    }
     match forge {
         ForgeKind::GitLab => {
             if repository.starts_with('/') || repository.ends_with('/') || repository.contains("//")
@@ -104,6 +114,10 @@ mod tests {
             assert_eq!(split_repository(forge, "a/b/c"), None);
             assert_eq!(split_repository(forge, "/foo"), None);
             assert_eq!(split_repository(forge, "devel:foo/"), None);
+            assert_eq!(split_repository(forge, "proj/pkg "), None);
+            assert_eq!(split_repository(forge, " proj/pkg"), None);
+            assert_eq!(split_repository(forge, "proj/ pkg"), None);
+            assert_eq!(split_repository(forge, "pro j/pkg"), None);
             assert_eq!(split_repository(forge, ""), None);
         }
     }
@@ -125,6 +139,14 @@ mod tests {
         assert_eq!(split_repository(ForgeKind::GitLab, "group/sub/"), None);
         assert_eq!(split_repository(ForgeKind::GitLab, "/group/project"), None);
         assert_eq!(split_repository(ForgeKind::GitLab, "group//project"), None);
+        assert_eq!(
+            split_repository(ForgeKind::GitLab, "group/sub/project "),
+            None
+        );
+        assert_eq!(
+            split_repository(ForgeKind::GitLab, "group /sub/project"),
+            None
+        );
         assert_eq!(split_repository(ForgeKind::GitLab, "project"), None);
         assert_eq!(split_repository(ForgeKind::GitLab, ""), None);
     }
@@ -150,6 +172,10 @@ mod tests {
             package_of_target(ForgeKind::GitHub, "group/sub/project"),
             ""
         );
+        // Whitespace names no package either: the "" keep-encoding
+        // holds, so the scope check keeps the target instead of
+        // dropping it as out-of-scope on a split tail.
+        assert_eq!(package_of_target(ForgeKind::Obs, "proj/pkg "), "");
     }
 
     #[test]
