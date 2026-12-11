@@ -57,12 +57,6 @@ const SEARCH_JQL_PATH: &str = "/rest/api/3/search/jql";
 /// — the queue does not triage by them.
 const INCLUDE_FIELDS: &str = "key,summary,status,assignee,reporter,project,issuetype";
 
-/// The open rule, as a status category key: the client-side
-/// backstop drops any row whose status category key is this. The
-/// JQL spells the category by name (`statusCategory != Done`); the
-/// response carries the key (`done`).
-const DONE_CATEGORY_KEY: &str = "done";
-
 /// The open status category keys: `new` and `indeterminate` name
 /// open issues. The keys are the workflow-independent spelling:
 /// status names are per-project, so the open rule reads the key,
@@ -71,10 +65,11 @@ const NEW_CATEGORY_KEY: &str = "new";
 const INDETERMINATE_CATEGORY_KEY: &str = "indeterminate";
 
 /// True when a Jira status category key names an open issue.
-/// Shared with the daemon's `item_is_open`, never re-spelled
-/// there: the poll drops `done` rows, but the predicate answers
-/// for any row it is handed, fail-closed — `done`, and anything
-/// else, is closed.
+/// Shared with the daemon's `item_is_open` and the poll's status
+/// backstop, never re-spelled there: the predicate answers for
+/// any row it is handed, fail-closed — `done`, and anything else,
+/// is closed. The JQL spells the category by name
+/// (`statusCategory != Done`); the response carries the key.
 pub(crate) fn is_open_category_key(key: &str) -> bool {
     key == NEW_CATEGORY_KEY || key == INDETERMINATE_CATEGORY_KEY
 }
@@ -435,15 +430,17 @@ impl ForgeSource for JiraSource<'_> {
                     continue;
                 }
                 // Status backstop (gap 4): only issues whose
-                // status category key is not `done` enter the
-                // queue. The JQL already asks the server for
-                // `statusCategory != Done`, but a server that
-                // ignored it must not admit a done issue — the
-                // check reads the category *key*, never the status
-                // name, which is workflow-defined per project.
-                // Dropped before counting, so a dropped issue
-                // never consumes a limit slot.
-                if fields.status.status_category.key == DONE_CATEGORY_KEY {
+                // status category key names an open issue enter
+                // the queue, by the shared predicate
+                // `is_open_category_key` — the same rule the
+                // ingest reads, fail-closed. The JQL already asks
+                // the server for `statusCategory != Done`, but a
+                // server that ignored it must not admit a done
+                // issue — the check reads the category *key*,
+                // never the status name, which is workflow-defined
+                // per project. Dropped before counting, so a
+                // dropped issue never consumes a limit slot.
+                if !is_open_category_key(&fields.status.status_category.key) {
                     continue;
                 }
                 items.push(SourceItem {
@@ -718,6 +715,31 @@ mod tests {
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
         assert_eq!(page.items[1].handle, "jira:jira:FACTORY-3");
+        assert!(!page.truncated);
+    }
+
+    #[test]
+    fn poll_drops_issues_with_an_unknown_status_category_key() {
+        // The open predicate is fail-closed: a category key that
+        // is neither `new` nor `indeterminate` drops, even when
+        // it is not `done` — the poll reads the same rule the
+        // ingest does, so no row passes the poll only to be
+        // terminalized at ingest.
+        let body = page(
+            vec![issue(
+                "FACTORY-1",
+                "Open",
+                "archived",
+                Some(account()),
+                "FACTORY",
+            )],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.items.is_empty());
         assert!(!page.truncated);
     }
 
