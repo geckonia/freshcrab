@@ -30,6 +30,7 @@
 //! reads and returns a verdict the core applies.
 
 use crate::collectors::Collector;
+use crate::ident::{package_of_target, split_repository};
 use crate::review_queue::PullRequestSource;
 use crate::sources::github::GitHubSource;
 use crate::sources::{ForgeKind, SourceItem};
@@ -545,7 +546,7 @@ pub fn reviewer_discovery_split(
         obs_user,
         row_limit,
         packages,
-        in_scope,
+        ForgeKind::Obs,
         &mut discovery,
         &mut |acting_user, summary, leg_discovery| {
             classify_obs(
@@ -577,7 +578,7 @@ pub fn reviewer_discovery_split(
         gitea_user,
         row_limit,
         packages,
-        in_scope,
+        ForgeKind::Gitea,
         &mut discovery,
         &mut |acting_user, summary, leg_discovery| {
             classify_gitea(
@@ -603,37 +604,18 @@ pub fn reviewer_discovery_split(
 /// the list entry may predate a retarget, so a summary target
 /// outside the queue proves nothing — only the fresh detail
 /// target can drop a row, and only when it names a package
-/// outside the set. The package is the strict split
-/// (`split_repository`): a well-formed OBS/Gitea target is one
-/// slash (`project/package`); a multi-slash target names no
-/// package and is kept — it classifies UNKNOWN ("not
+/// outside the set. The package is the forge's split
+/// (`crate::ident::split_repository`): a well-formed OBS/Gitea
+/// target is one slash (`project/package`); a multi-slash target
+/// names no package and is kept — it classifies UNKNOWN ("not
 /// project/package") instead of being dropped on a guessed
+/// segment. A GitLab project path names its package by the last
 /// segment. A target naming no package reads `""` and is kept.
-/// GitHub/GitLab targets are nested paths, so they scope on the
-/// last segment instead (`in_scope_nested`).
-fn in_scope(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
+fn in_scope(forge: ForgeKind, repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
     let Some(packages) = packages else {
         return true;
     };
-    let Some((_, package)) = split_repository(repository) else {
-        return true;
-    };
-    packages.contains(package)
-}
-
-/// The same scope rule for nested forge paths: a GitHub/GitLab
-/// project path names its project by the last segment
-/// (`last_segment_package`), the way `watched_repository` reads
-/// it — a nested path (`group/sub/project`) matches on
-/// `project`, never bypasses the filter as an unparsable target.
-/// A well-formed two-segment target reads the same package the
-/// strict split reads; a target naming no package reads `""`
-/// and is kept.
-pub(crate) fn in_scope_nested(repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
-    let Some(packages) = packages else {
-        return true;
-    };
-    let package = last_segment_package(repository);
+    let package = package_of_target(forge, repository);
     package.is_empty() || packages.contains(package)
 }
 
@@ -661,10 +643,10 @@ pub(crate) fn in_scope_nested(repository: &str, packages: Option<&BTreeSet<Strin
 /// before the classifier sees its fresh detail target. A dropped
 /// tail row still truncates the leg: its summary may predate a
 /// retarget into scope, so dropping it unproven would read Known
-/// over a contributor row. The scope predicate is the caller's:
-/// OBS/Gitea targets are one slash, so the strict split
-/// (`in_scope`); GitHub/GitLab targets are nested paths, so the
-/// last segment (`in_scope_nested`).
+/// over a contributor row. The scope rule is the forge's
+/// (`in_scope`): OBS/Gitea targets are one slash, so the strict
+/// split; GitHub/GitLab targets are nested paths, so the last
+/// segment.
 ///
 /// `host` names the host the leg polls, when the leg is a per-host
 /// arm (GitHub/GitLab): the truncation warning names it, so a
@@ -687,7 +669,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     user: Option<&str>,
     row_limit: usize,
     packages: Option<&BTreeSet<String>>,
-    scope: fn(&str, Option<&BTreeSet<String>>) -> bool,
+    forge: ForgeKind,
     discovery: &mut ReviewerDiscovery,
     classify: &mut dyn FnMut(&str, &R, &mut ReviewerDiscovery),
 ) -> LegOutcome {
@@ -722,8 +704,8 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // confirmation stays in the classifier: a row sorted
     // last on a stale summary target still classifies on
     // its fresh detail target when the cap covers it.
-    rows.sort_by_key(|row| !scope(row.target_repository(), packages));
-    let (kept, truncated) = cap_leg(rows, row_limit, leg, host, packages, scope, discovery);
+    rows.sort_by_key(|row| !in_scope(forge, row.target_repository(), packages));
+    let (kept, truncated) = cap_leg(rows, row_limit, leg, host, packages, forge, discovery);
     let shown = kept.len();
     for row in kept {
         classify(user, &row, discovery);
@@ -760,7 +742,7 @@ fn cap_leg<R: DiscoveryRow>(
     leg: &str,
     host: Option<&str>,
     packages: Option<&BTreeSet<String>>,
-    scope: fn(&str, Option<&BTreeSet<String>>) -> bool,
+    forge: ForgeKind,
     discovery: &mut ReviewerDiscovery,
 ) -> (Vec<R>, bool) {
     if row_limit == 0 || rows.len() <= row_limit {
@@ -777,7 +759,7 @@ fn cap_leg<R: DiscoveryRow>(
         None => total,
         Some(packages) => rows
             .iter()
-            .filter(|row| scope(row.target_repository(), Some(packages)))
+            .filter(|row| in_scope(forge, row.target_repository(), Some(packages)))
             .count(),
     };
     let kept: Vec<R> = match packages {
@@ -799,7 +781,7 @@ fn cap_leg<R: DiscoveryRow>(
             let mut kept = Vec::with_capacity(total.min(row_limit.max(in_scope_total)));
             let mut out_kept = 0usize;
             for row in rows {
-                if scope(row.target_repository(), Some(packages)) {
+                if in_scope(forge, row.target_repository(), Some(packages)) {
                     kept.push(row);
                 } else if out_kept < allowance {
                     out_kept += 1;
@@ -869,36 +851,6 @@ fn detail<T>(
             None
         }
     }
-}
-
-/// Split a `project/package` repository name: exactly one `/`
-/// with a non-empty project and package. Anything else is not a
-/// repository name — no slash, an empty half, or a second slash
-/// reads UNKNOWN, never a silently wrong split.
-pub(crate) fn split_repository(repository: &str) -> Option<(&str, &str)> {
-    let (project, package) = repository.split_once('/')?;
-    if project.is_empty() || package.is_empty() || package.contains('/') {
-        return None;
-    }
-    Some((project, package))
-}
-
-/// The package of a repository name by its last segment:
-/// `group/sub/project` reads `project`, `owner/repo` reads
-/// `repo`. Unlike the strict `split_repository` this admits
-/// nested paths — a GitLab project path names its project by the
-/// last segment, the way `watched_repository` reads it. A name
-/// with a leading or trailing slash, an empty segment, or no
-/// slash at all names no package and reads `""`: the fail-closed
-/// encoding the gate matches to every package.
-pub(crate) fn last_segment_package(repository: &str) -> &str {
-    if repository.starts_with('/') || repository.ends_with('/') || repository.contains("//") {
-        return "";
-    }
-    repository
-        .rsplit_once('/')
-        .map(|(_, package)| package)
-        .unwrap_or("")
 }
 
 /// The OBS group directory for one discovery run, read once on
@@ -1046,7 +998,7 @@ fn classify_obs(
     // summary target outside the queue proves nothing. A detail
     // target outside the queue drops the row — proven irrelevant
     // on fresh data. A detail target naming no package is kept.
-    if !in_scope(&pull_request.target.repository, packages) {
+    if !in_scope(ForgeKind::Obs, &pull_request.target.repository, packages) {
         return;
     }
     // The bucketed summary carries the detail target: membership
@@ -1062,7 +1014,9 @@ fn classify_obs(
     // the item cannot be classified, so it is surfaced like the
     // maintainer-read failure below.
     if pull_request.reviews.is_empty() {
-        let Some((project, package)) = split_repository(&pull_request.target.repository) else {
+        let Some((project, package)) =
+            split_repository(ForgeKind::Obs, &pull_request.target.repository)
+        else {
             discovery.unknown_items.push(UnknownItem {
                 handle: handle.clone(),
                 reason: "target repository is not project/package".to_string(),
@@ -1252,7 +1206,7 @@ fn classify_gitea(
     // summary — see `classify_obs`: only fresh data can drop a
     // row, and the bucketed summary carries the detail target so
     // the stored package is the detail-derived one.
-    if !in_scope(&pull_request.target.repository, packages) {
+    if !in_scope(ForgeKind::Gitea, &pull_request.target.repository, packages) {
         return;
     }
     let mut summary = summary.clone();
@@ -1334,7 +1288,7 @@ pub(crate) fn classify_github(
     // no detail fetch stands between the row and its scope. A
     // target naming no package is kept — it cannot be proven
     // irrelevant, so dropping it would be a silent loss.
-    if !in_scope_nested(&row.target, packages) {
+    if !in_scope(ForgeKind::GitHub, &row.target, packages) {
         return;
     }
     // Asked of the user by exact login.
@@ -1424,7 +1378,7 @@ pub(crate) fn classify_gitlab(
     // Scope is decided on the list target — see
     // `classify_github`: only fresh data can drop a row, and the
     // list target is the fresh data here.
-    if !in_scope_nested(&row.target, packages) {
+    if !in_scope(ForgeKind::GitLab, &row.target, packages) {
         return;
     }
     if row.asked_direct.iter().any(|login| login == user)
@@ -2378,7 +2332,9 @@ fn stale_for(
             String::new(),
         );
     };
-    let Some((project, package)) = split_repository(&pull_request.source.repository) else {
+    let Some((project, package)) =
+        split_repository(ForgeKind::Obs, &pull_request.source.repository)
+    else {
         return (
             StaleState::NotChecked {
                 reason: "source repository is not project/package".to_string(),
@@ -4488,69 +4444,60 @@ mod tests {
     }
 
     #[test]
-    fn split_repository_rejects_malformed_names() {
-        assert_eq!(
-            split_repository("devel:foo/foo"),
-            Some(("devel:foo", "foo"))
-        );
-        assert_eq!(split_repository("devel:foo"), None);
-        assert_eq!(split_repository("a/b/c"), None);
-        assert_eq!(split_repository("/foo"), None);
-        assert_eq!(split_repository("devel:foo/"), None);
-        assert_eq!(split_repository(""), None);
-    }
-
-    #[test]
-    fn last_segment_package_reads_nested_paths() {
-        // A nested GitLab path names its project by the last
-        // segment; a two-segment target reads the same as the
-        // strict split; a name with no package reads empty.
-        assert_eq!(last_segment_package("group/sub/project"), "project");
-        assert_eq!(last_segment_package("geckonia/freshcrab"), "freshcrab");
-        assert_eq!(last_segment_package("devel:foo/foo"), "foo");
-        assert_eq!(last_segment_package("a/b/c"), "c");
-        assert_eq!(last_segment_package("devel:foo"), "");
-        assert_eq!(last_segment_package("/foo"), "");
-        assert_eq!(last_segment_package("devel:foo/"), "");
-        assert_eq!(last_segment_package("a//b"), "");
-        assert_eq!(last_segment_package(""), "");
-    }
-
-    #[test]
-    fn in_scope_keeps_unparsable_targets() {
+    fn in_scope_strict_forge_keeps_unparsable_targets() {
         // A multi-slash target names no package under the strict
         // split, so it is kept, never dropped on a guessed
         // segment — `classify_obs` reads it UNKNOWN.
         let packages: BTreeSet<String> = ["project".to_string()].into_iter().collect();
-        assert!(in_scope("group/sub/project", Some(&packages)));
-        assert!(in_scope("group/sub/other", Some(&packages)));
+        assert!(in_scope(
+            ForgeKind::Obs,
+            "group/sub/project",
+            Some(&packages)
+        ));
+        assert!(in_scope(ForgeKind::Obs, "group/sub/other", Some(&packages)));
         // A two-segment target reads the package.
-        assert!(in_scope("owner/project", Some(&packages)));
-        assert!(!in_scope("owner/repo", Some(&packages)));
+        assert!(in_scope(ForgeKind::Obs, "owner/project", Some(&packages)));
+        assert!(!in_scope(ForgeKind::Obs, "owner/repo", Some(&packages)));
         // A target naming no package is kept, never dropped.
-        assert!(in_scope("", Some(&packages)));
-        assert!(in_scope("devel:foo", Some(&packages)));
-        assert!(in_scope("group//project", Some(&packages)));
+        assert!(in_scope(ForgeKind::Obs, "", Some(&packages)));
+        assert!(in_scope(ForgeKind::Obs, "devel:foo", Some(&packages)));
+        assert!(in_scope(ForgeKind::Obs, "group//project", Some(&packages)));
         // Unscoped keeps every row.
-        assert!(in_scope("group/sub/other", None));
+        assert!(in_scope(ForgeKind::Obs, "group/sub/other", None));
     }
 
     #[test]
-    fn in_scope_nested_matches_on_the_last_segment() {
+    fn in_scope_gitlab_matches_on_the_last_segment() {
         // A nested GitLab path matches on its project, never
         // bypasses the filter as an unparsable target.
         let packages: BTreeSet<String> = ["project".to_string()].into_iter().collect();
-        assert!(in_scope_nested("group/sub/project", Some(&packages)));
-        assert!(!in_scope_nested("group/sub/other", Some(&packages)));
+        assert!(in_scope(
+            ForgeKind::GitLab,
+            "group/sub/project",
+            Some(&packages)
+        ));
+        assert!(!in_scope(
+            ForgeKind::GitLab,
+            "group/sub/other",
+            Some(&packages)
+        ));
         // A two-segment target reads the same as the strict split.
-        assert!(in_scope_nested("owner/project", Some(&packages)));
-        assert!(!in_scope_nested("owner/repo", Some(&packages)));
+        assert!(in_scope(
+            ForgeKind::GitLab,
+            "owner/project",
+            Some(&packages)
+        ));
+        assert!(!in_scope(ForgeKind::GitLab, "owner/repo", Some(&packages)));
         // A target naming no package is kept, never dropped.
-        assert!(in_scope_nested("", Some(&packages)));
-        assert!(in_scope_nested("devel:foo", Some(&packages)));
-        assert!(in_scope_nested("group//project", Some(&packages)));
+        assert!(in_scope(ForgeKind::GitLab, "", Some(&packages)));
+        assert!(in_scope(ForgeKind::GitLab, "devel:foo", Some(&packages)));
+        assert!(in_scope(
+            ForgeKind::GitLab,
+            "group//project",
+            Some(&packages)
+        ));
         // Unscoped keeps every row.
-        assert!(in_scope_nested("group/sub/other", None));
+        assert!(in_scope(ForgeKind::GitLab, "group/sub/other", None));
     }
 
     #[test]
@@ -5330,7 +5277,7 @@ mod tests {
             Some("octocat"),
             1,
             None,
-            in_scope_nested,
+            ForgeKind::GitHub,
             &mut discovery,
             &mut |_user, row: &ReviewRow, leg_discovery| {
                 leg_discovery.bucket_github.push(row.clone());
@@ -5365,7 +5312,7 @@ mod tests {
             Some("octocat"),
             1,
             None,
-            in_scope_nested,
+            ForgeKind::GitHub,
             &mut discovery,
             &mut |_user, row: &ReviewRow, leg_discovery| {
                 leg_discovery.bucket_github.push(row.clone());
@@ -5389,7 +5336,7 @@ mod tests {
             Some("octocat"),
             0,
             None,
-            in_scope_nested,
+            ForgeKind::GitLab,
             &mut discovery,
             &mut |_user, _row: &ReviewRow, _leg_discovery| {},
         );
@@ -5415,7 +5362,7 @@ mod tests {
             None,
             0,
             None,
-            in_scope_nested,
+            ForgeKind::GitHub,
             &mut discovery,
             &mut |_user, _row, _leg_discovery| {},
         );
@@ -5437,7 +5384,7 @@ mod tests {
             None,
             0,
             None,
-            in_scope_nested,
+            ForgeKind::GitHub,
             &mut discovery,
             &mut |_user, _row, _leg_discovery| {},
         );

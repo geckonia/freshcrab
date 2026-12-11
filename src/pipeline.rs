@@ -22,9 +22,9 @@
 
 use crate::config::Config;
 use crate::discovery::{
-    classify_github, classify_gitlab, discover_leg, fetch_final_states, in_scope_nested,
-    last_segment_package, reviewer_discovery_split, split_repository, GateError, GateInput,
-    LegOutcome, ProjectMetaRead, ReviewRow, ReviewerDiscovery, ReviewerRoleRead,
+    classify_github, classify_gitlab, discover_leg, fetch_final_states, reviewer_discovery_split,
+    GateError, GateInput, LegOutcome, ProjectMetaRead, ReviewRow, ReviewerDiscovery,
+    ReviewerRoleRead,
 };
 use crate::dispatcher::Dispatcher;
 use crate::dispatcher::GateSource;
@@ -32,6 +32,7 @@ use crate::dry_run::DryRun;
 use crate::error::map_obs_credentials_error;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
+use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::strip_newlines;
 use crate::observer::Observer;
 use crate::queue::{
@@ -49,7 +50,7 @@ use crate::review_queue::{
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
 use crate::sources::registry::DownSet;
-use crate::sources::{env_token, ForgeSource, PollScope};
+use crate::sources::{env_token, ForgeKind, ForgeSource, PollScope};
 use crate::testing::Testing;
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{DryRunExecutor, Worker};
@@ -1621,42 +1622,40 @@ fn leg_string_is_known(value: &str) -> bool {
 
 /// The stored bucket items for a leg's summaries: the reference
 /// plus the target package the gate matches on. The package comes
-/// from the strict `split_repository`: the loose last-segment
-/// parse would store `c` for a retargeted `a/b/c` target, and the
-/// gate would match it to the wrong package. An unparsable target
-/// stores `""` — the existing fail-closed encoding, which the gate
-/// matches to every package (see `gate_input`), so an item whose
-/// target cannot be read never files over silently.
+/// from the forge's split (`crate::ident::split_repository`): a
+/// last-segment parse would store `c` for a retargeted `a/b/c`
+/// target, and the gate would match it to the wrong package. An
+/// unparsable target stores `""` — the existing fail-closed
+/// encoding, which the gate matches to every package (see
+/// `gate_input`), so an item whose target cannot be read never
+/// files over silently.
 fn bucket_items(
+    forge: ForgeKind,
     summaries: &[geectl::pull_request::PullRequestSummary],
 ) -> Vec<ReviewerDiscoveryBucketItem> {
     summaries
         .iter()
         .map(|summary| ReviewerDiscoveryBucketItem {
             reference: summary.reference.to_string(),
-            package: split_repository(&summary.target.repository)
-                .map(|(_, package)| package)
-                .unwrap_or("")
-                .to_string(),
+            package: package_of_target(forge, &summary.target.repository).to_string(),
         })
         .collect()
 }
 
 /// The stored bucket items for a GitHub/GitLab leg's rows: the
 /// reference plus the target package the gate matches on. The
-/// package comes from the last segment (`last_segment_package`),
-/// NOT the strict `split_repository` `bucket_items` uses: a
-/// GitLab project path is nested (`group/sub/project`), and the
-/// strict split would store `""` for it — matching every package
-/// — instead of its project. An unparsable target stores `""` —
-/// the existing fail-closed encoding, which the gate matches to
-/// every package, so an item whose target cannot be read never
-/// files over silently.
-fn review_bucket_items(rows: &[ReviewRow]) -> Vec<ReviewerDiscoveryBucketItem> {
+/// package comes from the forge's split
+/// (`crate::ident::split_repository`): a GitLab project path is
+/// nested (`group/sub/project`), and the strict split would store
+/// `""` for it — matching every package — instead of its project.
+/// An unparsable target stores `""` — the existing fail-closed
+/// encoding, which the gate matches to every package, so an item
+/// whose target cannot be read never files over silently.
+fn review_bucket_items(forge: ForgeKind, rows: &[ReviewRow]) -> Vec<ReviewerDiscoveryBucketItem> {
     rows.iter()
         .map(|row| ReviewerDiscoveryBucketItem {
             reference: row.reference.clone(),
-            package: last_segment_package(&row.target).to_string(),
+            package: package_of_target(forge, &row.target).to_string(),
         })
         .collect()
 }
@@ -2044,8 +2043,8 @@ fn github_scope_repositories(
     repos
         .iter()
         .filter(|repo| {
-            repo.rsplit_once('/')
-                .is_none_or(|(_, name)| packages.contains(name))
+            let package = package_of_target(ForgeKind::GitHub, repo);
+            package.is_empty() || packages.contains(package)
         })
         .cloned()
         .collect()
@@ -2307,7 +2306,7 @@ fn run_reviewer_discovery_with(
                 host_user.as_deref(),
                 row_limit,
                 Some(&packages),
-                in_scope_nested,
+                ForgeKind::GitHub,
                 &mut leg_discovery,
                 &mut |acting_user, row, leg_discovery| {
                     classify_github(
@@ -2336,7 +2335,7 @@ fn run_reviewer_discovery_with(
                 .unknown_items
                 .append(&mut leg_discovery.unknown_items);
             discovery.warnings.append(&mut leg_discovery.warnings);
-            let bucket_items = review_bucket_items(&leg_discovery.bucket_github);
+            let bucket_items = review_bucket_items(ForgeKind::GitHub, &leg_discovery.bucket_github);
             if Some(host) == github_primary.as_ref() {
                 discovery.github_leg = leg.clone();
                 discovery.bucket_github = std::mem::take(&mut leg_discovery.bucket_github);
@@ -2365,7 +2364,7 @@ fn run_reviewer_discovery_with(
                 host_user.as_deref(),
                 row_limit,
                 Some(&packages),
-                in_scope_nested,
+                ForgeKind::GitLab,
                 &mut leg_discovery,
                 &mut |acting_user, row, leg_discovery| {
                     classify_gitlab(acting_user, row, Some(&packages), leg_discovery);
@@ -2383,7 +2382,7 @@ fn run_reviewer_discovery_with(
                 .unknown_items
                 .append(&mut leg_discovery.unknown_items);
             discovery.warnings.append(&mut leg_discovery.warnings);
-            let bucket_items = review_bucket_items(&leg_discovery.bucket_gitlab);
+            let bucket_items = review_bucket_items(ForgeKind::GitLab, &leg_discovery.bucket_gitlab);
             if Some(host) == gitlab_primary.as_ref() {
                 discovery.gitlab_leg = leg.clone();
                 discovery.bucket_gitlab = std::mem::take(&mut leg_discovery.bucket_gitlab);
@@ -2446,11 +2445,11 @@ fn run_reviewer_discovery_with(
             gitea_leg: strip_newlines(&leg_string(&discovery.gitea_leg)),
             github_leg: strip_newlines(&leg_string(&discovery.github_leg)),
             gitlab_leg: strip_newlines(&leg_string(&discovery.gitlab_leg)),
-            bucket_a: bucket_items(&discovery.bucket_a),
-            bucket_b: bucket_items(&discovery.bucket_b),
-            bucket_c: bucket_items(&discovery.bucket_c),
-            bucket_github: review_bucket_items(&discovery.bucket_github),
-            bucket_gitlab: review_bucket_items(&discovery.bucket_gitlab),
+            bucket_a: bucket_items(ForgeKind::Obs, &discovery.bucket_a),
+            bucket_b: bucket_items(ForgeKind::Obs, &discovery.bucket_b),
+            bucket_c: bucket_items(ForgeKind::Gitea, &discovery.bucket_c),
+            bucket_github: review_bucket_items(ForgeKind::GitHub, &discovery.bucket_github),
+            bucket_gitlab: review_bucket_items(ForgeKind::GitLab, &discovery.bucket_gitlab),
             github_legs,
             gitlab_legs,
             bucket_github_by_host: github_buckets,
@@ -2593,16 +2592,15 @@ fn run_reviewer_discovery_with(
     (identities, fresh, save_failed)
 }
 
-/// The project half of a `project/package` (OBS) or `owner/repo`
-/// (Gitea) target repository, from the same strict split as
-/// `target_package`: a first-segment read would disagree with the
-/// last-segment package on a multi-slash repo (`a/b/c` reads
-/// project `a`, package `c`), so an unparsable target reads as
-/// no project at all. Every caller compares against a real
-/// project name, which is never empty, so `""` keeps the
-/// fail-closed direction at each site.
-fn target_project(repository: &str) -> &str {
-    split_repository(repository)
+/// The project half of a target repository, from the forge's
+/// split (`crate::ident::split_repository`): a first-segment read
+/// would disagree with the last-segment package on a multi-slash
+/// repo (`a/b/c` reads project `a`, package `c`), so an
+/// unparsable target reads as no project at all. Every caller
+/// compares against a real project name, which is never empty, so
+/// `""` keeps the fail-closed direction at each site.
+fn target_project(forge: ForgeKind, repository: &str) -> &str {
+    split_repository(forge, repository)
         .map(|(project, _)| project)
         .unwrap_or("")
 }
@@ -2844,7 +2842,7 @@ fn run_delta_watch(
         // (terminal records prune only after 90 days).
         if let Some(binding) = &record.binding {
             if record.backend.as_str() == "obs"
-                && target_project(&binding.target_repository) != FACTORY_PROJECT
+                && target_project(ForgeKind::Obs, &binding.target_repository) != FACTORY_PROJECT
             {
                 maintenance.insert(
                     key.clone(),
@@ -2869,7 +2867,7 @@ fn run_delta_watch(
                 if refresh_failed_obs.contains(&record.instance) {
                     continue;
                 }
-                if target_project(&binding.target_repository) == FACTORY_PROJECT {
+                if target_project(ForgeKind::Obs, &binding.target_repository) == FACTORY_PROJECT {
                     outgoing.insert(key, record.status.clone());
                 } else {
                     incoming.insert(key, record.status.clone());
@@ -3634,7 +3632,10 @@ impl GateSource for PipelineGateSource<'_, '_> {
             // it fails the gate closed instead of being silently
             // skipped — filing over a record the gate cannot read
             // would submit on top of an unknown in-flight update.
-            let Some((_, target)) = split_repository(&binding.target_repository) else {
+            let Some((_, target)) = split_repository(
+                forge_of_backend(&record.backend),
+                &binding.target_repository,
+            ) else {
                 input_errors.push(format!(
                     "unparsable target repository for review record {}: {:?}",
                     record.reference, binding.target_repository
@@ -3713,11 +3714,14 @@ impl GateSource for PipelineGateSource<'_, '_> {
                     let is_own = obs_user_for(&record.instance)
                         .as_deref()
                         .is_some_and(|user| user == record.author.as_str());
-                    if target_project(&binding.target_repository) == FACTORY_PROJECT {
+                    if target_project(ForgeKind::Obs, &binding.target_repository) == FACTORY_PROJECT
+                    {
                         outgoing.push(record.reference.clone());
                     } else if is_own {
                         own_incoming.push(record.reference.clone());
-                    } else if target_project(&binding.target_repository) == devel_project {
+                    } else if target_project(ForgeKind::Obs, &binding.target_repository)
+                        == devel_project
+                    {
                         if !contributor.contains(&record.reference) {
                             foreign_in_flight.push(record.reference.clone());
                         }
@@ -9234,11 +9238,14 @@ mod gate_tests {
                 action_count: 1,
             }
         };
-        let items = bucket_items(&[
-            summary(PullRequestRef::Obs(1), "devel:foo/foo"),
-            summary(PullRequestRef::Obs(2), "a/b/c"),
-            summary(PullRequestRef::Obs(3), "devel:foo"),
-        ]);
+        let items = bucket_items(
+            ForgeKind::Obs,
+            &[
+                summary(PullRequestRef::Obs(1), "devel:foo/foo"),
+                summary(PullRequestRef::Obs(2), "a/b/c"),
+                summary(PullRequestRef::Obs(3), "devel:foo"),
+            ],
+        );
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].package, "foo");
         assert_eq!(items[1].package, "");
@@ -9262,11 +9269,14 @@ mod gate_tests {
             asked_teams: Vec::new(),
             assignees: Vec::new(),
         };
-        let items = review_bucket_items(&[
-            row("group/sub/project"),
-            row("geckonia/freshcrab"),
-            row("not-a-target"),
-        ]);
+        let items = review_bucket_items(
+            ForgeKind::GitLab,
+            &[
+                row("group/sub/project"),
+                row("geckonia/freshcrab"),
+                row("not-a-target"),
+            ],
+        );
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].package, "project");
         assert_eq!(items[1].package, "freshcrab");

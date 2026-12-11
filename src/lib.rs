@@ -29,6 +29,7 @@ pub mod forward;
 pub mod gates;
 pub mod http;
 pub mod hygiene;
+pub mod ident;
 pub mod notify;
 pub mod obs_gateway;
 pub mod observer;

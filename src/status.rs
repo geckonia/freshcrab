@@ -48,13 +48,15 @@ use crate::config::{load_config, Config};
 use crate::discovery::{
     status_view, SourceHead, SourceListing, StaleState, StatusOpts, STATUS_DETAIL_DEADLINE_SECS,
 };
+use crate::ident::package_of_target;
 use crate::notify::strip_newlines;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
-    enumerate_instances, instance_clients, parked_follow_up_intent, target_package,
-    today_action_usage, CredentialRef, Instance, InstanceScan, ReviewActionKind, ReviewRecord,
+    enumerate_instances, instance_clients, parked_follow_up_intent, today_action_usage, CredentialRef, Instance,
+    InstanceScan, ReviewActionKind, ReviewRecord,
 };
+use crate::sources::ForgeKind;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
     PullRequestBackend, PullRequestClient, PullRequestSearch, PullRequestSearchResult,
@@ -359,9 +361,13 @@ pub fn run_status_on_with_search_deadline(
             }
         }
         if let Some(packages) = packages {
+            // Both legs here (OBS, Gitea) are strict one-slash
+            // forges, so the OBS split reads both: a name fitting
+            // no shape reads "" and is kept, never dropped on a
+            // guessed segment.
             summaries.retain(|summary| {
-                target_package(&summary.target.repository)
-                    .is_some_and(|package| packages.iter().any(|p| p == package))
+                let package = package_of_target(ForgeKind::Obs, &summary.target.repository);
+                package.is_empty() || packages.iter().any(|p| p == package)
             });
         }
         let total = summaries.len();

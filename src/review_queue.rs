@@ -258,6 +258,7 @@ use crate::config::{Config, Priority};
 use crate::discovery::expand_maintainer_logins;
 use crate::dry_run::DryRun;
 use crate::forward::ForwardDecision;
+use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
 use crate::queue::{
     now_unix, unreadable_wait, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
@@ -4685,10 +4686,14 @@ pub struct DiscoveryReport {
 /// warning says so instead of promising a remedy that does not
 /// exist. The wait still holds (fail-closed); this only surfaces it.
 pub(crate) fn warn_unreadable_wait(record: &ReviewRecord, field: &str, value: Option<&str>) {
-    let package = record
-        .binding
-        .as_ref()
-        .and_then(|binding| target_package(&binding.target_repository));
+    let package = record.binding.as_ref().and_then(|binding| {
+        let package = package_of_target(record_forge(record), &binding.target_repository);
+        if package.is_empty() {
+            None
+        } else {
+            Some(package)
+        }
+    });
     match package {
         Some(package) => eprintln!(
             "warning: {field} unreadable for {}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {package}",
@@ -4703,15 +4708,12 @@ pub(crate) fn warn_unreadable_wait(record: &ReviewRecord, field: &str, value: Op
     }
 }
 
-/// The target package of a pull request, if the target names one:
-/// the part after the last `/` in the target repository
-/// (`project/package` on OBS, `owner/repo` on Gitea). None when the
-/// target names no package (a project-only OBS action).
-pub(crate) fn target_package(repository: &str) -> Option<&str> {
-    repository
-        .rsplit_once('/')
-        .map(|(_, package)| package)
-        .filter(|package| !package.is_empty())
+/// The record's forge for identity reads: an unparsable backend
+/// reads as OBS — the strict one-slash rule, never a guessed
+/// nested split (the self-grade compare fails the same way: an
+/// unparsed backend fails toward exact, never toward folding).
+fn record_forge(record: &ReviewRecord) -> ForgeKind {
+    forge_of_backend(&record.backend)
 }
 
 /// True when the target is a maintenance request: the OBS target
@@ -5780,7 +5782,7 @@ pub fn read_signals(
     // list proves no maintainer in the package/project ancestry
     // the owner search walks. Gitea has no such read here.
     let is_package_maintainer = match record.backend.as_str() {
-        "obs" => match split_project_package(&pr.target.repository) {
+        "obs" => match split_repository(ForgeKind::Obs, &pr.target.repository) {
             Some((target_project, target_package)) => {
                 match source.maintainers(target_project, target_package) {
                     Ok(maintainers) => {
@@ -5809,7 +5811,7 @@ pub fn read_signals(
         first_time_submitter: None,
     };
 
-    let package_name = target_package(&pr.target.repository).unwrap_or("");
+    let package_name = package_of_target(record_forge(record), &pr.target.repository);
     let package = PackageSignal {
         package: package_name.to_string(),
         is_excluded: Some(config.exclusions.iter().any(|e| e == package_name)),
@@ -5907,30 +5909,32 @@ fn review_state(pr: &PullRequest) -> ReviewSignal {
 /// failure the devel project already has is not the submitter's.
 /// A read failure is `unknown`, never green.
 fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal {
-    let (source_project, source_package) = match split_project_package(&pr.source.repository) {
-        Some((project, package)) => (project, package),
-        None => {
-            return BuildSignal::unknown(Some(
-                "source names no project/package to build".to_string(),
-            ));
-        }
-    };
+    let (source_project, source_package) =
+        match split_repository(ForgeKind::Obs, &pr.source.repository) {
+            Some((project, package)) => (project, package),
+            None => {
+                return BuildSignal::unknown(Some(
+                    "source names no project/package to build".to_string(),
+                ));
+            }
+        };
     let (status, cells, reason) = match build_status_for(source, source_project, source_package) {
         Ok((status, cells)) => (status, cells, None),
         Err(e) => ("unknown".to_string(), Vec::new(), Some(e.to_string())),
     };
-    let (target_status, target_reason) = match split_project_package(&pr.target.repository) {
-        Some((target_project, target_package)) => {
-            match build_status_for(source, target_project, target_package) {
-                Ok((target_status, _)) => (target_status, None),
-                Err(e) => ("unknown".to_string(), Some(e.to_string())),
+    let (target_status, target_reason) =
+        match split_repository(ForgeKind::Obs, &pr.target.repository) {
+            Some((target_project, target_package)) => {
+                match build_status_for(source, target_project, target_package) {
+                    Ok((target_status, _)) => (target_status, None),
+                    Err(e) => ("unknown".to_string(), Some(e.to_string())),
+                }
             }
-        }
-        None => (
-            "unknown".to_string(),
-            Some("target names no project/package to build".to_string()),
-        ),
-    };
+            None => (
+                "unknown".to_string(),
+                Some("target names no project/package to build".to_string()),
+            ),
+        };
     BuildSignal {
         status,
         cells,
@@ -6078,16 +6082,6 @@ fn is_leap16_repo(name: &str) -> bool {
     lower.strip_prefix("opensuse_leap_16.").is_some_and(|rest| {
         !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     })
-}
-
-/// Split a `project/package` repository into its project and
-/// package. None when there is no `/` or either half is empty:
-/// `/foo` names no project, so it is malformed, not a read
-/// against an empty project.
-fn split_project_package(repository: &str) -> Option<(&str, &str)> {
-    repository
-        .rsplit_once('/')
-        .filter(|(project, package)| !project.is_empty() && !package.is_empty())
 }
 
 /// The CVE ids named in `text`, normalized and deduplicated.
@@ -12114,11 +12108,12 @@ fn grace_tier_unprovable(
 /// read (naming the package or project side, issue #372), or an
 /// unprovable tier. All fail closed in the caller.
 fn resolve_grace_tier(
+    forge: ForgeKind,
     source: &dyn PullRequestSource,
     snapshot: &SignalSnapshot,
     grace_periods: &GracePeriods,
 ) -> Result<(&'static str, u64), String> {
-    let Some((project, package)) = split_project_package(&snapshot.target_repository) else {
+    let Some((project, package)) = split_repository(forge, &snapshot.target_repository) else {
         return Err(format!(
             "target repository {:?} does not split into project/package",
             snapshot.target_repository
@@ -12548,7 +12543,12 @@ pub fn accept_trivial_on(
             report.escalated += 1;
             continue;
         }
-        let (tier, days) = match resolve_grace_tier(source, &snapshot, &record.grace_periods) {
+        let (tier, days) = match resolve_grace_tier(
+            record_forge(record),
+            source,
+            &snapshot,
+            &record.grace_periods,
+        ) {
             Ok(tier) => tier,
             Err(reason) => {
                 eprintln!(
@@ -13349,7 +13349,7 @@ pub fn follow_up_trivial_on(
                 // it fires in the write, and the escalation there consumes
                 // the intent.
                 if let Err(FollowUpWriteError::Validation(reason)) =
-                    validate_follow_up_inputs(stored_binding, &fresh_diff.files)
+                    validate_follow_up_inputs(record_forge(record), stored_binding, &fresh_diff.files)
                 {
                     eprintln!(
                 "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
@@ -13568,17 +13568,20 @@ struct ValidatedWriteInputs {
 }
 
 fn validate_follow_up_inputs(
+    forge: ForgeKind,
     binding: &ReviewBinding,
     files: &[String],
 ) -> Result<ValidatedWriteInputs, FollowUpWriteError> {
-    let Some((source_project, source_package)) = split_project_package(&binding.source_repository)
+    let Some((source_project, source_package)) =
+        split_repository(forge, &binding.source_repository)
     else {
         return Err(FollowUpWriteError::Validation(format!(
             "source repository {:?} does not split into project/package",
             binding.source_repository
         )));
     };
-    let Some((target_project, target_package)) = split_project_package(&binding.target_repository)
+    let Some((target_project, target_package)) =
+        split_repository(forge, &binding.target_repository)
     else {
         return Err(FollowUpWriteError::Validation(format!(
             "target repository {:?} does not split into project/package",
@@ -13874,7 +13877,7 @@ fn follow_up_write_obs(
             "no OBS credentials for the instance".to_string(),
         ));
     };
-    let inputs = validate_follow_up_inputs(binding, files)?;
+    let inputs = validate_follow_up_inputs(ForgeKind::Obs, binding, files)?;
     let client = ObsClient::with_base_and_credentials(http, &instance.url, creds.clone())
         .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the OBS client: {e}")))?;
     // The revisions the write pins: the binding's recorded ones
@@ -14765,7 +14768,6 @@ mod tests {
             }),
         );
         assert_eq!(bound.location(), "default obs:42");
-        assert_eq!(target_package("devel:foo/foo"), Some("foo"));
         warn_unreadable_wait(&bound, "cooldown_until", Some("garbage"));
         let unbound = ReviewRecord::new("obs:43", "default", "obs", "bump bar", "someone", None);
         assert_eq!(unbound.location(), "default obs:43");
@@ -18761,15 +18763,6 @@ mod tests {
         assert_eq!(record.audit_log.len(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn target_package_parsing() {
-        assert_eq!(target_package("devel:foo/foo"), Some("foo"));
-        assert_eq!(target_package("openSUSE:Factory"), None);
-        assert_eq!(target_package("owner/repo"), Some("repo"));
-        assert_eq!(target_package(""), None);
-        assert_eq!(target_package("a:b:c/pkg"), Some("pkg"));
     }
 
     #[test]
@@ -29362,18 +29355,6 @@ mod tests {
     }
 
     #[test]
-    fn split_project_package_rejects_empty_halves() {
-        assert_eq!(
-            split_project_package("devel:foo/foo"),
-            Some(("devel:foo", "foo"))
-        );
-        assert_eq!(split_project_package("/foo"), None);
-        assert_eq!(split_project_package("foo/"), None);
-        assert_eq!(split_project_package("foo"), None);
-        assert_eq!(split_project_package(""), None);
-    }
-
-    #[test]
     fn grace_tier_colliding_project_entry_is_unknown() {
         // The package maintainer is a proven person sharing a
         // project group id (issue #349): the project entry
@@ -29407,7 +29388,10 @@ mod tests {
             )
             .with_group_list(vec!["team".to_string()])
             .with_group_members("team", Ok(vec!["carol".to_string()]));
-        assert!(resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).is_err());
+        assert!(
+            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -29450,7 +29434,10 @@ mod tests {
             .with_group_list(vec!["team".to_string(), "devs".to_string()])
             .with_group_members("team", Ok(vec!["mallory".to_string()]))
             .with_group_members("devs", Ok(vec!["team".to_string(), "carol".to_string()]));
-        assert!(resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).is_err());
+        assert!(
+            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -29485,7 +29472,8 @@ mod tests {
             .with_group_members("devs", Ok(vec!["alice".to_string()]))
             .with_group_members("team", Ok(vec!["carol".to_string()]));
         assert_eq!(
-            resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap(),
+            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
+                .unwrap(),
             ("package", 7)
         );
         let source = FakeSource::new(vec![])
@@ -29512,7 +29500,8 @@ mod tests {
             .with_group_members("devs", Ok(vec!["carol".to_string()]))
             .with_group_members("team", Ok(vec!["carol".to_string()]));
         assert_eq!(
-            resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap(),
+            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
+                .unwrap(),
             ("project", 3)
         );
     }
@@ -29557,7 +29546,8 @@ mod tests {
             .with_group_members("team", Ok(vec!["carol".to_string()]))
             .with_group_members("devs", Ok(vec!["mallory".to_string()]));
         assert_eq!(
-            resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap(),
+            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
+                .unwrap(),
             ("package", 7)
         );
     }
@@ -29587,7 +29577,8 @@ mod tests {
                 "team",
                 Err(GeectlError::new(ErrorKind::ServerError, "boom")),
             );
-        let err = resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap_err();
+        let err = resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
+            .unwrap_err();
         assert!(
             err.contains("package maintainer group expansion failed for group team"),
             "unexpected error: {err}"
@@ -29626,7 +29617,8 @@ mod tests {
                 "team",
                 Err(GeectlError::new(ErrorKind::ServerError, "boom")),
             );
-        let err = resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap_err();
+        let err = resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
+            .unwrap_err();
         assert!(
             err.contains("project maintainer group expansion failed for group team"),
             "unexpected error: {err}"
@@ -32428,7 +32420,9 @@ mod tests {
             target_repository: "devel:foo/foo".to_string(),
             target_commit: None,
         };
-        let err = validate_follow_up_inputs(&bad_repo, &["foo.changes".to_string()]).unwrap_err();
+        let err =
+            validate_follow_up_inputs(ForgeKind::Obs, &bad_repo, &["foo.changes".to_string()])
+                .unwrap_err();
         assert!(
             matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("does not split into project/package")),
             "{err:?}"
@@ -32439,7 +32433,8 @@ mod tests {
             target_repository: "devel:foo/foo".to_string(),
             target_commit: None,
         };
-        let err = validate_follow_up_inputs(&bad_rev, &["foo.changes".to_string()]).unwrap_err();
+        let err = validate_follow_up_inputs(ForgeKind::Obs, &bad_rev, &["foo.changes".to_string()])
+            .unwrap_err();
         assert!(
             matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("cannot parse the source revision")),
             "{err:?}"
@@ -32450,12 +32445,15 @@ mod tests {
             target_repository: "devel:foo/foo".to_string(),
             target_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
         };
-        let err = validate_follow_up_inputs(&good, &["../evil.changes".to_string()]).unwrap_err();
+        let err =
+            validate_follow_up_inputs(ForgeKind::Obs, &good, &["../evil.changes".to_string()])
+                .unwrap_err();
         assert!(
             matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("escapes the checkout")),
             "{err:?}"
         );
-        let inputs = validate_follow_up_inputs(&good, &["foo.changes".to_string()]).unwrap();
+        let inputs =
+            validate_follow_up_inputs(ForgeKind::Obs, &good, &["foo.changes".to_string()]).unwrap();
         assert_eq!(inputs.source, ("home:alice".to_string(), "foo".to_string()));
         assert_eq!(inputs.target, ("devel:foo".to_string(), "foo".to_string()));
         assert_eq!(

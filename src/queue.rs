@@ -29,6 +29,7 @@ use crate::cli::HEARTBEAT_STEPS;
 use crate::config::Priority;
 use crate::dry_run::DryRun;
 use crate::gates::{record_gate_run, GateRecord, GateRun};
+use crate::ident::{forge_of_backend, package_of_target};
 use crate::notify::{Notifier, NotifyEvent};
 use crate::review_queue::{
     compact_review_records, repair_review_records, ReviewRecord, TERMINAL_RETENTION_DAYS,
@@ -3036,7 +3037,15 @@ impl Queue {
         }
         for record in &self.reviews {
             let Some(target) = record.binding.as_ref().and_then(|binding| {
-                crate::review_queue::target_package(&binding.target_repository)
+                let package = package_of_target(
+                    forge_of_backend(&record.backend),
+                    &binding.target_repository,
+                );
+                if package.is_empty() {
+                    None
+                } else {
+                    Some(package)
+                }
             }) else {
                 continue;
             };
@@ -3076,7 +3085,15 @@ impl Queue {
         }
         for record in self.reviews.iter_mut() {
             let Some(target) = record.binding.as_ref().and_then(|binding| {
-                crate::review_queue::target_package(&binding.target_repository)
+                let package = package_of_target(
+                    forge_of_backend(&record.backend),
+                    &binding.target_repository,
+                );
+                if package.is_empty() {
+                    None
+                } else {
+                    Some(package)
+                }
             }) else {
                 continue;
             };
