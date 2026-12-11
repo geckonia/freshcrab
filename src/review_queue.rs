@@ -1214,6 +1214,19 @@ impl ReviewRecord {
         }
     }
 
+    /// The devel package this record's forward files under, from
+    /// the binding target repository (`devel-project/package`).
+    /// None when the record carries no binding or the repository
+    /// names no package. The single derivation of the forward
+    /// package: the forward-decision lookup and the status view
+    /// both read it through here, so a decision for a package
+    /// never lands on a forward for another.
+    pub fn forward_package(&self) -> Option<&str> {
+        self.binding
+            .as_ref()
+            .and_then(|binding| binding.target_repository.split('/').nth(1))
+    }
+
     /// The fingerprint a testing-review decision must carry to
     /// answer this record's held forward (testing-operation leaf
     /// 4, forward half): the `testing-review` step with the
@@ -3034,7 +3047,12 @@ impl<'a> ReviewQueue<'a> {
     /// `ReviewRecord::testing_review_approved`) or the forward is
     /// filed (see `record_self_filed`). Dry-run plans, never
     /// holds: in dry-run nothing files, so the hold has nothing
-    /// to withhold.
+    /// to withhold. A record with no forward fingerprint (no
+    /// snapshot, or one that does not parse) takes no hold: the
+    /// hold would be unreleasable — `testing_review_fingerprint`
+    /// is None, so no decision can approve it, and the sticky
+    /// skip would hold it forever. The forward stays evaluable
+    /// on its merits instead.
     pub fn record_testing_held(
         &mut self,
         instance: &str,
@@ -3047,6 +3065,9 @@ impl<'a> ReviewQueue<'a> {
         let Some(i) = self.position(instance, reference) else {
             return false;
         };
+        if self.records[i].forward_fingerprint().is_empty() {
+            return false;
+        }
         let record = &mut self.records[i];
         record.testing_held = true;
         record.updated_at = now_iso();
@@ -35967,6 +35988,37 @@ mod tests {
     }
 
     #[test]
+    fn testing_hold_refused_without_a_forward_fingerprint() {
+        // Fix round: a record with no forward fingerprint (no
+        // snapshot, or one that does not parse) takes no hold —
+        // the hold would be unreleasable, since
+        // `testing_review_fingerprint` is None and no decision
+        // can approve it. The forward stays evaluable on its
+        // merits instead of stuck held.
+        let path = tmp_path("testing-hold-no-fingerprint");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(!q.record_testing_held("default", "obs:123", &live()));
+        assert!(!q.find("default", "obs:123").unwrap().testing_held);
+        // A snapshot that does not parse is the same: no
+        // fingerprint, no hold.
+        let mut broken = review_record("obs:124");
+        broken.signal_snapshot = Some(serde_json::json!("not a snapshot"));
+        q.upsert(broken);
+        assert!(!q.record_testing_held("default", "obs:124", &live()));
+        assert!(!q.find("default", "obs:124").unwrap().testing_held);
+        // A record with a snapshot still takes the hold.
+        let mut good = review_record("obs:125");
+        good.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        q.upsert(good);
+        assert!(q.record_testing_held("default", "obs:125", &live()));
+        assert!(q.find("default", "obs:125").unwrap().testing_held);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn testing_hold_clears_on_filing_not_on_detection() {
         // R-H2: filing releases the testing hold; a server
         // detection only observes the filing and never clears it
@@ -35974,7 +36026,12 @@ mod tests {
         let path = tmp_path("testing-hold-clear");
         let mut store = Queue::open(&path).unwrap();
         let mut q = ReviewQueue::new(&mut store);
-        q.upsert(review_record("obs:123"));
+        // The hold needs a forward fingerprint: give the record
+        // a snapshot, or the hold is refused and there is
+        // nothing to clear.
+        let mut record = review_record("obs:123");
+        record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        q.upsert(record);
         assert!(q.record_testing_held("default", "obs:123", &live()));
         assert!(q.find("default", "obs:123").unwrap().testing_held);
         assert!(q.record_self_filed_detected("default", "obs:123", 1000, &live()));
