@@ -908,8 +908,8 @@ fn status_queue_flag_reads_held_filings() {
     );
     assert!(
         stdout.contains(&format!(
-            "foo submit devel:languages:python tree {} gate GREEN branch home:alice:branches:devel:languages:python — Update foo to 2.0",
-            &tree[..12]
+            "foo submit devel:languages:python tree {} gate GREEN branch home:alice:branches:devel:languages:python fingerprint testing-review:{} — Update foo to 2.0",
+            &tree[..12], tree.as_str()
         )),
         "stdout was: {stdout}"
     );
