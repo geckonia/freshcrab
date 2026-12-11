@@ -837,8 +837,9 @@ impl HandoffRecord {
     /// the entry is locked, else `worker`. The time remainder is the
     /// stored record's remainder decayed by the time since its
     /// `at`, else the remainder of the item's reclaim window from
-    /// the lock; the tokens remainder carries over from the stored
-    /// record (the dispatcher refreshes it at routing time).
+    /// the lock; the tokens and micros remainders carry over from
+    /// the stored record (the dispatcher refreshes both at routing
+    /// time).
     pub fn from_entry(
         entry: &QueueEntry,
         kind: HandoffKind,
@@ -870,8 +871,8 @@ impl HandoffRecord {
         // remainder by the time since its `at` (an unreadable `at`
         // leaves no remainder, fail-closed); without a stored
         // remainder it is the remainder of the item's reclaim
-        // window from the lock. The tokens remainder carries over
-        // from the stored record.
+        // window from the lock. The tokens and micros remainders
+        // carry over from the stored record.
         let time_remaining_secs = match &entry.handoff {
             Some(record) => match record.time_remaining_secs {
                 Some(left) => {
@@ -889,6 +890,10 @@ impl HandoffRecord {
             .handoff
             .as_ref()
             .and_then(|record| record.tokens_remaining);
+        let micros_remaining = entry
+            .handoff
+            .as_ref()
+            .and_then(|record| record.micros_remaining);
         let mut record = Self::new(
             kind,
             step,
@@ -901,6 +906,7 @@ impl HandoffRecord {
             time_remaining_secs,
         );
         record.tokens_remaining = tokens_remaining;
+        record.micros_remaining = micros_remaining;
         record
     }
 }
@@ -3669,6 +3675,15 @@ impl Queue {
                 .testing_review_fingerprint()
                 .expect("pending filing present");
             if decision.fingerprint != expected {
+                // The decision may answer a held forward on a
+                // review record instead: try the forward fallback
+                // before erroring, like the no-decidable-state
+                // tail below.
+                if let Some(changed) =
+                    self.try_record_forward_testing_decision(package, &decision, dry_run)?
+                {
+                    return Ok(changed);
+                }
                 return Err(QueueError(format!(
                     "handoff decision fingerprint {:?} does not match the testing review {:?} for {package}",
                     decision.fingerprint, expected
@@ -3714,17 +3729,30 @@ impl Queue {
             return Ok(false);
         }
         if self.entries[at].status == "escalated" {
-            if let Some(handoff) = &self.entries[at].handoff {
+            if let Some(stored) = self.entries[at]
+                .handoff
+                .as_ref()
+                .map(|handoff| handoff.fingerprint.clone())
+            {
                 // The decision fingerprint is capped at
                 // `HANDOFF_TEXT_CAP` at construction, while the stored
                 // fingerprint is step + unknown with each side capped
                 // — up to twice the cap. Compare the capped stored
                 // fingerprint, so a decision still answers an unknown
                 // past 2000 chars.
-                if truncate_handoff_text(&handoff.fingerprint) != decision.fingerprint {
+                if truncate_handoff_text(&stored) != decision.fingerprint {
+                    // The decision may answer a held forward on a
+                    // review record instead: try the forward
+                    // fallback before erroring, like the
+                    // no-decidable-state tail below.
+                    if let Some(changed) =
+                        self.try_record_forward_testing_decision(package, &decision, dry_run)?
+                    {
+                        return Ok(changed);
+                    }
                     return Err(QueueError(format!(
                     "handoff decision fingerprint {:?} does not match the escalated unknown {:?}",
-                    decision.fingerprint, handoff.fingerprint
+                    decision.fingerprint, stored
                 )));
                 }
             }
@@ -8145,6 +8173,37 @@ mod tests {
     }
 
     #[test]
+    fn record_handoff_decision_testing_mismatch_falls_through_to_a_held_forward() {
+        // A decision whose fingerprint misses the entry's testing
+        // review may still answer a held forward for the same
+        // package: the forward fallback runs before the mismatch
+        // errors. Without a held forward the mismatch still
+        // errors (see ..._wrong_fingerprint_errors).
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let entry_fingerprint = add_testing_held(&mut q);
+        q.reviews_mut().push(held_forward_record());
+        let forward_fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        assert_ne!(forward_fingerprint, entry_fingerprint);
+        assert!(!q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&forward_fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap());
+        assert!(q.reviews()[0].testing_review_approved());
+        // The entry's own review is untouched by the forward decision.
+        let entry = q.find("foo").unwrap();
+        assert!(entry.handoff_decision.is_none());
+        assert!(entry.pending_filing.is_some());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn record_handoff_decision_testing_requires_a_held_filing() {
         // A pending entry that is not testing-held takes no testing
         // decision: without the testing mark and filing it falls
@@ -9464,6 +9523,30 @@ mod tests {
                 &live(),
             )
             .is_err());
+        assert_eq!(q.find("foo").unwrap().status, "escalated"); // Wrong fingerprint: the decision answers another unknown.
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("validate:other?", "go", "tom", None, None),
+                &live(),
+            )
+            .is_err());
+        assert_eq!(q.find("foo").unwrap().status, "escalated");
+        // But a mismatched fingerprint that answers a held forward
+        // for the same package records on the forward instead of
+        // erroring: the forward fallback runs first.
+        q.reviews_mut().push(held_forward_record());
+        let forward_fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        assert!(!q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&forward_fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap());
+        assert!(q.reviews()[0].testing_review_approved());
         assert_eq!(q.find("foo").unwrap().status, "escalated");
         // Unknown package errors.
         assert!(q
@@ -9861,6 +9944,48 @@ mod tests {
             None,
         );
         assert_eq!(second.time_remaining_secs, Some(0));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_record_micros_remainder_carries_over() {
+        // The money remainder carries over from the stored record
+        // beside the tokens remainder: without it the submitter's
+        // OCR respawn gate reads a fresh record with no micros
+        // left and the money bound never refuses a re-spawn.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let entry = q.find("foo").unwrap().clone();
+        let first = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        assert_eq!(first.tokens_remaining, None);
+        assert_eq!(first.micros_remaining, None);
+        let mut stored = entry.clone();
+        stored.handoff = Some(
+            first
+                .with_tokens_remaining(Some(3000))
+                .with_micros_remaining(Some(500)),
+        );
+        let second = HandoffRecord::from_entry(
+            &stored,
+            HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "is this failure mechanical?",
+            "",
+            None,
+        );
+        assert_eq!(second.tokens_remaining, Some(3000));
+        assert_eq!(second.micros_remaining, Some(500));
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -10381,6 +10506,7 @@ mod tests {
             None,
             "2026-12-09T17:30:00Z".to_string(),
         )
+        .expect("grader names the OCR run")
     }
 
     fn no_go_verdict(tree: &str) -> OcrVerdict {
@@ -10522,27 +10648,32 @@ mod tests {
     }
 
     #[test]
-    fn ocr_verdict_without_grader_is_refused_at_record() {
+    fn ocr_verdict_without_grader_is_refused_at_construction() {
         // R-M1: a verdict that cannot name its grader cannot gate
-        // a filing — `record_ocr_verdict` refuses it, so the
-        // unvalidated `go` construction path cannot smuggle a
-        // graderless verdict into the gate.
-        let path = tmp_path();
-        let mut q = Queue::open(&path).unwrap();
-        add_foo(&mut q);
-        let tree = "abc123def456";
-        let verdict = OcrVerdict::go(
-            tree.to_string(),
+        // a filing — `go` refuses it at construction, and so does
+        // deserialization, so no graderless verdict can be built
+        // to smuggle into the gate. `record_ocr_verdict` still
+        // validates too, as the backstop for any future
+        // construction path.
+        let err = OcrVerdict::go(
+            "abc123def456".to_string(),
             String::new(),
             None,
             "2026-12-09T17:30:00Z".to_string(),
-        );
-        let err = q
-            .record_ocr_verdict("foo", "", verdict, tree, &live())
-            .expect_err("graderless verdict refused");
-        assert!(err.0.contains("grader"), "{err:?}");
-        assert!(q.find("foo").unwrap().ocr_verdict.is_none());
-        let _ = fs::remove_file(&path);
+        )
+        .expect_err("graderless verdict refused at construction");
+        assert!(err.contains("grader"), "{err:?}");
+        let shape = serde_json::json!({
+            "verdict": "Go",
+            "findings": [],
+            "tree": "abc123def456",
+            "grader": "",
+            "model": null,
+            "at": "2026-12-09T17:30:00Z",
+        });
+        let err = serde_json::from_value::<OcrVerdict>(shape)
+            .expect_err("graderless verdict refused at deserialization");
+        assert!(err.to_string().contains("grader"), "{err:?}");
     }
 
     #[test]

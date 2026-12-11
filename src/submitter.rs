@@ -3076,6 +3076,7 @@ mod tests {
             None,
             "2026-12-09T17:30:00Z".to_string(),
         )
+        .expect("grader names the OCR run")
     }
 
     fn record_verdict(

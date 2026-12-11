@@ -964,7 +964,8 @@ fn status_queue_flag_reads_held_filings() {
                 "ocr-run-1".to_string(),
                 None,
                 "2026-12-09T17:30:00Z".to_string(),
-            ),
+            )
+            .expect("grader names the OCR run"),
             &tree,
             &dry,
         )
@@ -2002,7 +2003,8 @@ fn graduation_store(approve: bool, tag: &str) -> (std::path::PathBuf, String) {
                 "ocr-run-1".to_string(),
                 None,
                 "2026-12-09T17:30:00Z".to_string(),
-            ),
+            )
+            .expect("grader names the OCR run"),
             &tree,
             &dry,
         )

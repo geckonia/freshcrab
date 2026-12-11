@@ -1215,16 +1215,25 @@ impl ReviewRecord {
     }
 
     /// The devel package this record's forward files under, from
-    /// the binding target repository (`devel-project/package`).
-    /// None when the record carries no binding or the repository
-    /// names no package. The single derivation of the forward
-    /// package: the forward-decision lookup and the status view
-    /// both read it through here, so a decision for a package
-    /// never lands on a forward for another.
+    /// the binding target repository, on the record's forge rule
+    /// (`split_repository`/`package_of_target`): one `/` for OBS,
+    /// Gitea, and GitHub; the last segment for GitLab's nested
+    /// project paths. None when the record carries no binding or
+    /// the repository names no package (a second slash, an empty
+    /// half, or a trailing slash on a strict forge). The single
+    /// derivation of the forward package: the forward-decision
+    /// lookup and the status view both read it through here, so a
+    /// decision for a package never lands on a forward for
+    /// another.
     pub fn forward_package(&self) -> Option<&str> {
-        self.binding
-            .as_ref()
-            .and_then(|binding| binding.target_repository.split('/').nth(1))
+        let binding = self.binding.as_ref()?;
+        let package =
+            package_of_target(forge_of_backend(&self.backend), &binding.target_repository);
+        if package.is_empty() {
+            None
+        } else {
+            Some(package)
+        }
     }
 
     /// The fingerprint a testing-review decision must carry to
@@ -1250,9 +1259,10 @@ impl ReviewRecord {
     }
 
     /// Whether the record carries an approved testing review for
-    /// its held forward: a recorded decision whose value is exactly
-    /// `approve` and whose fingerprint is the testing-review
-    /// fingerprint for the forward. Mirrors
+    /// its held forward: a recorded decision whose value folds to
+    /// `approve` (case-insensitive, like
+    /// `QueueEntry::testing_review_approved`) and whose fingerprint
+    /// is the testing-review fingerprint for the forward. Mirrors
     /// `QueueEntry::testing_review_approved` — the single
     /// definition of the approval rule for a held forward. A
     /// changed record moves the fingerprint, so an approval for
@@ -1263,7 +1273,7 @@ impl ReviewRecord {
         let Some(decision) = self.testing_review_decision.as_ref() else {
             return false;
         };
-        if decision.decision != "approve" {
+        if !decision.decision.eq_ignore_ascii_case("approve") {
             return false;
         }
         let Some(fingerprint) = self.testing_review_fingerprint() else {
@@ -35945,10 +35955,11 @@ mod tests {
     #[test]
     fn testing_held_forward_needs_an_exact_approval() {
         // R-H2: a held forward answers only a decision whose
-        // value is exactly `approve` and whose fingerprint is the
-        // testing-review fingerprint for the current forward. A
-        // changed record moves the fingerprint, so an approval
-        // for the old forward never releases the new one.
+        // value folds to `approve` (case-insensitive) and whose
+        // fingerprint is the testing-review fingerprint for the
+        // current forward. A changed record moves the fingerprint,
+        // so an approval for the old forward never releases the
+        // new one.
         let mut record = review_record("obs:123");
         record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
         record.ruleset_version = Some("1".to_string());
@@ -35980,11 +35991,65 @@ mod tests {
             None,
         ));
         assert!(record.testing_review_approved());
+        // A mixed-case approve counts too: the approval rule
+        // folds case, like QueueEntry::testing_review_approved.
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "Approve",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(record.testing_review_approved());
         // The record changed: the approval no longer answers it.
         let mut changed = base_snapshot();
         changed.build.status = "any_failed".to_string();
         record.signal_snapshot = Some(serde_json::to_value(changed).unwrap());
         assert!(!record.testing_review_approved());
+    }
+
+    #[test]
+    fn forward_package_follows_the_forge_rule() {
+        // OBS/Gitea/GitHub: exactly one slash, nothing else.
+        // GitLab: nested project paths, last segment wins. A
+        // malformed target names no package on any forge.
+        let package_for = |backend: &str, target: &str| {
+            ReviewRecord::new(
+                "obs:123",
+                "default",
+                backend,
+                "bump foo",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "home:alice/foo".to_string(),
+                    source_commit: None,
+                    target_repository: target.to_string(),
+                    target_commit: None,
+                }),
+            )
+            .forward_package()
+            .map(str::to_string)
+        };
+        assert_eq!(package_for("obs", "devel:foo/foo"), Some("foo".to_string()));
+        assert_eq!(package_for("obs", "devel:foo/foo/bar"), None);
+        assert_eq!(package_for("obs", "devel:foo/"), None);
+        assert_eq!(package_for("obs", "devel:foo"), None);
+        assert_eq!(
+            package_for("gitlab", "group/sub/project"),
+            Some("project".to_string())
+        );
+        assert_eq!(
+            package_for("gitlab", "group/project"),
+            Some("project".to_string())
+        );
+        assert_eq!(package_for("gitlab", "group/sub/"), None);
+        assert_eq!(package_for("gitlab", "/group/project"), None);
+        // No binding names no package.
+        assert_eq!(
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None)
+                .forward_package(),
+            None
+        );
     }
 
     #[test]
