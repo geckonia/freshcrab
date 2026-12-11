@@ -188,7 +188,7 @@ impl SourceHealth {
 pub enum ItemKind {
     /// A submission: an OBS submit request or a Gitea pull request.
     Submission,
-    /// A bug, polled from Bugzilla.
+    /// A bug, polled from Bugzilla or Jira.
     Bug,
 }
 

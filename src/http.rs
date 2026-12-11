@@ -32,6 +32,13 @@ pub enum HttpError {
     /// The server rejected the credentials (HTTP 401/403). Carries
     /// the underlying error text (e.g. `http status: 401`).
     AuthRejected(String),
+    /// The server rejected the request (HTTP 400). Carries the
+    /// underlying error text (e.g. `http status: 400`). A caller
+    /// that needs the distinction — a JQL the server refuses, a
+    /// body the server will not accept — reads this variant, not
+    /// the error text: a 400 is a caller error, never a transport
+    /// failure or an auth rejection.
+    BadRequest(String),
     /// The server answered 404 (the resource does not exist). Carries
     /// the underlying error text (e.g. `http status: 404`).
     NotFound(String),
@@ -49,6 +56,11 @@ impl HttpError {
         matches!(self, HttpError::AuthRejected(_))
     }
 
+    /// True when the server rejected the request (HTTP 400).
+    pub fn is_bad_request(&self) -> bool {
+        matches!(self, HttpError::BadRequest(_))
+    }
+
     /// True when the server answered 404 (the resource does not exist).
     pub fn is_not_found(&self) -> bool {
         matches!(self, HttpError::NotFound(_))
@@ -64,6 +76,7 @@ impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HttpError::AuthRejected(msg) => write!(f, "http error (auth rejected): {msg}"),
+            HttpError::BadRequest(msg) => write!(f, "http error (bad request): {msg}"),
             HttpError::NotFound(msg) => write!(f, "http error (not found): {msg}"),
             HttpError::RateLimited(msg) => write!(f, "http error (rate limited): {msg}"),
             HttpError::Other(msg) => write!(f, "http error: {msg}"),
@@ -79,6 +92,7 @@ impl std::error::Error for HttpError {}
 /// that keys on the variant never reads the error text.
 fn map_ureq_error(e: ureq::Error) -> HttpError {
     match e {
+        ureq::Error::StatusCode(400) => HttpError::BadRequest(e.to_string()),
         ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
         other => HttpError::Other(other.to_string()),
@@ -114,6 +128,7 @@ fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
     let text = e.to_string();
     match e {
         ureq::Error::BadUri(_) => HttpError::Other("bad webhook uri".to_string()),
+        ureq::Error::StatusCode(400) => HttpError::BadRequest(scrub_webhook_url(url, &text)),
         ureq::Error::StatusCode(404) => HttpError::NotFound(scrub_webhook_url(url, &text)),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(scrub_webhook_url(url, &text)),
         _ => HttpError::Other(scrub_webhook_url(url, &text)),
@@ -129,6 +144,7 @@ fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
 /// on the error text.
 fn map_ureq_auth_error(e: ureq::Error) -> HttpError {
     match e {
+        ureq::Error::StatusCode(400) => HttpError::BadRequest(e.to_string()),
         ureq::Error::StatusCode(401) | ureq::Error::StatusCode(403) => {
             HttpError::AuthRejected(e.to_string())
         }
@@ -568,6 +584,9 @@ fn canned(
     };
     match *status {
         200..=299 => Ok(body.clone()),
+        400 => Err(HttpError::BadRequest(format!(
+            "http status: {status} for {url}"
+        ))),
         401 | 403 if auth => Err(HttpError::AuthRejected(format!(
             "http status: {status} for {url}"
         ))),
@@ -656,6 +675,7 @@ fn map_geectl_error(e: &HttpError) -> geectl::error::GeectlError {
     use geectl::error::{ErrorKind, GeectlError};
     match e {
         HttpError::AuthRejected(msg) => GeectlError::new(ErrorKind::AuthFailed, msg.clone()),
+        HttpError::BadRequest(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
         HttpError::NotFound(msg) => GeectlError::new(ErrorKind::NotFound, msg.clone()),
         HttpError::RateLimited(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
         HttpError::Other(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
@@ -997,6 +1017,7 @@ mod tests {
     fn fake_status_model_maps_statuses() {
         let http = FakeHttpClient::new()
             .with_status("https://example.invalid/ok", 200, "body")
+            .with_status("https://example.invalid/rejected", 400, "bad request")
             .with_status("https://example.invalid/denied", 401, "unauthorized")
             .with_status("https://example.invalid/forbidden", 403, "forbidden")
             .with_status("https://example.invalid/missing", 404, "not found")
@@ -1029,6 +1050,15 @@ mod tests {
             .is_auth_rejected());
         let missing = http.get("https://example.invalid/missing").unwrap_err();
         assert!(!missing.is_auth_rejected());
+        // A 400 is a bad request by status, on the fake as on the
+        // real client — distinct from a plain failure, so a caller
+        // can tell a request the server refused from one that
+        // failed in transport.
+        let rejected = http.get("https://example.invalid/rejected").unwrap_err();
+        assert!(rejected.is_bad_request());
+        assert!(!rejected.is_auth_rejected());
+        assert!(!rejected.is_not_found());
+        assert!(!rejected.is_rate_limited());
         // A 404 is a not-found by status, on the fake as on the real client.
         assert!(missing.is_not_found());
         let broken = http.get("https://example.invalid/broken").unwrap_err();
