@@ -1668,7 +1668,9 @@ impl std::error::Error for QueueError {}
 /// on a `done` entry, so a swept `done` duplicate can be the kept
 /// entry; on equal `updated_at` the later file position wins,
 /// whatever the entries' statuses. Order follows first appearance,
-/// so a compacted file stays stable.
+/// so a compacted file stays stable. A dropped duplicate's
+/// lock-carried action intent moves onto the kept entry when the
+/// kept entry has no intent of its own (see `carry_lock_intent`).
 fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     let mut kept: Vec<QueueEntry> = Vec::new();
     for entry in entries {
@@ -1680,13 +1682,48 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
                 let prev = kept[at].updated_at.parse::<u64>().unwrap_or(0);
                 let ts = entry.updated_at.parse::<u64>().unwrap_or(0);
                 if ts >= prev {
-                    kept[at] = entry;
+                    // The kept entry is dropped: carry its
+                    // lock-carried intent onto the replacement.
+                    let mut replacement = entry;
+                    carry_lock_intent(&mut replacement, &kept[at]);
+                    kept[at] = replacement;
+                } else {
+                    // The incoming entry is dropped: carry its
+                    // lock-carried intent onto the kept entry.
+                    carry_lock_intent(&mut kept[at], &entry);
                 }
             }
             None => kept.push(entry),
         }
     }
     kept
+}
+
+/// Move a dropped duplicate's lock-carried action intent onto the
+/// kept entry when the kept entry has no intent of its own —
+/// entry or lock. Without this, the intent on a compact-discarded
+/// duplicate is dropped with the duplicate instead of surviving
+/// onto the kept entry: the load migration runs after compaction
+/// and only moves intents that survived it. First-wins: an intent
+/// already recorded on the kept entry (or its lock) stands.
+fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
+    if kept.action_intent.is_some() {
+        return;
+    }
+    if kept
+        .lock
+        .as_ref()
+        .is_some_and(|lock| lock.action_intent.is_some())
+    {
+        return;
+    }
+    if let Some(intent) = dropped
+        .lock
+        .as_ref()
+        .and_then(|lock| lock.action_intent.clone())
+    {
+        kept.action_intent = Some(intent);
+    }
 }
 
 /// One dispatcher decision (issue #40, component 7): the outcome
@@ -8840,6 +8877,55 @@ mod tests {
             Some("file SR 1401757 for foo")
         );
         assert!(entry.lock.as_ref().unwrap().action_intent.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn load_carries_lock_intent_from_compact_discarded_duplicate() {
+        // A lock-carried intent on a compact-discarded duplicate
+        // survives onto the kept entry instead of dropping with
+        // the duplicate — whether the duplicate is the older
+        // entry the newer one replaces, or the older entry the
+        // newer one keeps out. First-wins: an intent already on
+        // the kept entry stands.
+        let older_with_intent = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"1000","updated_at":"1000","lock":{"locked_by":"worker-1","locked_at":"1000","last_progress_at":"1000","action_intent":"file SR 1401757 for foo"}}"#;
+        let newer_without = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"2000","updated_at":"2000"}"#;
+        // The duplicate is the older entry, replaced by the newer.
+        let path = tmp_path();
+        fs::write(&path, format!("[{older_with_intent},{newer_without}]")).unwrap();
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // The duplicate is the older entry, kept out by the newer.
+        let path = tmp_path();
+        fs::write(&path, format!("[{newer_without},{older_with_intent}]")).unwrap();
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // An intent already on the kept entry stands (first-wins).
+        let newer_with_intent = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"2000","updated_at":"2000","action_intent":"file SR 1401758 for foo"}"#;
+        let path = tmp_path();
+        fs::write(&path, format!("[{newer_with_intent},{older_with_intent}]")).unwrap();
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1401758 for foo")
+        );
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
