@@ -1851,16 +1851,29 @@ pub const MAX_JIRA_BUILT_JQL_BYTES: usize = 4096;
 /// second half, so a value cannot break out of the quoted literal
 /// even for a caller that bypasses validation — only `"` and `\`
 /// can terminate a double-quoted JQL literal, and both are escaped
-/// here. (It does not escape control characters: those never reach
-/// the builder through validated config.)
+/// here. Control characters are escaped too — `\t`, `\n`, `\r` in
+/// their short forms, any other control character as `\uXXXX`
+/// (JQL's valid escape forms) — so a raw control character never
+/// reaches the wire: Jira rejects one inside a quoted literal.
 fn jql_quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                // JQL's remaining valid escape form for a control
+                // character with no short form.
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
         }
-        out.push(c);
     }
     out.push('"');
     out
@@ -1903,7 +1916,10 @@ pub(crate) fn build_jira_jql(base: &str, projects: &[String], assignees: &[Strin
 /// and a string literal must close. The scan is quote-aware — a
 /// paren inside `'...'` or `"..."` is literal, and a backslash
 /// escapes the next character — so a fragment like
-/// `summary ~ "foo ("` still loads.
+/// `summary ~ "foo ("` still loads. A backslash outside a
+/// string literal is rejected: JQL allows a backslash escape only
+/// inside a quoted string, so a bare or trailing backslash would
+/// fail at Jira poll time.
 fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
     let trimmed = raw.trim();
     let mut depth: i32 = 0;
@@ -1923,7 +1939,11 @@ fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
                 }
             }
             None => match c {
-                '\\' => escaped = true,
+                '\\' => {
+                    return Err(ConfigError(format!(
+                        "invalid jira_search {raw:?}: backslash outside a string literal in the base JQL fragment — JQL allows a backslash escape only inside a quoted string, so a bare backslash fails at Jira poll time"
+                    )));
+                }
                 '\'' | '"' => string = Some(c),
                 '(' => depth += 1,
                 ')' => {
@@ -2876,6 +2896,19 @@ mod tests {
     }
 
     #[test]
+    fn jql_quote_escapes_control_characters() {
+        // A control character inside a quoted literal must be
+        // escaped, not emitted raw: Jira rejects a raw newline (or
+        // any other control character) inside a JQL string literal
+        // at poll time. JQL's valid escapes are \t, \n, \r and
+        // \uXXXX.
+        assert_eq!(
+            build_jira_jql("", &[], &["a\nb\tc\x01d".to_string()]),
+            "statusCategory != Done AND assignee IN (\"a\\nb\\tc\\u0001d\")"
+        );
+    }
+
+    #[test]
     fn jira_projects_rejected() {
         assert!(load_config_text("jira_projects:\n  - factory\n").is_err());
         assert!(load_config_text("jira_projects:\n  - 'FACTORY-1'\n").is_err());
@@ -2920,6 +2953,26 @@ mod tests {
         // built JQL would not parse at Jira.
         assert!(load_config_text("jira_search: 'summary ~ \"foo'\n").is_err());
         assert!(load_config_text("jira_search: \"summary ~ 'foo\"\n").is_err());
+    }
+
+    #[test]
+    fn jira_search_rejects_backslash_outside_literal() {
+        // JQL allows a backslash escape only inside a quoted
+        // string: a backslash outside a literal — trailing, or
+        // escaping a paren — fails at Jira poll time, so it fails
+        // at load instead.
+        assert!(load_config_text("jira_search: 'issuetype = Bug\\'\n").is_err());
+        assert!(load_config_text("jira_search: 'a = b\\)'\n").is_err());
+        assert!(load_config_text("jira_search: '\\'\n").is_err());
+        // A backslash inside a string literal stays fine: it
+        // escapes the next character there, including the quote
+        // itself.
+        let cfg = load_config_text("jira_search: 'summary ~ \"a\\nb\"'\n").unwrap();
+        assert_eq!(cfg.jira_search, "summary ~ \"a\\nb\"");
+        let cfg = load_config_text("jira_search: 'summary ~ \"foo\\\\\"'\n").unwrap();
+        assert_eq!(cfg.jira_search, "summary ~ \"foo\\\\\"");
+        let cfg = load_config_text("jira_search: 'summary ~ \"foo\\\"bar\"'\n").unwrap();
+        assert_eq!(cfg.jira_search, "summary ~ \"foo\\\"bar\"");
     }
 
     #[test]
