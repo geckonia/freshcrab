@@ -966,7 +966,7 @@ impl Response {
 
     fn service_unavailable(json: bool, message: &str) -> Self {
         let json_body = serde_json::to_string(&serde_json::json!({ "error": message }))
-            .unwrap_or_else(|_| "{\"error\":\"service unavailable\"}".to_string());
+            .expect("error value holds only a string, so serialization cannot fail");
         Self::error(503, "Service Unavailable", json, &json_body, message)
     }
 
@@ -4123,6 +4123,12 @@ mod tests {
         assert_eq!(response.content_type, "application/json");
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["error"], "retry \"later\" \\ after\nthe next cycle");
+        // Pin the raw bytes, not just the parsed round-trip: the
+        // escape must survive byte-for-byte in the body.
+        assert_eq!(
+            response.body,
+            "{\"error\":\"retry \\\"later\\\" \\\\ after\\nthe next cycle\"}\n"
+        );
         let response = Response::service_unavailable(
             false,
             "no queue snapshot yet, try again after the first cycle",
