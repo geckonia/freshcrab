@@ -182,8 +182,9 @@ impl NotifyItem {
 /// GitHub API host maps to the cloud web host), else from the
 /// instance label, which for GitHub/GitLab records is the normalized
 /// host the registry polls. An empty or `default` label names the
-/// cloud host, like the legacy rule above. Jira has no arm yet:
-/// the source has not landed, so a `jira:` handle links nothing.
+/// cloud host, like the legacy rule above. A Jira issue links to
+/// its browse page on the Jira base: the stored instance URL when
+/// one is present, else the instance label when it names a host.
 pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Option<String> {
     if let Some(id) = reference.strip_prefix("obs:") {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
@@ -257,6 +258,45 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
         }
         let web = forge_web_base(instance_url, instance, "/api/v4", "", "https://gitlab.com")?;
         return Some(format!("{web}/{project}/-/merge_requests/{iid}"));
+    }
+    if let Some(key) = reference.strip_prefix("jira:") {
+        // The key is one path segment, `<PROJECT>-<digits>`: the
+        // project key names the project, the digits the issue
+        // number. Anything else links nothing — a malformed key
+        // must never produce a browse link to a wrong issue.
+        let (project, number) = key.split_once('-')?;
+        if project.is_empty()
+            || !project
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            || !project.chars().all(|c| c.is_ascii_alphanumeric())
+            || number.is_empty()
+            || !number.chars().all(|c| c.is_ascii_digit())
+            || !is_url_path_segment(key)
+        {
+            return None;
+        }
+        // The Jira base is the site root, not an API base: the
+        // stored instance URL when one is present, else the
+        // instance label when it names a host. The default label
+        // is the forge name, not a host, so it links nothing.
+        let web = if !instance_url.is_empty() {
+            let base = instance_url.trim_end_matches('/');
+            if !is_http_base(base) {
+                return None;
+            }
+            base.to_string()
+        } else if !instance.is_empty() && instance != "default" && instance.contains('.') {
+            let base = format!("https://{instance}");
+            if !is_http_base(&base) {
+                return None;
+            }
+            base
+        } else {
+            return None;
+        };
+        return Some(format!("{web}/browse/{key}"));
     }
     None
 }
@@ -1343,8 +1383,44 @@ mod tests {
     }
 
     #[test]
-    fn submission_url_jira_links_nothing_until_the_source_lands() {
+    fn submission_url_jira_without_base_links_nothing() {
         assert_eq!(submission_url("jira:FOO-123", "", ""), None);
+        assert_eq!(submission_url("jira:FOO-123", "jira", ""), None);
+        assert_eq!(submission_url("jira:FOO-123", "default", ""), None);
+    }
+
+    #[test]
+    fn submission_url_jira_links_browse_page() {
+        assert_eq!(
+            submission_url(
+                "jira:FOO-123",
+                "example.atlassian.net",
+                "https://example.atlassian.net"
+            ),
+            Some("https://example.atlassian.net/browse/FOO-123".to_string())
+        );
+        // The instance label names the host when no URL is stored.
+        assert_eq!(
+            submission_url("jira:FOO-123", "example.atlassian.net", ""),
+            Some("https://example.atlassian.net/browse/FOO-123".to_string())
+        );
+        // A malformed key links nothing.
+        assert_eq!(
+            submission_url("jira:FOO", "example.atlassian.net", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("jira:FOO-12x", "example.atlassian.net", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("jira:-123", "example.atlassian.net", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("jira:FOO-123", "example.atlassian.net", "not a url"),
+            None
+        );
     }
 
     #[test]
