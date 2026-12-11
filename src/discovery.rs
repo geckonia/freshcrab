@@ -41,7 +41,7 @@ use geectl::pull_request::{
     PullRequestSummary,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
@@ -629,6 +629,9 @@ pub fn reviewer_discovery_split(
     // The group directory, read once on first need and shared by
     // every package-maintainer check in the run (issue #274).
     let mut directory = GroupDirectory::new(obs_source);
+    // The team memberships, read once per team per run and shared
+    // by every Gitea team ask in the run.
+    let teams = TeamMembershipCache::new();
     discovery.obs_leg = discover_leg(
         || {
             obs_source
@@ -687,6 +690,7 @@ pub fn reviewer_discovery_split(
                 &mut *lookups,
                 max_detail_lookups,
                 packages,
+                &teams,
                 leg_discovery,
             );
         },
@@ -984,6 +988,58 @@ impl<'a> GroupDirectory<'a> {
                 .map(|names| names.into_iter().collect())
                 .map_err(|error| format!("group list read failed: {error}"))
         })
+    }
+}
+
+/// The Gitea team memberships read this run, keyed by (team id,
+/// login): a team ask re-verified on an earlier row costs no
+/// second geectl read and no detail-budget spend on the next one.
+/// The GitHub per-team cache, generalized to the trait-backed
+/// Gitea reads — the `PullRequestClient` the trait is implemented
+/// for is a geectl type, so the cache cannot live on the source
+/// the way `GitHubSource`'s does; it lives per run next to
+/// `GroupDirectory` instead. One cache serves one source: team
+/// ids are per-host, so a cache shared across hosts would mix
+/// teams from different Gitea instances. A failed read is not
+/// cached — it is retried next time, like the GitHub cache.
+#[derive(Default)]
+pub struct TeamMembershipCache {
+    memberships: std::cell::RefCell<HashMap<(i64, String), bool>>,
+}
+
+impl TeamMembershipCache {
+    pub fn new() -> Self {
+        TeamMembershipCache {
+            memberships: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The cached answer, if this run already read it: `None`
+    /// means no read yet.
+    pub fn cached_team_membership(&self, team_id: i64, login: &str) -> Option<bool> {
+        self.memberships
+            .borrow()
+            .get(&(team_id, login.to_string()))
+            .copied()
+    }
+
+    /// Whether `login` is a member of Gitea team `team_id`: the
+    /// cached answer when present, else one read through the
+    /// source, stored on success.
+    pub fn is_team_member(
+        &self,
+        source: &dyn PullRequestSource,
+        team_id: i64,
+        login: &str,
+    ) -> Result<bool, GeectlError> {
+        if let Some(member) = self.cached_team_membership(team_id, login) {
+            return Ok(member);
+        }
+        let member = source.is_team_member(team_id, login)?;
+        self.memberships
+            .borrow_mut()
+            .insert((team_id, login.to_string()), member);
+        Ok(member)
     }
 }
 
@@ -1287,6 +1343,7 @@ fn parse_review_target(reviewer: &str) -> Option<(&str, Option<&str>)> {
 }
 
 /// Classify one Gitea summary into bucket C.
+#[allow(clippy::too_many_arguments)]
 fn classify_gitea(
     source: &dyn PullRequestSource,
     user: &str,
@@ -1294,6 +1351,7 @@ fn classify_gitea(
     lookups: &mut usize,
     max_detail_lookups: usize,
     packages: Option<&BTreeSet<String>>,
+    teams: &TeamMembershipCache,
     discovery: &mut ReviewerDiscovery,
 ) {
     let handle = summary.reference.to_string();
@@ -1326,23 +1384,37 @@ fn classify_gitea(
             discovery.bucket_c.push(summary.clone());
             return;
         }
-        // Asked of a team: re-verify membership per PR. A member
-        // is in; a non-member is out; a failed membership read is
-        // UNKNOWN, never silently skipped. A team ask without a
-        // team id cannot be verified at all, so it reads UNKNOWN.
+        // Asked of a team: re-verify membership per row, cached
+        // per team per run. A member is in; a non-member is out;
+        // a failed membership read is UNKNOWN, never silently
+        // skipped. A team ask without a team id cannot be
+        // verified at all, so it reads UNKNOWN.
         if let Some(team_id) = review.team_id {
-            if !spend_lookup(lookups, max_detail_lookups) {
-                unknown = Some("detail budget reached".to_string());
-                continue;
-            }
-            match source.is_team_member(team_id, user) {
-                Ok(true) => {
+            // A cached membership is free: the per-run cache is
+            // checked before spending from the detail budget, so
+            // a team re-verified on an earlier row costs nothing
+            // on the next one.
+            match teams.cached_team_membership(team_id, user) {
+                Some(true) => {
                     discovery.bucket_c.push(summary.clone());
                     return;
                 }
-                Ok(false) => {}
-                Err(error) => {
-                    unknown = Some(format!("team membership read failed: {error}"));
+                Some(false) => {}
+                None => {
+                    if !spend_lookup(lookups, max_detail_lookups) {
+                        unknown = Some("detail budget reached".to_string());
+                        continue;
+                    }
+                    match teams.is_team_member(source, team_id, user) {
+                        Ok(true) => {
+                            discovery.bucket_c.push(summary.clone());
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            unknown = Some(format!("team membership read failed: {error}"));
+                        }
+                    }
                 }
             }
         } else if review.reviewer.starts_with('@') {
@@ -2869,6 +2941,10 @@ mod tests {
         group_members: BTreeMap<String, Vec<String>>,
         reviewers: BTreeMap<(String, String), Vec<String>>,
         team_members: BTreeMap<i64, Vec<String>>,
+        /// How many times `is_team_member` was read: the record
+        /// that proves the team cache reads once per team per run,
+        /// not once per row.
+        team_member_calls: std::cell::Cell<usize>,
         obs_error: Option<String>,
         gitea_error: Option<String>,
         detail_error: Option<String>,
@@ -2889,12 +2965,17 @@ mod tests {
                 group_members: BTreeMap::new(),
                 reviewers: BTreeMap::new(),
                 team_members: BTreeMap::new(),
+                team_member_calls: std::cell::Cell::new(0),
                 obs_error: None,
                 gitea_error: None,
                 detail_error: None,
                 requests: BTreeMap::new(),
                 shown: std::cell::RefCell::new(Vec::new()),
             }
+        }
+
+        fn team_member_calls(&self) -> usize {
+            self.team_member_calls.get()
         }
     }
 
@@ -3003,6 +3084,7 @@ mod tests {
         }
 
         fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
+            self.team_member_calls.set(self.team_member_calls.get() + 1);
             Ok(self
                 .team_members
                 .get(&team_id)
@@ -4885,6 +4967,74 @@ mod tests {
         );
         assert_eq!(discovery.unknown_items.len(), 1);
         assert_eq!(discovery.unknown_items[0].handle, "gitea:openSUSE/foo#2");
+    }
+
+    #[test]
+    fn team_membership_cache_reads_once_per_team() {
+        let mut source = FakeSource::new();
+        source.team_members.insert(11, vec!["carol".to_string()]);
+        let cache = TeamMembershipCache::new();
+        assert_eq!(cache.cached_team_membership(11, "carol"), None);
+        assert!(cache.is_team_member(&source, 11, "carol").unwrap());
+        assert!(cache.is_team_member(&source, 11, "carol").unwrap());
+        assert!(!cache.is_team_member(&source, 11, "dave").unwrap());
+        assert!(!cache.is_team_member(&source, 11, "dave").unwrap());
+        assert_eq!(cache.cached_team_membership(11, "carol"), Some(true));
+        assert_eq!(cache.cached_team_membership(11, "dave"), Some(false));
+        assert_eq!(source.team_member_calls(), 2);
+    }
+
+    #[test]
+    fn reviewer_gitea_team_ask_reads_membership_once() {
+        // The same team ask on two rows reads the membership
+        // once: the second row reuses the cached answer and spends
+        // no detail-budget lookup on it. With a budget of 3 — two
+        // detail fetches plus one membership read — both rows
+        // bucket; without the cache the second row's re-read would
+        // need a fourth lookup and read UNKNOWN instead.
+        let mut source = FakeSource::new();
+        let pr_one = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        let pr_two = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 2,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        source.gitea = vec![pr_one.clone(), pr_two.clone()];
+        source.details.insert(
+            "gitea:openSUSE/foo#1".to_string(),
+            pull_request(
+                pr_one.reference.clone(),
+                "alice",
+                vec![opinion("@team-a", None, Some(11))],
+                None,
+            ),
+        );
+        source.details.insert(
+            "gitea:openSUSE/foo#2".to_string(),
+            pull_request(
+                pr_two.reference.clone(),
+                "alice",
+                vec![opinion("@team-a", None, Some(11))],
+                None,
+            ),
+        );
+        source.team_members.insert(11, vec!["carol".to_string()]);
+        let discovery = reviewer_discovery(&source, &source, "carol", 10, 3);
+        assert_eq!(discovery.bucket_c.len(), 2);
+        assert!(discovery.unknown_items.is_empty());
+        assert_eq!(source.team_member_calls(), 1);
     }
 
     #[test]
