@@ -5987,6 +5987,7 @@ mod tests {
 
     #[test]
     fn forward_filings_count_toward_the_daily_cap() {
+        let _clock = crate::observer::PinnedToday::pin();
         // Two DUE forwards, cap 1: the first files, the second is
         // skipped — a filed forward counts toward the cap through
         // its `filed` decision, since it has no queue entry to mark.

@@ -322,22 +322,83 @@ pub fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-// The injected test clock: while a test pins a date, `today_utc()`
-// returns it on this thread instead of reading the system clock, so
-// the test's reads and the code under test's reads cannot straddle
-// a midnight boundary. Test-only: production always reads the clock.
+// The injected test clock: while a test pins the clock, every
+// "today" read on this thread — `today_utc()` here, the epoch
+// seconds in `crate::queue::now_epoch` (and through it
+// `crate::queue::now_unix`, `crate::queue::today_day` and
+// `crate::queue::now_iso`), and `crate::review_queue::now_iso`
+// — returns the pinned instant instead of reading the system
+// clock, so the test's reads and the code under test's reads
+// cannot straddle a midnight boundary. Test-only: production
+// always reads the clock.
 #[cfg(test)]
 thread_local! {
-    static PINNED_TODAY: std::cell::Cell<Option<(u32, u32, u32)>> =
+    static PINNED_NOW: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// The pinned test-clock instant (epoch seconds), if a test
+/// pinned the clock on this thread.
+#[cfg(test)]
+pub(crate) fn pinned_now() -> Option<u64> {
+    PINNED_NOW.with(|pinned| pinned.get())
+}
+
+/// The injected clock for one test: pinning captures the current
+/// instant once and makes every "today" read on this thread — the
+/// test's own reads and the code under test's — return it, so no
+/// midnight boundary can fall between them. The pin lifts when the
+/// guard drops at the end of the test.
+#[cfg(test)]
+pub(crate) struct PinnedToday {
+    prev: Option<u64>,
+    today: (u32, u32, u32),
+}
+
+#[cfg(test)]
+impl PinnedToday {
+    /// Pin the current instant for this test.
+    pub(crate) fn pin() -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(now)));
+        Self {
+            prev,
+            today: civil_from_days((now / 86_400) as i64),
+        }
+    }
+
+    /// Pin one fixed date for this test, regardless of the
+    /// clock: the regression test for the injection itself. The
+    /// pinned instant is that date at noon UTC, so the epoch
+    /// readers agree with the date.
+    pub(crate) fn pin_at(today: (u32, u32, u32)) -> Self {
+        let days = days_from_civil(today.0 as i64, today.1, today.2);
+        let now = (days * 86_400 + 43_200) as u64;
+        let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(now)));
+        Self { prev, today }
+    }
+
+    pub(crate) fn today(&self) -> (u32, u32, u32) {
+        self.today
+    }
+}
+
+#[cfg(test)]
+impl Drop for PinnedToday {
+    fn drop(&mut self) {
+        PINNED_NOW.with(|pinned| pinned.set(self.prev));
+    }
 }
 
 /// The current UTC date as (year, month, day), from the civil-from-days
 /// algorithm (Howard Hinnant's), in standard-library-only form.
 pub fn today_utc() -> (u32, u32, u32) {
     #[cfg(test)]
-    if let Some(today) = PINNED_TODAY.with(|pinned| pinned.get()) {
-        return today;
+    if let Some(now) = PINNED_NOW.with(|pinned| pinned.get()) {
+        return civil_from_days((now / 86_400) as i64);
     }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -359,6 +420,21 @@ fn civil_from_days(z: i64) -> (u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = if m <= 2 { y + 1 } else { y };
     (year as u32, m, d)
+}
+
+/// Convert a (year, month, day) civil date to days since the Unix
+/// epoch: the inverse of `civil_from_days` (Howard Hinnant's
+/// algorithm), in standard-library-only form. Test-only: its sole
+/// caller is the fixed-date pin.
+#[cfg(test)]
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// One day's share of the month's remaining budget: the unspent
@@ -1366,40 +1442,6 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    /// The injected clock for one test: pinning captures today once
-    /// and makes every `today_utc()` read on this thread — the
-    /// test's own reads and the code under test's — return that
-    /// date, so no midnight boundary can fall between them. The
-    /// pin lifts when the guard drops at the end of the test.
-    struct PinnedToday {
-        prev: Option<(u32, u32, u32)>,
-        today: (u32, u32, u32),
-    }
-
-    impl PinnedToday {
-        /// Pin the current date for this test.
-        fn pin() -> Self {
-            Self::pin_at(today_utc())
-        }
-
-        /// Pin one fixed date for this test, regardless of the
-        /// clock: the regression test for the injection itself.
-        fn pin_at(today: (u32, u32, u32)) -> Self {
-            let prev = PINNED_TODAY.with(|pinned| pinned.replace(Some(today)));
-            Self { prev, today }
-        }
-
-        fn today(&self) -> (u32, u32, u32) {
-            self.today
-        }
-    }
-
-    impl Drop for PinnedToday {
-        fn drop(&mut self) {
-            PINNED_TODAY.with(|pinned| pinned.set(self.prev));
-        }
-    }
-
     #[test]
     fn remaining_daily_tokens_counts_allowance_minus_spent_and_reserved() {
         // The handoff record carries this remainder, so the
@@ -1687,6 +1729,20 @@ mod tests {
             .unwrap();
         assert_eq!(observer.spent_today_at((2026, 2, 15)).0, 10);
         assert!(observer.ledger.days.contains_key(&day_key(2026, 2, 15)));
+    }
+
+    #[test]
+    fn days_from_civil_inverts_civil_from_days() {
+        // The inverse the fixed-date pin relies on: the epoch
+        // is day zero, and every day number round-trips through
+        // its civil date and back — 19_782 is the 2024 leap day,
+        // the Feb-29 path of the leap term.
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        for days in [1, 365, 19_782, 20_454, 20_499, 21_000, 60_000] {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(days_from_civil(year as i64, month, day), days);
+        }
     }
 
     #[test]

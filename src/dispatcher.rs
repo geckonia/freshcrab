@@ -6253,6 +6253,7 @@ mod tests {
 
     #[test]
     fn dispatch_cap_already_reached_dispatches_nothing() {
+        let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -7439,6 +7440,7 @@ mod tests {
 
     #[test]
     fn dispatch_testing_runs_past_spent_cap() {
+        let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -7482,6 +7484,7 @@ mod tests {
 
     #[test]
     fn dispatch_live_skips_past_spent_cap() {
+        let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -7524,6 +7527,7 @@ mod tests {
 
     #[test]
     fn dispatch_live_marked_entry_runs_past_spent_cap() {
+        let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);

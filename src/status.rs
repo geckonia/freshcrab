@@ -1647,6 +1647,7 @@ mod tests {
 
     #[test]
     fn run_status_single_arm_instance_without_credential_error_warns_nothing() {
+        let _clock = crate::observer::PinnedToday::pin();
         let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
         let http =
             FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
@@ -1859,6 +1860,7 @@ mod tests {
 
     #[test]
     fn run_status_multiline_warning_renders_single_line() {
+        let _clock = crate::observer::PinnedToday::pin();
         // A multi-line arm error must not inject extra
         // warning-styled lines into the view.
         let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
@@ -3707,10 +3709,7 @@ mod tests {
         let queue_path = path.to_string();
         let config_path = missing_config_path();
         std::fs::write(&config_path, config).unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let day_start = now - (now % 86_400);
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
@@ -3738,6 +3737,7 @@ mod tests {
 
     #[test]
     fn review_action_caps_section_shows_today_usage_against_the_day_cap() {
+        let _clock = crate::observer::PinnedToday::pin();
         // An empty budget ledger beside the store, so the budget
         // section renders instead of warning: the test pins the
         // caps line with no warnings anywhere in the view.
@@ -3767,16 +3767,14 @@ mod tests {
 
     #[test]
     fn review_action_caps_section_marks_a_kind_at_its_cap() {
+        let _clock = crate::observer::PinnedToday::pin();
         // 60 comments today is the comment day cap: the kind
         // reads "(cap reached)" while the total (60 of 100)
         // does not.
         let queue_path = missing_queue_path();
         let config_path = missing_config_path();
         std::fs::write(&config_path, CAPS_CONFIG).unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
         for i in 0..60 {
@@ -3957,6 +3955,7 @@ mod tests {
 
     #[test]
     fn budget_section_shows_month_spend_against_caps() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The money control as the view renders it: month spend
         // against the month caps (tokens and money), today against
         // the day's allowance, and live reservations. The ledger
@@ -4071,6 +4070,7 @@ mod tests {
 
     #[test]
     fn budget_section_renders_unlimited_caps() {
+        let _clock = crate::observer::PinnedToday::pin();
         // A config with no observer section: the budget is
         // unlimited, and the section says so instead of showing
         // a zero cap.
@@ -4129,6 +4129,7 @@ mod tests {
 
     #[test]
     fn budget_section_warns_and_shows_defaults_on_an_unreadable_config() {
+        let _clock = crate::observer::PinnedToday::pin();
         // A ledger that reads and a config that does not: the
         // section renders against the default (unlimited) budget
         // with a warning that says so.
@@ -4198,6 +4199,7 @@ mod tests {
 
     #[test]
     fn budget_section_reads_zero_for_a_stale_month() {
+        let _clock = crate::observer::PinnedToday::pin();
         // A ledger from a past month: the month line reads zero
         // for the current month, and the read leaves the file on
         // disk untouched — a status run never persists a rollover.
