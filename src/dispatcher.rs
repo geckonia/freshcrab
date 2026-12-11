@@ -303,9 +303,7 @@ pub const LLM_OUTAGE_PACKAGES: usize = 3;
 /// Release a reservation without recording spend, when one was
 /// taken and an observer is present (the one-shot path has none):
 /// the unit never started, or its outcome was not recorded, so
-/// its spend is not claimed either. The daemon's budget probe
-/// releases its probe reservation through here too, so the release
-/// path is one place.
+/// its spend is not claimed either.
 pub(crate) fn release_reservation(
     observer: &mut Option<&mut Observer>,
     reservation: Option<Reservation>,

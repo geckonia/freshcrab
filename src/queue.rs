@@ -4085,21 +4085,24 @@ fn filed_on_day(ts: &str, day: u64) -> bool {
 }
 
 /// True when the epoch-seconds timestamp `ts` falls on UTC day `day`
-/// (a day number from `day_of_epoch`): the one day-window primitive
-/// every "today" read derives from, so a window change lands once.
-/// The observer keeps civil dates for its month/day keys; the window
-/// predicate itself is shared.
+/// (a day number from `day_of_epoch`): the day-window primitive
+/// `filed_on_day` reads for SR filings. The observer keeps civil
+/// dates for its month/day keys.
 pub fn is_on_day(ts: u64, day: u64) -> bool {
     day_of_epoch(ts) == day
 }
 
 /// True when the stored epoch-seconds timestamp `at` falls in the
-/// UTC day containing `now`. An unparsable timestamp counts as
-/// today's: a corrupt value must not escape the cap (fail-closed),
-/// the same rule `filed_on_day` applies to SR filings.
+/// UTC day containing `now`, or later: a future-dated timestamp
+/// counts as today's, like an unparsable one — a corrupt value
+/// must not escape the cap (fail-closed). The window is the same
+/// lower bound the two review-queue call sites read before the
+/// one-predicate refactor (`ts >= day_start`); the predicate keeps
+/// the single `now` read, so the window cannot straddle a
+/// midnight boundary.
 pub fn is_today(at: &str, now: u64) -> bool {
     at.parse::<u64>()
-        .map_or(true, |ts| is_on_day(ts, day_of_epoch(now)))
+        .map_or(true, |ts| day_of_epoch(ts) >= day_of_epoch(now))
 }
 
 /// The UTC day number for an epoch-seconds timestamp (seconds / 86400).
@@ -6509,6 +6512,21 @@ mod tests {
         assert_eq!(q.srs_filed_today(), 1);
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn is_today_counts_a_future_dated_timestamp() {
+        // A parsable future-dated timestamp counts as today's: it
+        // is corrupt the same way an unparsable one is, and must
+        // not escape the cap — the window is `ts >= day_start`,
+        // not the exact day. Yesterday does not count.
+        let _clock = crate::observer::PinnedToday::pin();
+        let now = now_unix();
+        let day_start = now - (now % 86_400);
+        assert!(is_today(&(now + 86_400).to_string(), now));
+        assert!(is_today(&now.to_string(), now));
+        assert!(is_today("not-a-timestamp", now));
+        assert!(!is_today(&(day_start - 1).to_string(), now));
     }
 
     #[test]
