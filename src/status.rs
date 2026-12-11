@@ -2384,7 +2384,7 @@ mod tests {
         records.heartbeat_record(
             "default",
             "obs:42",
-            Some("review".to_string()),
+            Some("comment".to_string()),
             crate::queue::HandoffProgress {
                 branch_project: None,
                 gate_stamp_tree: Some("0123456789abcdef".to_string()),
@@ -2496,7 +2496,7 @@ mod tests {
             "record lock holder missing; view was: {view}"
         );
         assert!(
-            view.contains("step review"),
+            view.contains("step comment"),
             "record step missing; view was: {view}"
         );
         assert!(

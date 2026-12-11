@@ -25,6 +25,7 @@
 //! escalated until a newer upstream version arrives (a new update) or a
 //! human clears it.
 
+use crate::cli::HEARTBEAT_STEPS;
 use crate::config::Priority;
 use crate::dry_run::DryRun;
 use crate::gates::{record_gate_run, GateRecord, GateRun};
@@ -222,7 +223,21 @@ impl ItemLock {
     /// refreshes the progress timestamp only,
     /// like a heartbeat: it proves liveness, not new content, so
     /// `progress_at` does not advance.
+    /// A report naming a step outside the fixed set
+    /// (`HEARTBEAT_STEPS`) is likewise a heartbeat: the step names
+    /// are fixed, so an unknown step refreshes the progress
+    /// timestamp only and never advances the step, the refs, or
+    /// the content timestamp.
     pub fn report_content(&mut self, step: Option<String>, progress: HandoffProgress, now: u64) {
+        // An unknown step is heartbeat-only: only the fixed step
+        // names advance content, so a free-text step from the
+        // executor can never invent a pipeline stage or erase the
+        // recorded one.
+        let known = step.as_deref().is_none_or(|s| HEARTBEAT_STEPS.contains(&s));
+        if !known {
+            self.heartbeat(now);
+            return;
+        }
         let HandoffProgress {
             branch_project,
             gate_stamp_tree,
@@ -8186,6 +8201,62 @@ mod tests {
         assert_eq!(lock.step.as_deref(), Some("validate"));
         assert_eq!(lock.progress_at, "5000");
         assert_eq!(lock.last_progress_at, "5000");
+    }
+
+    #[test]
+    fn lock_content_report_with_known_step_advances() {
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("build".to_string()), progress.clone(), 2000);
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.last_progress_at, "2000");
+        assert_eq!(lock.progress_at, "2000");
+    }
+
+    #[test]
+    fn lock_content_report_with_unknown_step_is_a_bare_heartbeat() {
+        // A step outside the fixed set proves liveness only: it
+        // refreshes the progress timestamp and advances nothing
+        // else, so a free-text step from the executor can never
+        // invent a pipeline stage.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("bogus".to_string()), progress, 2000);
+        assert_eq!(lock.step, None);
+        assert_eq!(lock.progress, HandoffProgress::default());
+        assert_eq!(lock.progress_at, "1000");
+        assert_eq!(lock.last_progress_at, "2000");
+    }
+
+    #[test]
+    fn lock_content_report_with_unknown_step_keeps_the_known_step() {
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("build".to_string()), progress.clone(), 2000);
+        assert_eq!(lock.progress_at, "2000");
+        let other = HandoffProgress {
+            branch_project: Some("home:worker:branches:bar".to_string()),
+            gate_stamp_tree: Some("def456".to_string()),
+            pending_filing: true,
+        };
+        lock.report_content(Some("bogus".to_string()), other, 3000);
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "3000");
     }
 
     #[test]
