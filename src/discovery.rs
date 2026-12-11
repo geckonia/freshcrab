@@ -97,6 +97,15 @@ pub enum LegOutcome {
     Truncated { shown: usize },
 }
 
+impl LegOutcome {
+    /// True when the leg is proven complete: only `Known` counts.
+    /// A truncated leg is unproven like an unknown one, but it is
+    /// not an UNKNOWN outcome — see `IsUnknown` in `crate::error`.
+    pub fn is_known(&self) -> bool {
+        matches!(self, LegOutcome::Known)
+    }
+}
+
 /// One item whose detail could not be read: the row reads UNKNOWN
 /// with its reason, while the leg still counts as known (only the
 /// initial search failing yields an UNKNOWN leg).
@@ -243,10 +252,10 @@ impl ReviewerDiscovery {
     /// `unknown_items` still leave items unproven.
     pub fn is_complete(&self) -> bool {
         self.unknown_items.is_empty()
-            && matches!(self.obs_leg, LegOutcome::Known)
-            && matches!(self.gitea_leg, LegOutcome::Known)
-            && matches!(self.github_leg, LegOutcome::Known)
-            && matches!(self.gitlab_leg, LegOutcome::Known)
+            && self.obs_leg.is_known()
+            && self.gitea_leg.is_known()
+            && self.github_leg.is_known()
+            && self.gitlab_leg.is_known()
     }
 
     /// Fail closed on a partial read: an empty-buckets report from
