@@ -1751,13 +1751,10 @@ impl<'a> Dispatcher<'a> {
                         // records beside this filing — the entry
                         // escalates instead, and no cap is spent and
                         // no filing is recorded.
-                        if let Some(verdict) = ocr_verdict
-                            .as_ref()
-                            .filter(|verdict| verdict.tree() != filing.tree)
-                        {
+                        if ocr_verdict.tree() != filing.tree {
                             let reason = format!(
                                 "OCR verdict tree {} does not match filing tree {}",
-                                verdict.tree(),
+                                ocr_verdict.tree(),
                                 filing.tree
                             );
                             queue.escalate_for(
@@ -1782,15 +1779,13 @@ impl<'a> Dispatcher<'a> {
                             )?;
                             return Ok(());
                         }
-                        if let Some(verdict) = ocr_verdict {
-                            queue.record_ocr_verdict(
-                                &entry.package,
-                                &entry.instance,
-                                *verdict,
-                                &filing.tree,
-                                self.dry_run,
-                            )?;
-                        }
+                        queue.record_ocr_verdict(
+                            &entry.package,
+                            &entry.instance,
+                            *ocr_verdict,
+                            &filing.tree,
+                            self.dry_run,
+                        )?;
                         // The handoff spends one of the remaining cap:
                         // the submitter files it in the same pipeline
                         // run. A Gitea pull request is not an SR and
@@ -2374,12 +2369,19 @@ mod tests {
     impl UpdateExecutor for CompletedExecutor {
         fn execute(
             &self,
-            _plan: &UpdatePlan,
+            plan: &UpdatePlan,
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
             _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
         ) -> Result<Execution, String> {
-            Ok(Execution::Completed(CompletedSteps::all(), None))
+            // The verdict tree is the gate tree the worker stamps
+            // for this plan's branch listing (#279): the dispatcher
+            // binds the verdict to the filing's tree, so a verdict
+            // on any other tree escalates instead of filing.
+            Ok(Execution::Completed(
+                CompletedSteps::all(),
+                go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
+            ))
         }
     }
 
@@ -6835,7 +6837,10 @@ mod tests {
         ) -> Result<Execution, String> {
             if plan.package == "slow-a" {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
+                ))
             } else {
                 panic!("simulated crash mid-batch for {}", plan.package);
             }
@@ -7206,10 +7211,10 @@ mod tests {
 
     /// A worker that hands back a filing ready to file: the seam
     /// the testing-mode cap/mark tests drive the dispatcher through.
-    /// The verdict it carries (none by default) is the filing's
-    /// tree-bound OCR verdict (issue #238).
+    /// The verdict it carries is the filing's tree-bound OCR
+    /// verdict (issue #238, mandatory since #279).
     struct ReadyWorker {
-        verdict: Option<OcrVerdict>,
+        verdict: OcrVerdict,
     }
 
     impl WorkerRunner for ReadyWorker {
@@ -7247,7 +7252,7 @@ mod tests {
                     gitea_title: None,
                     retry_after: None,
                 },
-                ocr_verdict: self.verdict.clone().map(Box::new),
+                ocr_verdict: Box::new(self.verdict.clone()),
             }
         }
     }
@@ -7268,7 +7273,9 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker { verdict: None };
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
         // Daily cap 1: a live filing would spend it.
         let cfg = config(4, 1);
         let gate = allow_gate();
@@ -7295,7 +7302,7 @@ mod tests {
         )
     }
 
-    fn dispatch_with_verdict(verdict: Option<OcrVerdict>) -> (DispatchReport, Queue, String) {
+    fn dispatch_with_verdict(verdict: OcrVerdict) -> (DispatchReport, Queue, String) {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -7321,7 +7328,7 @@ mod tests {
     #[test]
     fn dispatch_ready_to_file_records_matching_go_verdict() {
         // The seam files tree "tree": a verdict on that tree binds.
-        let (report, queue, path) = dispatch_with_verdict(Some(go_verdict("tree")));
+        let (report, queue, path) = dispatch_with_verdict(go_verdict("tree"));
         assert_eq!(report.outcomes[0].outcome, "pending-filing");
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_some());
@@ -7349,7 +7356,7 @@ mod tests {
             }],
         )
         .expect("a Low builds a NO-GO");
-        let (report, queue, path) = dispatch_with_verdict(Some(verdict));
+        let (report, queue, path) = dispatch_with_verdict(verdict);
         assert_eq!(report.outcomes[0].outcome, "pending-filing");
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_some());
@@ -7362,7 +7369,7 @@ mod tests {
 
     #[test]
     fn dispatch_ready_to_file_mismatched_verdict_escalates() {
-        let (report, queue, path) = dispatch_with_verdict(Some(go_verdict("other")));
+        let (report, queue, path) = dispatch_with_verdict(go_verdict("other"));
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes[0].reason.contains("does not match"));
@@ -7393,7 +7400,9 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker { verdict: None };
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
         let cfg = config(4, 1);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
@@ -7427,7 +7436,9 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker { verdict: None };
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
         let cfg = config(4, 1);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
@@ -7467,7 +7478,9 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker { verdict: None };
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
         // Daily cap 1, already spent by the filed entry: a live run
         // would skip foo, but a testing run files nothing, so the
         // worker must still run and hand the filing over to hold.
@@ -7511,7 +7524,9 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker { verdict: None };
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
         let cfg = config(4, 1);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
@@ -7558,7 +7573,9 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let worker = ReadyWorker { verdict: None };
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
         // Daily cap 1, already spent by the filed entry: an
         // unmarked live run would skip foo, but a marked entry's
         // filing spends no cap, so the worker still runs and hands
