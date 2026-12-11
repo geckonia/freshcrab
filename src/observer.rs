@@ -336,6 +336,15 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+// Test-only: seconds the pinned clock advances on every
+// `today_utc()` read while armed. Zero (the default) pins the
+// clock still, as before.
+#[cfg(test)]
+thread_local! {
+    static PINNED_TICK_SECS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The pinned test-clock instant (epoch seconds), if a test
 /// pinned the clock on this thread.
 #[cfg(test)]
@@ -380,6 +389,16 @@ impl PinnedToday {
         Self { prev, today }
     }
 
+    /// Pin one fixed instant for this test, as epoch seconds: a
+    /// boundary that falls at a chosen time of day, not noon.
+    pub(crate) fn pin_at_instant(now: u64) -> Self {
+        let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(now)));
+        Self {
+            prev,
+            today: civil_from_days((now / 86_400) as i64),
+        }
+    }
+
     /// Pin the clock for this test unless a pin is already
     /// active on this thread, in which case keep the caller's
     /// instant: re-capturing it would let a midnight boundary
@@ -406,11 +425,43 @@ impl Drop for PinnedToday {
     }
 }
 
+/// Arm the pinned clock to advance by `step` seconds on every
+/// `today_utc()` read: a test can place a midnight boundary
+/// between the capture and a later read inside one call, so the
+/// test discriminates a fix that captures today once from code
+/// that re-reads it. The step lifts when the guard drops.
+#[cfg(test)]
+pub(crate) struct PinnedTick {
+    prev: u64,
+}
+
+#[cfg(test)]
+impl PinnedTick {
+    pub(crate) fn arm(step: u64) -> Self {
+        let prev = PINNED_TICK_SECS.with(|tick| tick.replace(step));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for PinnedTick {
+    fn drop(&mut self) {
+        PINNED_TICK_SECS.with(|tick| tick.set(self.prev));
+    }
+}
+
 /// The current UTC date as (year, month, day), from the civil-from-days
 /// algorithm (Howard Hinnant's), in standard-library-only form.
 pub fn today_utc() -> (u32, u32, u32) {
     #[cfg(test)]
     if let Some(now) = PINNED_NOW.with(|pinned| pinned.get()) {
+        // A ticking pin advances after each read, so a test can
+        // put a midnight boundary between two reads inside one
+        // call — the inter-read race a captured today closes.
+        let tick = PINNED_TICK_SECS.with(|tick| tick.get());
+        if tick > 0 {
+            PINNED_NOW.with(|pinned| pinned.set(Some(now + tick)));
+        }
         return civil_from_days((now / 86_400) as i64);
     }
     let secs = std::time::SystemTime::now()
@@ -1241,7 +1292,7 @@ impl Observer {
         // failed record or save rolled back above, so there is
         // nothing to surface for those; this runs for the
         // expired-lease path too, since its spend is recorded.
-        self.log_commit_overshoot(&reservation, actual, cost);
+        self.log_commit_overshoot(&reservation, actual, cost, today);
         if expired {
             // The lease ran out while the unit worked: the spend
             // is recorded, not lost. The reservation's job was
@@ -1276,8 +1327,16 @@ impl Observer {
     /// reservation's estimate or the month cap, naming how far
     /// past each bound it stands. The commit already succeeded —
     /// the log is the surfacing, not a refusal. Silent when
-    /// nothing overran.
-    fn log_commit_overshoot(&self, reservation: &Reservation, actual: TokenUsage, cost: u64) {
+    /// nothing overran. The month spend is read from the commit's
+    /// captured today, so a month-boundary tick between the commit
+    /// and the log cannot hide an overshoot.
+    fn log_commit_overshoot(
+        &self,
+        reservation: &Reservation,
+        actual: TokenUsage,
+        cost: u64,
+        today: (u32, u32, u32),
+    ) {
         let mut parts: Vec<String> = Vec::new();
         if actual.total() > reservation.estimate.total() || cost > reservation.estimate_micros {
             parts.push(format!(
@@ -1288,7 +1347,7 @@ impl Observer {
                 reservation.estimate_micros
             ));
         }
-        let (month_tokens, month_micros) = self.spent_in_current_month();
+        let (month_tokens, month_micros) = self.spent_in_current_month_at(today);
         if let Some(cap) = self.settings.token_cap {
             if month_tokens > cap {
                 parts.push(format!(
@@ -2060,10 +2119,14 @@ mod tests {
         // The budget check captures today once: the month spend it
         // gates on is computed from that same today, so a
         // month-boundary tick between the capture and the spend
-        // read cannot zero the month and grant an over-cap
-        // Proceed. The clock is pinned to the last day of the
-        // month with the month cap already spent, so the next
-        // midnight is a month boundary and the check must refuse.
+        // read cannot zero the month and hide the spent cap. The
+        // clock is pinned to the last day of the month with the
+        // month cap already spent, and armed to tick a day on
+        // every read, so the next midnight — a month boundary —
+        // falls inside the check, between its capture and its
+        // spend read: a re-read there would see February and read
+        // zero month spend, so the spent cap would not refuse.
+        // The check must refuse on the month cap.
         let dir = tmpdir();
         let _clock = PinnedToday::pin_at((2026, 1, 31));
         let mut observer = observer_in(dir.path(), settings(100, 1_000_000_000));
@@ -2080,16 +2143,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observer.spent_in_current_month(), (100, 100));
-        let decision = observer
-            .check(
-                BudgetClient::Obs,
-                "test-model",
-                TokenUsage {
-                    input: 1,
-                    output: 0,
-                },
-            )
-            .unwrap();
+        let decision = {
+            let _tick = PinnedTick::arm(86_400);
+            observer
+                .check(
+                    BudgetClient::Obs,
+                    "test-model",
+                    TokenUsage {
+                        input: 1,
+                        output: 0,
+                    },
+                )
+                .unwrap()
+        };
         assert!(
             matches!(decision, BudgetDecision::BudgetExhausted { .. }),
             "expected BudgetExhausted at the month boundary, got {decision:?}"
@@ -2966,6 +3032,81 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
             .arg("commit_records_spend_past_the_month_token_cap")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "spend test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("budget overshoot on commit for reservation 1:"),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains("month token spend 20 passed the cap of 15 tokens by 5"),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
+    fn commit_logs_month_overshoot_across_a_month_boundary() {
+        // The overshoot log reads the month spend from the
+        // commit's captured today: pin at the last day of the
+        // month near midnight with the month cap spent by the
+        // commit, and arm the clock to tick half an hour on
+        // every read, so the next midnight — a month boundary —
+        // falls inside the commit, between its capture and the
+        // log read: a re-read there would see February and hide
+        // the month-overshoot line. The half-hour tick keeps the
+        // reservation inside its lease, so the commit takes the
+        // normal path, not the expired-lease one.
+        let dir = tmpdir();
+        let instant = (days_from_civil(2026, 1, 31) * 86_400 + 23 * 3600 + 45 * 60) as u64;
+        let _clock = PinnedToday::pin_at_instant(instant);
+        let mut observer = observer_in(dir.path(), settings(15, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        let cost = {
+            let _tick = PinnedTick::arm(1800);
+            observer
+                .commit(
+                    reservation.id,
+                    TokenUsage {
+                        input: 20,
+                        output: 0,
+                    },
+                    &dry,
+                )
+                .unwrap()
+        };
+        assert_eq!(cost, 20);
+        // Re-pin at the commit's day: the tick moved the pin past
+        // the boundary, and the spend must read back in January.
+        let _clock = PinnedToday::pin_at((2026, 1, 31));
+        assert_eq!(observer.spent_in_current_month(), (20, 20));
+    }
+
+    #[test]
+    fn commit_overshoot_line_survives_a_month_boundary_tick() {
+        // No in-process stderr capture in std: run the spend test
+        // above in a child process — the test binary itself — and
+        // assert its stderr carries the month-overshoot line.
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("commit_logs_month_overshoot_across_a_month_boundary")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

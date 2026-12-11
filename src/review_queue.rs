@@ -35502,6 +35502,25 @@ mod tests {
     }
 
     #[test]
+    fn today_action_usage_counts_a_future_dated_action() {
+        let _clock = crate::observer::PinnedToday::pin();
+        // A parsable future-dated action counts as today's: it is
+        // corrupt the same way an unparsable timestamp is, and
+        // must not escape the cap or the canary listing.
+        let now = crate::queue::now_unix();
+        let mut record = review_record("obs:123");
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "future".to_string(),
+            at: (now + 86_400).to_string(),
+            fingerprint: "fp-future".to_string(),
+        });
+        let usage = today_action_usage(&[record]);
+        assert_eq!(usage.total, 1);
+        assert_eq!(usage.count(ReviewActionKind::Comment), 1);
+    }
+
+    #[test]
     fn action_budget_total_limits_come_from_config() {
         // The totals the stage summaries print beside the kind
         // caps: the default run/day budget from the config.

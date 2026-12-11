@@ -73,6 +73,11 @@ pub enum CycleOutcome {
     Paused,
     /// The monthly budget is spent: finish the daemon (exit 0).
     Stop(String),
+    /// A budget gate or check failed: finish the daemon with an
+    /// error (exit 1), so a supervisor can tell a failed gate or
+    /// check from clean exhaustion — the same failure startup
+    /// maps to exit 1.
+    StopFailed(String),
 }
 
 /// Reclaim stale locks in both stores at run start, and persist
@@ -113,7 +118,7 @@ pub fn budget_headroom(observer: &mut Observer) -> Result<BudgetDecision, Budget
         },
     )?;
     if let BudgetDecision::Proceed(reservation) = &decision {
-        crate::dispatcher::release_reservation(&mut Some(observer), Some(reservation.clone()));
+        observer.release(reservation.id);
     }
     Ok(decision)
 }
@@ -1641,12 +1646,13 @@ fn cycle(
     if let Err(e) = observer.require_finite_for_live(live) {
         // A budget gate that cannot be trusted stops the daemon,
         // like exhaustion: skipping would spin skipped cycles
-        // forever on a degraded observer, one log line per cycle
-        // and no exit. The probe below has no transient error
-        // source — its only failures are a degraded or unreadable
-        // observer — so every gate failure stops.
+        // forever on a misconfigured budget, one log line per cycle
+        // and no exit. The gate fails on a live run with an
+        // unlimited budget — a config error, not observer health;
+        // the probe below fails on a degraded observer or an
+        // invalid ledger month — so every gate failure stops.
         return (
-            CycleOutcome::Stop(format!("budget gate failed: {e}")),
+            CycleOutcome::StopFailed(format!("budget gate failed: {e}")),
             queue_clean,
         );
     }
@@ -1661,7 +1667,7 @@ fn cycle(
         }
         Err(e) => {
             return (
-                CycleOutcome::Stop(format!("budget check failed: {e}")),
+                CycleOutcome::StopFailed(format!("budget check failed: {e}")),
                 queue_clean,
             );
         }
@@ -1931,6 +1937,10 @@ pub fn run_daemon(
             CycleOutcome::Stop(reason) => {
                 eprintln!("stopping ({reason}): daemon finishing");
                 return ExitCode::from(0);
+            }
+            CycleOutcome::StopFailed(reason) => {
+                eprintln!("stopping ({reason}): daemon finishing");
+                return ExitCode::from(1);
             }
         }
         std::thread::sleep(Duration::from_secs(current.planner.poll_interval_seconds));
@@ -2345,7 +2355,7 @@ mod tests {
             true,
         );
         assert!(
-            matches!(outcome, CycleOutcome::Stop(ref reason) if reason.contains("budget gate failed")),
+            matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget gate failed")),
             "unexpected outcome: {outcome:?}"
         );
         assert!(clean);
@@ -2393,7 +2403,7 @@ mod tests {
             true,
         );
         assert!(
-            matches!(outcome, CycleOutcome::Stop(ref reason) if reason.contains("budget check failed")),
+            matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget check failed")),
             "unexpected outcome: {outcome:?}"
         );
         assert!(clean);
