@@ -25439,10 +25439,10 @@ mod tests {
 
     #[test]
     fn verify_canary_for_arms_resolves_whoami_when_canary_outstanding() {
-        // The control for the idle case: an outstanding canary
-        // still resolves the acting identity once per arm — the
-        // verification re-read needs it to match the canary
-        // action's author.
+        // The control for the idle case, and the laziness must not
+        // break verification: an outstanding canary still resolves
+        // the acting identity once per arm, so the verification
+        // re-read can match the canary action author.
         let path = tmp_path("canary-joined-pass-outstanding-whoami");
         let live_run = live();
         let ruleset = shipped_ruleset();
@@ -25626,59 +25626,6 @@ mod tests {
             None,
         );
         assert_eq!(source.whoami_calls(), 0);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-    }
-
-    #[test]
-    fn verify_canary_for_arms_resolves_whoami_when_canary_outstanding() {
-        // The laziness must not break verification: an outstanding
-        // canary still resolves the acting identity once, so the
-        // re-read can match the canary action's author.
-        let path = tmp_path("canary-joined-outstanding-resolves-whoami");
-        let live_run = live();
-        let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]);
-        let config = test_config();
-        let mut store = Queue::open(&path).unwrap();
-        let mut queue = ReviewQueue::new(&mut store);
-        let record = ReviewRecord::new(
-            "owner/repo#1",
-            "default",
-            "gitea",
-            "bump foo",
-            "someone",
-            None,
-        );
-        queue.upsert(record);
-        for i in 0..3 {
-            assert!(queue.record_action(
-                "default",
-                "owner/repo#1",
-                "comment",
-                &format!("c{i}"),
-                "fp"
-            ));
-        }
-        let mut record = queue.find("default", "owner/repo#1").unwrap().clone();
-        record.status = "terminal".to_string();
-        queue.upsert(record);
-        queue.save(&live_run).unwrap();
-        let budget = ActionBudget::from_config(&config);
-        assert!(budget.canary_outstanding(ReviewActionKind::Comment, &queue));
-        verify_canary_for_arms(
-            &[CanaryArm {
-                source: &source,
-                backend: PullRequestBackend::Gitea,
-                instance: &test_instance(),
-            }],
-            &queue,
-            &budget,
-            ReviewActionKind::Comment,
-            &ruleset,
-            None,
-        );
-        assert_eq!(source.whoami_calls(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
