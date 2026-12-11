@@ -1780,28 +1780,39 @@ fn validate_bugzilla_assignees(assignees: Vec<String>) -> Result<Vec<String>, Co
     Ok(entries)
 }
 
-/// The longest JQL the Jira source may execute, in characters: the
-/// base fragment plus the three invariant clauses (gap-4 design
-/// §2.2). The bound is fail-closed at config load: a selection
-/// that would build a longer query is a config error, not a poll
-/// that fails every cycle. 4096 stays far above any real selection
-/// — a base fragment plus full project and assignee lists — while
-/// keeping the GET form inside practical URL limits.
-pub const MAX_JIRA_BUILT_JQL_CHARS: usize = 4096;
+/// The longest JQL the Jira source may execute, in bytes: the
+/// base fragment plus the invariant clauses (gap-4 design §2.2).
+/// The bound is on the wire size, not the character count — the
+/// executed query travels as a URL query parameter, so a multi-byte
+/// character costs its UTF-8 bytes. The bound is fail-closed at
+/// config load: a selection that would build a longer query is a
+/// config error, not a poll that fails every cycle. 4096 stays far
+/// above any real selection — a base fragment plus full project
+/// and assignee lists — while keeping the GET form inside
+/// practical URL limits.
+pub const MAX_JIRA_BUILT_JQL_BYTES: usize = 4096;
 
 /// The JQL the Jira source executes for this config (gap-4 design
 /// §2.2): the base fragment, parenthesised so an operator `OR`
-/// cannot escape the appended clauses, plus the three invariant
-/// clauses the source owns (project scope, open rule, assignee
-/// rule). This is the single definition of the built shape: the
-/// load-time length bound checks this string, and leaf 2's poll
-/// executes it.
+/// cannot escape the appended clauses, plus the invariant clauses
+/// the source owns (project scope, open rule, assignee rule). A
+/// clause with nothing to select is omitted, not rendered empty:
+/// `()` and `IN ()` are not valid JQL. This is the single
+/// definition of the built shape: the load-time length bound
+/// checks this string, and leaf 2's poll executes it.
 pub(crate) fn build_jira_jql(base: &str, projects: &[String], assignees: &[String]) -> String {
-    format!(
-        "({base}) AND project IN ({}) AND statusCategory != Done AND assignee IN ({})",
-        projects.join(", "),
-        assignees.join(", ")
-    )
+    let mut clauses = Vec::new();
+    if !base.is_empty() {
+        clauses.push(format!("({base})"));
+    }
+    if !projects.is_empty() {
+        clauses.push(format!("project IN ({})", projects.join(", ")));
+    }
+    clauses.push("statusCategory != Done".to_string());
+    if !assignees.is_empty() {
+        clauses.push(format!("assignee IN ({})", assignees.join(", ")));
+    }
+    clauses.join(" AND ")
 }
 
 /// Validate the `jira_search` value at config load: the base JQL
@@ -1864,12 +1875,12 @@ fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigEr
 
 /// Validate the `jira_base_url` value at config load: the Jira
 /// Cloud instance base URL, or empty (unset). A non-empty value
-/// must be an `https` URL with a bare host — no path, query, or
-/// fragment — so the stored value is always join-ready for the
-/// search path leaf 2 appends. The scheme check is
-/// case-insensitive (RFC 3986); `http://` is rejected explicitly
-/// with its own message, like the `forges` check — the loader
-/// never upgrades it to https. A trailing slash is stripped.
+/// must be an `https` URL with a bare host — no path, query,
+/// fragment, userinfo, port, or backslash — so the stored value is
+/// always join-ready for the search path leaf 2 appends. The scheme
+/// check is case-insensitive (RFC 3986); `http://` is rejected
+/// explicitly with its own message, like the `forges` check — the
+/// loader never upgrades it to https. A trailing slash is stripped.
 fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1889,18 +1900,20 @@ fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
     let host = trimmed["https://".len()..].trim_end_matches('/');
     if host.is_empty()
         || host.contains(char::is_whitespace)
-        || host.chars().any(|c| matches!(c, '/' | '?' | '#'))
+        || host
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | '@' | ':' | '\\'))
     {
         return Err(ConfigError(format!(
-            "invalid jira_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, or fragment)"
+            "invalid jira_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, or port)"
         )));
     }
     Ok(format!("https://{host}"))
 }
 
-/// Check the built Jira JQL against `MAX_JIRA_BUILT_JQL_CHARS`
+/// Check the built Jira JQL against `MAX_JIRA_BUILT_JQL_BYTES`
 /// at config load (gap-4 design §2.2): the executed query stays
-/// short — base plus three short clauses — and a bound breach is
+/// short — base plus the short invariant clauses — and a bound breach is
 /// a config error, not a poll that fails every cycle.
 fn validate_jira_built_jql_len(
     base: &str,
@@ -1908,11 +1921,11 @@ fn validate_jira_built_jql_len(
     assignees: &[String],
 ) -> Result<(), ConfigError> {
     let built = build_jira_jql(base, projects, assignees);
-    if built.chars().count() > MAX_JIRA_BUILT_JQL_CHARS {
+    if built.len() > MAX_JIRA_BUILT_JQL_BYTES {
         return Err(ConfigError(format!(
-            "invalid Jira selection: the built JQL is {} characters, over the {} limit — shorten the base fragment (jira_search) or the project/assignee lists",
-            built.chars().count(),
-            MAX_JIRA_BUILT_JQL_CHARS
+            "invalid Jira selection: the built JQL is {} bytes, over the {} limit — shorten the base fragment (jira_search) or the project/assignee lists",
+            built.len(),
+            MAX_JIRA_BUILT_JQL_BYTES
         )));
     }
     Ok(())
@@ -2703,6 +2716,14 @@ mod tests {
         // host: leaf 2 joins the search path onto the stored value.
         assert!(load_config_text("jira_base_url: https://example.atlassian.net/jira\n").is_err());
         assert!(load_config_text("jira_base_url: 'https://example.atlassian.net?x=1'\n").is_err());
+        // Userinfo, a port, and a backslash are not a bare host.
+        assert!(
+            load_config_text("jira_base_url: https://user:pass@example.atlassian.net\n").is_err()
+        );
+        assert!(load_config_text("jira_base_url: https://example.atlassian.net:8443\n").is_err());
+        assert!(
+            load_config_text("jira_base_url: 'https://example.atlassian.net\\jira'\n").is_err()
+        );
         // A trailing slash is stripped, not rejected.
         let cfg = load_config_text("jira_base_url: https://example.atlassian.net/\n").unwrap();
         assert_eq!(cfg.jira_base_url, "https://example.atlassian.net");
@@ -2715,15 +2736,43 @@ mod tests {
     #[test]
     fn jira_built_jql_length_bound() {
         // At the bound exactly: the base fills what the fixed
-        // clauses leave. One character more fails at load.
-        let overhead = build_jira_jql("", &[], &[]).chars().count();
-        let at_bound = "x".repeat(MAX_JIRA_BUILT_JQL_CHARS - overhead);
+        // clauses leave. One byte more fails at load. The framing
+        // is the bytes around a one-byte base, so the arithmetic
+        // holds whatever the clauses render as.
+        let framing = build_jira_jql("x", &[], &[]).len() - 1;
+        let at_bound = "x".repeat(MAX_JIRA_BUILT_JQL_BYTES - framing);
         assert!(load_config_text(&format!("jira_search: {at_bound}\n")).is_ok());
-        let over_bound = "x".repeat(MAX_JIRA_BUILT_JQL_CHARS - overhead + 1);
+        let over_bound = "x".repeat(MAX_JIRA_BUILT_JQL_BYTES - framing + 1);
         assert!(load_config_text(&format!("jira_search: {over_bound}\n")).is_err());
         // The lists count toward the bound too.
-        let many = "a".repeat(MAX_JIRA_BUILT_JQL_CHARS);
+        let many = "a".repeat(MAX_JIRA_BUILT_JQL_BYTES);
         assert!(load_config_text(&format!("jira_assignees:\n  - {many}\n")).is_err());
+        // The bound counts bytes, not characters: a base of
+        // two-byte characters whose character count is far under
+        // the bound still fails once its bytes cross it.
+        let multibyte_at = "\u{e9}".repeat((MAX_JIRA_BUILT_JQL_BYTES - framing) / 2);
+        assert!(load_config_text(&format!("jira_search: {multibyte_at}\n")).is_ok());
+        let multibyte_over = "\u{e9}".repeat((MAX_JIRA_BUILT_JQL_BYTES - framing) / 2 + 1);
+        assert!(load_config_text(&format!("jira_search: {multibyte_over}\n")).is_err());
+    }
+
+    #[test]
+    fn jira_built_jql_empty_inputs() {
+        // Empty inputs build valid JQL: a clause with nothing to
+        // select is omitted, not rendered as `()` or `IN ()`.
+        assert_eq!(build_jira_jql("", &[], &[]), "statusCategory != Done");
+        assert_eq!(
+            build_jira_jql("", &["FACTORY".to_string()], &[]),
+            "project IN (FACTORY) AND statusCategory != Done"
+        );
+        assert_eq!(
+            build_jira_jql("", &[], &["5b10ac8d82e05b22cc7d4ef5".to_string()]),
+            "statusCategory != Done AND assignee IN (5b10ac8d82e05b22cc7d4ef5)"
+        );
+        assert_eq!(
+            build_jira_jql("issuetype = Bug", &[], &[]),
+            "(issuetype = Bug) AND statusCategory != Done"
+        );
     }
 
     #[test]
