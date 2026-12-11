@@ -940,86 +940,9 @@ fn status_queue_flag_reads_held_filings() {
     // canned store with one GREEN held filing renders its row in
     // the spawned binary's view. The run is cwd-based and hermetic,
     // so the live view has no scannable instances.
-    use freshcrab::dry_run::DryRun;
-    use freshcrab::queue::{DedupChecks, PendingFiling, Queue, QueueEntry, UpdateKind};
-    use freshcrab::target::Target;
-    use freshcrab::worker::OcrVerdict;
-    use std::collections::BTreeMap;
-    let dir = std::env::temp_dir().join(format!(
-        "freshcrab-test-cli-status-held-{}.d",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let queue_path = dir.join("queue.json");
-    let path = queue_path.to_str().unwrap();
-    let dry = DryRun::new(false);
-    let mut queue = Queue::open(path).unwrap();
-    let mut entry = QueueEntry::new(
-        "foo",
-        "1.9",
-        "2.0",
-        "repology",
-        &Target::Factory,
-        UpdateKind::Routine,
-    );
-    let files = BTreeMap::from([
-        (
-            "foo.spec".to_string(),
-            "d41d8cd98f00b204e9800998ecf8427e".to_string(),
-        ),
-        (
-            "foo.changes".to_string(),
-            "d41d8cd98f00b204e9800998ecf8427e".to_string(),
-        ),
-    ]);
-    assert!(entry.record_gate_green(files));
-    let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-    assert!(entry.record_gate_build("obs"));
-    assert!(entry.record_gate_review(&tree[..12], &"0123456789abcdef".repeat(4)));
-    queue.add(entry, DedupChecks::none(), &dry).unwrap();
-    queue
-        .record_pending_filing(
-            "foo",
-            PendingFiling {
-                kind: "submit".to_string(),
-                source_project: "home:alice:branches:devel:languages:python".to_string(),
-                source_packages: vec!["foo".to_string()],
-                target_project: "devel:languages:python".to_string(),
-                target_releaseproject: None,
-                description: "Update foo to 2.0".to_string(),
-                changes_entry: "- Update to 2.0".to_string(),
-                cves: Vec::new(),
-                tree: tree.clone(),
-                gitea_owner: None,
-                gitea_repo: None,
-                gitea_head: None,
-                gitea_base: None,
-                gitea_title: None,
-                retry_after: None,
-            },
-            &dry,
-        )
-        .unwrap();
-    queue.mark_testing_for("foo", "", &dry).unwrap();
-    queue
-        .record_ocr_verdict(
-            "foo",
-            "",
-            OcrVerdict::go(
-                tree.clone(),
-                "ocr-run-1".to_string(),
-                None,
-                "2026-12-09T17:30:00Z".to_string(),
-            )
-            .expect("grader names the OCR run"),
-            &tree,
-            &dry,
-        )
-        .unwrap();
-    queue.save(&dry).unwrap();
-    drop(queue);
+    let (dir, path, tree) = held_foo_store("status-held", |_, _, _| {});
     let out = freshcrab()
-        .args(["--queue", path, "status"])
+        .args(["--queue", &path, "status"])
         .current_dir(&dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2062,22 +1985,25 @@ fn hygiene_refuses_packages_before_queue() {
 }
 
 /// Build a store with one testing-held `foo` filing and a clean GO
-/// verdict; approve the held filing when asked (which builds the
-/// graduation streak to 1). Returns the temp dir and the queue path.
-fn graduation_store(approve: bool, tag: &str) -> (std::path::PathBuf, String) {
+/// verdict: the one held-`foo` builder the CLI tests share. `tag`
+/// names the temp dir; `finish` runs the caller's trailing steps
+/// on the open queue (before save) — the graduation approve, or
+/// nothing for the status view. Returns the temp dir, the queue
+/// path, and the gate tree the assertions name.
+fn held_foo_store(
+    tag: &str,
+    finish: impl FnOnce(&mut freshcrab::queue::Queue, &freshcrab::dry_run::DryRun, &str),
+) -> (std::path::PathBuf, String, String) {
     use freshcrab::dry_run::DryRun;
-    use freshcrab::queue::{
-        DedupChecks, HandoffDecision, PendingFiling, Queue, QueueEntry, UpdateKind,
-    };
+    use freshcrab::queue::{DedupChecks, PendingFiling, Queue, QueueEntry, UpdateKind};
     use freshcrab::target::Target;
     use freshcrab::worker::OcrVerdict;
     use std::collections::BTreeMap;
     let dir = std::env::temp_dir().join(format!(
-        "freshcrab-test-cli-decide-graduation-{tag}-{}.d",
+        "freshcrab-test-cli-held-{tag}-{}.d",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("config.yaml"), "").unwrap();
     let queue_path = dir.join("queue.json");
     let path = queue_path.to_str().unwrap().to_string();
     let dry = DryRun::new(false);
@@ -2144,23 +2070,35 @@ fn graduation_store(approve: bool, tag: &str) -> (std::path::PathBuf, String) {
             &dry,
         )
         .unwrap();
-    if approve {
-        let fingerprint = queue
-            .find("foo")
-            .unwrap()
-            .testing_review_fingerprint()
-            .expect("filing present");
-        queue
-            .record_handoff_decision(
-                "foo",
-                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
-                &dry,
-            )
-            .unwrap();
-        assert_eq!(queue.find("foo").unwrap().testing_graduation_streak, 1);
-    }
+    finish(&mut queue, &dry, &tree);
     queue.save(&dry).unwrap();
     drop(queue);
+    (dir, path, tree)
+}
+
+/// Build a store with one testing-held `foo` filing and a clean GO
+/// verdict; approve the held filing when asked (which builds the
+/// graduation streak to 1). Returns the temp dir and the queue path.
+fn graduation_store(approve: bool, tag: &str) -> (std::path::PathBuf, String) {
+    use freshcrab::queue::HandoffDecision;
+    let (dir, path, _) = held_foo_store(&format!("decide-graduation-{tag}"), |queue, dry, _| {
+        if approve {
+            let fingerprint = queue
+                .find("foo")
+                .unwrap()
+                .testing_review_fingerprint()
+                .expect("filing present");
+            queue
+                .record_handoff_decision(
+                    "foo",
+                    HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                    dry,
+                )
+                .unwrap();
+            assert_eq!(queue.find("foo").unwrap().testing_graduation_streak, 1);
+        }
+    });
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
     (dir, path)
 }
 
