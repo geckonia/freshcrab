@@ -1833,7 +1833,9 @@ fn cycle(
 /// clients are built fresh each cycle inside [`poll_and_ingest`].
 /// Returns 0 when the budget finishes the daemon, 1 on a startup
 /// failure (an unreadable queue, a corrupt budget ledger, an
-/// unlimited budget on a live run, or an unreclaimable store).
+/// unlimited budget on a live run, or an unreclaimable store) or on
+/// a mid-run stop failure (a budget gate or budget check failure,
+/// `CycleOutcome::StopFailed`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_daemon(
     geectl_http: &UreqClient,
