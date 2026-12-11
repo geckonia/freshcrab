@@ -494,7 +494,7 @@ fn run_direct_filings(
                 // hour; the owner rebuilds the filing when its
                 // worker hands one over.
                 eprintln!("submitter: skipping the filing for {package}: {reason}");
-                report.direct_skipped += 1;
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: package.clone(),
                     forge: ForgeKind::Obs.as_str().to_string(),
@@ -4025,6 +4025,11 @@ mod tests {
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
+        assert_eq!(
+            report.skipped_by_forge.get("obs/"),
+            Some(&1),
+            "the lock-held skip counts in the per-forge map too"
+        );
         assert!(
             report.outcomes[0]
                 .reason
