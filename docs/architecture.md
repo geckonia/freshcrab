@@ -514,9 +514,9 @@ flowchart TD
   four legs — OBS, Gitea, GitHub, GitLab — through one shared
   driver, into buckets A/B (OBS), C (Gitea), `bucket_github`, and
   `bucket_gitlab`; "nothing pending" requires every leg known and no
-  item unreadable. The legs share one row cap (ten rows per queued
-  package name, at least fifty) and one detail budget (eight reads
-  per kept row); the GitHub and GitLab classifiers spend it only on
+  item unreadable. Each leg keeps its own row cap (ten rows per queued
+  package name, at least fifty), and the legs share one detail budget
+  (eight reads per kept row in total); the GitHub and GitLab classifiers spend it only on
   team-membership re-verification, since the polled list already
   carries the review asks.
 
