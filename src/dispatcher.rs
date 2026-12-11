@@ -1027,11 +1027,11 @@ impl<'a> Dispatcher<'a> {
                 // (fail-closed) — but say so loudly: the entry waits
                 // forever on this value until an operator clears it.
                 if crate::queue::unreadable_wait(retry_after) {
-                    eprintln!(
-                        "warning: retry backoff unreadable for {}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {}",
-                        entry.package,
-                        retry_after.unwrap_or_default(),
-                        entry.package
+                    crate::review_queue::warn_unreadable_wait_for(
+                        &entry.package,
+                        "retry backoff",
+                        retry_after,
+                        Some(&entry.package),
                     );
                 }
                 report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);

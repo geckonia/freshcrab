@@ -353,9 +353,11 @@ fn run_direct_filings(
             // (fail-closed) — but say so loudly: the filing waits
             // forever on this value until an operator clears it.
             if crate::queue::unreadable_wait(filing.retry_after.as_deref()) {
-                eprintln!(
-                    "warning: retry backoff unreadable for {package}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {package}",
-                    filing.retry_after.as_deref().unwrap_or_default()
+                crate::review_queue::warn_unreadable_wait_for(
+                    &package,
+                    "retry backoff",
+                    filing.retry_after.as_deref(),
+                    Some(&package),
                 );
             }
             // A deferred filing holds its dispatch-run cap slot
