@@ -1155,6 +1155,7 @@ mod tests {
         use crate::queue::QueueEntry;
         use crate::queue::UpdateKind;
         use crate::target::Target;
+        use crate::worker::OcrVerdict;
         let mut entry = QueueEntry::new(
             "foo",
             "1.0",
@@ -1169,6 +1170,16 @@ mod tests {
             GateRecord::Stamped
         );
         assert!(entry.gate_stamp.is_some());
+        // Testing-operation leaf 6: the recorded verdict binds the
+        // stamped tree, so a red run that drops the stamp drops the
+        // verdict with it.
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        entry.ocr_verdict = Some(OcrVerdict::go(
+            tree,
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+        ));
 
         let mut results = all_pass();
         with_outcome(
@@ -1184,6 +1195,7 @@ mod tests {
             GateRecord::LeftUntouched
         );
         assert!(entry.gate_stamp.is_some());
+        assert!(entry.ocr_verdict.is_some());
 
         let mut results = all_pass();
         with_outcome(
@@ -1199,6 +1211,7 @@ mod tests {
             GateRecord::Dropped
         );
         assert!(entry.gate_stamp.is_none());
+        assert!(entry.ocr_verdict.is_none());
     }
 
     fn changelog_fixture_dir(name: &str) -> std::path::PathBuf {

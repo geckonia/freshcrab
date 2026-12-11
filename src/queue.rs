@@ -1696,12 +1696,17 @@ impl QueueEntry {
     }
 
     /// Drop the whole stamp (a red run deletes it). Returns false
-    /// when there is no stamp.
+    /// when there is no stamp. The recorded verdict goes with it:
+    /// it judged the stamp's tree, so a verdict without its stamp
+    /// binds nothing (testing-operation leaf 6, tree-move clearing
+    /// rule — the verdict is cleared when the stamp moves, same
+    /// rule as the review sub-record it sits beside).
     pub fn drop_gate_stamp(&mut self) -> bool {
         if self.gate_stamp.is_none() {
             return false;
         }
         self.gate_stamp = None;
+        self.ocr_verdict = None;
         self.updated_at = now_iso();
         true
     }
@@ -10292,6 +10297,18 @@ mod tests {
         let mut changed = gate_files();
         changed.insert("foo.spec".to_string(), "e".repeat(32));
         assert!(entry.record_gate_green(changed));
+        assert!(entry.ocr_verdict.is_none());
+    }
+
+    #[test]
+    fn drop_gate_stamp_clears_ocr_verdict() {
+        // Testing-operation leaf 6, tree-move clearing rule: a red
+        // run deletes the stamp, and the verdict judged that
+        // stamp's tree — it goes with the stamp instead of
+        // surviving beside a tree nothing stamps.
+        let mut entry = stamped_entry_with_verdict();
+        assert!(entry.drop_gate_stamp());
+        assert!(entry.gate_stamp.is_none());
         assert!(entry.ocr_verdict.is_none());
     }
 
