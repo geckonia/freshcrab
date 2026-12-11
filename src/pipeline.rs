@@ -1947,6 +1947,39 @@ fn github_discovery_sources<'a>(
     github_discovery_sources_with(http, config, &env_token)
 }
 
+/// One generic discovery-source builder: the GitHub and GitLab
+/// builders are the same loop — one source per configured host,
+/// first spelling wins, the host's own token variable — differing
+/// only in the forge name, the token base, the default host, the
+/// host normalizer, and the constructor. A host spelled twice in
+/// `forges` (github:GHE.EXAMPLE.COM plus github:ghe.example.com/)
+/// builds once: a doubled source would poll the host twice,
+/// classify its rows twice, and spend the shared detail budget
+/// twice.
+fn discovery_sources_with<'a, S>(
+    http: &'a dyn crate::http::HttpClient,
+    config: &Config,
+    read: &dyn Fn(&str) -> Option<String>,
+    forge: &str,
+    token_base: &str,
+    default_host: &str,
+    normalize_host: fn(&str) -> String,
+    build: impl Fn(&'a dyn crate::http::HttpClient, &str, &str, Option<String>) -> S,
+) -> Vec<S> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sources = Vec::new();
+    for entry in config.forges.iter().filter(|entry| entry.forge == forge) {
+        let host = normalize_host(&entry.instance);
+        if !seen.insert(host.clone()) {
+            continue;
+        }
+        let var = crate::sources::token_var_for_host(token_base, default_host, &host);
+        let token = read(&var);
+        sources.push(build(http, &entry.instance, &host, token));
+    }
+    sources
+}
+
 /// The injectable half of `github_discovery_sources`: `read` is the
 /// token reader — production passes the process environment — so
 /// tests pin the per-host variable with a canned map instead of
@@ -1960,32 +1993,18 @@ fn github_discovery_sources_with<'a>(
     config: &Config,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<GitHubSource<'a>> {
-    // One source per host, first spelling wins: the config layer
-    // allows the same host spelled twice (github:GHE.EXAMPLE.COM
-    // plus github:ghe.example.com/), and a doubled source would
-    // poll the host twice, classify its rows twice, and spend the
-    // shared detail budget twice.
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut sources = Vec::new();
-    for entry in config.forges.iter().filter(|entry| entry.forge == "github") {
-        let host = crate::sources::github::normalize_host(&entry.instance);
-        if !seen.insert(host.clone()) {
-            continue;
-        }
-        let var = crate::sources::token_var_for_host(
-            "GITHUB_TOKEN",
-            crate::sources::github::DEFAULT_HOST,
-            &host,
-        );
-        let token = read(&var);
-        sources.push(GitHubSource::new(
-            http,
-            &entry.instance,
-            config.github_repos_for_host(&host),
-            token,
-        ));
-    }
-    sources
+    discovery_sources_with(
+        http,
+        config,
+        read,
+        "github",
+        "GITHUB_TOKEN",
+        crate::sources::github::DEFAULT_HOST,
+        crate::sources::github::normalize_host,
+        |http, instance, host, token| {
+            GitHubSource::new(http, instance, config.github_repos_for_host(host), token)
+        },
+    )
 }
 
 /// The GitLab sources reviewer discovery polls, when the config
@@ -2010,25 +2029,16 @@ fn gitlab_discovery_sources_with<'a>(
     config: &Config,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<GitLabSource<'a>> {
-    // One source per host, first spelling wins, as for GitHub
-    // above: a doubled entry would poll the host twice and spend
-    // the shared detail budget twice.
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut sources = Vec::new();
-    for entry in config.forges.iter().filter(|entry| entry.forge == "gitlab") {
-        let host = crate::sources::gitlab::normalize_host(&entry.instance);
-        if !seen.insert(host.clone()) {
-            continue;
-        }
-        let var = crate::sources::token_var_for_host(
-            "GITLAB_TOKEN",
-            crate::sources::gitlab::DEFAULT_HOST,
-            &host,
-        );
-        let token = read(&var);
-        sources.push(GitLabSource::new(http, &entry.instance, token));
-    }
-    sources
+    discovery_sources_with(
+        http,
+        config,
+        read,
+        "gitlab",
+        "GITLAB_TOKEN",
+        crate::sources::gitlab::DEFAULT_HOST,
+        crate::sources::gitlab::normalize_host,
+        |http, instance, _host, token| GitLabSource::new(http, instance, token),
+    )
 }
 
 /// The repos a hoisted GitHub scope admits: the configured repos
@@ -2048,6 +2058,125 @@ fn github_scope_repositories(
         })
         .cloned()
         .collect()
+}
+
+/// One poll pass over a direct forge's hosts: the GitHub and
+/// GitLab polls are the same map — each host's source polls its
+/// own rows under its own scope — so the source list, the host
+/// reader, and the scope are the only things that differ. Empty
+/// when the group list is empty: no groups means no discovery
+/// run at all.
+fn poll_direct_forge_hosts<S: ForgeSource>(
+    sources: &[S],
+    groups_empty: bool,
+    host: impl Fn(&S) -> &str,
+    scope: impl Fn(&S) -> PollScope,
+) -> Vec<(String, PolledForgeRows)> {
+    if groups_empty {
+        return Vec::new();
+    }
+    sources
+        .iter()
+        .map(|source| {
+            (
+                host(source).to_string(),
+                poll_forge_rows(Some(source), scope(source)).expect("a built source always polls"),
+            )
+        })
+        .collect()
+}
+
+/// The primary host, whose legs stay the run's single leg fields:
+/// the default host when one is configured, else the first
+/// configured host. The legs stay put when the primary is the
+/// host the first-entry-only source read — the default host listed
+/// first for its forge, or the first entry for the forge when no
+/// default host is configured.
+fn primary_direct_forge_host<S>(
+    sources: &[S],
+    default_host: &str,
+    host: impl Fn(&S) -> &str,
+) -> Option<String> {
+    sources
+        .iter()
+        .find(|source| host(source) == default_host)
+        .or_else(|| sources.first())
+        .map(|source| host(source).to_string())
+}
+
+/// One per-host direct-source leg driver: the GitHub and GitLab
+/// arms are the same loop — find the host's source, classify its
+/// polled rows through `discover_leg`, upgrade a truncated Known
+/// leg, fold the unknown items and warnings into the run, bucket
+/// the rows, and promote the primary host's leg onto the run. The
+/// arms differ only in the forge, the identity accessor, and the
+/// classifier, so those are parameters; `host_of` reads a source's
+/// host, which the `ForgeSource` trait does not carry.
+#[allow(clippy::too_many_arguments)]
+fn run_direct_forge_legs<S, H, I, C>(
+    forge: ForgeKind,
+    display: &str,
+    polls: &[(String, PolledForgeRows)],
+    sources: &[S],
+    primary: &Option<String>,
+    row_limit: usize,
+    packages: &std::collections::BTreeSet<String>,
+    discovery: &mut ReviewerDiscovery,
+    legs: &mut std::collections::BTreeMap<String, String>,
+    buckets: &mut std::collections::BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
+    host_of: H,
+    identity: I,
+    mut classify: C,
+) where
+    H: Fn(&S) -> &str,
+    I: Fn(&S) -> Option<String>,
+    C: FnMut(&S, &str, &ReviewRow, &mut ReviewerDiscovery),
+{
+    for (host, polled) in polls {
+        let Some(source) = sources.iter().find(|source| host_of(source) == host) else {
+            continue;
+        };
+        let host_user = identity(source);
+        let mut leg_discovery = ReviewerDiscovery::default();
+        let mut leg = discover_leg(
+            || polled.rows.clone(),
+            forge.as_str(),
+            display,
+            Some(host.as_str()),
+            host_user.as_deref(),
+            row_limit,
+            Some(packages),
+            forge,
+            &mut leg_discovery,
+            &mut |acting_user, row, leg_discovery| {
+                classify(source, acting_user, row, leg_discovery);
+            },
+        );
+        if polled.truncated && matches!(leg, LegOutcome::Known) {
+            let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
+            leg = LegOutcome::Truncated { shown };
+            leg_discovery.warnings.push(format!(
+                "WARNING: {} reviewer-discovery leg truncated on {}: poll truncated: more items may exist",
+                forge.as_str(),
+                strip_newlines(host)
+            ));
+        }
+        // The per-host unknown items and warnings join the
+        // group's own: completeness is judged on the run as a
+        // whole, and the daemon surfaces every host's warning.
+        discovery
+            .unknown_items
+            .append(&mut leg_discovery.unknown_items);
+        discovery.warnings.append(&mut leg_discovery.warnings);
+        let bucket_items = review_bucket_items(forge, leg_discovery.bucket_rows_for(forge));
+        if Some(host) == primary.as_ref() {
+            discovery.set_leg_for(forge, leg.clone());
+            let rows = leg_discovery.take_bucket_rows_for(forge);
+            discovery.set_bucket_rows_for(forge, rows);
+        }
+        legs.insert(strip_newlines(host), strip_newlines(&leg_string(&leg)));
+        buckets.insert(strip_newlines(host), bucket_items);
+    }
 }
 
 fn run_reviewer_discovery_with(
@@ -2134,59 +2263,38 @@ fn run_reviewer_discovery_with(
     // — the `lookups` counter in the group loop below spans
     // hosts, so a host cannot spend past it and leave a later
     // host unproven.
-    let github_polls: Vec<(String, PolledForgeRows)> = if groups.is_empty() {
-        Vec::new()
-    } else {
-        github
-            .iter()
-            .map(|source| {
-                let scope = PollScope {
-                    repositories: github_scope_repositories(source.repos(), &packages),
-                    limit: Some(row_limit),
-                };
-                (
-                    source.host().to_string(),
-                    poll_forge_rows(Some(source), scope).expect("a built source always polls"),
-                )
-            })
-            .collect()
-    };
-    let gitlab_polls: Vec<(String, PolledForgeRows)> = if groups.is_empty() {
-        Vec::new()
-    } else {
-        gitlab
-            .iter()
-            .map(|source| {
-                (
-                    source.host().to_string(),
-                    poll_forge_rows(
-                        Some(source),
-                        PollScope {
-                            repositories: Vec::new(),
-                            limit: Some(row_limit),
-                        },
-                    )
-                    .expect("a built source always polls"),
-                )
-            })
-            .collect()
-    };
+    let github_polls: Vec<(String, PolledForgeRows)> = poll_direct_forge_hosts(
+        github,
+        groups.is_empty(),
+        |source| source.host(),
+        |source| PollScope {
+            repositories: github_scope_repositories(source.repos(), &packages),
+            limit: Some(row_limit),
+        },
+    );
+    let gitlab_polls: Vec<(String, PolledForgeRows)> = poll_direct_forge_hosts(
+        gitlab,
+        groups.is_empty(),
+        |source| source.host(),
+        |_source| PollScope {
+            repositories: Vec::new(),
+            limit: Some(row_limit),
+        },
+    );
     // The single leg fields stay the primary host's legs: the
     // default host when one is configured, else the first
     // configured host. The legs stay put when the primary is
     // the host the first-entry-only source read — the default
     // host listed first for its forge, or the first entry for
     // the forge when no default host is configured.
-    let github_primary = github
-        .iter()
-        .find(|source| source.host() == crate::sources::github::DEFAULT_HOST)
-        .or_else(|| github.first())
-        .map(|source| source.host().to_string());
-    let gitlab_primary = gitlab
-        .iter()
-        .find(|source| source.host() == crate::sources::gitlab::DEFAULT_HOST)
-        .or_else(|| gitlab.first())
-        .map(|source| source.host().to_string());
+    let github_primary =
+        primary_direct_forge_host(github, crate::sources::github::DEFAULT_HOST, |source| {
+            source.host()
+        });
+    let gitlab_primary =
+        primary_direct_forge_host(gitlab, crate::sources::gitlab::DEFAULT_HOST, |source| {
+            source.host()
+        });
     for (alias, members) in &groups {
         // One client per arm, and one acting login per arm: the
         // OBS leg drops the OBS identity's own items, the Gitea
@@ -2292,57 +2400,31 @@ fn run_reviewer_discovery_with(
             String,
             Vec<ReviewerDiscoveryBucketItem>,
         > = std::collections::BTreeMap::new();
-        for (host, polled) in &github_polls {
-            let Some(source) = github.iter().find(|source| source.host() == host) else {
-                continue;
-            };
-            let host_user = source.identity_login();
-            let mut leg_discovery = ReviewerDiscovery::default();
-            let mut leg = discover_leg(
-                || polled.rows.clone(),
-                "github",
-                "GitHub",
-                Some(host.as_str()),
-                host_user.as_deref(),
-                row_limit,
-                Some(&packages),
-                ForgeKind::GitHub,
-                &mut leg_discovery,
-                &mut |acting_user, row, leg_discovery| {
-                    classify_github(
-                        source,
-                        acting_user,
-                        row,
-                        &mut lookups,
-                        max_detail_lookups,
-                        Some(&packages),
-                        leg_discovery,
-                    );
-                },
-            );
-            if polled.truncated && matches!(leg, LegOutcome::Known) {
-                let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
-                leg = LegOutcome::Truncated { shown };
-                leg_discovery.warnings.push(format!(
-                    "WARNING: github reviewer-discovery leg truncated on {}: poll truncated: more items may exist",
-                    strip_newlines(host)
-                ));
-            }
-            // The per-host unknown items and warnings join the
-            // group's own: completeness is judged on the run as a
-            // whole, and the daemon surfaces every host's warning.
-            discovery
-                .unknown_items
-                .append(&mut leg_discovery.unknown_items);
-            discovery.warnings.append(&mut leg_discovery.warnings);
-            let bucket_items = review_bucket_items(ForgeKind::GitHub, &leg_discovery.bucket_github);
-            if Some(host) == github_primary.as_ref() {
-                discovery.github_leg = leg.clone();
-                discovery.bucket_github = std::mem::take(&mut leg_discovery.bucket_github);
-            }
-            github_legs.insert(strip_newlines(host), strip_newlines(&leg_string(&leg)));
-            github_buckets.insert(strip_newlines(host), bucket_items);
-        }
+        run_direct_forge_legs(
+            ForgeKind::GitHub,
+            "GitHub",
+            &github_polls,
+            github,
+            &github_primary,
+            row_limit,
+            &packages,
+            &mut discovery,
+            &mut github_legs,
+            &mut github_buckets,
+            |source| source.host(),
+            |source| source.identity_login(),
+            |source, acting_user, row, leg_discovery| {
+                classify_github(
+                    source,
+                    acting_user,
+                    row,
+                    &mut lookups,
+                    max_detail_lookups,
+                    Some(&packages),
+                    leg_discovery,
+                );
+            },
+        );
         // One arm per configured GitLab host, as for GitHub above.
         let mut gitlab_legs: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
@@ -2350,46 +2432,23 @@ fn run_reviewer_discovery_with(
             String,
             Vec<ReviewerDiscoveryBucketItem>,
         > = std::collections::BTreeMap::new();
-        for (host, polled) in &gitlab_polls {
-            let Some(source) = gitlab.iter().find(|source| source.host() == host) else {
-                continue;
-            };
-            let host_user = source.identity_username();
-            let mut leg_discovery = ReviewerDiscovery::default();
-            let mut leg = discover_leg(
-                || polled.rows.clone(),
-                "gitlab",
-                "GitLab",
-                Some(host.as_str()),
-                host_user.as_deref(),
-                row_limit,
-                Some(&packages),
-                ForgeKind::GitLab,
-                &mut leg_discovery,
-                &mut |acting_user, row, leg_discovery| {
-                    classify_gitlab(acting_user, row, Some(&packages), leg_discovery);
-                },
-            );
-            if polled.truncated && matches!(leg, LegOutcome::Known) {
-                let shown = polled.rows.as_ref().map(|rows| rows.len()).unwrap_or(0);
-                leg = LegOutcome::Truncated { shown };
-                leg_discovery.warnings.push(format!(
-                    "WARNING: gitlab reviewer-discovery leg truncated on {}: poll truncated: more items may exist",
-                    strip_newlines(host)
-                ));
-            }
-            discovery
-                .unknown_items
-                .append(&mut leg_discovery.unknown_items);
-            discovery.warnings.append(&mut leg_discovery.warnings);
-            let bucket_items = review_bucket_items(ForgeKind::GitLab, &leg_discovery.bucket_gitlab);
-            if Some(host) == gitlab_primary.as_ref() {
-                discovery.gitlab_leg = leg.clone();
-                discovery.bucket_gitlab = std::mem::take(&mut leg_discovery.bucket_gitlab);
-            }
-            gitlab_legs.insert(strip_newlines(host), strip_newlines(&leg_string(&leg)));
-            gitlab_buckets.insert(strip_newlines(host), bucket_items);
-        }
+        run_direct_forge_legs(
+            ForgeKind::GitLab,
+            "GitLab",
+            &gitlab_polls,
+            gitlab,
+            &gitlab_primary,
+            row_limit,
+            &packages,
+            &mut discovery,
+            &mut gitlab_legs,
+            &mut gitlab_buckets,
+            |source| source.host(),
+            |source| source.identity_username(),
+            |_source, acting_user, row, leg_discovery| {
+                classify_gitlab(acting_user, row, Some(&packages), leg_discovery);
+            },
+        );
         discovery.user = user.clone();
         // The single leg fields stay the primary host's legs, so
         // `is_complete` alone cannot see a secondary host fail:
