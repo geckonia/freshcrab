@@ -743,6 +743,7 @@ mod tests {
     use super::*;
     use crate::config::load_config_text;
     use crate::http::FakeHttpClient;
+    use crate::test_support::token_map;
 
     #[test]
     fn forge_instance_labels_maps_each_forge_once() {
@@ -777,11 +778,6 @@ mod tests {
         assert!(labels.contains("bugzilla.opensuse.org"));
         assert!(labels.contains("jira.example.com"));
         assert_eq!(labels.len(), 4);
-    }
-
-    /// One host's token as a per-host map, for the single-host fixtures.
-    fn token_map(host: &str, token: &str) -> HostTokens {
-        HostTokens::from([(host.to_string(), Some(token.to_string()))])
     }
 
     #[test]

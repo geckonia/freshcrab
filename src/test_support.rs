@@ -22,6 +22,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::discovery::ProjectMetaRead;
+use crate::review_queue::PullRequestSource;
+use geectl::gitea::GiteaUser;
+use geectl::obs::{BuildResults, DirectoryListing, NamedRole};
+use geectl::pull_request::{
+    OpinionState, PullRequest, PullRequestBackend, PullRequestRef, PullRequestSearch,
+    PullRequestSummary, ReviewComment, ReviewOpinion,
+};
+
 /// A live (non-dry) run for tests.
 pub fn live() -> DryRun {
     DryRun::new(false)
@@ -33,7 +42,7 @@ pub fn dry() -> DryRun {
 }
 
 /// One host's token as a per-host map, for the single-host fixtures.
-/// Unit tests only: the daemon ingest fixtures are the only users.
+/// Unit tests only: the daemon ingest and registry fixtures use it.
 #[cfg(test)]
 pub(crate) fn token_map(host: &str, token: &str) -> HostTokens {
     HostTokens::from([(host.to_string(), Some(token.to_string()))])
@@ -623,4 +632,845 @@ mod tests {
     fn tmp_paths_are_unique() {
         assert_ne!(tmp_path("a"), tmp_path("a"));
     }
+}
+
+/// The one fake pull-request source: canned search results and
+/// canned show, diff, build, and maintainer answers (an error is
+/// canned by listing the ref in the matching answers with its
+/// kind), plus a recording comment store for the act methods
+/// (step 5): posted comments land in `posted_comments` with fresh
+/// ids, and `comments_answers` seeds the server-side comments a
+/// `comments` read returns.
+///
+/// A recorded request-changes call (step 6): ref, message, commit
+/// pin. The opinion it returns is also recorded in
+/// `requested_reviews`, and a later `show` of the same ref returns
+/// the PR with that opinion appended, so the post-read
+/// verification sees the review it posted.
+///
+/// The discovery tests scope it per backend (`search_by_backend`,
+/// `show_error`, `team_members`, `shown`): the same fake serves
+/// the review-queue unit tests, the integration tests, and the
+/// discovery tests, so a fake-behaviour fix lands once.
+pub type RequestedChange = (String, Option<String>, Option<String>);
+
+/// A canned `list_files` answer, as ((project, package, rev), answer).
+pub type ListFilesAnswer = (
+    (String, String, Option<String>),
+    Result<DirectoryListing, GeectlError>,
+);
+
+pub struct FakeSource {
+    search_results: Vec<PullRequestSummary>,
+    search_error: Option<GeectlError>,
+    /// Canned per-backend search answers, as (backend, answer)
+    /// pairs, checked before the default search results: the
+    /// discovery tests scope a search to one backend.
+    search_by_backend: Vec<(
+        PullRequestBackend,
+        Result<Vec<PullRequestSummary>, GeectlError>,
+    )>,
+    show_answers: Vec<(String, Result<PullRequest, GeectlError>)>,
+    /// A canned show error, checked before the show answers: the
+    /// discovery detail read that fails.
+    show_error: Option<GeectlError>,
+    diff_answers: Vec<(String, Result<String, GeectlError>)>,
+    build_answers: Vec<(String, Result<BuildResults, GeectlError>)>,
+    maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
+    project_maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
+    comments_answers: Vec<(String, Vec<ReviewComment>)>,
+    /// Canned comment-read errors, as (ref, error) pairs: a
+    /// comment read the verifier performs that fails.
+    comments_errors: Vec<(String, GeectlError)>,
+    obs_request_answers: Vec<(u64, Result<Request, GeectlError>)>,
+    /// Canned listing answers, as ((project, package, rev),
+    /// answer) triples: the listings a refresh reads to hold
+    /// the OBS stamp-key inputs.
+    list_files_answers: Vec<ListFilesAnswer>,
+    whoami_login: String,
+    /// `whoami` calls served, so a test pins when the
+    /// acting identity is resolved.
+    whoami_calls: std::cell::Cell<u32>,
+    /// Canned team-membership answers, as ((team id, login),
+    /// answer) pairs: a member read the queue performs when
+    /// a Gitea review is asked of a team.
+    team_member_answers: Vec<((i64, String), Result<bool, GeectlError>)>,
+    /// Canned project-maintainer logins for the project-meta
+    /// read, as (project, logins) pairs: the discovery bucket-B
+    /// check reads them through `ProjectMetaRead`.
+    project_maintainers_meta: Vec<(String, Vec<String>)>,
+    /// Canned team-member lists, as (team id, member logins): a
+    /// member read with no per-pair answer reads membership from
+    /// it — a member reads true, a non-member of a known team
+    /// reads false, an unknown team errors.
+    team_members: std::collections::BTreeMap<i64, Vec<String>>,
+    /// How many times `is_team_member` was read: the record
+    /// that proves the team cache reads once per team per run,
+    /// not once per record.
+    team_member_calls: std::cell::Cell<usize>,
+    /// Canned group-member answers, as (group, answer) pairs:
+    /// the member logins a group read returns when a review
+    /// is asked of an OBS group.
+    group_members_answers: Vec<(String, Result<Vec<String>, GeectlError>)>,
+    /// The OBS group names `group_list` returns.
+    group_list_answer: Vec<String>,
+    /// A canned `group_list` error: a group-directory failure
+    /// the tier resolution must survive when the tier resolves
+    /// without it.
+    group_list_error: Option<GeectlError>,
+    /// How many times `group_list` was read: the record that
+    /// proves the directory is read once per arm, not once
+    /// per record.
+    group_list_calls: std::cell::Cell<usize>,
+    /// How many times `group_members` was read: the record
+    /// that proves each group's members are read once per
+    /// arm, not once per record.
+    group_members_calls: std::cell::Cell<usize>,
+    /// When true, `show` does not append the reviews
+    /// recorded by `request_changes`: the post-read then
+    /// does not see the review that was just posted, which
+    /// is how the post-read mismatch path is exercised.
+    suppress_posted_reviews: bool,
+    posted_comments: std::cell::RefCell<Vec<(String, ReviewComment)>>,
+    next_comment_id: std::cell::Cell<u64>,
+    /// Request-changes calls, as (ref, message, commit) in
+    /// call order (step 6).
+    requested_changes: std::cell::RefCell<Vec<RequestedChange>>,
+    /// Opinions recorded by `request_changes`, as (ref,
+    /// opinion) pairs, appended to later `show` answers.
+    requested_reviews: std::cell::RefCell<Vec<(String, ReviewOpinion)>>,
+    /// Calls to `show` served so far, and the call number
+    /// `show` fails on (if any): the post-read error path is
+    /// exercised by failing the second `show` only.
+    show_calls: std::cell::Cell<usize>,
+    /// Refs `show` was called with, in call order: the record
+    /// that proves the detail reads happen (the discovery fake
+    /// recorded the same list).
+    shown: std::cell::RefCell<Vec<String>>,
+    show_on_call_answers: Vec<(usize, String, Result<PullRequest, GeectlError>)>,
+    fail_show_on_call: std::cell::Cell<Option<usize>>,
+    /// Whether `comment` fails: the failed-post path is
+    /// exercised by failing the post itself.
+    fail_comment: std::cell::Cell<bool>,
+}
+
+impl FakeSource {
+    pub fn new(search_results: Vec<PullRequestSummary>) -> Self {
+        FakeSource {
+            search_results,
+            search_error: None,
+            search_by_backend: Vec::new(),
+            show_answers: Vec::new(),
+            show_error: None,
+            diff_answers: Vec::new(),
+            build_answers: Vec::new(),
+            maintainers_answers: Vec::new(),
+            project_maintainers_answers: Vec::new(),
+            comments_answers: Vec::new(),
+            comments_errors: Vec::new(),
+            obs_request_answers: Vec::new(),
+            list_files_answers: Vec::new(),
+            whoami_login: "freshcrab".to_string(),
+            whoami_calls: std::cell::Cell::new(0),
+            team_member_answers: Vec::new(),
+            project_maintainers_meta: Vec::new(),
+            team_members: std::collections::BTreeMap::new(),
+            team_member_calls: std::cell::Cell::new(0),
+            group_members_answers: Vec::new(),
+            group_list_answer: Vec::new(),
+            group_list_error: None,
+            group_list_calls: std::cell::Cell::new(0),
+            group_members_calls: std::cell::Cell::new(0),
+            suppress_posted_reviews: false,
+            posted_comments: std::cell::RefCell::new(Vec::new()),
+            next_comment_id: std::cell::Cell::new(0),
+            requested_changes: std::cell::RefCell::new(Vec::new()),
+            requested_reviews: std::cell::RefCell::new(Vec::new()),
+            show_calls: std::cell::Cell::new(0),
+            shown: std::cell::RefCell::new(Vec::new()),
+            show_on_call_answers: Vec::new(),
+            fail_show_on_call: std::cell::Cell::new(None),
+            fail_comment: std::cell::Cell::new(false),
+        }
+    }
+
+    pub fn with_fail_show_on_call(self, call: usize) -> Self {
+        self.fail_show_on_call.set(Some(call));
+        self
+    }
+
+    /// Answer `show` for one call number only (the generic
+    /// `with_show` answer serves every other call): the
+    /// follow-up re-show is the second `show` in the arm, so a
+    /// test drives it with `call` 2.
+    pub fn with_show_on_call(
+        mut self,
+        call: usize,
+        reference: &str,
+        answer: Result<PullRequest, GeectlError>,
+    ) -> Self {
+        self.show_on_call_answers
+            .push((call, reference.to_string(), answer));
+        self
+    }
+
+    pub fn with_fail_comment(self) -> Self {
+        self.fail_comment.set(true);
+        self
+    }
+
+    pub fn with_obs_request(mut self, id: u64, answer: Result<Request, GeectlError>) -> Self {
+        self.obs_request_answers.push((id, answer));
+        self
+    }
+
+    pub fn with_list_files(
+        mut self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+        answer: Result<DirectoryListing, GeectlError>,
+    ) -> Self {
+        self.list_files_answers.push((
+            (
+                project.to_string(),
+                package.to_string(),
+                rev.map(str::to_string),
+            ),
+            answer,
+        ));
+        self
+    }
+
+    pub fn with_whoami(mut self, login: &str) -> Self {
+        self.whoami_login = login.to_string();
+        self
+    }
+
+    pub fn with_team_member(
+        mut self,
+        team_id: i64,
+        login: &str,
+        answer: Result<bool, GeectlError>,
+    ) -> Self {
+        self.team_member_answers
+            .push(((team_id, login.to_string()), answer));
+        self
+    }
+
+    pub fn with_group_members(
+        mut self,
+        group: &str,
+        answer: Result<Vec<String>, GeectlError>,
+    ) -> Self {
+        self.group_members_answers.push((group.to_string(), answer));
+        self
+    }
+
+    pub fn group_list_calls(&self) -> usize {
+        self.group_list_calls.get()
+    }
+
+    pub fn group_members_calls(&self) -> usize {
+        self.group_members_calls.get()
+    }
+
+    pub fn team_member_calls(&self) -> usize {
+        self.team_member_calls.get()
+    }
+
+    pub fn with_group_list(mut self, groups: Vec<String>) -> Self {
+        self.group_list_answer = groups;
+        self
+    }
+
+    pub fn with_group_list_error(mut self, error: GeectlError) -> Self {
+        self.group_list_error = Some(error);
+        self
+    }
+
+    pub fn with_suppressed_posted_reviews(mut self) -> Self {
+        self.suppress_posted_reviews = true;
+        self
+    }
+
+    pub fn with_show(mut self, reference: &str, answer: Result<PullRequest, GeectlError>) -> Self {
+        self.show_answers.push((reference.to_string(), answer));
+        self
+    }
+
+    /// Can a per-backend search answer, checked before the
+    /// default search results.
+    pub fn with_search(
+        mut self,
+        backend: PullRequestBackend,
+        answer: Result<Vec<PullRequestSummary>, GeectlError>,
+    ) -> Self {
+        self.search_by_backend.push((backend, answer));
+        self
+    }
+
+    /// Can a show error, checked before the show answers.
+    pub fn with_show_error(mut self, error: GeectlError) -> Self {
+        self.show_error = Some(error);
+        self
+    }
+
+    /// Can a search error, checked before the search results.
+    pub fn with_search_error(mut self, error: GeectlError) -> Self {
+        self.search_error = Some(error);
+        self
+    }
+
+    /// Can project-maintainer logins for the project-meta read.
+    pub fn with_meta_project_maintainers(mut self, project: &str, logins: Vec<String>) -> Self {
+        self.project_maintainers_meta
+            .push((project.to_string(), logins));
+        self
+    }
+
+    /// Can a team-member list for `team_id`: a member read with
+    /// no per-pair answer reads membership from it.
+    pub fn with_team_members(mut self, team_id: i64, members: Vec<String>) -> Self {
+        self.team_members.insert(team_id, members);
+        self
+    }
+
+    /// Refs `show` was called with, in call order.
+    pub fn shown(&self) -> Vec<String> {
+        self.shown.borrow().clone()
+    }
+
+    pub fn with_diff(mut self, reference: &str, answer: Result<String, GeectlError>) -> Self {
+        self.diff_answers.push((reference.to_string(), answer));
+        self
+    }
+
+    pub fn with_build(
+        mut self,
+        project: &str,
+        package: &str,
+        answer: Result<BuildResults, GeectlError>,
+    ) -> Self {
+        self.build_answers
+            .push((format!("{project}/{package}"), answer));
+        self
+    }
+
+    pub fn with_maintainers(
+        mut self,
+        project: &str,
+        package: &str,
+        answer: Result<Vec<NamedRole>, GeectlError>,
+    ) -> Self {
+        self.maintainers_answers
+            .push((format!("{project}/{package}"), answer));
+        self
+    }
+
+    pub fn with_project_maintainers(
+        mut self,
+        project: &str,
+        answer: Result<Vec<NamedRole>, GeectlError>,
+    ) -> Self {
+        self.project_maintainers_answers
+            .push((project.to_string(), answer));
+        self
+    }
+
+    pub fn with_comments(mut self, reference: &str, comments: Vec<ReviewComment>) -> Self {
+        self.comments_answers
+            .push((reference.to_string(), comments));
+        self
+    }
+
+    pub fn with_comments_error(mut self, reference: &str, error: GeectlError) -> Self {
+        self.comments_errors.push((reference.to_string(), error));
+        self
+    }
+
+    /// The comments this fake posted, as (ref, comment) pairs,
+    /// in posting order.
+    pub fn posted(&self) -> Vec<(String, ReviewComment)> {
+        self.posted_comments.borrow().clone()
+    }
+
+    pub fn whoami_calls(&self) -> u32 {
+        self.whoami_calls.get()
+    }
+
+    /// The request-changes calls this fake served, as (ref,
+    /// message, commit) in call order.
+    pub fn requested(&self) -> Vec<RequestedChange> {
+        self.requested_changes.borrow().clone()
+    }
+}
+
+impl PullRequestSource for FakeSource {
+    fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        // A per-backend answer wins for its backend: the
+        // discovery tests scope a search to one backend.
+        if let Some(backend) = query.backend {
+            for (stored, answer) in &self.search_by_backend {
+                if *stored == backend {
+                    return match answer {
+                        Ok(results) => Ok(results.clone()),
+                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    };
+                }
+            }
+        }
+        match &self.search_error {
+            Some(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+            None => Ok(self.search_results.clone()),
+        }
+    }
+
+    fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
+        let key = reference.to_string();
+        self.shown.borrow_mut().push(key.clone());
+        self.show_calls.set(self.show_calls.get() + 1);
+        if let Some(e) = &self.show_error {
+            return Err(GeectlError::new(e.kind(), e.to_string()));
+        }
+        if self.fail_show_on_call.get() == Some(self.show_calls.get()) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "fake source fails show #{key} on call {}",
+                    self.show_calls.get()
+                ),
+            ));
+        }
+        // A per-call answer overrides the generic one for its
+        // call: the re-show reads the request a second time,
+        // and a test drives the second read with a moved head.
+        for (stored_call, stored, answer) in &self.show_on_call_answers {
+            if *stored_call == self.show_calls.get() && *stored == key {
+                return match answer {
+                    Ok(pr) => {
+                        let mut pr = pr.clone();
+                        if !self.suppress_posted_reviews {
+                            pr.reviews.extend(
+                                self.requested_reviews
+                                    .borrow()
+                                    .iter()
+                                    .filter(|(stored, _)| *stored == key)
+                                    .map(|(_, opinion)| opinion.clone()),
+                            );
+                        }
+                        Ok(pr)
+                    }
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        for (stored, answer) in &self.show_answers {
+            if *stored == key {
+                return match answer {
+                    Ok(pr) => {
+                        let mut pr = pr.clone();
+                        // Reviews recorded by request_changes
+                        // on this ref are visible to later
+                        // reads, as on the real server, unless
+                        // the test suppresses them to exercise
+                        // the post-read mismatch path.
+                        if !self.suppress_posted_reviews {
+                            pr.reviews.extend(
+                                self.requested_reviews
+                                    .borrow()
+                                    .iter()
+                                    .filter(|(stored, _)| *stored == key)
+                                    .map(|(_, opinion)| opinion.clone()),
+                            );
+                        }
+                        Ok(pr)
+                    }
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no show answer for {key}"),
+        ))
+    }
+
+    fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError> {
+        let key = reference.to_string();
+        for (stored, answer) in &self.diff_answers {
+            if *stored == key {
+                return match answer {
+                    Ok(text) => Ok(text.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no diff answer for {key}"),
+        ))
+    }
+
+    fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
+        let key = format!("{project}/{package}");
+        for (stored, answer) in &self.build_answers {
+            if *stored == key {
+                return match answer {
+                    Ok(matrix) => Ok(matrix.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no build answer for {key}"),
+        ))
+    }
+
+    fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        let key = format!("{project}/{package}");
+        for (stored, answer) in &self.maintainers_answers {
+            if *stored == key {
+                return match answer {
+                    Ok(maintainers) => Ok(maintainers.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no maintainers answer for {key}"),
+        ))
+    }
+
+    fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        let key = project.to_string();
+        for (stored, answer) in &self.project_maintainers_answers {
+            if *stored == key {
+                return match answer {
+                    Ok(maintainers) => Ok(maintainers.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no project maintainers answer for {key}"),
+        ))
+    }
+
+    fn comment(
+        &self,
+        reference: &PullRequestRef,
+        body: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewComment>, GeectlError> {
+        if self.fail_comment.get() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "fake source fails comment",
+            ));
+        }
+        if dry_run.enabled() {
+            return Ok(None);
+        }
+        let id = self.next_comment_id.get() + 1;
+        self.next_comment_id.set(id);
+        let comment = ReviewComment {
+            id,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: body.to_string(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        self.posted_comments
+            .borrow_mut()
+            .push((reference.to_string(), comment.clone()));
+        Ok(Some(comment))
+    }
+
+    fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
+        let key = reference.to_string();
+        for (stored, error) in &self.comments_errors {
+            if *stored == key {
+                return Err(GeectlError::new(error.kind(), error.to_string()));
+            }
+        }
+        let mut comments: Vec<ReviewComment> = self
+            .comments_answers
+            .iter()
+            .find(|(stored, _)| *stored == key)
+            .map(|(_, comments)| comments.clone())
+            .unwrap_or_default();
+        comments.extend(
+            self.posted_comments
+                .borrow()
+                .iter()
+                .filter(|(stored, _)| *stored == key)
+                .map(|(_, comment)| comment.clone()),
+        );
+        Ok(comments)
+    }
+
+    fn request_changes(
+        &self,
+        reference: &PullRequestRef,
+        message: Option<&str>,
+        commit: Option<&str>,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewOpinion>, GeectlError> {
+        if dry_run.enabled() {
+            return Ok(None);
+        }
+        self.requested_changes.borrow_mut().push((
+            reference.to_string(),
+            message.map(str::to_string),
+            commit.map(str::to_string),
+        ));
+        // The reviewer is the form geectl returns: `user
+        // <login>` on OBS, the bare login on Gitea.
+        let reviewer = match reference {
+            PullRequestRef::Obs(_) => "user freshcrab".to_string(),
+            PullRequestRef::Gitea { .. } => "freshcrab".to_string(),
+        };
+        let opinion = ReviewOpinion {
+            reviewer,
+            team_id: None,
+            group: None,
+            event_id: None,
+            state: OpinionState::ChangesRequested,
+            comment: message.unwrap_or_default().to_string(),
+            when: None,
+        };
+        // The server flips the state on the existing review
+        // element (keeping its other by_*), so a later read
+        // shows the element's describe() string, not the
+        // single-target reviewer geectl returns. Record the
+        // posted review with the ask's full reviewer string
+        // when the show answer carries an Asked review naming
+        // the acting user as one part among several; the
+        // returned opinion keeps geectl's form.
+        let mut visible = opinion.clone();
+        for (stored, answer) in &self.show_answers {
+            if *stored == reference.to_string() {
+                if let Ok(pr) = answer {
+                    if let Some(asked) = pr.reviews.iter().find(|r| {
+                        r.state == OpinionState::Asked
+                            && r.reviewer
+                                .split(", ")
+                                .any(|part| part == visible.reviewer.as_str())
+                    }) {
+                        visible.reviewer = asked.reviewer.clone();
+                    }
+                }
+                break;
+            }
+        }
+        self.requested_reviews
+            .borrow_mut()
+            .push((reference.to_string(), visible));
+        Ok(Some(opinion))
+    }
+
+    fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
+        for (stored, answer) in &self.obs_request_answers {
+            if *stored == id {
+                return match answer {
+                    Ok(request) => Ok(request.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no obs_request answer for {id}"),
+        ))
+    }
+
+    fn list_files(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<DirectoryListing, GeectlError> {
+        for ((stored_project, stored_package, stored_rev), answer) in &self.list_files_answers {
+            if stored_project == project
+                && stored_package == package
+                && stored_rev.as_deref() == rev
+            {
+                return match answer {
+                    Ok(listing) => Ok(listing.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no list_files answer for {project}/{package}"),
+        ))
+    }
+
+    fn whoami(&self) -> Result<GiteaUser, GeectlError> {
+        self.whoami_calls.set(self.whoami_calls.get() + 1);
+        Ok(GiteaUser {
+            login: self.whoami_login.clone(),
+            full_name: String::new(),
+            email: String::new(),
+        })
+    }
+
+    fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
+        self.team_member_calls.set(self.team_member_calls.get() + 1);
+        for ((stored_id, stored_login), answer) in &self.team_member_answers {
+            if *stored_id == team_id && *stored_login == login {
+                return match answer {
+                    Ok(member) => Ok(*member),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        if let Some(members) = self.team_members.get(&team_id) {
+            return Ok(members.iter().any(|member| member == login));
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no team member answer for team {team_id} user {login}"),
+        ))
+    }
+
+    fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+        self.group_members_calls
+            .set(self.group_members_calls.get() + 1);
+        for (stored, answer) in &self.group_members_answers {
+            if *stored == group {
+                return match answer {
+                    Ok(members) => Ok(members.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no group members answer for {group}"),
+        ))
+    }
+
+    fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+        self.group_list_calls.set(self.group_list_calls.get() + 1);
+        if let Some(error) = &self.group_list_error {
+            return Err(GeectlError::new(error.kind(), error.to_string()));
+        }
+        Ok(self.group_list_answer.clone())
+    }
+}
+
+/// The project-meta read over the same canned source: the
+/// discovery checks read project maintainers, scmsync, and
+/// reviewers through it. No test cans these answers, so the
+/// defaults match the old discovery fake's unset keys: no
+/// maintainers, scmsync present, no reviewers.
+impl ProjectMetaRead for FakeSource {
+    fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
+        for (stored, logins) in &self.project_maintainers_meta {
+            if stored == project {
+                return Ok(logins.clone());
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn project_has_scmsync(&self, _project: &str) -> Result<bool, GeectlError> {
+        Ok(true)
+    }
+
+    fn reviewers(&self, _project: &str, _package: &str) -> Result<Vec<String>, GeectlError> {
+        Ok(Vec::new())
+    }
+}
+
+/// A canned gateway for one Factory package: a devel project, a
+/// devel version, and an open-SR answer. (Test-only: the worker
+/// and dispatcher suites shared a copy each, the dispatcher's
+/// taking an ignored package argument.)
+#[cfg(test)]
+pub(crate) fn gateway_for_foo(devel_version: &str, open_sr: bool) -> FakeObsGateway {
+    let mut gateway = FakeObsGateway::new();
+    gateway.devel_project = Ok(Some((
+        "devel:languages:python".to_string(),
+        "foo".to_string(),
+    )));
+    // The server-side target for the fixture: no link on
+    // Factory foo, so the devel pair the step-1 lookup
+    // already resolved.
+    gateway.resolve_changelog_target_server = Ok(Some((
+        "devel:languages:python".to_string(),
+        "foo".to_string(),
+    )));
+    gateway.devel_version = Ok(Some(devel_version.to_string()));
+    gateway.has_open_sr = Ok(open_sr);
+    gateway
+}
+
+/// The 15.6 maintained instance for `foo`: the source project is
+/// the update project, and the branch project is the listing's
+/// target project.
+#[cfg(test)]
+pub(crate) fn leap_15_6_instance() -> MaintainedInstance {
+    MaintainedInstance {
+        source_project: "openSUSE:Leap:15.6:Update".to_string(),
+        source_package: "foo".to_string(),
+        devel_project: Some("devel:languages:python".to_string()),
+        devel_package: Some("foo".to_string()),
+        target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+        target_package: "foo.openSUSE_Leap_15.6_Update".to_string(),
+    }
+}
+
+/// The 15.5 maintained instance for `foo` (no devel project).
+#[cfg(test)]
+pub(crate) fn leap_15_5_instance() -> MaintainedInstance {
+    MaintainedInstance {
+        source_project: "openSUSE:Leap:15.5:Update".to_string(),
+        source_package: "foo".to_string(),
+        devel_project: None,
+        devel_package: None,
+        target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+        target_package: "foo.openSUSE_Leap_15.5_Update".to_string(),
+    }
+}
+
+/// A canned gateway for a Leap 16.0 `foo`: the pool resolution
+/// and Gitea login the Gitea arm reads, and no OBS instances
+/// (a git-maintained release has none).
+#[cfg(test)]
+pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
+    let mut gateway = FakeObsGateway::new();
+    gateway.maintenance_pool = Ok(PoolResolution {
+        owner: "pool".to_string(),
+        repo: "foo".to_string(),
+        branch: "slfo-1.2".to_string(),
+        head: "abc123def456".to_string(),
+    });
+    gateway.gitea_login = Ok("scarabeus_iv".to_string());
+    gateway.maintenance_branch_gitea = Ok(None);
+    gateway
+}
+
+/// A canned gateway for a Leap `foo`: the maintained-instances
+/// listing for 15.6 (plus the 15.5 instance the listing carries).
+#[cfg(test)]
+pub(crate) fn gateway_for_leap_foo() -> FakeObsGateway {
+    let mut gateway = FakeObsGateway::new();
+    gateway.maintained_instances = Ok(vec![leap_15_6_instance(), leap_15_5_instance()]);
+    // The server-side target for the fixture: the branch
+    // package's link origin is the maintained source.
+    gateway.resolve_changelog_target_server = Ok(Some((
+        "openSUSE:Leap:15.6:Update".to_string(),
+        "foo".to_string(),
+    )));
+    gateway
 }

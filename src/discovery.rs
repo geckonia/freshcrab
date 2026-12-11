@@ -2857,10 +2857,9 @@ pub fn dispatch_gate(input: GateInput) -> Result<GateVerdict, GateError> {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::test_support::FakeSource;
     use geectl::auth::Credentials;
-    use geectl::gitea::GiteaUser;
-    use geectl::obs::{BuildResults, DirectoryListing, DryRun as GeectlDryRun, Request};
-    use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewComment, ReviewOpinion};
+    use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewOpinion};
 
     // -- Fakes -------------------------------------------------------
 
@@ -2933,210 +2932,8 @@ mod tests {
         }
     }
 
-    struct FakeSource {
-        obs: Vec<PullRequestSummary>,
-        gitea: Vec<PullRequestSummary>,
-        details: BTreeMap<String, PullRequest>,
-        /// Every reference `show` was called for, in call order:
-        /// the record that proves STALE ran only for the rows the
-        /// view shows, never for rows the cap hid.
-        shown: std::cell::RefCell<Vec<String>>,
-        maintainers: BTreeMap<String, Vec<NamedRole>>,
-        pull_request_project_maintainers: BTreeMap<String, Vec<NamedRole>>,
-        project_maintainers: BTreeMap<String, Vec<String>>,
-        group_list: Vec<String>,
-        /// How many times `group_list` was read: the record that
-        /// proves the directory is read once per run, not once
-        /// per package ask.
-        group_list_calls: std::cell::Cell<usize>,
-        group_members: BTreeMap<String, Vec<String>>,
-        reviewers: BTreeMap<(String, String), Vec<String>>,
-        team_members: BTreeMap<i64, Vec<String>>,
-        /// How many times `is_team_member` was read: the record
-        /// that proves the team cache reads once per team per run,
-        /// not once per row.
-        team_member_calls: std::cell::Cell<usize>,
-        obs_error: Option<String>,
-        gitea_error: Option<String>,
-        detail_error: Option<String>,
-        requests: BTreeMap<u64, Request>,
-    }
-
-    impl FakeSource {
-        fn new() -> Self {
-            FakeSource {
-                obs: Vec::new(),
-                gitea: Vec::new(),
-                details: BTreeMap::new(),
-                maintainers: BTreeMap::new(),
-                pull_request_project_maintainers: BTreeMap::new(),
-                project_maintainers: BTreeMap::new(),
-                group_list: Vec::new(),
-                group_list_calls: std::cell::Cell::new(0),
-                group_members: BTreeMap::new(),
-                reviewers: BTreeMap::new(),
-                team_members: BTreeMap::new(),
-                team_member_calls: std::cell::Cell::new(0),
-                obs_error: None,
-                gitea_error: None,
-                detail_error: None,
-                requests: BTreeMap::new(),
-                shown: std::cell::RefCell::new(Vec::new()),
-            }
-        }
-
-        fn team_member_calls(&self) -> usize {
-            self.team_member_calls.get()
-        }
-    }
-
     fn geectl_error(message: &str) -> GeectlError {
         GeectlError::new(geectl::error::ErrorKind::ServerError, message.to_string())
-    }
-
-    impl PullRequestSource for FakeSource {
-        fn search(
-            &self,
-            query: &PullRequestSearch,
-        ) -> Result<Vec<PullRequestSummary>, GeectlError> {
-            match query.backend {
-                Some(PullRequestBackend::Obs) => match &self.obs_error {
-                    Some(message) => Err(geectl_error(message)),
-                    None => Ok(self.obs.clone()),
-                },
-                Some(PullRequestBackend::Gitea) => match &self.gitea_error {
-                    Some(message) => Err(geectl_error(message)),
-                    None => Ok(self.gitea.clone()),
-                },
-                None => Err(geectl_error("unscoped search: pass a backend")),
-            }
-        }
-
-        fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
-            self.shown.borrow_mut().push(reference.to_string());
-            if let Some(message) = &self.detail_error {
-                return Err(geectl_error(message));
-            }
-            self.details
-                .get(&reference.to_string())
-                .cloned()
-                .ok_or_else(|| geectl_error("no such pull request"))
-        }
-
-        fn diff(&self, _reference: &PullRequestRef) -> Result<String, GeectlError> {
-            unimplemented!()
-        }
-
-        fn build_results(
-            &self,
-            _project: &str,
-            _package: &str,
-        ) -> Result<BuildResults, GeectlError> {
-            unimplemented!()
-        }
-
-        fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
-            Ok(self
-                .maintainers
-                .get(&format!("{project}/{package}"))
-                .cloned()
-                .unwrap_or_default())
-        }
-
-        fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
-            Ok(self
-                .pull_request_project_maintainers
-                .get(project)
-                .cloned()
-                .unwrap_or_default())
-        }
-
-        fn comment(
-            &self,
-            _reference: &PullRequestRef,
-            _body: &str,
-            _dry_run: &GeectlDryRun,
-        ) -> Result<Option<ReviewComment>, GeectlError> {
-            unimplemented!()
-        }
-
-        fn comments(&self, _reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
-            unimplemented!()
-        }
-
-        fn request_changes(
-            &self,
-            _reference: &PullRequestRef,
-            _message: Option<&str>,
-            _commit: Option<&str>,
-            _dry_run: &GeectlDryRun,
-        ) -> Result<Option<ReviewOpinion>, GeectlError> {
-            unimplemented!()
-        }
-
-        fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
-            self.requests
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| geectl_error("no such request"))
-        }
-
-        fn list_files(
-            &self,
-            _project: &str,
-            _package: &str,
-            _rev: Option<&str>,
-        ) -> Result<DirectoryListing, GeectlError> {
-            Err(geectl_error("fake source has no list_files answer"))
-        }
-
-        fn whoami(&self) -> Result<GiteaUser, GeectlError> {
-            unimplemented!()
-        }
-
-        fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
-            self.team_member_calls.set(self.team_member_calls.get() + 1);
-            Ok(self
-                .team_members
-                .get(&team_id)
-                .map(|members| members.iter().any(|member| member == login))
-                .unwrap_or(false))
-        }
-
-        fn group_list(&self) -> Result<Vec<String>, GeectlError> {
-            self.group_list_calls.set(self.group_list_calls.get() + 1);
-            Ok(self.group_list.clone())
-        }
-
-        fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-            self.group_members.get(group).cloned().ok_or_else(|| {
-                geectl_error(&format!(
-                    "fake source has no group members answer for {group}"
-                ))
-            })
-        }
-    }
-
-    impl ProjectMetaRead for FakeSource {
-        fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
-            Ok(self
-                .project_maintainers
-                .get(project)
-                .cloned()
-                .unwrap_or_default())
-        }
-
-        fn project_has_scmsync(&self, _project: &str) -> Result<bool, GeectlError> {
-            Ok(true)
-        }
-
-        fn reviewers(&self, project: &str, package: &str) -> Result<Vec<String>, GeectlError> {
-            Ok(self
-                .reviewers
-                .get(&(project.to_string(), package.to_string()))
-                .cloned()
-                .unwrap_or_default())
-        }
     }
 
     struct FakeHeads {
@@ -3524,32 +3321,36 @@ mod tests {
 
     #[test]
     fn reviewer_buckets_and_own_drop() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         let obs_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
         let obs_own = summary(PullRequestRef::Obs(3), "carol", PullRequestStatus::Open);
-        source.obs = vec![obs_a.clone(), obs_b.clone(), obs_own.clone()];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![obs_a.clone(), obs_b.clone(), obs_own.clone()]),
         );
-        source.details.insert(
-            "obs:2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
+        );
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(
                 PullRequestRef::Obs(2),
                 "bob",
                 vec![opinion("user carol", None, None)],
                 None,
-            ),
+            )),
         );
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.is_complete());
@@ -3565,21 +3366,19 @@ mod tests {
         // A `project devel:foo` ask buckets the item when the
         // project-maintainer list holds the user — the group
         // expansion in the production impl feeds this list.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
-        source.obs = vec![obs_b.clone()];
-        source.details.insert(
-            "obs:2".to_string(),
-            pull_request(
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs_b.clone()]));
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(
                 PullRequestRef::Obs(2),
                 "bob",
                 vec![opinion("project devel:foo", None, None)],
                 None,
-            ),
+            )),
         );
-        source
-            .project_maintainers
-            .insert("devel:foo".to_string(), vec!["carol".to_string()]);
+        source = source.with_meta_project_maintainers("devel:foo", vec!["carol".to_string()]);
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.is_complete());
         assert_eq!(discovery.bucket_b.len(), 1);
@@ -3589,20 +3388,19 @@ mod tests {
 
     #[test]
     fn user_maintains_package_through_a_group_grant() {
-        let mut source = FakeSource::new();
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "team".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
-        source.group_list = vec!["team".to_string()];
-        source
-            .group_members
-            .insert("team".to_string(), vec!["carol".to_string()]);
+        source = source.with_group_list(vec!["team".to_string()]);
+        source = source.with_group_members("team", Ok(vec!["carol".to_string()]));
         let mut lookups = 0;
         let mut directory = GroupDirectory::new(&source);
         assert!(user_maintains_package(
@@ -3633,10 +3431,11 @@ mod tests {
         // unrelated groups (issue #274): the group member read
         // fails, but the direct grant already proves the answer,
         // so the expansion never runs and the answer stays Yes.
-        let mut source = FakeSource::new();
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![
                 NamedRole {
                     name: "carol".to_string(),
                     role: "maintainer".to_string(),
@@ -3649,9 +3448,9 @@ mod tests {
                     email: None,
                     realname: None,
                 },
-            ],
+            ]),
         );
-        source.group_list = vec!["team".to_string()];
+        source = source.with_group_list(vec!["team".to_string()]);
         // No group_members answer for `team`: any expansion of it
         // fails, so reaching the expansion fails the test.
         let mut lookups = 0;
@@ -3677,20 +3476,19 @@ mod tests {
         // errs — UNKNOWN — instead of answering No. A group member
         // still reads Yes through the group grant, and an unrelated
         // login still reads No.
-        let mut source = FakeSource::new();
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "team".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
-        source.group_list = vec!["team".to_string()];
-        source
-            .group_members
-            .insert("team".to_string(), vec!["carol".to_string()]);
+        source = source.with_group_list(vec!["team".to_string()]);
+        source = source.with_group_members("team", Ok(vec!["carol".to_string()]));
         let mut lookups = 0;
         let mut directory = GroupDirectory::new(&source);
         assert!(user_maintains_package(
@@ -3731,26 +3529,25 @@ mod tests {
         // a group id and carries neither whois email nor realname
         // (issue #349): the read is unprovable, so the item reads
         // UNKNOWN instead of dropping out of bucket A silently.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs_a.clone()];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs_a.clone()]));
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
         );
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "team".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
-        source.group_list = vec!["team".to_string()];
-        source
-            .group_members
-            .insert("team".to_string(), vec!["carol".to_string()]);
+        source = source.with_group_list(vec!["team".to_string()]);
+        source = source.with_group_members("team", Ok(vec!["carol".to_string()]));
         let discovery = reviewer_discovery(&source, &source, "team", 0, 10);
         assert!(discovery.bucket_a.is_empty());
         assert_eq!(discovery.unknown_items.len(), 1);
@@ -3760,26 +3557,25 @@ mod tests {
     fn reviewer_bucket_a_package_maintainer_through_a_group_grant() {
         // Bucket A is a package maintainership: a group grant on
         // the package counts when the user is a group member.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs_a.clone()];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs_a.clone()]));
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
         );
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "team".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
-        source.group_list = vec!["team".to_string()];
-        source
-            .group_members
-            .insert("team".to_string(), vec!["carol".to_string()]);
+        source = source.with_group_list(vec!["team".to_string()]);
+        source = source.with_group_members("team", Ok(vec!["carol".to_string()]));
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.is_complete());
         assert_eq!(discovery.bucket_a.len(), 1);
@@ -3793,36 +3589,38 @@ mod tests {
         // and shared by every package-maintainer check (issue
         // #274): two items for the same package cost one directory
         // read, not one per item.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         let obs_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
-        source.obs = vec![obs_a.clone(), obs_b.clone()];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![obs_a.clone(), obs_b.clone()]),
         );
-        source.details.insert(
-            "obs:2".to_string(),
-            pull_request(PullRequestRef::Obs(2), "bob", vec![], None),
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
         );
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(PullRequestRef::Obs(2), "bob", vec![], None)),
+        );
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "team".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
-        source.group_list = vec!["team".to_string()];
-        source
-            .group_members
-            .insert("team".to_string(), vec!["carol".to_string()]);
+        source = source.with_group_list(vec!["team".to_string()]);
+        source = source.with_group_members("team", Ok(vec!["carol".to_string()]));
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.is_complete());
         assert_eq!(discovery.bucket_a.len(), 2);
         assert!(discovery.unknown_items.is_empty());
-        assert_eq!(source.group_list_calls.get(), 1);
+        assert_eq!(source.group_list_calls(), 1);
     }
 
     #[test]
@@ -3830,27 +3628,28 @@ mod tests {
         // A whois-proven direct grant needs no directory read at
         // all (issue #274): the short-circuit answers before the
         // directory is ever consulted.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs_a.clone()];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs_a.clone()]));
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
         );
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: Some("carol@example.com".to_string()),
                 realname: None,
-            }],
+            }]),
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.is_complete());
         assert_eq!(discovery.bucket_a.len(), 1);
         assert!(discovery.unknown_items.is_empty());
-        assert_eq!(source.group_list_calls.get(), 0);
+        assert_eq!(source.group_list_calls(), 0);
     }
 
     #[test]
@@ -3862,36 +3661,40 @@ mod tests {
         // detail target, not the summary) and is dropped there,
         // bucketing nothing. Unscoped with a row cap of 2, the leg
         // truncates at the third row.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let foo_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         let foo_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
         let mut bar = summary(PullRequestRef::Obs(3), "dave", PullRequestStatus::Open);
         bar.target.repository = "devel:bar/bar".to_string();
-        source.obs = vec![foo_a.clone(), foo_b.clone(), bar];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![foo_a.clone(), foo_b.clone(), bar]),
         );
-        source.details.insert(
-            "obs:2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
+        );
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(
                 PullRequestRef::Obs(2),
                 "bob",
                 vec![opinion("user carol", None, None)],
                 None,
-            ),
+            )),
         );
         let mut bar_detail = pull_request(PullRequestRef::Obs(3), "dave", vec![], None);
         bar_detail.target.repository = "devel:bar/bar".to_string();
-        source.details.insert("obs:3".to_string(), bar_detail);
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_show("obs:3", Ok(bar_detail));
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
@@ -3968,36 +3771,37 @@ mod tests {
         // pre-filter hint for the cap — in-scope-by-summary rows
         // sort first (stable), so the cap drops the out-of-scope
         // row instead. The detail target still decides scope.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut bar = summary(PullRequestRef::Obs(3), "dave", PullRequestStatus::Open);
         bar.target.repository = "devel:bar/bar".to_string();
         let foo_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         let foo_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
-        source.obs = vec![bar, foo_a, foo_b];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![bar, foo_a, foo_b]));
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
         );
-        source.details.insert(
-            "obs:2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(
                 PullRequestRef::Obs(2),
                 "bob",
                 vec![opinion("user carol", None, None)],
                 None,
-            ),
+            )),
         );
         let mut bar_detail = pull_request(PullRequestRef::Obs(3), "dave", vec![], None);
         bar_detail.target.repository = "devel:bar/bar".to_string();
-        source.details.insert("obs:3".to_string(), bar_detail);
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_show("obs:3", Ok(bar_detail));
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
@@ -4039,41 +3843,42 @@ mod tests {
         // bar row was dropped, and its summary may predate a
         // retarget into scope, so the drop is unproven and the
         // leg cannot read complete over it.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut bar = summary(PullRequestRef::Obs(4), "dave", PullRequestStatus::Open);
         bar.target.repository = "devel:bar/bar".to_string();
         let foo_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         let foo_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
         let foo_c = summary(PullRequestRef::Obs(3), "erin", PullRequestStatus::Open);
-        source.obs = vec![bar, foo_a, foo_b, foo_c];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![bar, foo_a, foo_b, foo_c]));
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
         );
-        source.details.insert(
-            "obs:2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(
                 PullRequestRef::Obs(2),
                 "bob",
                 vec![opinion("user carol", None, None)],
                 None,
-            ),
+            )),
         );
-        source.details.insert(
-            "obs:3".to_string(),
-            pull_request(PullRequestRef::Obs(3), "erin", vec![], None),
+        source = source.with_show(
+            "obs:3",
+            Ok(pull_request(PullRequestRef::Obs(3), "erin", vec![], None)),
         );
         let mut bar_detail = pull_request(PullRequestRef::Obs(4), "dave", vec![], None);
         bar_detail.target.repository = "devel:bar/bar".to_string();
-        source.details.insert("obs:4".to_string(), bar_detail);
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_show("obs:4", Ok(bar_detail));
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
@@ -4104,7 +3909,7 @@ mod tests {
         // Same stall on the Gitea leg: the cap ran before scope
         // filtering there too, so the hint ordering applies to
         // both legs.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut bar = summary(
             PullRequestRef::Gitea {
                 owner: "openSUSE".to_string(),
@@ -4133,10 +3938,10 @@ mod tests {
             "bob",
             PullRequestStatus::Open,
         );
-        source.gitea = vec![bar, foo_a, foo_b];
-        source.details.insert(
-            "gitea:openSUSE/foo#1".to_string(),
-            pull_request(
+        source = source.with_search(PullRequestBackend::Gitea, Ok(vec![bar, foo_a, foo_b]));
+        source = source.with_show(
+            "gitea:openSUSE/foo#1",
+            Ok(pull_request(
                 PullRequestRef::Gitea {
                     owner: "openSUSE".to_string(),
                     repo: "foo".to_string(),
@@ -4145,11 +3950,11 @@ mod tests {
                 "alice",
                 vec![opinion("dave", None, None)],
                 None,
-            ),
+            )),
         );
-        source.details.insert(
-            "gitea:openSUSE/foo#2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "gitea:openSUSE/foo#2",
+            Ok(pull_request(
                 PullRequestRef::Gitea {
                     owner: "openSUSE".to_string(),
                     repo: "foo".to_string(),
@@ -4158,7 +3963,7 @@ mod tests {
                 "bob",
                 vec![opinion("dave", None, None)],
                 None,
-            ),
+            )),
         );
         let mut bar_detail = pull_request(
             PullRequestRef::Gitea {
@@ -4171,9 +3976,7 @@ mod tests {
             None,
         );
         bar_detail.target.repository = "devel:bar/bar".to_string();
-        source
-            .details
-            .insert("gitea:openSUSE/bar#3".to_string(), bar_detail);
+        source = source.with_show("gitea:openSUSE/bar#3", Ok(bar_detail));
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
@@ -4203,7 +4006,7 @@ mod tests {
         // Same exemption on the Gitea leg: three in-scope rows
         // past a cap of two are all classified into bucket C —
         // the third row sits past the cap and must not be dropped.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut bar = summary(
             PullRequestRef::Gitea {
                 owner: "openSUSE".to_string(),
@@ -4241,11 +4044,14 @@ mod tests {
             "erin",
             PullRequestStatus::Open,
         );
-        source.gitea = vec![bar, foo_a, foo_b, foo_c];
+        source = source.with_search(
+            PullRequestBackend::Gitea,
+            Ok(vec![bar, foo_a, foo_b, foo_c]),
+        );
         for (number, author) in [(1, "alice"), (2, "bob"), (3, "erin")] {
-            source.details.insert(
-                format!("gitea:openSUSE/foo#{number}"),
-                pull_request(
+            source = source.with_show(
+                &format!("gitea:openSUSE/foo#{number}"),
+                Ok(pull_request(
                     PullRequestRef::Gitea {
                         owner: "openSUSE".to_string(),
                         repo: "foo".to_string(),
@@ -4254,7 +4060,7 @@ mod tests {
                     author,
                     vec![opinion("dave", None, None)],
                     None,
-                ),
+                )),
             );
         }
         let mut bar_detail = pull_request(
@@ -4268,9 +4074,7 @@ mod tests {
             None,
         );
         bar_detail.target.repository = "devel:bar/bar".to_string();
-        source
-            .details
-            .insert("gitea:openSUSE/bar#4".to_string(), bar_detail);
+        source = source.with_show("gitea:openSUSE/bar#4", Ok(bar_detail));
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
@@ -4302,38 +4106,39 @@ mod tests {
         // a queued package, dropped by the cap before any detail
         // fetch. The leg must read Truncated, never Known over a
         // contributor row it never saw.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut bar = summary(PullRequestRef::Obs(3), "dave", PullRequestStatus::Open);
         bar.target.repository = "devel:bar/bar".to_string();
         let foo_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         let foo_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
-        source.obs = vec![bar, foo_a, foo_b];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![bar, foo_a, foo_b]));
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
         );
-        source.details.insert(
-            "obs:2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(
                 PullRequestRef::Obs(2),
                 "bob",
                 vec![opinion("user carol", None, None)],
                 None,
-            ),
+            )),
         );
         // The dropped bar row retargeted into the queued package:
         // had the cap covered it, it would bucket into A.
         let mut bar_detail = pull_request(PullRequestRef::Obs(3), "dave", vec![], None);
         bar_detail.target.repository = "devel:foo/foo".to_string();
-        source.details.insert("obs:3".to_string(), bar_detail);
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_show("obs:3", Ok(bar_detail));
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
@@ -4370,21 +4175,22 @@ mod tests {
         // and the bucketed summary carries the detail target, so
         // the stored package is the queued one, not the stale
         // summary name.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut item = summary(PullRequestRef::Obs(13), "alice", PullRequestStatus::Open);
         item.target.repository = "devel:bar/bar".to_string();
-        source.obs = vec![item];
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![item]));
         let mut detail = pull_request(PullRequestRef::Obs(13), "alice", vec![], None);
         detail.target.repository = "devel:foo/foo".to_string();
-        source.details.insert("obs:13".to_string(), detail);
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_show("obs:13", Ok(detail));
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
@@ -4415,12 +4221,12 @@ mod tests {
         // but the detail retargeted out of it. The row is dropped
         // on the fresh detail target — proven irrelevant — not
         // bucketed, and not UNKNOWN: the leg still reads Known.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let item = summary(PullRequestRef::Obs(14), "alice", PullRequestStatus::Open);
-        source.obs = vec![item];
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![item]));
         let mut detail = pull_request(PullRequestRef::Obs(14), "alice", vec![], None);
         detail.target.repository = "devel:bar/bar".to_string();
-        source.details.insert("obs:14".to_string(), detail);
+        source = source.with_show("obs:14", Ok(detail));
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
@@ -4447,33 +4253,37 @@ mod tests {
         // closed while foreign rows wait: the author filter runs
         // before the row cap, like the scope hint, so the cap
         // covers foreign rows only.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let own_a = summary(PullRequestRef::Obs(21), "carol", PullRequestStatus::Open);
         let own_b = summary(PullRequestRef::Obs(22), "carol", PullRequestStatus::Open);
         let foreign_a = summary(PullRequestRef::Obs(23), "alice", PullRequestStatus::Open);
         let foreign_b = summary(PullRequestRef::Obs(24), "bob", PullRequestStatus::Open);
-        source.obs = vec![own_a, own_b, foreign_a, foreign_b];
-        source.details.insert(
-            "obs:23".to_string(),
-            pull_request(PullRequestRef::Obs(23), "alice", vec![], None),
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![own_a, own_b, foreign_a, foreign_b]),
         );
-        source.details.insert(
-            "obs:24".to_string(),
-            pull_request(
+        source = source.with_show(
+            "obs:23",
+            Ok(pull_request(PullRequestRef::Obs(23), "alice", vec![], None)),
+        );
+        source = source.with_show(
+            "obs:24",
+            Ok(pull_request(
                 PullRequestRef::Obs(24),
                 "bob",
                 vec![opinion("user carol", None, None)],
                 None,
-            ),
+            )),
         );
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         // Unscoped with a row cap of 2: the old order capped the
         // list first (keeping the two own rows) and dropped both,
@@ -4493,13 +4303,13 @@ mod tests {
         // irrelevant, so the scope filter keeps it: it classifies
         // (and reads UNKNOWN on its malformed detail target)
         // instead of being silently dropped.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut item = summary(PullRequestRef::Obs(11), "alice", PullRequestStatus::Open);
         item.target.repository = "devel:foo".to_string();
-        source.obs = vec![item];
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![item]));
         let mut detail = pull_request(PullRequestRef::Obs(11), "alice", vec![], None);
         detail.target.repository = "devel:foo".to_string();
-        source.details.insert("obs:11".to_string(), detail);
+        source = source.with_show("obs:11", Ok(detail));
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
@@ -4525,13 +4335,13 @@ mod tests {
         // (or kept it misattributed to `c` when it was). The strict
         // split keeps it — it reads UNKNOWN in `classify_obs`,
         // never silently dropped on a guessed segment.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut item = summary(PullRequestRef::Obs(11), "alice", PullRequestStatus::Open);
         item.target.repository = "a/b/c".to_string();
-        source.obs = vec![item];
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![item]));
         let mut detail = pull_request(PullRequestRef::Obs(11), "alice", vec![], None);
         detail.target.repository = "a/b/c".to_string();
-        source.details.insert("obs:11".to_string(), detail);
+        source = source.with_show("obs:11", Ok(detail));
         let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
         let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
@@ -4557,12 +4367,12 @@ mod tests {
         // The target comes from the fetched detail, not the
         // summary: a malformed detail target reads UNKNOWN even
         // when the summary's target is well-formed.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let item = summary(PullRequestRef::Obs(11), "alice", PullRequestStatus::Open);
-        source.obs = vec![item];
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![item]));
         let mut detail = pull_request(PullRequestRef::Obs(11), "alice", vec![], None);
         detail.target.repository = "devel:foo".to_string();
-        source.details.insert("obs:11".to_string(), detail);
+        source = source.with_show("obs:11", Ok(detail));
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.bucket_a.is_empty());
         assert_eq!(discovery.unknown_items.len(), 1);
@@ -4576,20 +4386,21 @@ mod tests {
     fn reviewer_bucket_a_uses_the_detail_target() {
         // The summary's target predates a retarget: bucket A
         // follows the detail's target, not the summary's.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs = summary(PullRequestRef::Obs(12), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs];
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs]));
         let mut detail = pull_request(PullRequestRef::Obs(12), "alice", vec![], None);
         detail.target.repository = "devel:bar/bar".to_string();
-        source.details.insert("obs:12".to_string(), detail);
-        source.maintainers.insert(
-            "devel:bar/bar".to_string(),
-            vec![NamedRole {
+        source = source.with_show("obs:12", Ok(detail));
+        source = source.with_maintainers(
+            "devel:bar",
+            "bar",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert_eq!(discovery.bucket_a.len(), 1);
@@ -4604,13 +4415,16 @@ mod tests {
         // keep carol's PR (she is not the Gitea login) and drop
         // dave's own, while the OBS leg drops carol's own item and
         // keeps alice's.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs_alice = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         let obs_carol = summary(PullRequestRef::Obs(2), "carol", PullRequestStatus::Open);
-        source.obs = vec![obs_alice.clone(), obs_carol.clone()];
-        source.details.insert(
-            "obs:1".to_string(),
-            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![obs_alice.clone(), obs_carol.clone()]),
+        );
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
         );
         let gitea_carol = summary(
             PullRequestRef::Gitea {
@@ -4630,24 +4444,28 @@ mod tests {
             "dave",
             PullRequestStatus::Open,
         );
-        source.gitea = vec![gitea_carol.clone(), gitea_dave.clone()];
-        source.details.insert(
-            "gitea:openSUSE/foo#1".to_string(),
-            pull_request(
+        source = source.with_search(
+            PullRequestBackend::Gitea,
+            Ok(vec![gitea_carol.clone(), gitea_dave.clone()]),
+        );
+        source = source.with_show(
+            "gitea:openSUSE/foo#1",
+            Ok(pull_request(
                 gitea_carol.reference.clone(),
                 "carol",
                 vec![opinion("dave", None, None)],
                 None,
-            ),
+            )),
         );
-        source.maintainers.insert(
-            "devel:foo/foo".to_string(),
-            vec![NamedRole {
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
                 name: "carol".to_string(),
                 role: "maintainer".to_string(),
                 email: None,
                 realname: None,
-            }],
+            }]),
         );
         let mut lookups = 0usize;
         let discovery = reviewer_discovery_split(
@@ -4746,17 +4564,17 @@ mod tests {
 
     #[test]
     fn reviewer_by_group_skipped_even_as_member() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs.clone()];
-        source.details.insert(
-            "obs:7".to_string(),
-            pull_request(
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:7",
+            Ok(pull_request(
                 PullRequestRef::Obs(7),
                 "alice",
                 vec![opinion("group reviewers", Some("reviewers"), None)],
                 None,
-            ),
+            )),
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.bucket_b.is_empty());
@@ -4768,17 +4586,17 @@ mod tests {
         // A `describe()` part that is none of `user `/`group `/
         // `project ` — a future `ReviewTarget` variant, say — reads
         // UNKNOWN, never silently `No`.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs = summary(PullRequestRef::Obs(31), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs.clone()];
-        source.details.insert(
-            "obs:31".to_string(),
-            pull_request(
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:31",
+            Ok(pull_request(
                 PullRequestRef::Obs(31),
                 "alice",
                 vec![opinion("team reviewers", None, None)],
                 None,
-            ),
+            )),
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.bucket_b.is_empty());
@@ -4800,12 +4618,12 @@ mod tests {
             realname: None,
         }];
         // The user named directly, by the user part.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs = summary(PullRequestRef::Obs(21), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs.clone()];
-        source.details.insert(
-            "obs:21".to_string(),
-            pull_request(
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:21",
+            Ok(pull_request(
                 PullRequestRef::Obs(21),
                 "alice",
                 vec![opinion(
@@ -4814,17 +4632,17 @@ mod tests {
                     None,
                 )],
                 None,
-            ),
+            )),
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert_eq!(discovery.bucket_b.len(), 1);
         // The user named only by the project part.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs = summary(PullRequestRef::Obs(22), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs.clone()];
-        source.details.insert(
-            "obs:22".to_string(),
-            pull_request(
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:22",
+            Ok(pull_request(
                 PullRequestRef::Obs(22),
                 "alice",
                 vec![opinion(
@@ -4833,20 +4651,18 @@ mod tests {
                     None,
                 )],
                 None,
-            ),
+            )),
         );
-        source
-            .maintainers
-            .insert("devel:foo/foo".to_string(), maintainers.clone());
+        source = source.with_maintainers("devel:foo", "foo", Ok(maintainers.clone()));
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert_eq!(discovery.bucket_b.len(), 1);
         // A group part is skipped, the project part still matches.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let obs = summary(PullRequestRef::Obs(23), "alice", PullRequestStatus::Open);
-        source.obs = vec![obs.clone()];
-        source.details.insert(
-            "obs:23".to_string(),
-            pull_request(
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:23",
+            Ok(pull_request(
                 PullRequestRef::Obs(23),
                 "alice",
                 vec![opinion(
@@ -4855,18 +4671,16 @@ mod tests {
                     None,
                 )],
                 None,
-            ),
+            )),
         );
-        source
-            .maintainers
-            .insert("devel:foo/foo".to_string(), maintainers);
+        source = source.with_maintainers("devel:foo", "foo", Ok(maintainers));
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert_eq!(discovery.bucket_b.len(), 1);
     }
 
     #[test]
     fn reviewer_gitea_team_reverified_per_pr() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let pr_member = summary(
             PullRequestRef::Gitea {
                 owner: "openSUSE".to_string(),
@@ -4885,27 +4699,30 @@ mod tests {
             "alice",
             PullRequestStatus::Open,
         );
-        source.gitea = vec![pr_member.clone(), pr_other.clone()];
-        source.details.insert(
-            "gitea:openSUSE/foo#1".to_string(),
-            pull_request(
+        source = source.with_search(
+            PullRequestBackend::Gitea,
+            Ok(vec![pr_member.clone(), pr_other.clone()]),
+        );
+        source = source.with_show(
+            "gitea:openSUSE/foo#1",
+            Ok(pull_request(
                 pr_member.reference.clone(),
                 "alice",
                 vec![opinion("@team-a", None, Some(11))],
                 None,
-            ),
+            )),
         );
-        source.details.insert(
-            "gitea:openSUSE/foo#2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "gitea:openSUSE/foo#2",
+            Ok(pull_request(
                 pr_other.reference.clone(),
                 "alice",
                 vec![opinion("@team-b", None, Some(22))],
                 None,
-            ),
+            )),
         );
-        source.team_members.insert(11, vec!["carol".to_string()]);
-        source.team_members.insert(22, vec!["dave".to_string()]);
+        source = source.with_team_members(11, vec!["carol".to_string()]);
+        source = source.with_team_members(22, vec!["dave".to_string()]);
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert_eq!(discovery.bucket_c.len(), 1);
         assert_eq!(
@@ -4924,7 +4741,7 @@ mod tests {
         // unverifiable team ask never aborts the scan — a later ask
         // may still name the user, and only a full pass with no
         // match reads UNKNOWN.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let pr_user = summary(
             PullRequestRef::Gitea {
                 owner: "openSUSE".to_string(),
@@ -4943,19 +4760,22 @@ mod tests {
             "alice",
             PullRequestStatus::Open,
         );
-        source.gitea = vec![pr_user.clone(), pr_unknown.clone()];
-        source.details.insert(
-            "gitea:openSUSE/foo#1".to_string(),
-            pull_request(
+        source = source.with_search(
+            PullRequestBackend::Gitea,
+            Ok(vec![pr_user.clone(), pr_unknown.clone()]),
+        );
+        source = source.with_show(
+            "gitea:openSUSE/foo#1",
+            Ok(pull_request(
                 pr_user.reference.clone(),
                 "alice",
                 vec![opinion("@team-a", None, None), opinion("carol", None, None)],
                 None,
-            ),
+            )),
         );
-        source.details.insert(
-            "gitea:openSUSE/foo#2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "gitea:openSUSE/foo#2",
+            Ok(pull_request(
                 pr_unknown.reference.clone(),
                 "alice",
                 vec![
@@ -4963,9 +4783,9 @@ mod tests {
                     opinion("@team-c", None, Some(33)),
                 ],
                 None,
-            ),
+            )),
         );
-        source.team_members.insert(33, vec!["dave".to_string()]);
+        source = source.with_team_members(33, vec!["dave".to_string()]);
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert_eq!(discovery.bucket_c.len(), 1);
         assert_eq!(
@@ -4982,8 +4802,8 @@ mod tests {
 
     #[test]
     fn team_membership_cache_reads_once_per_team() {
-        let mut source = FakeSource::new();
-        source.team_members.insert(11, vec!["carol".to_string()]);
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_team_members(11, vec!["carol".to_string()]);
         let cache = TeamMembershipCache::new();
         assert_eq!(cache.cached_team_membership(11, "carol"), None);
         assert!(cache.is_team_member(&source, 11, "carol").unwrap());
@@ -5003,7 +4823,7 @@ mod tests {
         // detail fetches plus one membership read — both rows
         // bucket; without the cache the second row's re-read would
         // need a fourth lookup and read UNKNOWN instead.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let pr_one = summary(
             PullRequestRef::Gitea {
                 owner: "openSUSE".to_string(),
@@ -5022,26 +4842,29 @@ mod tests {
             "alice",
             PullRequestStatus::Open,
         );
-        source.gitea = vec![pr_one.clone(), pr_two.clone()];
-        source.details.insert(
-            "gitea:openSUSE/foo#1".to_string(),
-            pull_request(
+        source = source.with_search(
+            PullRequestBackend::Gitea,
+            Ok(vec![pr_one.clone(), pr_two.clone()]),
+        );
+        source = source.with_show(
+            "gitea:openSUSE/foo#1",
+            Ok(pull_request(
                 pr_one.reference.clone(),
                 "alice",
                 vec![opinion("@team-a", None, Some(11))],
                 None,
-            ),
+            )),
         );
-        source.details.insert(
-            "gitea:openSUSE/foo#2".to_string(),
-            pull_request(
+        source = source.with_show(
+            "gitea:openSUSE/foo#2",
+            Ok(pull_request(
                 pr_two.reference.clone(),
                 "alice",
                 vec![opinion("@team-a", None, Some(11))],
                 None,
-            ),
+            )),
         );
-        source.team_members.insert(11, vec!["carol".to_string()]);
+        source = source.with_team_members(11, vec!["carol".to_string()]);
         let discovery = reviewer_discovery(&source, &source, "carol", 10, 3);
         assert_eq!(discovery.bucket_c.len(), 2);
         assert!(discovery.unknown_items.is_empty());
@@ -5050,8 +4873,11 @@ mod tests {
 
     #[test]
     fn reviewer_obs_leg_failure_reads_unknown() {
-        let mut source = FakeSource::new();
-        source.obs_error = Some("connection refused".to_string());
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Err(geectl_error("connection refused")),
+        );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(!discovery.is_complete());
         assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
@@ -5062,15 +4888,17 @@ mod tests {
 
     #[test]
     fn reviewer_truncation_warns_loudly() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
+        let mut obs = Vec::new();
         for id in 1..=3 {
             let item = summary(PullRequestRef::Obs(id), "alice", PullRequestStatus::Open);
-            source.details.insert(
-                format!("obs:{id}"),
-                pull_request(PullRequestRef::Obs(id), "alice", vec![], None),
+            source = source.with_show(
+                &format!("obs:{id}"),
+                Ok(pull_request(PullRequestRef::Obs(id), "alice", vec![], None)),
             );
-            source.obs.push(item);
+            obs.push(item);
         }
+        source = source.with_search(PullRequestBackend::Obs, Ok(obs));
         // No maintainer read matches, so no bucket A: the point is
         // the truncation itself.
         let discovery = reviewer_discovery(&source, &source, "carol", 2, 10);
@@ -5084,13 +4912,16 @@ mod tests {
 
     #[test]
     fn reviewer_detail_failure_is_unknown_item_leg_stays_known() {
-        let mut source = FakeSource::new();
-        source.obs = vec![summary(
-            PullRequestRef::Obs(9),
-            "alice",
-            PullRequestStatus::Open,
-        )];
-        source.detail_error = Some("timeout".to_string());
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![summary(
+                PullRequestRef::Obs(9),
+                "alice",
+                PullRequestStatus::Open,
+            )]),
+        );
+        source = source.with_show_error(geectl_error("timeout"));
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(matches!(discovery.obs_leg, LegOutcome::Known));
         assert_eq!(discovery.unknown_items.len(), 1);
@@ -5102,18 +4933,21 @@ mod tests {
 
     #[test]
     fn reviewer_detail_budget_reached() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
+        let mut obs = Vec::new();
         for id in 1..=2 {
-            source.obs.push(summary(
+            obs.push(summary(
                 PullRequestRef::Obs(id),
                 "alice",
                 PullRequestStatus::Open,
             ));
-            source.details.insert(
-                format!("obs:{id}"),
-                pull_request(PullRequestRef::Obs(id), "alice", vec![], None),
+            source = source.with_show(
+                &format!("obs:{id}"),
+                Ok(pull_request(PullRequestRef::Obs(id), "alice", vec![], None)),
             );
         }
+        source = source.with_search(PullRequestBackend::Obs, Ok(obs));
+        source = source.with_maintainers("devel:foo", "foo", Ok(vec![]));
         // The first item spends the budget on its show and its
         // maintainer read; the second item's show is over budget.
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 2);
@@ -5126,15 +4960,18 @@ mod tests {
         // The maintainer read is a budgeted forge read, not a free
         // one: with a budget of one the show spends it and the
         // maintainer read is not attempted.
-        let mut source = FakeSource::new();
-        source.obs = vec![summary(
-            PullRequestRef::Obs(13),
-            "alice",
-            PullRequestStatus::Open,
-        )];
-        source.details.insert(
-            "obs:13".to_string(),
-            pull_request(PullRequestRef::Obs(13), "alice", vec![], None),
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![summary(
+                PullRequestRef::Obs(13),
+                "alice",
+                PullRequestStatus::Open,
+            )]),
+        );
+        source = source.with_show(
+            "obs:13",
+            Ok(pull_request(PullRequestRef::Obs(13), "alice", vec![], None)),
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 1);
         assert!(discovery.bucket_a.is_empty());
@@ -5147,13 +4984,16 @@ mod tests {
         // Known legs with an unreadable item read as
         // nothing-pending unless completeness requires empty
         // unknowns.
-        let mut source = FakeSource::new();
-        source.obs = vec![summary(
-            PullRequestRef::Obs(9),
-            "alice",
-            PullRequestStatus::Open,
-        )];
-        source.detail_error = Some("timeout".to_string());
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![summary(
+                PullRequestRef::Obs(9),
+                "alice",
+                PullRequestStatus::Open,
+            )]),
+        );
+        source = source.with_show_error(geectl_error("timeout"));
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(matches!(discovery.obs_leg, LegOutcome::Known));
         assert_eq!(discovery.unknown_items.len(), 1);
@@ -5166,18 +5006,21 @@ mod tests {
     fn reviewer_leg_at_exactly_the_cap_is_complete() {
         // A leg returning exactly the cap dropped nothing: it is
         // complete, not truncated.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
+        let mut obs = Vec::new();
         for id in 1..=2 {
-            source.obs.push(summary(
+            obs.push(summary(
                 PullRequestRef::Obs(id),
                 "alice",
                 PullRequestStatus::Open,
             ));
-            source.details.insert(
-                format!("obs:{id}"),
-                pull_request(PullRequestRef::Obs(id), "alice", vec![], None),
+            source = source.with_show(
+                &format!("obs:{id}"),
+                Ok(pull_request(PullRequestRef::Obs(id), "alice", vec![], None)),
             );
         }
+        source = source.with_search(PullRequestBackend::Obs, Ok(obs));
+        source = source.with_maintainers("devel:foo", "foo", Ok(vec![]));
         let discovery = reviewer_discovery(&source, &source, "carol", 2, 10);
         assert!(matches!(discovery.obs_leg, LegOutcome::Known));
         assert!(!discovery.warnings.iter().any(|w| w.contains("truncated")));
@@ -6200,7 +6043,7 @@ mod tests {
             "alice",
             PullRequestStatus::Declined,
         ));
-        let source = FakeSource::new();
+        let source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let view = status_view(&source, &heads, summaries, StatusOpts::default());
         assert_eq!(view.total, 46);
@@ -6230,7 +6073,7 @@ mod tests {
                 PullRequestStatus::Open,
             ));
         }
-        let source = FakeSource::new();
+        let source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let view = status_view(&source, &heads, summaries, StatusOpts::default());
         assert_eq!(view.total, 60);
@@ -6267,7 +6110,7 @@ mod tests {
                 PullRequestStatus::Open,
             ));
         }
-        let source = FakeSource::new();
+        let source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let view = status_view(&source, &heads, summaries, StatusOpts::default());
         assert_eq!(view.total, 45);
@@ -6295,7 +6138,7 @@ mod tests {
             "alice",
             PullRequestStatus::Declined,
         )];
-        let source = FakeSource::new();
+        let source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let view = status_view(
             &source,
@@ -6327,7 +6170,7 @@ mod tests {
             "alice",
             PullRequestStatus::Closed,
         ));
-        let source = FakeSource::new();
+        let source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let view = status_view(&source, &heads, summaries, StatusOpts::default());
         assert_eq!(view.total, 46);
@@ -6342,7 +6185,7 @@ mod tests {
         // the default budget (100) covers them all, so every row
         // gets its STALE check. The old hardcoded budget of 10
         // left the last rows unchecked.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut heads = FakeHeads::new();
         heads.current.insert(
             "home:alice/foo".to_string(),
@@ -6368,7 +6211,7 @@ mod tests {
         for id in 1..=5 {
             let reference = PullRequestRef::Obs(id);
             let pr = pull_request(reference, "alice", vec![], Some("3"));
-            source.details.insert(format!("obs:{id}"), pr);
+            source = source.with_show(&format!("obs:{id}"), Ok(pr));
         }
         let view = status_view(&source, &heads, make_summaries(), StatusOpts::default());
         assert_eq!(view.rows.len(), 5);
@@ -6393,11 +6236,11 @@ mod tests {
 
     #[test]
     fn status_stale_detection_with_file_comparison() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut heads = FakeHeads::new();
         let reference = PullRequestRef::Obs(5);
         let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
-        source.details.insert("obs:5".to_string(), pr);
+        source = source.with_show("obs:5", Ok(pr));
         heads.current.insert(
             "home:alice/foo".to_string(),
             "0123456789abcdef0123456789abcdef".to_string(),
@@ -6433,7 +6276,7 @@ mod tests {
         // a lookup, so the open row still gets its STALE check.
         // Without the skip, the decline would burn the budget
         // and the open row would read "detail budget reached".
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut heads = FakeHeads::new();
         heads.current.insert(
             "home:alice/foo".to_string(),
@@ -6453,7 +6296,7 @@ mod tests {
         );
         let reference = PullRequestRef::Obs(2);
         let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
-        source.details.insert("obs:2".to_string(), pr);
+        source = source.with_show("obs:2", Ok(pr));
         let summaries = vec![
             summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Declined),
             summary(reference, "alice", PullRequestStatus::Open),
@@ -6483,20 +6326,20 @@ mod tests {
         // scattered accounting ran the check for every summary
         // before the cap, burning the budget on rows the view
         // never shows.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let mut summaries = Vec::new();
         for id in 1..=45 {
             let reference = PullRequestRef::Obs(id);
             let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
-            source.details.insert(format!("obs:{id}"), pr);
+            source = source.with_show(&format!("obs:{id}"), Ok(pr));
             summaries.push(summary(reference, "alice", PullRequestStatus::Open));
         }
         let view = status_view(&source, &heads, summaries, StatusOpts::default());
         assert_eq!(view.total, 45);
         assert_eq!(view.shown, 40);
         assert!(view.truncated);
-        let shown = source.shown.borrow();
+        let shown = source.shown();
         assert_eq!(shown.len(), 40);
         for id in 41..=45 {
             assert!(
@@ -6512,11 +6355,11 @@ mod tests {
         // the file comparison: one detail fetch (the PR), one
         // current listing, one pinned listing — three lookups, not
         // four. A budget of three completes the check.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut heads = FakeHeads::new();
         let reference = PullRequestRef::Obs(5);
         let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
-        source.details.insert("obs:5".to_string(), pr);
+        source = source.with_show("obs:5", Ok(pr));
         heads.current.insert(
             "home:alice/foo".to_string(),
             "0123456789abcdef0123456789abcdef".to_string(),
@@ -6553,11 +6396,11 @@ mod tests {
         // current read is the expanded srcmd5: the two are never
         // string-compared, so Fresh here comes from the file
         // comparison alone — identical files, no content change.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut heads = FakeHeads::new();
         let reference = PullRequestRef::Obs(6);
         let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
-        source.details.insert("obs:6".to_string(), pr);
+        source = source.with_show("obs:6", Ok(pr));
         heads.current.insert(
             "home:alice/foo".to_string(),
             "0123456789abcdef0123456789abcdef".to_string(),
@@ -6587,11 +6430,11 @@ mod tests {
     fn status_md5_less_file_participates_in_the_comparison() {
         // A file added without an md5 is present, not invisible: the
         // comparison sees it and the source reads STALE.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let mut heads = FakeHeads::new();
         let reference = PullRequestRef::Obs(10);
         let pr = pull_request(reference.clone(), "alice", vec![], Some("3"));
-        source.details.insert("obs:10".to_string(), pr);
+        source = source.with_show("obs:10", Ok(pr));
         heads.current.insert(
             "home:alice/foo".to_string(),
             "0123456789abcdef0123456789abcdef".to_string(),
@@ -6622,10 +6465,10 @@ mod tests {
 
     #[test]
     fn status_no_pinned_revision_not_checked() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let reference = PullRequestRef::Obs(7);
         let pr = pull_request(reference.clone(), "alice", vec![], None);
-        source.details.insert("obs:7".to_string(), pr);
+        source = source.with_show("obs:7", Ok(pr));
         let heads = FakeHeads::new();
         let view = status_view(
             &source,
@@ -6638,12 +6481,12 @@ mod tests {
 
     #[test]
     fn status_multi_action_not_checked() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let reference = PullRequestRef::Obs(8);
         let mut item = summary(reference.clone(), "alice", PullRequestStatus::Open);
         item.action_count = 2;
         let pr = pull_request(reference.clone(), "alice", vec![], Some("aaa"));
-        source.details.insert("obs:8".to_string(), pr);
+        source = source.with_show("obs:8", Ok(pr));
         let heads = FakeHeads::new();
         let view = status_view(&source, &heads, vec![item], StatusOpts::default());
         assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
@@ -6654,11 +6497,11 @@ mod tests {
         // The summary's count gated the fetch; the detail's count
         // decides: a request that grew a second action between the
         // list and the fetch is not checked either.
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let reference = PullRequestRef::Obs(14);
         let mut pr = pull_request(reference.clone(), "alice", vec![], Some("aaa"));
         pr.action_count = 2;
-        source.details.insert("obs:14".to_string(), pr);
+        source = source.with_show("obs:14", Ok(pr));
         let heads = FakeHeads::new();
         let view = status_view(
             &source,
@@ -6671,10 +6514,10 @@ mod tests {
 
     #[test]
     fn status_detail_budget_reached() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let reference = PullRequestRef::Obs(9);
         let pr = pull_request(reference.clone(), "alice", vec![], Some("aaa"));
-        source.details.insert("obs:9".to_string(), pr);
+        source = source.with_show("obs:9", Ok(pr));
         let heads = FakeHeads::new();
         let view = status_view(
             &source,
@@ -6692,10 +6535,10 @@ mod tests {
 
     #[test]
     fn status_detail_deadline_reached() {
-        let mut source = FakeSource::new();
+        let mut source = FakeSource::new(vec![]);
         let reference = PullRequestRef::Obs(9);
         let pr = pull_request(reference.clone(), "alice", vec![], Some("aaa"));
-        source.details.insert("obs:9".to_string(), pr);
+        source = source.with_show("obs:9", Ok(pr));
         let heads = FakeHeads::new();
         let view = status_view(
             &source,
@@ -6717,7 +6560,7 @@ mod tests {
         // deadline must saturate to far-future, never crash the
         // run. No CLI/config path feeds such a value today; the
         // bound is on the pub function, not the input.
-        let source = FakeSource::new();
+        let source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let view = status_view(
             &source,
