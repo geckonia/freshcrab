@@ -682,10 +682,7 @@ pub(crate) fn held_forwards(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
 /// None when the record carries no binding or the repository
 /// names no package: the row still renders, without a package.
 fn held_forward_package(record: &ReviewRecord) -> Option<&str> {
-    record
-        .binding
-        .as_ref()
-        .and_then(|binding| binding.target_repository.split('/').nth(1))
+    record.forward_package()
 }
 
 /// The entries the daemon parked for human triage.

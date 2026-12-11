@@ -3636,7 +3636,9 @@ impl Queue {
             // No entry: the decision may answer a held forward on
             // a review record (R-H2) — a forward has no queue
             // entry to decide on.
-            if let Some(changed) = self.try_record_forward_testing_decision(&decision, dry_run)? {
+            if let Some(changed) =
+                self.try_record_forward_testing_decision(package, &decision, dry_run)?
+            {
                 return Ok(changed);
             }
             return Err(QueueError(format!(
@@ -3737,11 +3739,17 @@ impl Queue {
         // GO-with-nits verdict. The fingerprint must match the
         // stored handoff exactly, and the step must be the
         // ocr-review step: a decision for another unknown never
-        // lands here. No unpark, no status change — the entry is
-        // already pending; the next cycle re-drives it with the
-        // decision, and the submitter files on a waived proof.
+        // lands here. The entry must be pending, like the
+        // testing-review arm above: `mark_filed` retains the
+        // handoff, so without the guard a replayed decision on a
+        // done entry would mutate its decision slot, and one on
+        // an in-progress entry would record mid-run. No unpark,
+        // no status change — the entry is already pending; the
+        // next cycle re-drives it with the decision, and the
+        // submitter files on a waived proof.
         if let Some(handoff) = &self.entries[at].handoff {
-            if handoff.step == OCR_REVIEW_STEP
+            if self.entries[at].status == "pending"
+                && handoff.step == OCR_REVIEW_STEP
                 && truncate_handoff_text(&handoff.fingerprint) == decision.fingerprint
             {
                 Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run);
@@ -3750,7 +3758,9 @@ impl Queue {
         }
         // The entry is in no decidable state: the decision may
         // answer a held forward on a review record (R-H2).
-        if let Some(changed) = self.try_record_forward_testing_decision(&decision, dry_run)? {
+        if let Some(changed) =
+            self.try_record_forward_testing_decision(package, &decision, dry_run)?
+        {
             return Ok(changed);
         }
         Err(QueueError(format!(
@@ -3761,8 +3771,13 @@ impl Queue {
 
     /// Record a human decision answering a testing-held forward
     /// (R-H2): scan the review records for a held forward whose
-    /// testing-review fingerprint is the decision's, and record
-    /// the decision on it. Returns `Some(false)` when a decision
+    /// testing-review fingerprint is the decision's and whose
+    /// forward package is the CLI package, and record the
+    /// decision on it. The package scope matters: the fingerprint
+    /// hashes (ruleset, snapshot, binding) where the binding
+    /// carries no instance, so without it identical content on
+    /// two instances collides and a mistyped package records on
+    /// an unrelated forward. Returns `Some(false)` when a decision
     /// was recorded — no unpark, no status change, the forward
     /// stays held until the submitter files it or the record
     /// changes — and `None` when no held forward answers the
@@ -3774,13 +3789,15 @@ impl Queue {
     /// type, the same three steps.
     fn try_record_forward_testing_decision(
         &mut self,
+        package: &str,
         decision: &HandoffDecision,
         dry_run: &DryRun,
     ) -> Result<Option<bool>, QueueError> {
         let Some(i) = self.reviews.iter().position(|record| {
-            record
-                .testing_review_fingerprint()
-                .is_some_and(|fingerprint| fingerprint == decision.fingerprint)
+            record.forward_package().is_some_and(|p| p == package)
+                && record
+                    .testing_review_fingerprint()
+                    .is_some_and(|fingerprint| fingerprint == decision.fingerprint)
         }) else {
             return Ok(None);
         };
@@ -8145,9 +8162,21 @@ mod tests {
     fn held_forward_record() -> ReviewRecord {
         // A review record whose forward the submitter held in a
         // testing run: the snapshot gives it a forward
-        // fingerprint to decide on.
-        let mut record =
-            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        // fingerprint to decide on, and the binding gives it the
+        // forward package (`foo`) the decision lookup scopes by.
+        let mut record = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(crate::review_queue::ReviewBinding {
+                source_repository: "home:alice:branches:devel:foo/foo".to_string(),
+                source_commit: Some("abc".to_string()),
+                target_repository: "devel:foo/foo".to_string(),
+                target_commit: Some("def".to_string()),
+            }),
+        );
         record.signal_snapshot = Some(
             serde_json::to_value(crate::review_queue::SignalSnapshot::unknown(vec![]))
                 .expect("snapshot serializes"),
@@ -8220,6 +8249,41 @@ mod tests {
         .unwrap();
         assert!(q.reviews()[0].testing_review_approved());
         assert_eq!(q.find("foo").unwrap().status, "done");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_forward_lookup_scopes_by_package() {
+        // Fix round: the forward lookup matches the CLI package
+        // as well as the fingerprint — a decision for another
+        // package never lands on this forward, even with the
+        // right fingerprint. A mistyped package errors instead
+        // of recording on an unrelated forward.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.reviews_mut().push(held_forward_record());
+        let fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        let err = q
+            .record_handoff_decision(
+                "bar",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("no queue entry"), "{err:?}");
+        assert!(!q.reviews()[0].testing_review_approved());
+        // The right package still records.
+        assert!(!q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap());
+        assert!(q.reviews()[0].testing_review_approved());
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -8305,6 +8369,59 @@ mod tests {
         let fingerprint = handoff.fingerprint.clone();
         q.record_stuck_handoff_for("foo", "", handoff, &live())
             .unwrap();
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("not escalated"), "{err:?}");
+        assert_eq!(q.find("foo").unwrap().handoff_decision, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_ocr_arm_requires_pending() {
+        // Fix round: the OCR-review arm answers only a pending
+        // entry. `mark_filed` retains the handoff, so a replayed
+        // decision on a done entry must not mutate its decision
+        // slot, and one on an in-progress entry must not record
+        // mid-run. Both error like a non-escalated entry instead.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let tree = "a".repeat(64);
+        let entry = q.find("foo").unwrap().clone();
+        let handoff = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            OCR_REVIEW_STEP,
+            vec![],
+            &tree,
+            "foo.changes:3 (Nit)",
+            None,
+        );
+        let fingerprint = handoff.fingerprint.clone();
+        q.record_stuck_handoff_for("foo", "", handoff, &live())
+            .unwrap();
+        // Done: the filing landed, the handoff is retained, the
+        // decision must not land.
+        q.mark_filed_for("foo", "", "1", &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "done");
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("not escalated"), "{err:?}");
+        assert_eq!(q.find("foo").unwrap().handoff_decision, None);
+        // In progress: a decision must not record mid-run.
+        q.set_status_for("foo", "", "in_progress", &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "in_progress");
         let err = q
             .record_handoff_decision(
                 "foo",
