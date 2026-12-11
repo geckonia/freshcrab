@@ -403,13 +403,24 @@ pub(crate) fn store_error(context: &str) -> geectl::error::GeectlError {
 }
 
 /// Map a geectl search error to a source error: a malformed forge
-/// response is a wrong response; a transient failure — auth,
-/// network, timeout, config, or a transient HTTP 5xx — is the
-/// forge down for this cycle. Both carry only a fixed string
-/// naming the failure kind: the context may quote the forge's own
-/// text, so it never reaches the outcome or the daemon's stderr
-/// report.
+/// response is a wrong response; an auth rejection is AuthRejected
+/// — the poll stops the cycle loudly, the way the keyed-source
+/// path reads it, never a per-cycle skip with a green exit; a
+/// transient failure — network, timeout, config, or a transient
+/// HTTP 5xx — is the forge down for this cycle. All three carry
+/// only a fixed string naming the failure kind: the context may
+/// quote the forge's own text, so it never reaches the outcome or
+/// the daemon's stderr report.
 pub(crate) fn map_search_error(e: GeectlError) -> SourceError {
+    // An auth rejection is loud, never a skip: one bad OBS/Gitea
+    // token pauses ingest until it is fixed, the same contract
+    // the keyed-source path and the Jira search already keep.
+    if e.kind() == GeectlErrorKind::AuthFailed {
+        return SourceError::AuthRejected(format!(
+            "geectl search failed ({:?}): the forge rejected the credentials",
+            e.kind()
+        ));
+    }
     if e.kind() == GeectlErrorKind::ServerError && !is_transient_server_error(&e) {
         SourceError::WrongResponse(format!(
             "geectl search failed with a malformed forge response ({:?})",
@@ -683,6 +694,18 @@ mod tests {
                 "failed",
             ),
             SourceError::Down(_)
+        ));
+    }
+
+    #[test]
+    fn auth_failed_search_is_auth_rejected_not_down() {
+        // An OBS/Gitea 401 stops the poll loudly, the way the
+        // Jira search and the keyed-source path already read it —
+        // never a per-cycle skip with a green exit.
+        let auth = GeectlError::new(GeectlErrorKind::AuthFailed, "http status: 401");
+        assert!(matches!(
+            map_search_error(auth),
+            SourceError::AuthRejected(_)
         ));
     }
 
