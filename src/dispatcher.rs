@@ -1829,8 +1829,14 @@ impl<'a> Dispatcher<'a> {
                             // cap. The pre-check passed, and nothing
                             // else consumes a slot between it and
                             // this handoff, so the reservation
-                            // always succeeds here.
-                            let _ = queue.reserve_sr_slot(self.config.daily_sr_cap, &entry);
+                            // always succeeds here — assert it
+                            // rather than discarding it, so a
+                            // broken pre-check fails loudly instead
+                            // of filing over cap.
+                            assert!(
+                                queue.reserve_sr_slot(self.config.daily_sr_cap, &entry),
+                                "cap reservation cannot fail for a pre-check-passed entry"
+                            );
                         }
                         queue.record_pending_filing_for(
                             &entry.package,
