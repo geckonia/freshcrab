@@ -376,6 +376,52 @@ fn packages_before_hygiene_is_rejected() {
 }
 
 #[test]
+fn hygiene_live_before_packages_wins() {
+    // The refusal order is structural: --live is refused before
+    // --packages, so passing both reports live, never packages.
+    let out = freshcrab()
+        .args(["--live", "--packages", "foo", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--live has no effect on hygiene"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("--packages has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn hygiene_packages_before_queue_wins() {
+    // --packages is refused before --queue, so passing both
+    // reports packages, never queue.
+    let out = freshcrab()
+        .args(["--packages", "foo", "--queue", "queue.json", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--packages has no effect on hygiene"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("--queue has no effect on hygiene"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn queue_explicit_default_before_hygiene_is_rejected() {
     // An explicitly-passed `--queue` is refused even when its value
     // equals the default: the check is presence-based, so the flag
@@ -1576,6 +1622,95 @@ fn no_testing_before_clear_backoff_is_rejected() {
         stderr.contains("--no-testing has no effect on clear-backoff"),
         "{stderr}"
     );
+}
+
+#[test]
+fn clear_backoff_clears_a_corrupt_wait_through_the_cli() {
+    // The clear-backoff execution through the real CLI: a corrupt
+    // retry backoff is cleared and reported as JSON, and the store
+    // no longer carries it. The shared run_queue_action skeleton
+    // opens, acts, and saves, so this pins the wiring end to end.
+    use freshcrab::dry_run::DryRun;
+    use freshcrab::queue::{DedupChecks, PendingFiling, Queue, QueueEntry, UpdateKind};
+    use freshcrab::target::Target;
+    let dir = std::env::temp_dir().join(format!(
+        "freshcrab-test-cli-clear-backoff-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    let queue_path = dir.join("queue.json");
+    let path = queue_path.to_str().unwrap().to_string();
+    let dry = DryRun::new(false);
+    let mut queue = Queue::open(&path).unwrap();
+    let entry = QueueEntry::new(
+        "foo",
+        "1.9",
+        "2.0",
+        "repology",
+        &Target::Factory,
+        UpdateKind::Routine,
+    );
+    queue.add(entry, DedupChecks::none(), &dry).unwrap();
+    let filing = PendingFiling {
+        kind: "submit".to_string(),
+        source_project: "home:alice:branches:devel:languages:python".to_string(),
+        source_packages: vec!["foo".to_string()],
+        target_project: "devel:languages:python".to_string(),
+        target_releaseproject: None,
+        description: "Update foo to 2.0".to_string(),
+        changes_entry: String::new(),
+        cves: Vec::new(),
+        tree: "a".repeat(64),
+        gitea_owner: None,
+        gitea_repo: None,
+        gitea_head: None,
+        gitea_base: None,
+        gitea_title: None,
+        retry_after: Some("not-a-timestamp".to_string()),
+    };
+    queue.record_pending_filing("foo", filing, &dry).unwrap();
+    queue.save(&dry).unwrap();
+    drop(queue);
+    let out = freshcrab()
+        .args([
+            "--queue",
+            &path,
+            "--live",
+            "clear-backoff",
+            "--package",
+            "foo",
+        ])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(
+        stdout.contains("\"package\":\"foo\""),
+        "stdout was: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"field\":\"retry_after\""),
+        "stdout was: {stdout}"
+    );
+    let queue = Queue::open(&path).unwrap();
+    assert!(queue
+        .find("foo")
+        .unwrap()
+        .pending_filing
+        .as_ref()
+        .unwrap()
+        .retry_after
+        .is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
