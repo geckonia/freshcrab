@@ -29,7 +29,7 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
@@ -113,21 +113,36 @@ pub(crate) fn lock_queue(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
 }
 
 /// Spawn the dashboard server thread, bound once at startup to
-/// `bind:port`. The thread reads the config per request for the
+/// `bind:port`. The thread starts from the daemon's already-loaded
+/// config (`initial`) and reloads it per request for the
 /// kill-switch banner and the effective priorities; the bind and
 /// the port are startup-only, since the listener is bound once.
+/// Seeding from the loaded config (rather than the defaults)
+/// means the first request already renders the real priorities
+/// and kill-switch state, even if the config file is unreadable
+/// at that moment.
 pub(crate) fn spawn_ui_server(
     state: Arc<UiState>,
     bind: &str,
     port: u16,
+    initial: Config,
 ) -> std::io::Result<JoinHandle<()>> {
-    let addr = format!("{bind}:{port}");
-    let listener = TcpListener::bind(&addr)?;
+    // Parse the bind as an IP literal and build the socket
+    // address from it: formatting "{bind}:{port}" breaks IPv6
+    // ("::1:8080" is not a valid socket address — v6 needs
+    // "[::1]:8080"), so a `ui_bind` of `::1` could never bind.
+    // Config load already rejects non-IP binds; this parse is the
+    // defence for any other caller.
+    let ip: IpAddr = bind
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let addr = SocketAddr::new(ip, port);
+    let listener = TcpListener::bind(addr)?;
     eprintln!("freshcrab-ui: listening on {addr}");
     let handle = thread::Builder::new()
         .name("freshcrab-ui".to_string())
         .spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| serve(listener, state)));
+            let result = catch_unwind(AssertUnwindSafe(|| serve(listener, state, initial)));
             if result.is_err() {
                 eprintln!(
                     "freshcrab-ui: server thread panicked, dashboard down (daemon continues)"
@@ -140,11 +155,16 @@ pub(crate) fn spawn_ui_server(
 /// The accept loop: one connection at a time, each behind socket
 /// timeouts and a panic boundary, so a bad client or a handler
 /// panic drops that connection, never the loop.
-fn serve(listener: TcpListener, state: Arc<UiState>) {
+fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
     let mut cached: Option<Arc<QueueSnapshot>> = None;
-    let mut config = Config::default();
+    let mut config = initial;
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+        let Ok(mut stream) = stream else {
+            // A persistent accept failure (e.g. EMFILE) must not
+            // busy-loop the thread: back off briefly and retry.
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -167,7 +187,10 @@ fn handle_connection(
     let response = match read_request(stream) {
         Ok(request) => {
             let Some(snapshot) = snapshot_for(&state.queue, cached) else {
-                respond(stream, &Response::service_unavailable());
+                respond(
+                    stream,
+                    &Response::service_unavailable(request.path.starts_with("/api/")),
+                );
                 return;
             };
             if let Ok(reloaded) = load_config(&state.config_path) {
@@ -177,8 +200,13 @@ fn handle_connection(
             }
             route(&request, &snapshot, config)
         }
-        Err(ParseError::Oversized) => Response::payload_too_large(),
-        Err(_) => Response::bad_request(),
+        Err(ParseError::Oversized(target)) => {
+            Response::payload_too_large(is_api_target(target.as_deref()))
+        }
+        Err(ParseError::Malformed(target)) => {
+            Response::bad_request(is_api_target(target.as_deref()))
+        }
+        Err(ParseError::Incomplete) => Response::bad_request(false),
     };
     respond(stream, &response);
 }
@@ -222,11 +250,22 @@ struct HttpRequest {
 /// Why a request could not be parsed: malformed (a bad request
 /// line, a bad header, a non-UTF-8 head), oversized (past the
 /// caps), or incomplete (the connection closed mid-request).
+/// `Malformed` and `Oversized` carry the request target when the
+/// request line parsed before the failure, so the error shape can
+/// follow the path (`/api/*` errors are JSON); `None` is a
+/// request whose line never parsed.
 #[derive(Debug, PartialEq, Eq)]
 enum ParseError {
-    Malformed,
-    Oversized,
+    Malformed(Option<String>),
+    Oversized(Option<String>),
     Incomplete,
+}
+
+/// Whether a request target names an `/api/*` route, for the
+/// error shape: `/api/*` errors are JSON, page errors are text.
+/// `None` is a request whose line never parsed — text.
+fn is_api_target(target: Option<&str>) -> bool {
+    target.is_some_and(|t| t.starts_with("/api/"))
 }
 
 /// Read one request from a stream: the head first (capped), then
@@ -237,9 +276,11 @@ fn read_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ParseError> {
     let mut chunk = [0u8; 4096];
     let head_end = loop {
         if head.len() > MAX_REQUEST_BYTES {
-            return Err(ParseError::Oversized);
+            return Err(ParseError::Oversized(None));
         }
-        let n = reader.read(&mut chunk).map_err(|_| ParseError::Malformed)?;
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|_| ParseError::Malformed(None))?;
         if n == 0 {
             return Err(ParseError::Incomplete);
         }
@@ -248,16 +289,18 @@ fn read_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ParseError> {
             break end + 4;
         }
     };
-    let (_, _, content_length) = parse_head(&head[..head_end])?;
+    let (_, target, content_length) = parse_head(&head[..head_end])?;
     if content_length > MAX_BODY_BYTES {
-        return Err(ParseError::Oversized);
+        return Err(ParseError::Oversized(Some(target.clone())));
     }
     let mut body: Vec<u8> = head.split_off(head_end);
     while body.len() < content_length {
         if body.len() > MAX_BODY_BYTES {
-            return Err(ParseError::Oversized);
+            return Err(ParseError::Oversized(Some(target.clone())));
         }
-        let n = reader.read(&mut chunk).map_err(|_| ParseError::Malformed)?;
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|_| ParseError::Malformed(Some(target.clone())))?;
         if n == 0 {
             return Err(ParseError::Incomplete);
         }
@@ -276,7 +319,7 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
     let end = find_subslice(bytes, b"\r\n\r\n").ok_or(ParseError::Incomplete)?;
     let (method, target, expected) = parse_head(&bytes[..end + 4])?;
     if expected > MAX_BODY_BYTES {
-        return Err(ParseError::Oversized);
+        return Err(ParseError::Oversized(Some(target)));
     }
     let body = &bytes[end + 4..];
     if body.len() < expected {
@@ -300,18 +343,20 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
 /// a non-numeric one, a bad version, or a malformed line is a
 /// 400, never a guess.
 fn parse_head(bytes: &[u8]) -> Result<(String, String, usize), ParseError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
     let mut lines = text.lines();
-    let request_line = lines.next().ok_or(ParseError::Malformed)?;
+    let request_line = lines.next().ok_or(ParseError::Malformed(None))?;
     let mut parts = request_line.split(' ');
-    let method = parts.next().ok_or(ParseError::Malformed)?;
-    let target = parts.next().ok_or(ParseError::Malformed)?;
-    let version = parts.next().ok_or(ParseError::Malformed)?;
+    let method = parts.next().ok_or(ParseError::Malformed(None))?;
+    let target = parts.next().ok_or(ParseError::Malformed(None))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| ParseError::Malformed(Some(target.to_string())))?;
     if parts.next().is_some() || method.is_empty() || target.is_empty() {
-        return Err(ParseError::Malformed);
+        return Err(ParseError::Malformed(Some(target.to_string())));
     }
     if version != "HTTP/1.0" && version != "HTTP/1.1" {
-        return Err(ParseError::Malformed);
+        return Err(ParseError::Malformed(Some(target.to_string())));
     }
     let mut content_length: Option<usize> = None;
     for line in lines {
@@ -319,15 +364,17 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize), ParseError> {
             // The blank line terminates the headers.
             break;
         }
-        let (name, value) = line.split_once(':').ok_or(ParseError::Malformed)?;
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| ParseError::Malformed(Some(target.to_string())))?;
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
-                return Err(ParseError::Malformed);
+                return Err(ParseError::Malformed(Some(target.to_string())));
             }
             let len = value
                 .trim()
                 .parse::<usize>()
-                .map_err(|_| ParseError::Malformed)?;
+                .map_err(|_| ParseError::Malformed(Some(target.to_string())))?;
             content_length = Some(len);
         }
     }
@@ -398,12 +445,23 @@ impl Response {
         }
     }
 
-    fn bad_request() -> Self {
+    /// The error shape follows the path, like `not_found` and
+    /// `method_not_allowed`: `/api/*` errors are JSON, page errors
+    /// are text.
+    fn bad_request(json: bool) -> Self {
         Self {
             status: 400,
             reason: "Bad Request",
-            content_type: "text/plain; charset=utf-8",
-            body: "bad request\n".to_string(),
+            content_type: if json {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            },
+            body: if json {
+                "{\"error\":\"bad request\"}\n".to_string()
+            } else {
+                "bad request\n".to_string()
+            },
         }
     }
 
@@ -441,21 +499,38 @@ impl Response {
         }
     }
 
-    fn payload_too_large() -> Self {
+    fn payload_too_large(json: bool) -> Self {
         Self {
             status: 413,
             reason: "Payload Too Large",
-            content_type: "text/plain; charset=utf-8",
-            body: "request too large\n".to_string(),
+            content_type: if json {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            },
+            body: if json {
+                "{\"error\":\"request too large\"}\n".to_string()
+            } else {
+                "request too large\n".to_string()
+            },
         }
     }
 
-    fn service_unavailable() -> Self {
+    fn service_unavailable(json: bool) -> Self {
         Self {
             status: 503,
             reason: "Service Unavailable",
-            content_type: "text/plain; charset=utf-8",
-            body: "no queue snapshot yet, try again after the first cycle\n".to_string(),
+            content_type: if json {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            },
+            body: if json {
+                "{\"error\":\"no queue snapshot yet, try again after the first cycle\"}\n"
+                    .to_string()
+            } else {
+                "no queue snapshot yet, try again after the first cycle\n".to_string()
+            },
         }
     }
 
@@ -534,7 +609,7 @@ fn route(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Re
                 render_item(snapshot, config, item),
             ),
             Ok(None) => Response::not_found(false),
-            Err(_) => Response::bad_request(),
+            Err(_) => Response::bad_request(false),
         },
         "/api/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(Item::Updater(entry))) => Response::ok(
@@ -554,7 +629,7 @@ fn route(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Re
                 .unwrap_or_else(|_| "{}".to_string()),
             ),
             Ok(None) => Response::not_found(true),
-            Err(_) => Response::bad_request(),
+            Err(_) => Response::bad_request(true),
         },
         _ => Response::not_found(json),
     }
@@ -613,6 +688,14 @@ fn item_from_query<'a>(
     }
 }
 
+/// The queue values the dashboard filter offers (§2.3): the
+/// select lists exactly these, so anything else in the query
+/// string is ignored (treated as "any") rather than rendering
+/// the select with nothing selected.
+const QUEUE_FILTER_VALUES: &[&str] = &["updater", "reviewer", "submitter", "hotfix", "cleanup"];
+/// The kind values the dashboard filter offers.
+const KIND_FILTER_VALUES: &[&str] = &["routine", "security", "hotfix"];
+
 /// The dashboard list filters (§2.3), parsed from the query
 /// string: the queue, the state, the forge/instance, the kind,
 /// the text search, the needs-a-human preset, and the page.
@@ -636,10 +719,14 @@ impl ListQuery {
         };
         for (key, value) in query {
             match key.as_str() {
-                "queue" if !value.is_empty() => list.queue = Some(value.clone()),
+                "queue" if !value.is_empty() && QUEUE_FILTER_VALUES.contains(&value.as_str()) => {
+                    list.queue = Some(value.clone())
+                }
                 "state" if !value.is_empty() => list.state = Some(value.clone()),
                 "instance" if !value.is_empty() => list.instance = Some(value.clone()),
-                "kind" if !value.is_empty() => list.kind = Some(value.clone()),
+                "kind" if !value.is_empty() && KIND_FILTER_VALUES.contains(&value.as_str()) => {
+                    list.kind = Some(value.clone())
+                }
                 "q" if !value.is_empty() => list.text = Some(value.clone()),
                 "human" if value == "1" || value.eq_ignore_ascii_case("true") => {
                     list.needs_human = true;
@@ -1045,10 +1132,7 @@ fn render_dashboard(
     out.push_str("<form method=\"get\" action=\"/\">\n");
     out.push_str(&format!(
         "<label>Queue <select name=\"queue\">{}</select></label>\n",
-        select_options(
-            &["updater", "reviewer", "submitter", "hotfix", "cleanup"],
-            query.queue.as_deref()
-        )
+        select_options(QUEUE_FILTER_VALUES, query.queue.as_deref())
     ));
     out.push_str(&format!(
         "<label>State <input name=\"state\" value=\"{}\"></label>\n",
@@ -1060,7 +1144,7 @@ fn render_dashboard(
     ));
     out.push_str(&format!(
         "<label>Kind <select name=\"kind\">{}</select></label>\n",
-        select_options(&["routine", "security", "hotfix"], query.kind.as_deref())
+        select_options(KIND_FILTER_VALUES, query.kind.as_deref())
     ));
     out.push_str(&format!(
         "<label>Search <input name=\"q\" value=\"{}\"></label>\n",
@@ -1093,19 +1177,25 @@ fn render_dashboard(
     }
     out.push_str("</tbody></table>\n");
     if page_rows.is_empty() {
-        out.push_str("<p>No items match these filters.</p>\n");
+        if total > 0 {
+            out.push_str(&format!(
+                "<p>Page {page} is past the end of the list &mdash; {total} items in total.</p>\n"
+            ));
+        } else {
+            out.push_str("<p>No items match these filters.</p>\n");
+        }
     }
     out.push_str("<p>");
     if page > 1 {
         out.push_str(&format!(
             "<a href=\"/{}\">Previous</a> ",
-            query.to_query_string(page - 1)
+            escape_html(&query.to_query_string(page - 1))
         ));
     }
-    if shown + (page - 1) * PAGE_SIZE < total {
+    if shown.saturating_add((page - 1).saturating_mul(PAGE_SIZE)) < total {
         out.push_str(&format!(
             "<a href=\"/{}\">Next</a>",
-            query.to_query_string(page + 1)
+            escape_html(&query.to_query_string(page.saturating_add(1)))
         ));
     }
     out.push_str("</p>\n");
@@ -1813,6 +1903,31 @@ mod tests {
     }
 
     #[test]
+    fn huge_page_number_does_not_panic_and_renders_empty() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let response = route(
+            &get("/api/queue?page=18446744073709551615"),
+            &snapshot,
+            &config,
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["shown"], 0);
+        assert_eq!(json["total"], 15);
+        let html = render_dashboard(
+            &snapshot,
+            &config,
+            &ListQuery::from_query(&parse_query("page=99")),
+            Some(&HashSet::new()),
+        );
+        assert!(
+            html.contains("Page 99 is past the end of the list"),
+            "got: {html}"
+        );
+    }
+
+    #[test]
     fn pagination_discloses_the_cut_at_100_rows() {
         let mut snapshot = canned_snapshot();
         for i in 0..150 {
@@ -1996,6 +2111,75 @@ mod tests {
     }
 
     #[test]
+    fn api_errors_are_json() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let response = route(&get("/api/item"), &snapshot, &config);
+        assert_eq!(response.status, 400);
+        assert_eq!(response.content_type, "application/json");
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["error"], "bad request");
+        let response = route(&get("/item"), &snapshot, &config);
+        assert_eq!(response.status, 400);
+        assert_eq!(response.content_type, "text/plain; charset=utf-8");
+        assert_eq!(response.body, "bad request\n");
+        let response = Response::service_unavailable(true);
+        assert_eq!(response.status, 503);
+        assert_eq!(response.content_type, "application/json");
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            json["error"],
+            "no queue snapshot yet, try again after the first cycle"
+        );
+        let response = Response::service_unavailable(false);
+        assert_eq!(response.status, 503);
+        assert_eq!(response.content_type, "text/plain; charset=utf-8");
+        let response = Response::payload_too_large(true);
+        assert_eq!(response.status, 413);
+        assert_eq!(response.content_type, "application/json");
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["error"], "request too large");
+        let response = Response::payload_too_large(false);
+        assert_eq!(response.status, 413);
+        assert_eq!(response.content_type, "text/plain; charset=utf-8");
+        assert_eq!(response.body, "request too large\n");
+    }
+
+    #[test]
+    fn dashboard_pagination_hrefs_escape_ampersands() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let response = route(
+            &get("/?page=2&queue=hotfix&kind=security"),
+            &snapshot,
+            &config,
+        );
+        assert_eq!(response.status, 200);
+        assert!(
+            response
+                .body
+                .contains("href=\"/?queue=hotfix&amp;kind=security&amp;page=1\""),
+            "got: {}",
+            response.body
+        );
+    }
+
+    #[test]
+    fn list_query_ignores_unknown_filter_values() {
+        let query = ListQuery::from_query(&parse_query("kind=bogus&queue=bogus"));
+        assert_eq!(query.kind, None);
+        assert_eq!(query.queue, None);
+        let query = ListQuery::from_query(&parse_query("kind=security&queue=hotfix"));
+        assert_eq!(query.kind.as_deref(), Some("security"));
+        assert_eq!(query.queue.as_deref(), Some("hotfix"));
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let response = route(&get("/api/queue?kind=bogus"), &snapshot, &config);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["total"], 15);
+    }
+
+    #[test]
     fn parser_accepts_a_get_and_a_post_with_body() {
         let request =
             parse_request(b"GET /api/queue?queue=hotfix HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
@@ -2016,23 +2200,23 @@ mod tests {
     fn parser_refuses_malformed_oversized_and_short_requests() {
         assert_eq!(
             parse_request(b"GET / HTTP/9.9\r\n\r\n"),
-            Err(ParseError::Malformed)
+            Err(ParseError::Malformed(Some("/".to_string())))
         );
         assert_eq!(
             parse_request(b"GET  HTTP/1.1\r\n\r\n"),
-            Err(ParseError::Malformed)
+            Err(ParseError::Malformed(Some(String::new())))
         );
         assert_eq!(
             parse_request(b"GET / HTTP/1.1\r\nBadHeader\r\n\r\n"),
-            Err(ParseError::Malformed)
+            Err(ParseError::Malformed(Some("/".to_string())))
         );
         assert_eq!(
             parse_request(b"GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"),
-            Err(ParseError::Malformed)
+            Err(ParseError::Malformed(Some("/".to_string())))
         );
         assert_eq!(
             parse_request(b"GET / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n"),
-            Err(ParseError::Oversized)
+            Err(ParseError::Oversized(Some("/".to_string())))
         );
         assert_eq!(
             parse_request(b"GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhel"),
@@ -2040,7 +2224,25 @@ mod tests {
         );
         assert_eq!(
             parse_request(b"GET / HTTP/1.1\r\nContent-Length: notanumber\r\n\r\n"),
-            Err(ParseError::Malformed)
+            Err(ParseError::Malformed(Some("/".to_string())))
+        );
+    }
+
+    #[test]
+    fn parse_errors_carry_the_request_target() {
+        assert_eq!(
+            parse_request(b"GET /api/queue HTTP/1.1\r\nContent-Length: 70000\r\n\r\n"),
+            Err(ParseError::Oversized(Some("/api/queue".to_string())))
+        );
+        assert_eq!(
+            parse_request(
+                b"GET /api/queue HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"
+            ),
+            Err(ParseError::Malformed(Some("/api/queue".to_string())))
+        );
+        assert_eq!(
+            parse_request(b"GET /api/queue HTTP/1.1\r\nContent-Length: notanumber\r\n\r\n"),
+            Err(ParseError::Malformed(Some("/api/queue".to_string())))
         );
     }
 
@@ -2096,7 +2298,7 @@ mod tests {
         let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
         raw.extend(std::iter::repeat_n(b'a', MAX_REQUEST_BYTES));
         let mut reader = raw.as_slice();
-        assert_eq!(read_request(&mut reader), Err(ParseError::Oversized));
+        assert_eq!(read_request(&mut reader), Err(ParseError::Oversized(None)));
     }
 
     #[test]
@@ -2156,7 +2358,8 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         };
-        let _server = spawn_ui_server(Arc::clone(&state), "127.0.0.1", port).unwrap();
+        let _server =
+            spawn_ui_server(Arc::clone(&state), "127.0.0.1", port, Config::default()).unwrap();
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -2174,6 +2377,116 @@ mod tests {
         assert!(response.contains("smoke"), "got: {response}");
         assert!(
             response.contains("Store-read snapshot as of"),
+            "got: {response}"
+        );
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+    }
+
+    #[test]
+    fn server_binds_ipv6_loopback() {
+        // The IPv6 half of the loopback smoke test: a `ui_bind`
+        // of `::1` binds as "[::1]:port", never "::1:port", which
+        // TcpListener::bind rejects outright.
+        let path = std::env::temp_dir().join(format!(
+            "freshcrab-webui-smoke-v6-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(
+                test_entry("smoke-v6", UpdateKind::Routine),
+                DedupChecks::none(),
+                &crate::dry_run::DryRun::new(false),
+            )
+            .unwrap();
+        let state = Arc::new(UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+        });
+        let port = {
+            let listener = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let _server = spawn_ui_server(Arc::clone(&state), "::1", port, Config::default()).unwrap();
+        let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "got: {response}"
+        );
+        assert!(response.contains("smoke-v6"), "got: {response}");
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+    }
+
+    #[test]
+    fn api_parse_errors_are_json_over_the_socket() {
+        // The OCR repro, end to end: a 413 for /api/* is JSON,
+        // and a 400 on a malformed /api/* request is JSON too.
+        let path = std::env::temp_dir().join(format!(
+            "freshcrab-webui-smoke-api-err-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let state = Arc::new(UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+        });
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let _server =
+            spawn_ui_server(Arc::clone(&state), "127.0.0.1", port, Config::default()).unwrap();
+        let request = |raw: &[u8]| -> String {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(raw).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let response = request(b"GET /api/queue HTTP/1.1\r\nContent-Length: 70000\r\n\r\n");
+        assert!(
+            response.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "got: {response}"
+        );
+        assert!(
+            response.contains("Content-Type: application/json\r\n"),
+            "got: {response}"
+        );
+        assert!(
+            response.contains("{\"error\":\"request too large\"}"),
+            "got: {response}"
+        );
+        let response =
+            request(b"GET /api/queue HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "got: {response}"
+        );
+        assert!(
+            response.contains("Content-Type: application/json\r\n"),
+            "got: {response}"
+        );
+        assert!(
+            response.contains("{\"error\":\"bad request\"}"),
             "got: {response}"
         );
         drop(state);
