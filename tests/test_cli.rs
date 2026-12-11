@@ -1801,3 +1801,57 @@ fn testing_under_live_does_not_warn() {
         "{stderr}"
     );
 }
+
+#[test]
+fn review_decide_invalid_decision_exits_one() {
+    // A store error in an operator action exits 1: the
+    // operator-action contract reserves exit 2 for usage errors,
+    // so an invalid decision string is a store failure, not a
+    // usage error. The decision is validated before the record
+    // lookup, so an empty store is enough to reach the act.
+    let dir = heartbeat_fixture("review-decide-invalid", "[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--review-decide", "api", "obs:42", "bogus"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("invalid human decision"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn record_verdict_invalid_role_exits_one() {
+    // Same contract as --review-decide: the role is validated
+    // before the record lookup, so an empty store reaches the act.
+    let dir = heartbeat_fixture("record-verdict-invalid", "[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args([
+            "record-verdict",
+            "api",
+            "obs:42",
+            "bogus",
+            "PASS",
+            "grader",
+            "--stamp-key",
+            "test-stamp",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("invalid verdict role"),
+        "stderr was: {stderr}"
+    );
+}
