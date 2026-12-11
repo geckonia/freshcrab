@@ -1802,24 +1802,49 @@ fn run_forward_evaluations(
     // return. Dry-run plans, never holds: in dry-run nothing
     // files, so the hold has nothing to withhold.
     if dry_run.live() && testing {
-        {
+        // A refused hold is not a held forward: `record_testing_held`
+        // refuses a record with no forward fingerprint — the hold
+        // would be unreleasable, no decision could approve it — so
+        // the candidate is escalated, naming the missing
+        // fingerprint, instead of counted held (R2-M1). A forward
+        // reported held that was never held would file unreviewed
+        // on the next live run, the R-H2 shape for the
+        // fingerprint-less record class.
+        let held: Vec<bool> = {
             let mut reviews = ReviewQueue::new(queue);
-            for candidate in &candidates {
-                reviews.record_testing_held(&candidate.instance, &candidate.reference, dry_run);
-            }
+            let held: Vec<bool> = candidates
+                .iter()
+                .map(|candidate| {
+                    reviews.record_testing_held(&candidate.instance, &candidate.reference, dry_run)
+                })
+                .collect();
             save_reviews(&mut reviews, dry_run)?;
-        }
-        for candidate in &candidates {
-            report.forwards_held += 1;
-            report.outcomes.push(SubmitterEntryOutcome {
-                package: candidate.package.clone(),
-                forge: ForgeKind::Obs.as_str().to_string(),
-                instance: candidate.instance.clone(),
-                outcome: "held".to_string(),
-                reason: "testing mode: forward held for human review".to_string(),
-                sr_id: None,
-                forward: true,
-            });
+            held
+        };
+        for (candidate, held) in candidates.iter().zip(held) {
+            if held {
+                report.forwards_held += 1;
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: candidate.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance.clone(),
+                    outcome: "held".to_string(),
+                    reason: "testing mode: forward held for human review".to_string(),
+                    sr_id: None,
+                    forward: true,
+                });
+            } else {
+                report.escalated += 1;
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: candidate.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance.clone(),
+                    outcome: "escalated".to_string(),
+                    reason: "testing mode: forward has no forward fingerprint, so the testing hold cannot be recorded; escalated for human review".to_string(),
+                    sr_id: None,
+                    forward: true,
+                });
+            }
         }
         eprintln!(
             "submitter: {} forward evaluation(s) held in testing mode",
@@ -5112,6 +5137,10 @@ mod tests {
         // retry untouched — the record is re-evaluated live.
         let mut record = forward_record();
         record.forward_verdict = Some("DUE".to_string());
+        // The hold needs a forward fingerprint: give the record a
+        // snapshot, or the hold is refused and the candidate is
+        // escalated instead (R2-M1).
+        record.signal_snapshot = Some(serde_json::json!({}));
         queue.reviews_mut().push(record);
         let mut gateway = forward_gateway();
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
@@ -5147,11 +5176,60 @@ mod tests {
         // with it instead of filing in testing mode.
         assert_eq!(record.status, "open");
         assert!(!record.self_filed);
+        // The hold landed on the record: the report and the record
+        // agree the forward is held.
+        assert!(record.testing_held);
         // The verdict and the retry survive the hold untouched:
         // stamping or deferring here would break the live run's
         // held-then-live path.
         assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
         assert!(record.submitter_retry_after.is_none());
+    }
+
+    #[test]
+    fn testing_run_escalates_forward_without_a_fingerprint() {
+        // R2-M1: a refused testing hold is not a held forward — a
+        // record with no forward fingerprint takes no hold, so the
+        // candidate is escalated, naming the missing fingerprint,
+        // instead of counted held and then filed unreviewed on the
+        // next live run.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_gateway();
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            true,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 0);
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.forwards_held, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(
+            report.outcomes[0].reason.contains("no forward fingerprint"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(report.outcomes[0].forward);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert!(!record.testing_held);
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
     }
 
     #[test]
