@@ -4941,7 +4941,9 @@ fn discover_on_with_vars(
 /// terminal (the poll upsert re-opens one the server lists again).
 /// Out-of-quicksearch alone does not retire here: the by-id read
 /// cannot tell whether the quicksearch still matches the bug, so
-/// that case stays with the sweep on complete polls. A bug the
+/// that case stays with the sweep on complete polls. The
+/// scope-retirement split across ingest, sweep, and this arm is
+/// stated once in `docs/review-queue.md` (Scope retirement). A bug the
 /// caller cannot see reads 404 under the poll's visibility (the
 /// same key), so it retires like any other absence.
 /// Returns `None` when bugwarden is not configured: the arm does
