@@ -176,6 +176,25 @@ impl StatusData {
             strip_newlines(&self.queue_path)
         )
     }
+
+    /// The single config-fallback warning, in the view: one wording
+    /// for every section that renders on the defaults when the
+    /// config cannot be read. `None` when the config loaded. The
+    /// ledger path the default budget comes from is named by the
+    /// budget section's header (or its ledger warning when no
+    /// section renders), so the warning itself carries no path.
+    /// The orphaned section is the named exception: it renders no
+    /// section at all on an unreadable config, and says so in its
+    /// own wording (see `orphaned_section`) — a wrong section is
+    /// worse than none.
+    pub(crate) fn config_warning(&self) -> Option<String> {
+        self.config_error.as_ref().map(|e| {
+            format!(
+                "config unreadable: {} (showing defaults)",
+                strip_newlines(e)
+            )
+        })
+    }
 }
 
 /// Render the live status view over all configured instances.
@@ -765,12 +784,7 @@ fn review_action_caps_section(data: &StatusData) -> String {
     // stderr (see `status_ignores_missing_config`) — the warning
     // in the view itself is the disclosure.
     let config = &data.config;
-    let config_warning = data.config_error.as_ref().map(|e| {
-        format!(
-            "config unreadable: {} (showing default caps)",
-            strip_newlines(e)
-        )
-    });
+    let config_warning = data.config_warning();
     let usage = today_action_usage(queue.reviews());
     let mut kinds = String::new();
     for (kind, name, day_cap) in [
@@ -886,10 +900,10 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
 /// config that cannot be read warns and the default (unlimited)
 /// budget shows, so a broken config never blocks the read-only
 /// view — but the caps shown are then the defaults, never the
-/// lab's tuned values, and the warning says so, naming the
-/// default ledger path the numbers come from (the review action
-/// caps section above carries the same config warning for the
-/// caps). The section is not scoped by `--packages`: the
+/// lab's tuned values, and the warning says so; the section header
+/// names the default ledger path the numbers come from (the review
+/// action caps section above carries the same config warning for
+/// the caps). The section is not scoped by `--packages`: the
 /// budget is one global control, not per package. The read never
 /// writes: a stale-month rollover stays in memory, so a status
 /// run never persists a ledger change.
@@ -897,16 +911,10 @@ fn budget_section(data: &StatusData) -> String {
     let mut out = String::new();
     // The ledger path the section reads comes from the loaded
     // config, or from the defaults when the config cannot be read
-    // — the warning names it either way, so the operator sees
-    // which file the default budget comes from.
+    // — the section header names it either way, so the operator
+    // sees which file the default budget comes from.
     let ledger_path = &data.ledger_path;
-    let config_warning = data.config_error.as_ref().map(|e| {
-        format!(
-            "config unreadable: {} (default budget from {})",
-            strip_newlines(e),
-            strip_newlines(&ledger_path.display().to_string())
-        )
-    });
+    let config_warning = data.config_warning();
     let Some(observer) = data.observer.as_ref() else {
         out.push_str(&format!(
             "warning: budget unreadable: {} (ledger-read from {})\n",
@@ -4249,11 +4257,8 @@ mod tests {
             "config warning missing; view was: {view}"
         );
         assert!(
-            view.contains(&format!(
-                "(default budget from {})",
-                budget_dir(&queue_path).join("budget.json").display()
-            )),
-            "default-budget path disclosure missing; view was: {view}"
+            view.contains("(showing defaults)"),
+            "unified fallback wording missing; view was: {view}"
         );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
     }
@@ -4283,11 +4288,8 @@ mod tests {
             "config warning missing; view was: {view}"
         );
         assert!(
-            view.contains(&format!(
-                "(default budget from {})",
-                budget_dir(&queue_path).join("budget.json").display()
-            )),
-            "default-budget path disclosure missing; view was: {view}"
+            view.contains("(showing defaults)"),
+            "unified fallback wording missing; view was: {view}"
         );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
     }
