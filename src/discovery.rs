@@ -103,9 +103,20 @@ pub enum LegOutcome {
 impl LegOutcome {
     /// True when the leg is proven complete: only `Known` counts.
     /// A truncated leg is unproven like an unknown one, but it is
-    /// not an UNKNOWN outcome — see `IsUnknown` in `crate::error`.
+    /// not an UNKNOWN outcome — see the UNKNOWN rule in
+    /// `crate::error`.
     pub fn is_known(&self) -> bool {
         matches!(self, LegOutcome::Known)
+    }
+
+    /// True when the leg is an UNKNOWN outcome: the search failed
+    /// and the leg proves nothing. The inherent twin of
+    /// `CheckOutcome::is_unknown` — the trait that used to answer
+    /// this for every domain is gone (its `CheckOutcome` impl was
+    /// unreachable: the inherent method always wins over a trait
+    /// method).
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, LegOutcome::Unknown(_))
     }
 }
 

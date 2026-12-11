@@ -17,17 +17,14 @@
 //! — reads the same way: fail closed. Unknown is never proven,
 //! never permitted, never complete, and nothing is filed on it.
 //! Each enum keeps its own Unknown variant (the reason it carries
-//! differs per domain), but whether a value IS unknown is answered
-//! once, by [`IsUnknown`], so a new surface (a web-UI item page, a
-//! Jira leaf) inherits the rule instead of re-deciding UNKNOWN vs
-//! error vs default at its own call site. The watcher's
+//! differs per domain) and answers whether a value IS unknown with
+//! its own inherent `is_unknown`, so a new surface (a web-UI item
+//! page, a Jira leaf) inherits the rule instead of re-deciding
+//! UNKNOWN vs error vs default at its own call site. The watcher's
 //! `Partial`/`Complete` fold is the same rule applied to packages:
 //! any loss reads Partial, never Complete.
 //!
 
-use crate::discovery::LegOutcome;
-use crate::forward::ForwardVerdict;
-use crate::gates::CheckOutcome;
 use crate::http::HttpError;
 use crate::queue::QueueError;
 use crate::review_queue::ReviewQueueError;
@@ -41,34 +38,6 @@ use geectl::error::GeectlError;
 impl From<QueueError> for ReviewQueueError {
     fn from(error: QueueError) -> Self {
         ReviewQueueError(error.0)
-    }
-}
-
-/// Whether a value is an UNKNOWN outcome: "cannot decide from the
-/// inputs". The fail-closed reading is the same for every domain:
-/// an unknown outcome never counts as proven, permitted, or
-/// complete. Callers match on this predicate instead of restating
-/// the rule per enum and per call site.
-pub trait IsUnknown {
-    /// True when the value is an UNKNOWN outcome.
-    fn is_unknown(&self) -> bool;
-}
-
-impl IsUnknown for CheckOutcome {
-    fn is_unknown(&self) -> bool {
-        matches!(self, CheckOutcome::Unknown { .. })
-    }
-}
-
-impl IsUnknown for LegOutcome {
-    fn is_unknown(&self) -> bool {
-        matches!(self, LegOutcome::Unknown(_))
-    }
-}
-
-impl IsUnknown for ForwardVerdict {
-    fn is_unknown(&self) -> bool {
-        matches!(self, ForwardVerdict::Unknown)
     }
 }
 
@@ -339,6 +308,9 @@ fn is_transient_server_error(e: &GeectlError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::LegOutcome;
+    use crate::forward::ForwardVerdict;
+    use crate::gates::CheckOutcome;
     use geectl::error::{ErrorKind as GeectlErrorKind, GeectlError};
 
     #[test]

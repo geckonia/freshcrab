@@ -139,6 +139,16 @@ impl ForwardVerdict {
         )
     }
 
+    /// True when the verdict is an UNKNOWN outcome: it cannot be
+    /// decided from its inputs, so nothing is filed on it. The
+    /// inherent twin of `CheckOutcome::is_unknown` — the trait
+    /// that used to answer this for every domain is gone (its
+    /// `CheckOutcome` impl was unreachable: the inherent method
+    /// always wins over a trait method).
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, ForwardVerdict::Unknown)
+    }
+
     /// True when the verdict is a blocking forward state: DUE is
     /// not reachable while one holds. Only DUE files a forward, so
     /// every other verdict blocks it — the predicate is the
