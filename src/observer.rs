@@ -1022,7 +1022,7 @@ impl Observer {
         self.maybe_rollover_at(today)?;
         self.prune_expired_reservations(now_unix());
         let estimate_micros = self.cost_of(model, estimate)?;
-        let (spent_tokens, spent_micros) = self.spent_in_current_month();
+        let (spent_tokens, spent_micros) = self.spent_in_current_month_at(today);
         let (reserved_tokens, reserved_micros) = self.reserved();
         let month_tokens = spent_tokens
             .saturating_add(reserved_tokens)
@@ -1954,6 +1954,47 @@ mod tests {
             .unwrap();
         let decision = observer.check_action_unit().unwrap();
         assert!(matches!(decision, BudgetDecision::BudgetExhausted { .. }));
+    }
+
+    #[test]
+    fn check_reads_month_spend_from_the_captured_today() {
+        // The budget check captures today once: the month spend it
+        // gates on is computed from that same today, so a
+        // month-boundary tick between the capture and the spend
+        // read cannot zero the month and grant an over-cap
+        // Proceed. The clock is pinned to the last day of the
+        // month with the month cap already spent, so the next
+        // midnight is a month boundary and the check must refuse.
+        let dir = tmpdir();
+        let _clock = PinnedToday::pin_at((2026, 1, 31));
+        let mut observer = observer_in(dir.path(), settings(100, 1_000_000_000));
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(observer.spent_in_current_month(), (100, 100));
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(decision, BudgetDecision::BudgetExhausted { .. }),
+            "expected BudgetExhausted at the month boundary, got {decision:?}"
+        );
     }
 
     #[test]
