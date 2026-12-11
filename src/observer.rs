@@ -865,6 +865,26 @@ impl Observer {
         Some(allowance.saturating_sub(spent.saturating_add(reserved)))
     }
 
+    /// Micro-dollars left in today's allowance: the daily allowance
+    /// minus spend today and live reservations. None when uncapped.
+    /// The handoff record carries this remainder beside the tokens
+    /// one, so the dispatcher can refuse a re-spawn that cannot fit
+    /// it — the money allowance binds first when the model is
+    /// expensive.
+    pub fn remaining_daily_micros(&self) -> Option<u64> {
+        self.remaining_daily_micros_at(today_utc())
+    }
+
+    /// The micro-dollars left in today's allowance for one captured
+    /// date: the single-date-read seam, as for
+    /// `daily_allowance_micros_at`.
+    fn remaining_daily_micros_at(&self, today: (u32, u32, u32)) -> Option<u64> {
+        let allowance = self.daily_allowance_micros_at(today)?;
+        let (_, spent) = self.spent_today_at(today);
+        let (_, reserved) = self.reserved();
+        Some(allowance.saturating_sub(spent.saturating_add(reserved)))
+    }
+
     /// Spend in the ledger's month: (raw tokens, micro-dollars),
     /// regardless of whether the ledger month is current. Private:
     /// production callers read the guarded
@@ -1497,6 +1517,58 @@ mod tests {
         uncapped.token_cap = None;
         let observer = observer_in(dir.path(), uncapped);
         assert_eq!(observer.remaining_daily_tokens(), None);
+    }
+
+    #[test]
+    fn remaining_daily_micros_counts_allowance_minus_spent_and_reserved() {
+        // The handoff record carries this remainder beside the
+        // tokens one, so the dispatcher can refuse a re-spawn
+        // whose money allowance is spent even when its tokens fit:
+        // the remainder is the daily allowance minus spend today
+        // and live reservations, and None when uncapped.
+        let dir = tmpdir();
+        let clock = PinnedToday::pin();
+        let mut s = settings(31_000, 31_000);
+        s.action_unit_model = "test-model".to_string();
+        s.action_unit_estimate_input_tokens = 20;
+        s.action_unit_estimate_output_tokens = 10;
+        let mut observer = observer_in(dir.path(), s);
+        let today = clock.today();
+        let allowance = observer.daily_allowance_micros_at(today).unwrap();
+        assert_eq!(observer.remaining_daily_micros_at(today), Some(allowance));
+        // A live reservation counts against the remainder: 20 in
+        // at 1 micro each + 10 out at 2 micros.
+        let BudgetDecision::Proceed(reservation) = observer.check_action_unit().unwrap() else {
+            panic!("expected a reservation");
+        };
+        assert_eq!(
+            observer.remaining_daily_micros_at(today),
+            Some(allowance - 40)
+        );
+        // Committing converts the hold into spend. Today's spend
+        // does not shrink today's allowance, so the remainder is
+        // the (unchanged) allowance minus spend today.
+        observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 20,
+                    output: 10,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today_at(today).1, 40);
+        assert_eq!(
+            observer.remaining_daily_micros_at(today),
+            Some(observer.daily_allowance_micros_at(today).unwrap() - 40)
+        );
+        // Uncapped: no allowance, no remainder.
+        let mut uncapped = settings(31_000, 31_000);
+        uncapped.money_cap_micros = None;
+        let observer = observer_in(dir.path(), uncapped);
+        assert_eq!(observer.remaining_daily_micros(), None);
     }
 
     #[test]

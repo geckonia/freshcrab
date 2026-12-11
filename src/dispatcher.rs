@@ -442,7 +442,12 @@ impl<'a> Dispatcher<'a> {
         let tokens = observer
             .as_ref()
             .and_then(|obs| obs.remaining_daily_tokens());
-        let handoff = handoff.with_tokens_remaining(tokens);
+        let micros = observer
+            .as_ref()
+            .and_then(|obs| obs.remaining_daily_micros());
+        let handoff = handoff
+            .with_tokens_remaining(tokens)
+            .with_micros_remaining(micros);
         if outage_evidence && handoff.kind == HandoffKind::Llm {
             outage_packages.insert(package.to_string());
             queue.note_llm_outage_package(package);
@@ -461,17 +466,18 @@ impl<'a> Dispatcher<'a> {
     ///   remaining allocation can fit a re-spawn;
     /// - a `Human` record is the human escalation, and an `Llm`
     ///   record whose attempts are spent, or whose remaining time in
-    ///   the item's window or remaining tokens in the day's
-    ///   allowance are zero, escalates the same way, with the record
-    ///   attached — a re-spawn that cannot fit the remaining
-    ///   allocation does not start (fail-closed, with the record
-    ///   intact for the human).
+    ///   the item's window or remaining tokens or micro-dollars in
+    ///   the day's allowance are zero, escalates the same way, with
+    ///   the record attached — a re-spawn that cannot fit the
+    ///   remaining allocation does not start (fail-closed, with the
+    ///   record intact for the human).
     ///
     /// The decision reads the record, never the live observer: the
-    /// tokens remainder is stamped on the record before routing (the
-    /// caller passes `remaining_daily_tokens`), and the time
-    /// remainder is the item-window remainder the record carries.
-    /// An uncapped allowance (`None` tokens) or an unmeasured time
+    /// tokens and micro-dollars remainders are stamped on the record
+    /// before routing (the caller passes `remaining_daily_tokens`
+    /// and `remaining_daily_micros`), and the time remainder is the
+    /// item-window remainder the record carries. An uncapped
+    /// allowance (`None` tokens or micros) or an unmeasured time
     /// remainder (`None`) refuses nothing — there is no allocation
     /// to exceed.
     fn route_handoff(
@@ -486,7 +492,8 @@ impl<'a> Dispatcher<'a> {
         let respawn = handoff.kind == HandoffKind::Llm
             && handoff.attempt <= self.config.handoff_max_respawns
             && handoff.time_remaining_secs != Some(0)
-            && handoff.tokens_remaining != Some(0);
+            && handoff.tokens_remaining != Some(0)
+            && handoff.micros_remaining != Some(0);
         if respawn {
             queue.record_stuck_handoff_for(package, instance, handoff, self.dry_run)?;
             report.stuck += 1;
@@ -7022,12 +7029,19 @@ mod tests {
     fn route_handoff_parks_llm_record_within_cap_and_budget() {
         // Direct routing: an LLM record on its first attempt parks
         // with its context; the same unknown on its second attempt,
-        // a spent time or token remainder, and a human record all
-        // escalate with the record attached.
+        // a spent time, token, or money remainder, and a human
+        // record all escalate with the record attached.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
-        for package in ["park", "capped", "no-time", "no-tokens", "human"] {
+        for package in [
+            "park",
+            "capped",
+            "no-time",
+            "no-tokens",
+            "no-money",
+            "human",
+        ] {
             queue
                 .add(
                     entry(package, UpdateKind::Routine),
@@ -7116,6 +7130,18 @@ mod tests {
         dispatcher
             .route_handoff(
                 &mut queue,
+                "no-money",
+                "",
+                "is this build failure mechanical?",
+                record(HandoffKind::Llm, 1, Some(3000))
+                    .with_tokens_remaining(Some(3000))
+                    .with_micros_remaining(Some(0)),
+                &mut report,
+            )
+            .unwrap();
+        dispatcher
+            .route_handoff(
+                &mut queue,
                 "human",
                 "",
                 "is this build failure mechanical?",
@@ -7124,8 +7150,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report.stuck, 1);
-        assert_eq!(report.escalated, 4);
-        assert_eq!(report.outcomes.len(), 5);
+        assert_eq!(report.escalated, 5);
+        assert_eq!(report.outcomes.len(), 6);
         assert_eq!(report.outcomes[0].outcome, "stuck");
         assert!(report.outcomes[1..]
             .iter()
@@ -7134,7 +7160,7 @@ mod tests {
         assert_eq!(parked.status, "pending");
         assert!(parked.lock.is_none());
         assert_eq!(parked.handoff.as_ref().unwrap().attempt, 1);
-        for package in ["capped", "no-time", "no-tokens", "human"] {
+        for package in ["capped", "no-time", "no-tokens", "no-money", "human"] {
             let found = queue.find(package).unwrap();
             assert_eq!(found.status, "escalated", "{package}");
             assert!(found.handoff.is_some(), "{package}");
