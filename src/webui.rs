@@ -459,7 +459,7 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
 }
 
 /// One connection: read the request, snapshot the queue, reload
-/// the config when the file changed (last-good on failure),
+/// the config when the file changed (defaults on failure),
 /// route, respond.
 fn handle_connection(
     stream: &mut TcpStream,
