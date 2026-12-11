@@ -1222,7 +1222,7 @@ fn render_dashboard(
             escape_html(&format_cycle_time(&row.updated_at)),
             escape_html(&age_text(&row.updated_at, now_unix())),
             escape_html(&lock_text(row)),
-            escape_html(&remaining_text(row.cooldown_remaining_secs)),
+            escape_html(&cooldown_text(row)),
             escape_html(&remaining_text(row.grace_remaining_secs)),
         ));
     }
@@ -1312,6 +1312,19 @@ fn remaining_text(remaining: Option<u64>) -> String {
     match remaining {
         Some(secs) => duration_text(secs),
         None => "—".to_string(),
+    }
+}
+
+/// The cooldown cell: "expired" once the cooldown lapsed (the
+/// operator must act), the remaining time while it runs, "—"
+/// when the row carries no cooldown at all. An expired cooldown
+/// must not render like no cooldown — the two states need
+/// opposite actions.
+fn cooldown_text(row: &QueueRow) -> String {
+    if row.cooldown_expired {
+        "expired".to_string()
+    } else {
+        remaining_text(row.cooldown_remaining_secs)
     }
 }
 
@@ -1993,6 +2006,17 @@ mod tests {
         assert_eq!(page_one.len(), 100);
         let (page_two, _) = paginate(rows, 2);
         assert_eq!(page_two.len(), 65);
+    }
+
+    #[test]
+    fn expired_cooldown_renders_expired_not_a_dash() {
+        // The canned snapshot's obs:4 record has a cooldown that
+        // lapsed a minute ago: its cooldown cell must say so, not
+        // render the same "—" as a row with no cooldown at all.
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let html = render_dashboard(&snapshot, &config, &ListQuery::default(), None);
+        assert!(html.contains("<td>expired</td>"), "got: {html}");
     }
 
     #[test]
