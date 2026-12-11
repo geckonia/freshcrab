@@ -3753,7 +3753,8 @@ mod tests {
         remote: Option<SocketAddr>,
         ui_token: Option<&str>,
     ) -> Response {
-        let panel = BudgetPanel::from_snapshots(&canned_budget(), snapshot, config, None);
+        let panel =
+            BudgetPanel::from_snapshots(&dashboard_for(snapshot, &canned_budget()), config, None);
         route(
             request,
             snapshot,

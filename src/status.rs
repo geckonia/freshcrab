@@ -665,18 +665,18 @@ pub(crate) fn held_filings(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &Pending
         .collect()
 }
 
-/// The testing-held forwards: review records whose forward the
-/// submitter held in a testing run (R-H2). The store-read
-/// predicate, shared by the status view and the web UI dashboard
-/// like `held_filings`: both render the same sections from the
-/// same data, so the filtering lives once, here. A terminal
-/// record is never held: the submitter files no terminal
-/// forward, so the view filters terminal like the other
-/// predicates.
+/// The withheld forwards: review records whose forward is
+/// withheld pending human review (R3b-M1) — held for testing
+/// review, or refused a hold for a missing fingerprint (see
+/// `ReviewRecord::forward_withheld`). The store-read predicate,
+/// read by the status view: the filtering lives once, here.
+/// A terminal record is never held: the submitter files no
+/// terminal forward, so the view filters terminal like the
+/// other predicates.
 pub(crate) fn held_forwards(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
     reviews
         .iter()
-        .filter(|record| record.testing_held && record.status != "terminal")
+        .filter(|record| record.forward_withheld() && record.status != "terminal")
         .collect()
 }
 
@@ -787,11 +787,12 @@ fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> Strin
     out
 }
 
-/// The held-forwards section: testing-held forwards the submitter
+/// The held-forwards section: withheld forwards the submitter
 /// held for human review, read from the queue store (never the
-/// forges). A held forward is a record whose `testing_held` mark
-/// is set; a filed forward clears the mark and leaves the section
-/// with it. The section renders whenever the store reads, with its
+/// forges). A held forward is a record whose forward is withheld
+/// (`forward_withheld` — held, or refused a hold for a missing
+/// fingerprint); a filed forward clears the mark and leaves the
+/// section with it. The section renders whenever the store reads, with its
 /// count, so an empty store reads as "none held" instead of a
 /// missing section. `--packages` scopes the rows to those packages
 /// by devel package name (see `held_forward_package`).
@@ -3573,6 +3574,60 @@ mod tests {
             view.contains(&format!(
                 "foo forward default obs:123 fingerprint {fingerprint} awaiting review"
             )),
+            "view was: {view}"
+        );
+        assert!(!view.contains("obs:124"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_forwards_section_lists_a_refusal_only_forward() {
+        // R3b-M1: a refusal-only record — hold refused for a
+        // missing fingerprint — is withheld too, so it lists in
+        // the held-forwards section. The row distinguishes it
+        // from a held forward: no fingerprint to decide on, so
+        // the fingerprint reads as a dash.
+        let path = missing_queue_path();
+        let mut store = Queue::open(&path).unwrap();
+        let mut records = ReviewQueue::new(&mut store);
+        let refused = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(crate::review_queue::ReviewBinding {
+                source_repository: "home:alice:branches:devel:languages:python".to_string(),
+                source_commit: Some("abc".to_string()),
+                target_repository: "devel:languages:python/foo".to_string(),
+                target_commit: Some("def".to_string()),
+            }),
+        );
+        records.upsert(refused);
+        records.upsert(ReviewRecord::new(
+            "obs:124", "default", "obs", "bump bar", "someone", None,
+        ));
+        records.record_testing_hold_refused("default", "obs:123", &live());
+        records.save(&live()).unwrap();
+        drop(records);
+        drop(store);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "== held forwards (store-read from {path}): 1 held"
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("foo forward default obs:123 fingerprint — awaiting review"),
             "view was: {view}"
         );
         assert!(!view.contains("obs:124"), "view was: {view}");
