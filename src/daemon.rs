@@ -63,7 +63,8 @@ use geectl::pull_request::PullRequestClient;
 
 /// What one cycle did: continue with the next cycle, pause (the
 /// kill switch is on — the loop sleeps and re-checks), or stop
-/// (the monthly budget is spent — the daemon finishes).
+/// (the monthly budget is spent, or the budget gate cannot be
+/// trusted — the daemon finishes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CycleOutcome {
     /// Run the next cycle after the poll interval.
@@ -1615,12 +1616,21 @@ fn cycle(
     }
     // The budget gate runs every cycle, not just at startup: a
     // config reload that flips `report_only` off must not go live
-    // with an unlimited budget. A failed gate pauses the cycle
-    // (like a throttled budget), it never acts.
+    // with an unlimited budget. A throttled budget skips the cycle
+    // (like a paused one), it never acts; a gate that cannot be
+    // trusted stops the daemon, like exhaustion.
     let live = dry_run.live() && !config.report_only;
     if let Err(e) = observer.require_finite_for_live(live) {
-        eprintln!("budget gate: {e}; skipping this cycle");
-        return (CycleOutcome::Continue, queue_clean);
+        // A budget gate that cannot be trusted stops the daemon,
+        // like exhaustion: skipping would spin skipped cycles
+        // forever on a degraded observer, one log line per cycle
+        // and no exit. The probe below has no transient error
+        // source — its only failures are a degraded or unreadable
+        // observer — so every gate failure stops.
+        return (
+            CycleOutcome::Stop(format!("budget gate failed: {e}")),
+            queue_clean,
+        );
     }
     match budget_headroom(observer) {
         Ok(BudgetDecision::Proceed(_)) => {}
@@ -1632,8 +1642,10 @@ fn cycle(
             return (CycleOutcome::Stop(reason), queue_clean);
         }
         Err(e) => {
-            eprintln!("budget check failed ({e}): skipping this cycle");
-            return (CycleOutcome::Continue, queue_clean);
+            return (
+                CycleOutcome::Stop(format!("budget check failed: {e}")),
+                queue_clean,
+            );
         }
     }
     // A failed poll or pipeline may have mutated the queue
@@ -1891,7 +1903,7 @@ pub fn run_daemon(
         match outcome {
             CycleOutcome::Continue | CycleOutcome::Paused => {}
             CycleOutcome::Stop(reason) => {
-                eprintln!("budget exhausted ({reason}): daemon finishing");
+                eprintln!("stopping ({reason}): daemon finishing");
                 return ExitCode::from(0);
             }
         }
@@ -2267,6 +2279,98 @@ mod tests {
         spend(&mut observer, 2000);
         let decision = budget_headroom(&mut observer).unwrap();
         assert!(matches!(decision, BudgetDecision::Throttled { .. }));
+    }
+
+    #[test]
+    fn cycle_stops_when_the_budget_gate_cannot_be_trusted() {
+        // A live cycle with an unlimited budget: the gate cannot
+        // be trusted, so the cycle stops the daemon instead of
+        // skipping forever — a degraded observer would otherwise
+        // spin skipped cycles with one log line each and no exit.
+        let dir = tempfile::TempDir::new().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let mut queue = Queue::open(queue_path).unwrap();
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000);
+        let config = load_config_text("report_only: false\n").unwrap();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let http = crate::http::UreqClient::new();
+        let fake = FakeHttpClient::new();
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry_run = live();
+        let watcher = Watcher::new(&fake, factory, None, &dry_run);
+        let credentials: Option<Credentials> = None;
+        let testing = Testing::new(false);
+        let (outcome, clean) = cycle(
+            &geectl_http,
+            &http,
+            &credentials,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            &mut observer,
+            queue_path,
+            "review-ruleset.json",
+            &dry_run,
+            &testing,
+            true,
+        );
+        assert!(
+            matches!(outcome, CycleOutcome::Stop(ref reason) if reason.contains("budget gate failed")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert!(clean);
+    }
+
+    #[test]
+    fn cycle_stops_when_the_budget_check_fails() {
+        // A degraded observer — its ledger save failed, so no
+        // check can be trusted — stops the daemon at the probe,
+        // like exhaustion, instead of skipping the cycle forever.
+        let dir = tempfile::TempDir::new().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let mut queue = Queue::open(queue_path).unwrap();
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000);
+        let ledger = dir.path().join("budget.json");
+        std::fs::remove_file(&ledger).unwrap();
+        std::fs::create_dir(&ledger).unwrap();
+        assert!(observer.save(&live()).is_err());
+        let mut config = load_config_text("report_only: false\n").unwrap();
+        config.observer = settings(300_000, 3_000_000_000);
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let http = crate::http::UreqClient::new();
+        let fake = FakeHttpClient::new();
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry_run = live();
+        let watcher = Watcher::new(&fake, factory, None, &dry_run);
+        let credentials: Option<Credentials> = None;
+        let testing = Testing::new(false);
+        let (outcome, clean) = cycle(
+            &geectl_http,
+            &http,
+            &credentials,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            &mut observer,
+            queue_path,
+            "review-ruleset.json",
+            &dry_run,
+            &testing,
+            true,
+        );
+        assert!(
+            matches!(outcome, CycleOutcome::Stop(ref reason) if reason.contains("budget check failed")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert!(clean);
     }
 
     #[test]
