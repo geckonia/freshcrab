@@ -4075,7 +4075,6 @@ impl Queue {
             decision,
             dry_run,
             |entry, decision| {
-                let is_approve = decision.decision.eq_ignore_ascii_case("approve");
                 entry.graduation_decision = Some(decision);
                 if is_approve {
                     entry.testing_graduated = true;
