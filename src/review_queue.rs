@@ -9442,13 +9442,16 @@ fn verify_canary(
 /// the server shows the action with the identity the acting arm
 /// recorded. An unresolvable acting identity never verifies a
 /// comment: the id alone is not proof the comment is ours. A
-/// failed read fails closed. A merged request
-/// verifies: the write landed and the item completed, so a merge
-/// never pauses the kind — even when a post-landing push moved
-/// the binding or the head past what the action recorded: the
-/// lifecycle is over, so the binding and the pinned head are
-/// stale by definition once the request leaves Open, and the
-/// presence checks below still read. A request withdrawn or
+/// failed read fails closed. A merged request verifies on the
+/// presence legs: the write landed and the item completed, so a
+/// merge never pauses those kinds — even when a post-landing
+/// push moved the binding or the head past what the action
+/// recorded: the lifecycle is over, so the binding and the
+/// pinned head are stale by definition once the request leaves
+/// Open, and the presence checks below still read. The
+/// follow-up leg re-proves landing from the diff instead, so a
+/// merged request whose diff still carries only the trivial fix
+/// stays paused as follow-up not landed. A request withdrawn or
 /// superseded verifies too: the write landed and the presence
 /// checks below still read. A declined request does not verify:
 /// the item was rejected, which is new review state since the
