@@ -377,6 +377,18 @@ pub struct Dispatcher<'a> {
     filing_alias: Option<String>,
 }
 
+/// What one skip records: the (forge, instance) pair the skip
+/// counts, the outcome row, and whether the outcome save runs.
+/// The pair is the skip's own, not necessarily the entry's: a
+/// down-forge skip counts the down instance the entry matched.
+struct Skip<'a> {
+    forge: &'a str,
+    instance: &'a str,
+    outcome: &'a str,
+    reason: String,
+    persist: bool,
+}
+
 impl<'a> Dispatcher<'a> {
     pub fn new(
         worker: &'a dyn WorkerRunner,
@@ -649,6 +661,40 @@ impl<'a> Dispatcher<'a> {
         // the batch, so no later flush exists to send the retries
         // (see `Queue::save_and_flush_last`).
         queue.save_and_flush_last(self.dry_run)
+    }
+
+    /// Skip an entry whose pending filing must not reach the
+    /// submitter: clear the filing, count the skip, push the
+    /// outcome — and record it, which persists the clear with the
+    /// outcome save. One helper for all six skip arms, so the
+    /// clear + count + outcome + save sequence cannot drift
+    /// between them. `persist` is false only for the down-forge
+    /// arm, which defers persistence to the cycle-end save: the
+    /// forge is down, so the entry is re-evaluated next cycle
+    /// anyway — the deferral is explicit here, never a silent
+    /// omission.
+    fn skip_entry(
+        &self,
+        queue: &mut Queue,
+        report: &mut DispatchReport,
+        entry: &QueueEntry,
+        skip: Skip<'_>,
+    ) -> Result<(), QueueError> {
+        queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
+        report.count_skipped(skip.forge, skip.instance);
+        report.outcomes.push(DispatchEntryOutcome {
+            package: entry.package.clone(),
+            forge: skip.forge.to_string(),
+            instance: skip.instance.to_string(),
+            outcome: skip.outcome.to_string(),
+            reason: skip.reason,
+            sr_id: None,
+            forward: false,
+        });
+        if skip.persist {
+            self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
+        }
+        Ok(())
     }
 
     /// Dispatch the pending queue entries. Returns the report. Each run
@@ -1097,21 +1143,20 @@ impl<'a> Dispatcher<'a> {
                 // the submitter re-checks filings after dispatch in
                 // this cycle - it must not see a stale filing for
                 // a forge that is down. The worker rebuilds it next
-                // cycle if the forge reads then. The clear only
-                // mutates in memory and lands with the cycle-end
-                // save, like the siblings' clears land with their
-                // outcome saves.
-                queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                report.count_skipped(forge.as_str(), &instance);
-                report.outcomes.push(DispatchEntryOutcome {
-                    package: entry.package.clone(),
-                    forge: forge.as_str().to_string(),
-                    instance: instance.clone(),
-                    outcome: "skipped".to_string(),
-                    reason,
-                    sr_id: None,
-                    forward: false,
-                });
+                // cycle if the forge reads then. Persistence is
+                // deferred to the cycle-end save (see `skip_entry`).
+                self.skip_entry(
+                    queue,
+                    &mut report,
+                    entry,
+                    Skip {
+                        forge: forge.as_str(),
+                        instance: &instance,
+                        outcome: "skipped",
+                        reason,
+                        persist: false,
+                    },
+                )?;
                 continue;
             }
             // Dispatch gate (issue #40, component 5): the
@@ -1169,27 +1214,22 @@ impl<'a> Dispatcher<'a> {
                     // stranded/landed legs, never the gate leg —
                     // so the filing must not reach
                     // it. The worker rebuilds it next cycle if the
-                    // gate reads then. The clear lands before the
-                    // outcome save below, so it persists with the
-                    // skipped outcome.
-                    queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        forge: ForgeKind::Obs.as_str().to_string(),
-                        instance: entry.instance.clone(),
-                        outcome: "skipped".to_string(),
-                        reason: format!(
-                            "dispatch gate failed for {}: {}",
-                            entry.package,
-                            strip_newlines(&e.to_string())
-                        ),
-                        sr_id: None,
-                        forward: false,
-                    });
-                    self.record_outcome(
+                    // gate reads then.
+                    self.skip_entry(
                         queue,
-                        report.outcomes.last().expect("outcome just pushed"),
+                        &mut report,
+                        entry,
+                        Skip {
+                            forge: ForgeKind::Obs.as_str(),
+                            instance: &entry.instance,
+                            outcome: "skipped",
+                            reason: format!(
+                                "dispatch gate failed for {}: {}",
+                                entry.package,
+                                strip_newlines(&e.to_string())
+                            ),
+                            persist: true,
+                        },
                     )?;
                     continue;
                 }
@@ -1223,22 +1263,17 @@ impl<'a> Dispatcher<'a> {
                     // stranded/landed legs, never the build leg, so
                     // the filing must not reach it — the worker
                     // rebuilds it next cycle if the gate passes then.
-                    // The clear lands before the outcome save below,
-                    // so it persists with the gated outcome.
-                    queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        forge: ForgeKind::Obs.as_str().to_string(),
-                        instance: entry.instance.clone(),
-                        outcome: "gated".to_string(),
-                        reason,
-                        sr_id: None,
-                        forward: false,
-                    });
-                    self.record_outcome(
+                    self.skip_entry(
                         queue,
-                        report.outcomes.last().expect("outcome just pushed"),
+                        &mut report,
+                        entry,
+                        Skip {
+                            forge: ForgeKind::Obs.as_str(),
+                            instance: &entry.instance,
+                            outcome: "gated",
+                            reason,
+                            persist: true,
+                        },
                     )?;
                     continue;
                 }
@@ -1317,27 +1352,22 @@ impl<'a> Dispatcher<'a> {
                     // pending filing was recorded before a leg the
                     // submitter never re-checks, so the filing must
                     // not reach it. The worker rebuilds it next
-                    // cycle if the build reads then. The clear lands
-                    // before the outcome save below, so it persists
-                    // with the skipped outcome.
-                    queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        forge: ForgeKind::Obs.as_str().to_string(),
-                        instance: entry.instance.clone(),
-                        outcome: "skipped".to_string(),
-                        reason: format!(
-                            "bounded wait: cannot read build results for {}: {}",
-                            strip_newlines(&entry.package),
-                            strip_newlines(&e.to_string())
-                        ),
-                        sr_id: None,
-                        forward: false,
-                    });
-                    self.record_outcome(
+                    // cycle if the build reads then.
+                    self.skip_entry(
                         queue,
-                        report.outcomes.last().expect("outcome just pushed"),
+                        &mut report,
+                        entry,
+                        Skip {
+                            forge: ForgeKind::Obs.as_str(),
+                            instance: &entry.instance,
+                            outcome: "skipped",
+                            reason: format!(
+                                "bounded wait: cannot read build results for {}: {}",
+                                strip_newlines(&entry.package),
+                                strip_newlines(&e.to_string())
+                            ),
+                            persist: true,
+                        },
                     )?;
                     continue;
                 }
@@ -1416,23 +1446,18 @@ impl<'a> Dispatcher<'a> {
                     // backoff and the stranded/landed legs, never
                     // the build leg, so the filing
                     // must not reach it — the worker rebuilds it
-                    // next cycle if the build goes green then. The
-                    // clear lands before the outcome save below, so
-                    // it persists with the waiting outcome.
-                    queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
-                    report.outcomes.push(DispatchEntryOutcome {
-                        package: entry.package.clone(),
-                        forge: ForgeKind::Obs.as_str().to_string(),
-                        instance: entry.instance.clone(),
-                        outcome: "waiting".to_string(),
-                        reason: format!("{}: {reason}", verdict.as_str()),
-                        sr_id: None,
-                        forward: false,
-                    });
-                    self.record_outcome(
+                    // next cycle if the build goes green then.
+                    self.skip_entry(
                         queue,
-                        report.outcomes.last().expect("outcome just pushed"),
+                        &mut report,
+                        entry,
+                        Skip {
+                            forge: ForgeKind::Obs.as_str(),
+                            instance: &entry.instance,
+                            outcome: "waiting",
+                            reason: format!("{}: {reason}", verdict.as_str()),
+                            persist: true,
+                        },
                     )?;
                     continue;
                 }
@@ -1498,21 +1523,19 @@ impl<'a> Dispatcher<'a> {
                 // filing on a locked entry predates the owner run
                 // and must not reach the submitter while the owner
                 // may file it too. The owner rebuilds the filing
-                // when its worker hands one over. The clear lands
-                // before the outcome save below, so it persists
-                // with the skipped outcome.
-                queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
-                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
-                report.outcomes.push(DispatchEntryOutcome {
-                    package: entry.package.clone(),
-                    forge: ForgeKind::Obs.as_str().to_string(),
-                    instance: entry.instance.clone(),
-                    outcome: "skipped".to_string(),
-                    reason: e.to_string(),
-                    sr_id: None,
-                    forward: false,
-                });
-                self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
+                // when its worker hands one over.
+                self.skip_entry(
+                    queue,
+                    &mut report,
+                    entry,
+                    Skip {
+                        forge: ForgeKind::Obs.as_str(),
+                        instance: &entry.instance,
+                        outcome: "skipped",
+                        reason: e.to_string(),
+                        persist: true,
+                    },
+                )?;
                 continue;
             }
             // The batch clone predates the lock: refresh the entry
@@ -2626,6 +2649,104 @@ mod tests {
             "a down-skipped entry keeps no pending filing for the submitter"
         );
         assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn skip_entry_clears_counts_and_records_or_defers() {
+        // The six skip arms share one helper: clear the filing,
+        // count the skip, push the outcome — and record it, which
+        // persists the clear with the outcome save. Only the
+        // down-forge arm defers persistence, explicitly.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let entry = queue.find("foo").unwrap().clone();
+        let mut report = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            held: 0,
+            cap_remaining: 20,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        // Persisted skip: the clear lands with the outcome save,
+        // so a decision is recorded for it.
+        dispatcher
+            .skip_entry(
+                &mut queue,
+                &mut report,
+                &entry,
+                Skip {
+                    forge: ForgeKind::Obs.as_str(),
+                    instance: &entry.instance,
+                    outcome: "skipped",
+                    reason: "gate failed".to_string(),
+                    persist: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "a skipped entry keeps no pending filing for the submitter"
+        );
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(queue.decisions().len(), 1);
+        // Deferred skip: the same clear, count, and outcome — but
+        // no decision, so no per-entry save ran.
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        dispatcher
+            .skip_entry(
+                &mut queue,
+                &mut report,
+                &entry,
+                Skip {
+                    forge: ForgeKind::Obs.as_str(),
+                    instance: &entry.instance,
+                    outcome: "skipped",
+                    reason: "forge down".to_string(),
+                    persist: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "a deferred skip still drops the filing in memory"
+        );
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(queue.decisions().len(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
