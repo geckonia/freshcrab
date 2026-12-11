@@ -322,9 +322,23 @@ pub fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
+// The injected test clock: while a test pins a date, `today_utc()`
+// returns it on this thread instead of reading the system clock, so
+// the test's reads and the code under test's reads cannot straddle
+// a midnight boundary. Test-only: production always reads the clock.
+#[cfg(test)]
+thread_local! {
+    static PINNED_TODAY: std::cell::Cell<Option<(u32, u32, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The current UTC date as (year, month, day), from the civil-from-days
 /// algorithm (Howard Hinnant's), in standard-library-only form.
 pub fn today_utc() -> (u32, u32, u32) {
+    #[cfg(test)]
+    if let Some(today) = PINNED_TODAY.with(|pinned| pinned.get()) {
+        return today;
+    }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1352,6 +1366,40 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
+    /// The injected clock for one test: pinning captures today once
+    /// and makes every `today_utc()` read on this thread — the
+    /// test's own reads and the code under test's — return that
+    /// date, so no midnight boundary can fall between them. The
+    /// pin lifts when the guard drops at the end of the test.
+    struct PinnedToday {
+        prev: Option<(u32, u32, u32)>,
+        today: (u32, u32, u32),
+    }
+
+    impl PinnedToday {
+        /// Pin the current date for this test.
+        fn pin() -> Self {
+            Self::pin_at(today_utc())
+        }
+
+        /// Pin one fixed date for this test, regardless of the
+        /// clock: the regression test for the injection itself.
+        fn pin_at(today: (u32, u32, u32)) -> Self {
+            let prev = PINNED_TODAY.with(|pinned| pinned.replace(Some(today)));
+            Self { prev, today }
+        }
+
+        fn today(&self) -> (u32, u32, u32) {
+            self.today
+        }
+    }
+
+    impl Drop for PinnedToday {
+        fn drop(&mut self) {
+            PINNED_TODAY.with(|pinned| pinned.set(self.prev));
+        }
+    }
+
     #[test]
     fn remaining_daily_tokens_counts_allowance_minus_spent_and_reserved() {
         // The handoff record carries this remainder, so the
@@ -1359,12 +1407,13 @@ mod tests {
         // remainder is the daily allowance minus spend today and
         // live reservations, and None when uncapped.
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let mut s = settings(31_000, u64::MAX);
         s.action_unit_model = "test-model".to_string();
         s.action_unit_estimate_input_tokens = 20;
         s.action_unit_estimate_output_tokens = 10;
         let mut observer = observer_in(dir.path(), s);
-        let today = today_utc();
+        let today = clock.today();
         let allowance = observer.daily_allowance_tokens_at(today).unwrap();
         assert_eq!(observer.remaining_daily_tokens_at(today), Some(allowance));
         // A live reservation counts against the remainder.
@@ -1469,7 +1518,8 @@ mod tests {
         // remainder, once in the gate — so the allowance
         // throttled early and could never be spent in full.)
         let dir = tmpdir();
-        let today = today_utc();
+        let clock = PinnedToday::pin();
+        let today = clock.today();
         let (year, month, day) = today;
         let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
         let allowance = observer.daily_allowance_tokens_at(today).unwrap();
@@ -1540,7 +1590,8 @@ mod tests {
         // path records spend without rolling over first), not last
         // month's spend.
         let dir = tmpdir();
-        let today = today_utc();
+        let clock = PinnedToday::pin();
+        let today = clock.today();
         let (year, month, day) = today;
         let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
         let dry = DryRun::new(false);
@@ -1585,8 +1636,9 @@ mod tests {
         // so its own capture and the snapshot cannot straddle
         // midnight either.
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
-        let today = today_utc();
+        let today = clock.today();
         let snapshot = observer.snapshot_at(today);
         assert_eq!(snapshot.month, month_key(today.0, today.1));
         assert_eq!(
@@ -1610,6 +1662,31 @@ mod tests {
                     .saturating_sub(observer.spent_today_at(today).0)
             )
         );
+    }
+
+    #[test]
+    fn pinned_clock_makes_live_paths_read_the_pinned_date() {
+        // The injection itself: with a fixed date pinned, a live
+        // path reads that date, not the clock — a record lands
+        // under the pinned day key even though the pinned date
+        // is not today.
+        let _clock = PinnedToday::pin_at((2026, 2, 15));
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(observer.spent_today_at((2026, 2, 15)).0, 10);
+        assert!(observer.ledger.days.contains_key(&day_key(2026, 2, 15)));
     }
 
     #[test]
@@ -1963,11 +2040,12 @@ mod tests {
     #[test]
     fn month_rollover_is_persisted_on_load() {
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let queue = dir.path().join("queue.json");
         let settings = settings(300_000, 3_000_000_000);
         let dry = DryRun::new(false);
         // A ledger from last month, with spend in it.
-        let (year, month, _) = today_utc();
+        let (year, month, _) = clock.today();
         let (last_year, last_month) = if month == 1 {
             (year - 1, 12)
         } else {
@@ -1996,6 +2074,7 @@ mod tests {
     #[test]
     fn live_check_rolls_over_a_stale_month() {
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let mut observer = observer_in(dir.path(), settings(100, 1_000_000_000));
         let dry = DryRun::new(false);
         // Spend the whole month cap, then move the ledger back a
@@ -2013,7 +2092,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observer.spent_this_month(), (100, 100));
-        let (year, month, _) = today_utc();
+        let (year, month, _) = clock.today();
         let (prev_year, prev_month) = if month == 1 {
             (year - 1, 12)
         } else {
@@ -2150,6 +2229,7 @@ mod tests {
     #[test]
     fn commit_changes_nothing_when_accounting_fails_after_rollover() {
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
         let dry = DryRun::new(false);
         // Spend in the current month first, so the ledger has days
@@ -2181,7 +2261,7 @@ mod tests {
         // Move the ledger back a month and plant an expired hold:
         // the commit's rollover would clear the days and the prune
         // would drop the hold, so a failed commit must restore both.
-        let (year, month, _) = today_utc();
+        let (year, month, _) = clock.today();
         let (prev_year, prev_month) = if month == 1 {
             (year - 1, 12)
         } else {
@@ -2866,6 +2946,7 @@ mod tests {
     #[test]
     fn per_client_spend_with_per_model_pricing() {
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let mut prices = BTreeMap::new();
         prices.insert(
             "cheap".to_string(),
@@ -2918,7 +2999,7 @@ mod tests {
         assert_eq!(dear, 15_000_000);
         assert_eq!(observer.spent_today(), (2_000_000, 15_100_000));
         // The ledger keeps the clients apart.
-        let (year, month, day) = today_utc();
+        let (year, month, day) = clock.today();
         let day_spend = observer
             .ledger
             .days
@@ -2982,6 +3063,7 @@ mod tests {
         // record: the carry lives on the ledger, not on a day's
         // entry, so it is not dropped with the old day.
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let queue = dir.path().join("queue.json");
         let mut prices = BTreeMap::new();
         prices.insert(
@@ -3003,7 +3085,7 @@ mod tests {
         let dry = DryRun::new(false);
         // A ledger whose carry predates today: half a micro-dollar
         // left over from an earlier day's records, no entry today.
-        let (year, month, _) = today_utc();
+        let (year, month, _) = clock.today();
         let ledger = serde_json::json!({
             "version": BUDGET_LEDGER_VERSION,
             "month": month_key(year, month),
@@ -3126,6 +3208,7 @@ mod tests {
         // observer holds — all through the live-path methods, so
         // the view and the gate can never disagree about "spent".
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let dry = DryRun::new(false);
         let mut settings = settings(10_000_000, 50_000_000);
         settings.action_unit_model = "test-model".to_string();
@@ -3148,7 +3231,7 @@ mod tests {
                 &dry,
             )
             .unwrap();
-        let today = today_utc();
+        let today = clock.today();
         let snapshot = observer.snapshot_at(today);
         let (year, month, _) = today;
         assert_eq!(snapshot.month, month_key(year, month));
@@ -3178,9 +3261,10 @@ mod tests {
         // disk keeps the stale month after a read-only load, and
         // the in-memory observer still reads the current month.
         let dir = tmpdir();
+        let clock = PinnedToday::pin();
         let queue = dir.path().join("queue.json");
         let settings = settings(100, 1_000_000_000);
-        let (year, month, _) = today_utc();
+        let (year, month, _) = clock.today();
         let (past_year, past_month) = if month == 1 {
             (year - 1, 12)
         } else {
