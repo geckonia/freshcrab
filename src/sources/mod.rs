@@ -400,9 +400,7 @@ fn normalize_host(
     let host = host.trim();
     let host = host.to_lowercase();
     let host = host.strip_prefix("https://").unwrap_or(host.as_str());
-    let host = host.trim_end_matches('/');
-    let host = host.strip_suffix(api_suffix).unwrap_or(host);
-    let host = host.trim_end_matches('/');
+    let host = crate::url::strip_api_suffix(host, api_suffix);
     if host.is_empty() || cloud_names.contains(&host) {
         default_host.to_string()
     } else {
