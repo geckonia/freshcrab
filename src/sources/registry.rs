@@ -646,7 +646,9 @@ pub fn build_registry<'a>(
                         .flatten(),
                 )),
             ),
-            ForgeKind::Jira => sources.push(Box::new(JiraSource::with_instance(&entry.instance))),
+            ForgeKind::Jira => {
+                sources.push(Box::new(JiraSource::with_instance(http, &entry.instance)))
+            }
         }
     }
     SourceRegistry { sources }

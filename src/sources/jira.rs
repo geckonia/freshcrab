@@ -1,94 +1,1079 @@
-//! The Jira source: registered, inert.
+//! The Jira source: Jira Cloud issues polled into the queue, like
+//! a forge.
 //!
-//! The source interface is built — the registry knows Jira, the
-//! poll report names it, and the queue key shape is fixed
-//! (`jira:<instance>:<key>`, see [`crate::sources::jira_handle`])
-//! — but the poll is not built yet, so the source stays inert.
-//! The client route is decided (gap 4): direct REST over the
-//! shared `HttpClient` against `GET/POST /rest/api/3/search/jql`,
-//! Basic auth via `get_auth` — no client crate, and jirakeep is
-//! not the source. When the poll lands (gap 4 leaf 2), this type
-//! gains the poll and reads through it; until then it reports
-//! NotConfigured with the reason why.
+//! Jira Cloud is not geectl-covered, so this source reads it
+//! directly over the shared HTTP client, following the collectors'
+//! pattern (`src/http.rs`): a GET on the live search endpoint
+//! (`GET /rest/api/3/search/jql`), Basic auth with the
+//! service-account email plus API token. The legacy search
+//! endpoint (`GET /rest/api/3/search`) returns 410 Gone on Cloud,
+//! so the poll never calls it.
+//!
+//! Selection (gap 4): an issue becomes a queue item when it
+//! matches the operator's base JQL fragment (`jira_search`) and
+//! the three invariant clauses the source appends — `project IN`
+//! the configured projects, `statusCategory != Done`, `assignee IN`
+//! the configured accountIds — and falls within the scope the
+//! daemon core passes. The JQL shape is defined once in
+//! [`crate::config::build_jira_jql`]; this source only executes
+//! it. Assignee-only: unassigned issues do not enter, and every
+//! matching issue enters the queue for overview and triage. No
+//! severity, priority, or keyword selection — the queue does not
+//! triage by them.
+//!
+//! The poll requests exactly the fields a queue item carries
+//! (`key,summary,status,assignee,reporter,project,issuetype`):
+//! the endpoint defaults to `fields=id`, so a poll that forgot
+//! the field list would read nothing but ids. Pagination is
+//! token-based (`nextPageToken`, `isLast`); there is no `total`
+//! and no `startAt`.
+//!
+//! The credential travels in the `Authorization` header, never in
+//! the URL and never in an error. Error mapping: 401/403 is a
+//! rejected credential, 429 a rate limit, 404 a missing search
+//! endpoint (wrong deployment or wrong base URL), 400 a rejected
+//! JQL — all as fixed strings, never the forge's text.
 
+use crate::config::build_jira_jql;
+use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, PollPage, PollScope, SourceError, SourceHealth,
+    jira_handle, map_keyed_error, parse_failure_description, ForgeDescription, ForgeKind,
+    ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
+    MAX_POLL_PAGES, POLL_LIMIT,
 };
+use serde::Deserialize;
 
-/// The Jira source. Inert until the poll lands (gap 4 leaf 2).
-pub struct JiraSource {
-    /// The configured instance label, as the registry passes it.
-    instance: String,
+/// The Jira Cloud search path: the only live search on Cloud.
+/// The legacy `/rest/api/3/search` returns 410 Gone.
+const SEARCH_JQL_PATH: &str = "/rest/api/3/search/jql";
+
+/// The Jira fields one poll requests: the fields a queue item
+/// carries — the identity, the title, the state, the reporter, the
+/// assignee, and the project routing hint — plus `issuetype`, whose
+/// value the poll does not carry (the kind is always
+/// `ItemKind::Bug`; the operator's base JQL is what narrows on
+/// issuetype). `priority`, `labels`, and custom fields stay unread
+/// — the queue does not triage by them.
+const INCLUDE_FIELDS: &str = "key,summary,status,assignee,reporter,project,issuetype";
+
+/// The open rule, as a status category key: the client-side
+/// backstop drops any row whose status category key is this. The
+/// JQL spells the category by name (`statusCategory != Done`); the
+/// response carries the key (`done`).
+const DONE_CATEGORY_KEY: &str = "done";
+
+/// Percent-encode a query value (RFC 3986 unreserved set kept
+/// bare). The standard library has no URL encoder; the JQL is
+/// user input through the config, so it is encoded rather than
+/// interpolated raw.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
-impl JiraSource {
-    /// The inert Jira source for the default (`jira`) instance.
-    pub fn new() -> Self {
-        Self::with_instance("jira")
+/// The search URL for `jql`, without credentials: the credentials
+/// travel in the `Authorization` header, so this URL is safe to
+/// record in tests. The first page omits `nextPageToken`, so a
+/// single-page poll requests exactly the URL the search builds.
+/// `maxResults` is the poll limit: the endpoint caps at 100 per
+/// page, which bounds the default limit to one page in the common
+/// case.
+fn search_url(base_url: &str, jql: &str, next_page_token: Option<&str>) -> String {
+    let mut url = format!(
+        "{base_url}{SEARCH_JQL_PATH}?jql={}&fields={INCLUDE_FIELDS}&maxResults={POLL_LIMIT}",
+        percent_encode(jql)
+    );
+    if let Some(token) = next_page_token {
+        url.push_str(&format!("&nextPageToken={}", percent_encode(token)));
     }
+    url
+}
 
-    /// The inert Jira source for `instance`, the configured
-    /// instance label — the same shape GitHub and GitLab use with
-    /// `InertSource::with_instance`.
-    pub fn with_instance(instance: &str) -> Self {
+/// One issue from the search answer. Unknown fields are ignored;
+/// the answer shape is Jira's, not freshcrab's.
+#[derive(Debug, Clone, Deserialize)]
+struct JiraIssue {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    fields: JiraIssueFields,
+}
+
+/// The fields one search page reads for an issue. Every field
+/// defaults: the endpoint returns only the requested fields, and
+/// a row that carries none of them is dropped by the backstops,
+/// never read as an item with invented values.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct JiraIssueFields {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    status: JiraStatus,
+    #[serde(default)]
+    assignee: Option<JiraUser>,
+    #[serde(default)]
+    reporter: Option<JiraUser>,
+    #[serde(default)]
+    project: JiraProject,
+}
+
+/// A Jira status: the name is the forge-native spelling the queue
+/// item carries; the category key is what the open backstop reads.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct JiraStatus {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "statusCategory")]
+    status_category: JiraStatusCategory,
+}
+
+/// A Jira status category: only the key is read. The key spells
+/// the category lowercase (`done`); the JQL spells it by name
+/// (`Done`).
+#[derive(Debug, Clone, Default, Deserialize)]
+struct JiraStatusCategory {
+    #[serde(default)]
+    key: String,
+}
+
+/// A Jira user: the accountId is the stable identity the poll
+/// selects on; the display name is display-only, never an
+/// identity.
+#[derive(Debug, Clone, Deserialize)]
+struct JiraUser {
+    #[serde(default, rename = "accountId")]
+    account_id: String,
+    #[serde(default, rename = "displayName")]
+    display_name: String,
+}
+
+/// A Jira project: only the key is read — it is the item's target
+/// and the scope admission key.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct JiraProject {
+    #[serde(default)]
+    key: String,
+}
+
+/// The search answer: the issues found, and whether more pages
+/// follow. `issues` is required: a response without it is
+/// malformed (fail loudly), never an empty list. `isLast` defaults
+/// to false, so a response that omits it is read as "more may
+/// exist" — and a page with no token to follow is truncated, never
+/// re-fetched.
+#[derive(Debug, Clone, Deserialize)]
+struct JiraSearchResponse {
+    issues: Vec<JiraIssue>,
+    #[serde(default, rename = "isLast")]
+    is_last: bool,
+    #[serde(default, rename = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
+/// The Jira source: polls Jira Cloud for issues into the queue.
+pub struct JiraSource<'a> {
+    http: &'a dyn HttpClient,
+    /// The configured instance label, as the registry passes it.
+    instance: String,
+    /// The Jira Cloud instance base URL (`jira_base_url`), e.g.
+    /// `https://<site>.atlassian.net`.
+    base_url: String,
+    /// The base JQL fragment (`jira_search`).
+    search: String,
+    /// The project keys the poll selects for (`jira_projects`).
+    projects: Vec<String>,
+    /// The accountIds the poll selects for (`jira_assignees`).
+    assignees: Vec<String>,
+    /// The Basic-auth credential (`JIRA_USER` + `JIRA_TOKEN`),
+    /// when configured. Held, never logged; sent only as the
+    /// `Authorization` header.
+    credentials: Option<(String, String)>,
+}
+
+impl<'a> JiraSource<'a> {
+    /// A Jira source polling `base_url` with `search` (the
+    /// configured `jira_search` base fragment) for issues in one
+    /// of `projects` (the configured `jira_projects` keys)
+    /// assigned to one of `assignees` (the configured
+    /// `jira_assignees` accountIds). `credentials` is the
+    /// (`JIRA_USER`, `JIRA_TOKEN`) pair when both are configured
+    /// (None otherwise); the caller reads them from the
+    /// environment or a mounted secret, never from the repo.
+    /// `instance` is the configured instance label, as the
+    /// registry passes it — the label the queue key names.
+    pub fn new(
+        http: &'a dyn HttpClient,
+        instance: &str,
+        base_url: &str,
+        search: &str,
+        projects: &[String],
+        assignees: &[String],
+        credentials: Option<(String, String)>,
+    ) -> Self {
         JiraSource {
+            http,
             instance: instance.to_string(),
+            base_url: base_url.to_string(),
+            search: search.to_string(),
+            projects: projects.to_vec(),
+            assignees: assignees.to_vec(),
+            credentials,
         }
     }
 
-    /// Why the source polls nothing.
-    fn reason() -> String {
-        "the Jira poll is not built yet (gap 4 leaf 2); the Jira source stays inert until it lands"
-            .to_string()
+    /// The Jira source for `instance`, with nothing configured:
+    /// it reports NotConfigured until the selection and the
+    /// credential land. The registry registers this shape until
+    /// the wiring leaf constructs the live source (gap 4 leaf 3).
+    pub fn with_instance(http: &'a dyn HttpClient, instance: &str) -> Self {
+        JiraSource {
+            http,
+            instance: instance.to_string(),
+            base_url: String::new(),
+            search: String::new(),
+            projects: Vec::new(),
+            assignees: Vec::new(),
+            credentials: None,
+        }
+    }
+
+    /// True when the source is configured to poll: a non-empty
+    /// base fragment, at least one project, at least one assignee
+    /// accountId, a non-empty base URL, and a credential. A
+    /// selection without any one of these polls nothing.
+    pub fn is_configured(&self) -> bool {
+        self.missing_reason().is_none()
+    }
+
+    /// The first missing piece, as the reason `health()` and
+    /// `poll()` report — or None when the source is configured.
+    /// Checked in config order (search, projects, assignees,
+    /// base URL) with the credential last: the instance is config,
+    /// the credential is environment.
+    fn missing_reason(&self) -> Option<String> {
+        if self.search.trim().is_empty() {
+            Some("no jira_search configured".to_string())
+        } else if self.projects.is_empty() {
+            Some("no jira_projects configured".to_string())
+        } else if self.assignees.is_empty() {
+            Some("no jira_assignees configured".to_string())
+        } else if self.base_url.trim().is_empty() {
+            Some("no jira_base_url configured".to_string())
+        } else if self.credentials.is_none() {
+            Some("no Jira credentials configured (JIRA_USER + JIRA_TOKEN)".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// One page of the search answer: the issues after
+    /// `next_page_token` (None for the first page), at most
+    /// `POLL_LIMIT` of them. A request failure is a down forge
+    /// and a malformed page a wrong response, as in the poll —
+    /// except a 400, which is the server rejecting the JQL: a
+    /// wrong response, loud, so a broken base fragment is a
+    /// config error, not a per-cycle skip.
+    fn fetch_page(
+        &self,
+        jql: &str,
+        next_page_token: Option<&str>,
+        username: &str,
+        token: &str,
+    ) -> Result<JiraSearchResponse, SourceError> {
+        let url = search_url(&self.base_url, jql, next_page_token);
+        let body = self
+            .http
+            .get_auth(&url, username, token)
+            .map_err(|error| match error {
+                HttpError::NotFound(_) => {
+                    SourceError::Down("jira search endpoint not found".to_string())
+                }
+                HttpError::BadRequest(_) => {
+                    SourceError::WrongResponse("jira rejected the JQL".to_string())
+                }
+                error => map_keyed_error(
+                    error,
+                    "jira rate limit reached",
+                    "jira rejected the credentials",
+                    "jira request failed",
+                ),
+            })?;
+        serde_json::from_str(&body).map_err(|e| {
+            // A malformed response bails with a wrong-response error
+            // carrying only a fixed description of the parse failure:
+            // the error's own text is never carried, because a serde
+            // data error quotes the offending value, which is the
+            // forge's own text and the WrongResponse contract
+            // forbids it. The kind is kept (syntax vs data vs
+            // truncated) so the failure stays diagnosable without
+            // quoting anything the forge sent.
+            SourceError::WrongResponse(parse_failure_description(&e, "jira search response"))
+        })
     }
 }
 
-impl Default for JiraSource {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ForgeSource for JiraSource {
+impl ForgeSource for JiraSource<'_> {
     fn kind(&self) -> ForgeKind {
         ForgeKind::Jira
     }
 
     fn describe(&self) -> ForgeDescription {
+        let label = if self.base_url.is_empty() {
+            "jira (not configured)".to_string()
+        } else {
+            format!("jira ({})", self.base_url)
+        };
         ForgeDescription {
             kind: ForgeKind::Jira,
             instance: self.instance.clone(),
-            label: "jira (not configured)".to_string(),
+            label,
         }
     }
 
     fn health(&self) -> SourceHealth {
-        SourceHealth::NotConfigured {
-            reason: Self::reason(),
+        match self.missing_reason() {
+            Some(reason) => SourceHealth::NotConfigured { reason },
+            None => SourceHealth::Up,
         }
     }
 
-    fn poll(&self, _scope: &PollScope) -> Result<PollPage, SourceError> {
-        Err(SourceError::NotConfigured(Self::reason()))
+    fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        if let Some(reason) = self.missing_reason() {
+            return Err(SourceError::NotConfigured(reason));
+        }
+        // The gate above guarantees a credential is present.
+        let (username, token) = self
+            .credentials
+            .as_ref()
+            .expect("configured Jira credentials");
+        let jql = build_jira_jql(&self.search, &self.projects, &self.assignees);
+        // The poll takes at most the limit's worth of in-scope
+        // items and reports truncated when more arrive, so a count
+        // of exactly the limit is a complete list, never a silent
+        // truncation. Pages are fetched until the limit's worth of
+        // in-scope items is found or the server is exhausted: the
+        // assignee filter runs server-side (the JQL carries
+        // `assignee IN`), so pages arrive dense in matches, and
+        // the scope filter runs client-side before the truncation
+        // count, so in-scope items past the first window are found
+        // instead of hidden by it. The sweep is capped at
+        // MAX_POLL_PAGES pages: a narrow scope over a huge result
+        // set must not turn one poll into an unbounded sweep, and
+        // hitting the cap reports truncated (more may exist).
+        // `isLast` is the completeness signal, so no limit+1 probe
+        // is needed: a full page with `isLast` true is complete.
+        let limit = scope
+            .limit
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
+            .unwrap_or(POLL_LIMIT);
+        let mut items: Vec<SourceItem> = Vec::new();
+        let mut truncated = false;
+        let mut next_page_token: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let page = self.fetch_page(&jql, next_page_token.as_deref(), username, token)?;
+            pages += 1;
+            for issue in page.issues {
+                let JiraIssue { key, fields } = issue;
+                // An issue with no key or no project names no
+                // target: it cannot be keyed or scoped, so the poll
+                // cannot enumerate identities completely — it
+                // reports truncated, and the row is dropped before
+                // counting toward the limit, so an unkeyable row
+                // never consumes a slot a keyable row needs.
+                // Before the scope filter, so a named scope that
+                // cannot admit an empty target still blocks the
+                // sweep. Mirrors the Bugzilla poll's unkeyable-row
+                // handling.
+                if key.is_empty() || fields.project.key.is_empty() {
+                    truncated = true;
+                    continue;
+                }
+                if !scope.admits(&fields.project.key) {
+                    continue;
+                }
+                // Assignee-only (gap 4): only issues assigned to
+                // a configured accountId enter the queue.
+                // Unassigned issues carry a null `assignee` and
+                // never match; the match is exact — a Jira
+                // accountId is an opaque identifier, not a login
+                // to fold.
+                let assigned = match &fields.assignee {
+                    Some(user) => self
+                        .assignees
+                        .iter()
+                        .any(|assignee| assignee == &user.account_id),
+                    None => false,
+                };
+                if !assigned {
+                    continue;
+                }
+                // Status backstop (gap 4): only issues whose
+                // status category key is not `done` enter the
+                // queue. The JQL already asks the server for
+                // `statusCategory != Done`, but a server that
+                // ignored it must not admit a done issue — the
+                // check reads the category *key*, never the status
+                // name, which is workflow-defined per project.
+                // Dropped before counting, so a dropped issue
+                // never consumes a limit slot.
+                if fields.status.status_category.key == DONE_CATEGORY_KEY {
+                    continue;
+                }
+                // Project backstop (gap 4): only issues in a
+                // configured project enter the queue. The JQL
+                // already asks the server for `project IN`, but a
+                // server that ignored it must not admit an issue
+                // from a project the operator never listed.
+                if !self.projects.contains(&fields.project.key) {
+                    continue;
+                }
+                items.push(SourceItem {
+                    handle: jira_handle(&self.instance, &key),
+                    forge: ForgeKind::Jira,
+                    instance: self.instance.clone(),
+                    title: fields.summary,
+                    author: fields
+                        .reporter
+                        .as_ref()
+                        .map(|user| user.display_name.clone())
+                        .unwrap_or_default(),
+                    kind: ItemKind::Bug,
+                    status: fields.status.name,
+                    target: fields.project.key,
+                    assignees: Vec::new(),
+                    asked_reviewers: Vec::new(),
+                    asked_teams: Vec::new(),
+                });
+            }
+            if items.len() > limit as usize {
+                truncated = true;
+                break;
+            }
+            if page.is_last {
+                break;
+            }
+            // The server says more exist.
+            if items.len() >= limit as usize {
+                // The limit is reached and the server has more:
+                // the list is truncated, and fetching another page
+                // cannot add a slot.
+                truncated = true;
+                break;
+            }
+            if pages >= MAX_POLL_PAGES {
+                truncated = true;
+                break;
+            }
+            match page.next_page_token {
+                Some(token) => next_page_token = Some(token),
+                None => {
+                    // `isLast` is false but no token follows: the
+                    // server claims more results it gives no way
+                    // to reach. Truncated, never re-fetched: the
+                    // same request would answer the same page.
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        items.truncate(limit as usize);
+        Ok(PollPage { items, truncated })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::FakeHttpClient;
+
+    /// The accountId the fixtures assign issues to.
+    fn account() -> &'static str {
+        "557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0"
+    }
+
+    fn base_url() -> &'static str {
+        "https://example.atlassian.net"
+    }
+
+    fn search() -> &'static str {
+        "issuetype = Bug"
+    }
+
+    fn projects() -> Vec<String> {
+        vec!["FACTORY".to_string()]
+    }
+
+    fn assignees() -> Vec<String> {
+        vec![account().to_string()]
+    }
+
+    fn credentials() -> Option<(String, String)> {
+        Some(("jira@example.com".to_string(), "api-token".to_string()))
+    }
+
+    fn configured_source(http: &FakeHttpClient) -> JiraSource<'_> {
+        JiraSource::new(
+            http,
+            "jira",
+            base_url(),
+            search(),
+            &projects(),
+            &assignees(),
+            credentials(),
+        )
+    }
+
+    /// The URL the configured source requests, from the one shared
+    /// JQL definition: a poll that rebuilt the shape would request
+    /// a different URL and fail here.
+    fn expected_url(next_page_token: Option<&str>) -> String {
+        search_url(
+            base_url(),
+            &build_jira_jql(search(), &projects(), &assignees()),
+            next_page_token,
+        )
+    }
+
+    /// One issue in the search answer: `assignee` None is the
+    /// unassigned shape (null in the response).
+    fn issue(
+        key: &str,
+        status_name: &str,
+        category_key: &str,
+        assignee: Option<&str>,
+        project: &str,
+    ) -> serde_json::Value {
+        let mut fields = serde_json::json!({
+            "summary": format!("summary of {key}"),
+            "status": {"name": status_name, "statusCategory": {"key": category_key}},
+            "reporter": {"accountId": "reporter-id", "displayName": "Rex Porter"},
+            "project": {"key": project},
+            "issuetype": {"name": "Bug"},
+        });
+        fields["assignee"] = match assignee {
+            Some(account) => {
+                serde_json::json!({"accountId": account, "displayName": "Ann Assignee"})
+            }
+            None => serde_json::Value::Null,
+        };
+        serde_json::json!({"key": key, "fields": fields})
+    }
+
+    /// One search page: the issues, whether it is the last page,
+    /// and the token the next page follows.
+    fn page(
+        issues: Vec<serde_json::Value>,
+        is_last: bool,
+        next_page_token: Option<&str>,
+    ) -> String {
+        let mut body = serde_json::json!({"issues": issues, "isLast": is_last});
+        if let Some(token) = next_page_token {
+            body["nextPageToken"] = serde_json::Value::String(token.to_string());
+        }
+        body.to_string()
+    }
 
     #[test]
-    fn jira_stays_inert() {
-        let source = JiraSource::new();
+    fn poll_maps_issues_to_items() {
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue(
+                    "FACTORY-2",
+                    "In Progress",
+                    "indeterminate",
+                    Some(account()),
+                    "FACTORY",
+                ),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        let items = page.items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].handle, "jira:jira:FACTORY-1");
+        assert_eq!(items[0].forge, ForgeKind::Jira);
+        assert_eq!(items[0].instance, "jira");
+        assert_eq!(items[0].kind, ItemKind::Bug);
+        assert_eq!(items[0].title, "summary of FACTORY-1");
+        assert_eq!(items[0].author, "Rex Porter");
+        assert_eq!(items[0].status, "Open");
+        assert_eq!(items[0].target, "FACTORY");
+        assert!(items[0].assignees.is_empty());
+        assert!(items[0].asked_reviewers.is_empty());
+        assert!(items[0].asked_teams.is_empty());
+        assert_eq!(items[1].handle, "jira:jira:FACTORY-2");
+        assert_eq!(items[1].status, "In Progress");
+        // The poll reads through Basic auth, never a plain GET.
+        assert!(http.gets().is_empty());
+        assert_eq!(http.authed_gets(), vec![expected_url(None)]);
+    }
+
+    #[test]
+    fn poll_reads_from_the_live_search_endpoint() {
+        // The legacy search path returns 410 Gone on Cloud: had
+        // the poll called it, the poll would fail instead of
+        // returning items. The 410 is canned on the legacy URL
+        // and the 200 on the live one, so the path is pinned by
+        // which canned response the poll reads.
+        let jql = build_jira_jql(search(), &projects(), &assignees());
+        let legacy_url = format!(
+            "{}{}?jql={}&fields={INCLUDE_FIELDS}&maxResults={POLL_LIMIT}",
+            base_url(),
+            "/rest/api/3/search",
+            percent_encode(&jql)
+        );
+        let body = page(
+            vec![issue(
+                "FACTORY-1",
+                "Open",
+                "new",
+                Some(account()),
+                "FACTORY",
+            )],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new()
+            .with_status(&legacy_url, 410, "The requested API has been removed.")
+            .with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(http.authed_gets(), vec![expected_url(None)]);
+    }
+
+    #[test]
+    fn poll_treats_a_gone_search_endpoint_as_down() {
+        // A 410 on the live path — a server that removed the
+        // endpoint — is a down forge, never items and never a
+        // wrong response: the next cycle re-polls instead of
+        // reading a removal as an empty list.
+        let http = FakeHttpClient::new().with_status(&expected_url(None), 410, "gone");
+        let source = configured_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(err, SourceError::Down("jira request failed".to_string()));
+    }
+
+    #[test]
+    fn poll_without_the_field_list_reads_nothing() {
+        // The endpoint defaults to `fields=id`: a response
+        // carrying only ids and keys names no project, so no row
+        // can be keyed or scoped — the poll reads no items, and
+        // reports truncated instead of a complete empty list.
+        let body = r#"{"issues": [{"id": "10001", "key": "FACTORY-1"}, {"id": "10002", "key": "FACTORY-2"}], "isLast": true}"#;
+        let http = FakeHttpClient::new().with(&expected_url(None), body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn poll_drops_done_issues_by_status_category_key() {
+        // The backstop reads the category *key*, never the status
+        // name: a status named "Done" in a non-done category still
+        // enters, and a status named anything else in the done
+        // category still drops.
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("FACTORY-2", "Closed", "done", Some(account()), "FACTORY"),
+                issue("FACTORY-3", "Done", "new", Some(account()), "FACTORY"),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
+        assert_eq!(page.items[1].handle, "jira:jira:FACTORY-3");
+        assert!(!page.truncated);
+    }
+
+    #[test]
+    fn poll_pages_on_next_page_token_until_is_last() {
+        let first = page(
+            vec![issue(
+                "FACTORY-1",
+                "Open",
+                "new",
+                Some(account()),
+                "FACTORY",
+            )],
+            false,
+            Some("page-2"),
+        );
+        let second = page(
+            vec![issue(
+                "FACTORY-2",
+                "Open",
+                "new",
+                Some(account()),
+                "FACTORY",
+            )],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new()
+            .with(&expected_url(None), &first)
+            .with(&expected_url(Some("page-2")), &second);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
+        assert_eq!(page.items[1].handle, "jira:jira:FACTORY-2");
+        assert!(!page.truncated);
+        assert_eq!(
+            http.authed_gets(),
+            vec![expected_url(None), expected_url(Some("page-2"))]
+        );
+    }
+
+    #[test]
+    fn poll_reports_truncated_at_the_page_cap() {
+        let mut http = FakeHttpClient::new();
+        for index in 0..MAX_POLL_PAGES {
+            let token = if index == 0 {
+                None
+            } else {
+                Some(format!("t{}", index - 1))
+            };
+            let next_token = format!("t{index}");
+            let body = page(
+                vec![issue(
+                    &format!("FACTORY-{}", index + 1),
+                    "Open",
+                    "new",
+                    Some(account()),
+                    "FACTORY",
+                )],
+                false,
+                Some(next_token.as_str()),
+            );
+            http = http.with(&expected_url(token.as_deref()), &body);
+        }
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), MAX_POLL_PAGES as usize);
+        assert!(page.truncated);
+        assert_eq!(http.authed_gets().len(), MAX_POLL_PAGES as usize);
+    }
+
+    #[test]
+    fn poll_stops_truncated_when_no_token_follows_a_non_last_page() {
+        // `isLast` false with no token to follow: the server
+        // claims more results it gives no way to reach. The poll
+        // reports truncated and never re-fetches the same page.
+        let body = page(
+            vec![issue(
+                "FACTORY-1",
+                "Open",
+                "new",
+                Some(account()),
+                "FACTORY",
+            )],
+            false,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
+        assert_eq!(http.authed_gets().len(), 1);
+    }
+
+    #[test]
+    fn poll_applies_scope_and_backstops() {
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("OTHER-1", "Open", "new", Some(account()), "OTHER"),
+                issue("FACTORY-2", "Open", "new", None, "FACTORY"),
+                issue(
+                    "FACTORY-3",
+                    "Open",
+                    "new",
+                    Some("5b10ac8d82e05b22cc7d4ef5"),
+                    "FACTORY",
+                ),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let scope = PollScope {
+            repositories: vec!["FACTORY".to_string()],
+            ..PollScope::default()
+        };
+        let page = source.poll(&scope).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
+    }
+
+    #[test]
+    fn poll_drops_issues_outside_the_configured_projects() {
+        // The broad default admits every target, so the project
+        // backstop is what keeps an unlisted project out — the
+        // server-side `project IN` is not trusted on its own.
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("OTHER-1", "Open", "new", Some(account()), "OTHER"),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
+    }
+
+    #[test]
+    fn poll_rejects_a_bad_jql_as_a_wrong_response() {
+        let http = FakeHttpClient::new().with_status(&expected_url(None), 400, "bad JQL");
+        let source = configured_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(
+            err,
+            SourceError::WrongResponse("jira rejected the JQL".to_string())
+        );
+    }
+
+    #[test]
+    fn poll_maps_auth_rejection_to_down() {
+        for status in [401, 403] {
+            let http = FakeHttpClient::new().with_status(&expected_url(None), status, "denied");
+            let source = configured_source(&http);
+            let err = source.poll(&PollScope::default()).unwrap_err();
+            assert_eq!(
+                err,
+                SourceError::Down("jira rejected the credentials".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn poll_maps_rate_limit_to_down() {
+        let http = FakeHttpClient::new().with_status(&expected_url(None), 429, "slow down");
+        let source = configured_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(
+            err,
+            SourceError::Down("jira rate limit reached".to_string())
+        );
+    }
+
+    #[test]
+    fn poll_maps_a_missing_search_endpoint_to_down() {
+        let http = FakeHttpClient::new().with_status(&expected_url(None), 404, "not found");
+        let source = configured_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(
+            err,
+            SourceError::Down("jira search endpoint not found".to_string())
+        );
+    }
+
+    #[test]
+    fn poll_rejects_a_malformed_response() {
+        let http = FakeHttpClient::new().with(&expected_url(None), "not json");
+        let source = configured_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(
+            err,
+            SourceError::WrongResponse("invalid JSON syntax in jira search response".to_string())
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), "{}");
+        let source = configured_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert_eq!(
+            err,
+            SourceError::WrongResponse("unexpected value in jira search response".to_string())
+        );
+    }
+
+    #[test]
+    fn poll_respects_the_scope_limit() {
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("FACTORY-2", "Open", "new", Some(account()), "FACTORY"),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let scope = PollScope {
+            limit: Some(1),
+            ..PollScope::default()
+        };
+        let page = source.poll(&scope).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn poll_limit_boundary_is_complete_only_when_the_server_says_so() {
+        // A count of exactly the limit is a complete list when the
+        // server says so — and truncated when it says more exist:
+        // the `>`/`>=` boundary is what tells them apart.
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("FACTORY-2", "Open", "new", Some(account()), "FACTORY"),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let scope = PollScope {
+            limit: Some(2),
+            ..PollScope::default()
+        };
+        let first = source.poll(&scope).unwrap();
+        assert_eq!(first.items.len(), 2);
+        assert!(!first.truncated);
+        // Same count, but the server says more exist: truncated,
+        // and no second page is fetched — the limit is already met.
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("FACTORY-2", "Open", "new", Some(account()), "FACTORY"),
+            ],
+            false,
+            Some("page-2"),
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let source = configured_source(&http);
+        let second = source.poll(&scope).unwrap();
+        assert_eq!(second.items.len(), 2);
+        assert!(second.truncated);
+        assert_eq!(http.authed_gets().len(), 1);
+    }
+
+    #[test]
+    fn health_names_each_missing_piece() {
+        let http = FakeHttpClient::new();
+        let cases: Vec<(JiraSource<'_>, &str)> = vec![
+            (
+                JiraSource::new(
+                    &http,
+                    "jira",
+                    base_url(),
+                    "",
+                    &projects(),
+                    &assignees(),
+                    credentials(),
+                ),
+                "no jira_search configured",
+            ),
+            (
+                JiraSource::new(
+                    &http,
+                    "jira",
+                    base_url(),
+                    search(),
+                    &[],
+                    &assignees(),
+                    credentials(),
+                ),
+                "no jira_projects configured",
+            ),
+            (
+                JiraSource::new(
+                    &http,
+                    "jira",
+                    base_url(),
+                    search(),
+                    &projects(),
+                    &[],
+                    credentials(),
+                ),
+                "no jira_assignees configured",
+            ),
+            (
+                JiraSource::new(
+                    &http,
+                    "jira",
+                    "",
+                    search(),
+                    &projects(),
+                    &assignees(),
+                    credentials(),
+                ),
+                "no jira_base_url configured",
+            ),
+            (
+                JiraSource::new(
+                    &http,
+                    "jira",
+                    base_url(),
+                    search(),
+                    &projects(),
+                    &assignees(),
+                    None,
+                ),
+                "no Jira credentials configured (JIRA_USER + JIRA_TOKEN)",
+            ),
+        ];
+        for (source, reason) in cases {
+            assert!(!source.is_configured());
+            assert_eq!(
+                source.health(),
+                SourceHealth::NotConfigured {
+                    reason: reason.to_string()
+                }
+            );
+            let err = source.poll(&PollScope::default()).unwrap_err();
+            assert_eq!(err, SourceError::NotConfigured(reason.to_string()));
+        }
+        let source = configured_source(&http);
+        assert!(source.is_configured());
+        assert_eq!(source.health(), SourceHealth::Up);
+    }
+
+    #[test]
+    fn jira_unconfigured_by_default() {
+        // The source with nothing configured reports NotConfigured
+        // with the first missing piece, and polls nothing — it is
+        // not inert for want of a client, but for want of a
+        // selection, an instance, and a credential.
+        let http = FakeHttpClient::new();
+        let source = JiraSource::with_instance(&http, "jira");
         assert_eq!(source.kind(), ForgeKind::Jira);
         assert_eq!(source.describe().instance, "jira");
+        assert_eq!(source.describe().label, "jira (not configured)");
+        assert!(!source.is_configured());
         assert!(matches!(
             source.health(),
             SourceHealth::NotConfigured { .. }
         ));
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::NotConfigured(_)));
-        assert!(err.to_string().contains("Jira poll"));
+        assert!(err.to_string().contains("jira_search"));
     }
 
     #[test]
@@ -96,7 +1081,13 @@ mod tests {
         // The configured instance flows through, like GitHub and
         // GitLab with `InertSource::with_instance` — it is not
         // hardcoded to "jira".
-        let source = JiraSource::with_instance("jira.example.com");
+        let http = FakeHttpClient::new();
+        let source = JiraSource::with_instance(&http, "jira.example.com");
         assert_eq!(source.describe().instance, "jira.example.com");
+        let source = configured_source(&http);
+        assert_eq!(
+            source.describe().label,
+            "jira (https://example.atlassian.net)"
+        );
     }
 }

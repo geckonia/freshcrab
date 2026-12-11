@@ -207,7 +207,9 @@ impl<'a> BugwardenSource<'a> {
             HttpError::NotFound(_) => {
                 SourceError::Down("bugzilla search endpoint not found".to_string())
             }
-            HttpError::Other(msg) if self.api_key.is_none() => SourceError::Down(msg),
+            HttpError::Other(msg) | HttpError::BadRequest(msg) if self.api_key.is_none() => {
+                SourceError::Down(msg)
+            }
             error => map_keyed_error(
                 error,
                 // Bugzilla carries no distinct rate-limit string:
@@ -260,7 +262,11 @@ impl<'a> BugwardenSource<'a> {
             Err(HttpError::NotFound(_)) => return Ok(None),
             Err(e) => {
                 return Err(match e {
-                    HttpError::Other(msg) if self.api_key.is_none() => SourceError::Down(msg),
+                    HttpError::Other(msg) | HttpError::BadRequest(msg)
+                        if self.api_key.is_none() =>
+                    {
+                        SourceError::Down(msg)
+                    }
                     error => map_keyed_error(
                         error,
                         "bugzilla request failed",
@@ -824,6 +830,24 @@ mod tests {
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::Down(_)));
         assert!(err.to_string().contains("http status: 500"));
+        assert!(err.to_string().contains("bugzilla.opensuse.org"));
+    }
+
+    #[test]
+    fn public_bad_request_keeps_the_diagnostic() {
+        // Without a key there is nothing to leak: a 400 keeps the
+        // status and URL like a 500 does — the shared BadRequest
+        // variant must not silently turn it into a fixed string.
+        let search = "foo";
+        let http = FakeHttpClient::new().with_status(
+            &search_url(search, &assignees(), POLL_LIMIT + 1),
+            400,
+            "bad request",
+        );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::Down(_)));
+        assert!(err.to_string().contains("http status: 400"));
         assert!(err.to_string().contains("bugzilla.opensuse.org"));
     }
 
