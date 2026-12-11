@@ -2498,11 +2498,7 @@ mod tests {
         assert_eq!(response.status, 400);
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["error"], "ambiguous item");
-        let response = route_test(
-            &get("/item?kind=review&ref=obs:1"),
-            &ambiguous,
-            &config,
-        );
+        let response = route_test(&get("/item?kind=review&ref=obs:1"), &ambiguous, &config);
         assert_eq!(response.status, 400);
         assert_eq!(response.body, "ambiguous item\n");
     }
@@ -3132,13 +3128,15 @@ mod tests {
 
     #[test]
     fn config_cache_reloads_only_when_the_file_changed() {
-        let path = std::env::temp_dir().join(format!(
-            "freshcrab-webui-cache-{}.yaml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("freshcrab-webui-cache-{}.yaml", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        std::fs::write(&path, "ui_port: 9001
-").unwrap();
+        std::fs::write(
+            &path,
+            "ui_port: 9001
+",
+        )
+        .unwrap();
         let mut cache = ConfigCache::default();
         let mut config = Config::default();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
@@ -3148,8 +3146,12 @@ mod tests {
             std::fs::metadata(&path).unwrap().modified().ok()
         );
         // A changed file reloads; a missing file keeps last-good.
-        std::fs::write(&path, "ui_port: 9002
-").unwrap();
+        std::fs::write(
+            &path,
+            "ui_port: 9002
+",
+        )
+        .unwrap();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
         assert_eq!(config.ui_port, 9002);
         std::fs::remove_file(&path).unwrap();
@@ -3165,9 +3167,7 @@ mod tests {
         let first = cache.current_with(Some(SystemTime::UNIX_EPOCH));
         assert!(first.is_some(), "the empty geectl config still scans");
         let first = first.unwrap();
-        let second = cache
-            .current_with(Some(SystemTime::UNIX_EPOCH))
-            .unwrap();
+        let second = cache.current_with(Some(SystemTime::UNIX_EPOCH)).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         let third = cache
             .current_with(Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)))
