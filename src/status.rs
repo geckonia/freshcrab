@@ -849,11 +849,14 @@ fn format_micros(micros: u64) -> String {
 
 /// Render the budget section from a snapshot: the money control
 /// for the snapshot's month — month spend against the month caps,
-/// today against the day's allowances, and the live reservations
-/// the observer holds. Caps and allowances read `unlimited` when
-/// unset; live reservations read `none` when the observer holds
-/// none. Pure rendering, so tests pin the displayed values
-/// against a constructed snapshot without a ledger on disk.
+/// today against the day's allowances, the pacing inputs
+/// (remaining month budget over the days remaining), and the live
+/// reservations the observer holds. Caps and allowances read
+/// `unlimited` when unset; live reservations read `none` when the
+/// observer holds none; the pacing line reads only when a cap is
+/// set — with no cap there is nothing to pace. Pure rendering, so
+/// tests pin the displayed values against a constructed snapshot
+/// without a ledger on disk.
 fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String {
     let mut out = String::new();
     let (spent_tokens, spent_micros) = snapshot.spent_month;
@@ -878,6 +881,20 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
         "today {today_tokens}/{allowance_tokens} tokens, {}/{allowance_money}\n",
         format_micros(today_micros)
     ));
+    let (pacing_tokens, pacing_micros, days_remaining) = snapshot.pacing;
+    if pacing_tokens.is_some() || pacing_micros.is_some() {
+        let pacing_tokens =
+            pacing_tokens.map_or("unlimited".to_string(), |remaining| remaining.to_string());
+        let pacing_money = pacing_micros.map_or("unlimited".to_string(), format_micros);
+        let days = if days_remaining == 1 {
+            "1 day".to_string()
+        } else {
+            format!("{days_remaining} days")
+        };
+        out.push_str(&format!(
+            "pacing {pacing_tokens} tokens ({pacing_money}) over {days} remaining\n"
+        ));
+    }
     let (reserved_tokens, reserved_micros) = snapshot.reserved;
     if reserved_tokens == 0 && reserved_micros == 0 {
         out.push_str("live reservations: none\n");
@@ -4113,6 +4130,17 @@ mod tests {
             view.contains("live reservations: none"),
             "reservations line missing; view was: {view}"
         );
+        // The pacing line carries the remainder rule's inputs:
+        // the month budget remaining after this month's spend,
+        // over the days remaining in the month.
+        assert!(
+            view.contains(&format!(
+                "pacing {} tokens ({}) over ",
+                10_000_000 - month_tokens,
+                format_micros(50_000_000 - month_micros)
+            )),
+            "pacing line missing; view was: {view}"
+        );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
     }
 
@@ -4183,6 +4211,10 @@ mod tests {
         assert!(
             view.contains("today 0/unlimited tokens, $0.00/unlimited"),
             "unlimited today line missing; view was: {view}"
+        );
+        assert!(
+            !view.contains("pacing "),
+            "pacing line rendered with no cap to pace; view was: {view}"
         );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
     }
