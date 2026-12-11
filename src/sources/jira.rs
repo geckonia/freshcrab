@@ -62,6 +62,22 @@ const INCLUDE_FIELDS: &str = "key,summary,status,assignee,reporter,project,issue
 /// response carries the key (`done`).
 const DONE_CATEGORY_KEY: &str = "done";
 
+/// The open status category keys: `new` and `indeterminate` name
+/// open issues. The keys are the workflow-independent spelling:
+/// status names are per-project, so the open rule reads the key,
+/// never the name.
+const NEW_CATEGORY_KEY: &str = "new";
+const INDETERMINATE_CATEGORY_KEY: &str = "indeterminate";
+
+/// True when a Jira status category key names an open issue.
+/// Shared with the daemon's `item_is_open`, never re-spelled
+/// there: the poll drops `done` rows, but the predicate answers
+/// for any row it is handed, fail-closed — `done`, and anything
+/// else, is closed.
+pub(crate) fn is_open_category_key(key: &str) -> bool {
+    key == NEW_CATEGORY_KEY || key == INDETERMINATE_CATEGORY_KEY
+}
+
 /// Percent-encode a query value (RFC 3986 unreserved set kept
 /// bare). The standard library has no URL encoder; the JQL is
 /// user input through the config, so it is encoded rather than
@@ -125,12 +141,12 @@ struct JiraIssueFields {
     project: JiraProject,
 }
 
-/// A Jira status: the name is the forge-native spelling the queue
-/// item carries; the category key is what the open backstop reads.
+/// A Jira status: only the category key is read. It is the
+/// forge-native spelling the queue item carries, and the open rule
+/// reads it. The display name is workflow-defined per project and
+/// the queue never reads it, so it is not parsed.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct JiraStatus {
-    #[serde(default)]
-    name: String,
     #[serde(default, rename = "statusCategory")]
     status_category: JiraStatusCategory,
 }
@@ -447,7 +463,7 @@ impl ForgeSource for JiraSource<'_> {
                         .map(|user| user.display_name.clone())
                         .unwrap_or_default(),
                     kind: ItemKind::Bug,
-                    status: fields.status.name,
+                    status: fields.status.status_category.key.clone(),
                     target: fields.project.key,
                     assignees: Vec::new(),
                     asked_reviewers: Vec::new(),
@@ -610,13 +626,13 @@ mod tests {
         assert_eq!(items[0].kind, ItemKind::Bug);
         assert_eq!(items[0].title, "summary of FACTORY-1");
         assert_eq!(items[0].author, "Rex Porter");
-        assert_eq!(items[0].status, "Open");
+        assert_eq!(items[0].status, "new");
         assert_eq!(items[0].target, "FACTORY");
         assert!(items[0].assignees.is_empty());
         assert!(items[0].asked_reviewers.is_empty());
         assert!(items[0].asked_teams.is_empty());
         assert_eq!(items[1].handle, "jira:jira:FACTORY-2");
-        assert_eq!(items[1].status, "In Progress");
+        assert_eq!(items[1].status, "indeterminate");
         // The poll reads through Basic auth, never a plain GET.
         assert!(http.gets().is_empty());
         assert_eq!(http.authed_gets(), vec![expected_url(None)]);

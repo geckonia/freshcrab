@@ -232,12 +232,18 @@ fn ingest_key(
 /// `open` on OBS, Gitea, and GitHub, `opened` on GitLab, and —
 /// for a Bugzilla bug — one of the pinned open statuses
 /// (`OPEN_STATUSES`, shared with the bugwarden source, never
-/// re-spelled here). The record vocabulary has one open spelling;
-/// the GitLab source and the bugwarden source carry the
-/// forge-native spellings.
+/// re-spelled here) — and, for a Jira issue, a non-done status
+/// category key (`new`, `indeterminate`), read by the jira
+/// source's `is_open_category_key`, never re-spelled here. The
+/// record vocabulary has one open spelling; the GitLab source,
+/// the bugwarden source, and the Jira poll carry the forge-native
+/// spellings.
 fn item_is_open(item: &SourceItem) -> bool {
     if item.forge == ForgeKind::Bugwarden {
         return crate::sources::bugwarden::is_open_status(&item.status);
+    }
+    if item.forge == ForgeKind::Jira {
+        return crate::sources::jira::is_open_category_key(&item.status);
     }
     item.status == "open" || item.status == "opened"
 }
@@ -2135,7 +2141,7 @@ mod tests {
             title: "a jira issue".to_string(),
             author: "reporter".to_string(),
             kind: ItemKind::Bug,
-            status: "Open".to_string(),
+            status: "new".to_string(),
             target: "FACTORY".to_string(),
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
@@ -4211,6 +4217,24 @@ mod tests {
         let scope = watch_scope(&Config::default());
         assert!(scope.repositories.is_empty());
         assert!(scope.admits("FACTORY"));
+    }
+
+    #[test]
+    fn item_is_open_reads_jira_category_key() {
+        // A Jira status name never equals `open`/`opened`, so the
+        // predicate reads the category key the poll carries — never
+        // the display name.
+        let mut item = jira_bug(jira_handle("jira", "FACTORY-1"));
+        item.status = "new".to_string();
+        assert!(item_is_open(&item));
+        item.status = "indeterminate".to_string();
+        assert!(item_is_open(&item));
+        item.status = "done".to_string();
+        assert!(!item_is_open(&item));
+        // A display name is not an open spelling, even one that
+        // looks open: the key is the only signal.
+        item.status = "In Progress".to_string();
+        assert!(!item_is_open(&item));
     }
 
     #[test]
