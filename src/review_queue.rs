@@ -9306,10 +9306,16 @@ fn check_body_size(body: &str) -> Result<(), ReviewQueueError> {
 /// spend the whole budget. Interior mutability so the budget can
 /// be shared as `&ActionBudget` through the arm drivers.
 pub struct ActionBudget {
-    per_run_limit: usize,
-    per_day_limit: usize,
-    per_kind_run_limits: [usize; 4],
-    per_kind_day_limits: [usize; 4],
+    /// The total per-run cap; `None` means unlimited.
+    per_run_limit: Option<usize>,
+    /// The total per-day cap; `None` means unlimited.
+    per_day_limit: Option<usize>,
+    /// The per-kind per-run caps, in `ReviewActionKind` order;
+    /// `None` means unlimited for that kind.
+    per_kind_run_limits: [Option<usize>; 4],
+    /// The per-kind per-day caps, in `ReviewActionKind` order;
+    /// `None` means unlimited for that kind.
+    per_kind_day_limits: [Option<usize>; 4],
     canary_size: usize,
     delay_ms: u64,
     used_this_run: std::cell::Cell<usize>,
@@ -9450,8 +9456,8 @@ pub struct ActionCapRow {
     pub kind: &'static str,
     /// Landed actions of this kind today.
     pub used: usize,
-    /// The config's day cap for this kind.
-    pub day_cap: usize,
+    /// The config's day cap for this kind; `None` means unlimited.
+    pub day_cap: Option<usize>,
     /// True when the kind is at (or over) its day cap.
     pub cap_reached: bool,
 }
@@ -9465,10 +9471,17 @@ pub struct ActionCapSummary {
     pub rows: [ActionCapRow; 4],
     /// All landed actions today, every kind.
     pub total_used: usize,
-    /// The config's total day cap across kinds.
-    pub total_cap: usize,
+    /// The config's total day cap across kinds; `None` means unlimited.
+    pub total_cap: Option<usize>,
     /// True when the total is at (or over) its day cap.
     pub total_reached: bool,
+}
+
+/// Render a review-action cap for display: the number, or
+/// `unlimited` when the cap is unset — the same wording the
+/// budget section uses for the month caps.
+pub(crate) fn format_cap(cap: Option<usize>) -> String {
+    cap.map_or("unlimited".to_string(), |cap| cap.to_string())
 }
 
 /// Build the review-action cap table for today: the 4-kind list,
@@ -9480,19 +9493,21 @@ pub fn action_cap_rows(usage: &TodayActionUsage, config: &Config) -> ActionCapSu
     let rows = [
         (
             ReviewActionKind::Comment,
-            config.max_comment_actions_per_day as usize,
+            config.max_comment_actions_per_day.map(|cap| cap as usize),
         ),
         (
             ReviewActionKind::RequestChanges,
-            config.max_request_changes_actions_per_day as usize,
+            config
+                .max_request_changes_actions_per_day
+                .map(|cap| cap as usize),
         ),
         (
             ReviewActionKind::FollowUp,
-            config.max_follow_up_actions_per_day as usize,
+            config.max_follow_up_actions_per_day.map(|cap| cap as usize),
         ),
         (
             ReviewActionKind::Accept,
-            config.max_accept_actions_per_day as usize,
+            config.max_accept_actions_per_day.map(|cap| cap as usize),
         ),
     ]
     .map(|(kind, day_cap)| {
@@ -9501,15 +9516,15 @@ pub fn action_cap_rows(usage: &TodayActionUsage, config: &Config) -> ActionCapSu
             kind: kind.name(),
             used,
             day_cap,
-            cap_reached: used >= day_cap,
+            cap_reached: day_cap.is_some_and(|cap| used >= cap),
         }
     });
-    let total_cap = config.max_review_actions_per_day as usize;
+    let total_cap = config.max_review_actions_per_day.map(|cap| cap as usize);
     ActionCapSummary {
         rows,
         total_used: usage.total,
         total_cap,
-        total_reached: usage.total >= total_cap,
+        total_reached: total_cap.is_some_and(|cap| usage.total >= cap),
     }
 }
 
@@ -9564,7 +9579,7 @@ impl ActionBudget {
     /// next action.
     pub fn for_tests_with_run_limit(per_run_limit: usize) -> Self {
         let mut budget = Self::for_tests();
-        budget.per_run_limit = per_run_limit;
+        budget.per_run_limit = Some(per_run_limit);
         budget
     }
 
@@ -9905,19 +9920,23 @@ impl ActionBudget {
 
     fn from_config_with_delay(config: &Config, delay_ms: u64) -> Self {
         ActionBudget {
-            per_run_limit: config.max_review_actions_per_run as usize,
-            per_day_limit: config.max_review_actions_per_day as usize,
+            per_run_limit: config.max_review_actions_per_run.map(|cap| cap as usize),
+            per_day_limit: config.max_review_actions_per_day.map(|cap| cap as usize),
             per_kind_run_limits: [
-                config.max_comment_actions_per_run as usize,
-                config.max_request_changes_actions_per_run as usize,
-                config.max_follow_up_actions_per_run as usize,
-                config.max_accept_actions_per_run as usize,
+                config.max_comment_actions_per_run.map(|cap| cap as usize),
+                config
+                    .max_request_changes_actions_per_run
+                    .map(|cap| cap as usize),
+                config.max_follow_up_actions_per_run.map(|cap| cap as usize),
+                config.max_accept_actions_per_run.map(|cap| cap as usize),
             ],
             per_kind_day_limits: [
-                config.max_comment_actions_per_day as usize,
-                config.max_request_changes_actions_per_day as usize,
-                config.max_follow_up_actions_per_day as usize,
-                config.max_accept_actions_per_day as usize,
+                config.max_comment_actions_per_day.map(|cap| cap as usize),
+                config
+                    .max_request_changes_actions_per_day
+                    .map(|cap| cap as usize),
+                config.max_follow_up_actions_per_day.map(|cap| cap as usize),
+                config.max_accept_actions_per_day.map(|cap| cap as usize),
             ],
             canary_size: config.review_canary_size as usize,
             delay_ms,
@@ -9986,7 +10005,8 @@ impl ActionBudget {
         kind: ReviewActionKind,
         queue: &ReviewQueue,
     ) -> Option<&'static str> {
-        if self.used_this_run_by_kind[kind.index()].get() >= self.per_kind_run_limits[kind.index()]
+        if self.per_kind_run_limits[kind.index()]
+            .is_some_and(|limit| self.used_this_run_by_kind[kind.index()].get() >= limit)
         {
             return Some(match kind {
                 ReviewActionKind::Comment => "comment cap reached (per run)",
@@ -9995,11 +10015,16 @@ impl ActionBudget {
                 ReviewActionKind::Accept => "accept cap reached (per run)",
             });
         }
-        if self.used_this_run.get() >= self.per_run_limit {
+        if self
+            .per_run_limit
+            .is_some_and(|limit| self.used_this_run.get() >= limit)
+        {
             return Some("review action budget exhausted (per run)");
         }
         let (today, by_kind) = self.today_counts(queue);
-        if by_kind[kind.index()] >= self.per_kind_day_limits[kind.index()] {
+        if self.per_kind_day_limits[kind.index()]
+            .is_some_and(|limit| by_kind[kind.index()] >= limit)
+        {
             return Some(match kind {
                 ReviewActionKind::Comment => "comment cap reached (per day)",
                 ReviewActionKind::RequestChanges => "request-changes cap reached (per day)",
@@ -10007,29 +10032,33 @@ impl ActionBudget {
                 ReviewActionKind::Accept => "accept cap reached (per day)",
             });
         }
-        if today >= self.per_day_limit {
+        if self.per_day_limit.is_some_and(|limit| today >= limit) {
             return Some("review action budget exhausted (per day)");
         }
         None
     }
 
-    /// The per-run cap for `kind` actions (from config).
-    pub fn per_kind_run_limit(&self, kind: ReviewActionKind) -> usize {
+    /// The per-run cap for `kind` actions (from config);
+    /// `None` means unlimited.
+    pub fn per_kind_run_limit(&self, kind: ReviewActionKind) -> Option<usize> {
         self.per_kind_run_limits[kind.index()]
     }
 
-    /// The per-day cap for `kind` actions (from config).
-    pub fn per_kind_day_limit(&self, kind: ReviewActionKind) -> usize {
+    /// The per-day cap for `kind` actions (from config);
+    /// `None` means unlimited.
+    pub fn per_kind_day_limit(&self, kind: ReviewActionKind) -> Option<usize> {
         self.per_kind_day_limits[kind.index()]
     }
 
-    /// The total per-run cap for all kinds together (from config).
-    pub fn per_run_limit(&self) -> usize {
+    /// The total per-run cap for all kinds together (from config);
+    /// `None` means unlimited.
+    pub fn per_run_limit(&self) -> Option<usize> {
         self.per_run_limit
     }
 
-    /// The total per-day cap for all kinds together (from config).
-    pub fn per_day_limit(&self) -> usize {
+    /// The total per-day cap for all kinds together (from config);
+    /// `None` means unlimited.
+    pub fn per_day_limit(&self) -> Option<usize> {
         self.per_day_limit
     }
 
@@ -27894,7 +27923,7 @@ mod tests {
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
         let config = Config {
-            max_accept_actions_per_run: 1,
+            max_accept_actions_per_run: Some(1),
             ..test_config()
         };
         let budget = ActionBudget::from_config(&config);
@@ -35429,8 +35458,8 @@ mod tests {
         // the configured canary of two fills on the second
         // comment today.
         let config = Config {
-            max_comment_actions_per_run: 1,
-            max_comment_actions_per_day: 1,
+            max_comment_actions_per_run: Some(1),
+            max_comment_actions_per_day: Some(1),
             review_canary_size: 2,
             ..Config::default()
         };
@@ -35743,11 +35772,11 @@ mod tests {
             });
         }
         let config = Config {
-            max_comment_actions_per_day: 2,
-            max_request_changes_actions_per_day: 5,
-            max_follow_up_actions_per_day: 1,
-            max_accept_actions_per_day: 1,
-            max_review_actions_per_day: 5,
+            max_comment_actions_per_day: Some(2),
+            max_request_changes_actions_per_day: Some(5),
+            max_follow_up_actions_per_day: Some(1),
+            max_accept_actions_per_day: Some(1),
+            max_review_actions_per_day: Some(5),
             ..Config::default()
         };
         let summary = action_cap_rows(&today_action_usage(&[record]), &config);
@@ -35756,7 +35785,7 @@ mod tests {
             ActionCapRow {
                 kind: "comment",
                 used: 2,
-                day_cap: 2,
+                day_cap: Some(2),
                 cap_reached: true,
             }
         );
@@ -35765,7 +35794,7 @@ mod tests {
             ActionCapRow {
                 kind: "request-changes",
                 used: 1,
-                day_cap: 5,
+                day_cap: Some(5),
                 cap_reached: false,
             }
         );
@@ -35774,8 +35803,76 @@ mod tests {
         assert_eq!(summary.rows[3].kind, "accept");
         assert_eq!(summary.rows[3].used, 0);
         assert_eq!(summary.total_used, 4);
-        assert_eq!(summary.total_cap, 5);
+        assert_eq!(summary.total_cap, Some(5));
         assert!(!summary.total_reached);
+    }
+
+    #[test]
+    fn action_cap_rows_unlimited_caps_never_reached() {
+        // A 0 day cap is unlimited (None): the table never marks
+        // a kind or the total reached, however much was used today
+        // — two comments would already reach a bounded cap of 2.
+        let _clock = crate::observer::PinnedToday::pin();
+        let config = Config {
+            max_review_actions_per_day: None,
+            max_comment_actions_per_day: None,
+            max_request_changes_actions_per_day: None,
+            max_follow_up_actions_per_day: None,
+            max_accept_actions_per_day: None,
+            ..Config::default()
+        };
+        let now = crate::queue::now_unix();
+        let mut record = review_record("obs:123");
+        for (action, id) in [
+            ("comment", "c0"),
+            ("comment", "c1"),
+            ("request-changes", "r0"),
+            ("follow-up", "f0"),
+            ("accept", "a0"),
+        ] {
+            record.action_history.push(ReviewAction {
+                action: action.to_string(),
+                id: id.to_string(),
+                at: now.to_string(),
+                fingerprint: format!("fp-{id}"),
+            });
+        }
+        let summary = action_cap_rows(&today_action_usage(&[record]), &config);
+        assert_eq!(summary.total_used, 5);
+        assert!(summary.rows.iter().all(|row| !row.cap_reached));
+        assert!(!summary.total_reached);
+        assert_eq!(summary.total_cap, None);
+    }
+
+    #[test]
+    fn action_budget_unlimited_caps_never_bind() {
+        let _clock = crate::observer::PinnedToday::pin();
+        // A 0 cap is unlimited (None): the budget never cap-hits,
+        // however much a kind spends in the run.
+        let config = Config {
+            max_review_actions_per_run: None,
+            max_review_actions_per_day: None,
+            max_comment_actions_per_run: None,
+            max_comment_actions_per_day: None,
+            max_request_changes_actions_per_run: None,
+            max_request_changes_actions_per_day: None,
+            max_follow_up_actions_per_run: None,
+            max_follow_up_actions_per_day: None,
+            max_accept_actions_per_run: None,
+            max_accept_actions_per_day: None,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let path = tmp_path("budget-unlimited");
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        for _ in 0..10 {
+            budget.spend(ReviewActionKind::Comment);
+        }
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
@@ -35783,8 +35880,8 @@ mod tests {
         // The totals the stage summaries print beside the kind
         // caps: the default run/day budget from the config.
         let budget = ActionBudget::for_tests();
-        assert_eq!(budget.per_run_limit(), 25);
-        assert_eq!(budget.per_day_limit(), 100);
+        assert_eq!(budget.per_run_limit(), Some(25));
+        assert_eq!(budget.per_day_limit(), Some(100));
     }
 
     #[test]

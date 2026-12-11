@@ -48,6 +48,7 @@ exclusions:
   - kernel
 
 concurrency: 4
+# 0 means unlimited.
 daily_sr_cap: 20
 
 # The review-action caps (gap 9): how many reviewer actions
@@ -57,7 +58,8 @@ daily_sr_cap: 20
 # the whole budget. The canary size is how many first actions of
 # a kind per day are the canary, verified before the kind
 # continues to its cap. Values below are the defaults; the
-# semantics are in docs/review-queue.md.
+# semantics are in docs/review-queue.md. An explicit 0 means
+# unlimited for that cap.
 max_review_actions_per_run: 25
 max_review_actions_per_day: 100
 max_comment_actions_per_run: 15

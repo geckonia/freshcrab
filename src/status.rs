@@ -53,7 +53,7 @@ use crate::notify::strip_newlines;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
-    action_cap_rows, enumerate_instances, instance_clients, parked_follow_up_intent,
+    action_cap_rows, enumerate_instances, format_cap, instance_clients, parked_follow_up_intent,
     today_action_usage, CredentialRef, Instance, InstanceScan, ReviewRecord,
 };
 use crate::sources::ForgeKind;
@@ -896,12 +896,17 @@ fn review_action_caps_section(data: &StatusData) -> String {
         if !kinds.is_empty() {
             kinds.push_str(", ");
         }
-        kinds.push_str(&format!("{} {}/{}", row.kind, row.used, row.day_cap));
+        kinds.push_str(&format!(
+            "{} {}/{}",
+            row.kind,
+            row.used,
+            format_cap(row.day_cap)
+        ));
         if row.cap_reached {
             kinds.push_str(" (cap reached)");
         }
     }
-    let total = format!("total {}/{}", caps.total_used, caps.total_cap);
+    let total = format!("total {}/{}", caps.total_used, format_cap(caps.total_cap));
     let total = if caps.total_reached {
         format!("{total} (cap reached)")
     } else {

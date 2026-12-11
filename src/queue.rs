@@ -4829,11 +4829,15 @@ impl Queue {
     /// Reserve one daily-SR-cap slot for this entry's filing: a
     /// non-SR-bound entry takes nothing and always succeeds; an
     /// SR-bound entry reserves when a slot is free. Returns false
-    /// when the cap is already spent.
-    pub fn reserve_sr_slot(&mut self, cap: u32, entry: &QueueEntry) -> bool {
+    /// when the cap is already spent. An unlimited cap (`None`)
+    /// reserves nothing and always succeeds.
+    pub fn reserve_sr_slot(&mut self, cap: Option<u32>, entry: &QueueEntry) -> bool {
         if !Self::sr_bound(entry) {
             return true;
         }
+        let Some(cap) = cap else {
+            return true;
+        };
         if self.srs_filed_today() + self.reserved_sr_slots as usize >= cap as usize {
             return false;
         }
@@ -4869,8 +4873,11 @@ impl Queue {
 
     /// SR slots still free this run: the cap minus what was filed
     /// today and what the dispatcher has reserved for handoffs.
-    pub fn sr_slots_remaining(&self, cap: u32) -> u32 {
-        cap.saturating_sub((self.srs_filed_today() + self.reserved_sr_slots as usize) as u32)
+    /// `None` is an unlimited cap: no slots are counted.
+    pub fn sr_slots_remaining(&self, cap: Option<u32>) -> Option<u32> {
+        cap.map(|cap| {
+            cap.saturating_sub((self.srs_filed_today() + self.reserved_sr_slots as usize) as u32)
+        })
     }
 
     /// The daily SR cap remaining after this run: the one
@@ -4878,7 +4885,8 @@ impl Queue {
     /// what the dispatcher has reserved for handoffs. The
     /// dispatcher and the pipeline fold both read it, so the
     /// displayed remaining cap can never drift from the gate.
-    pub fn cap_remaining(&self, cap: u32) -> u32 {
+    /// `None` is an unlimited cap: the remaining count is `None` too.
+    pub fn cap_remaining(&self, cap: Option<u32>) -> Option<u32> {
         self.sr_slots_remaining(cap)
     }
 
@@ -7645,38 +7653,58 @@ mod tests {
         assert!(!Queue::sr_bound(&gitea));
         // One slot: reserving it exhausts the gate, releasing it
         // frees it, and a second reservation while it is held fails.
-        assert_eq!(q.sr_slots_remaining(1), 1);
-        assert!(q.reserve_sr_slot(1, &factory));
-        assert_eq!(q.sr_slots_remaining(1), 0);
-        assert!(!q.reserve_sr_slot(1, &factory));
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
+        assert!(q.reserve_sr_slot(Some(1), &factory));
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(0));
+        assert!(!q.reserve_sr_slot(Some(1), &factory));
         q.release_sr_slot(&factory);
-        assert_eq!(q.sr_slots_remaining(1), 1);
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
         // A Gitea filing reserves nothing and its release frees
         // nothing.
-        assert!(q.reserve_sr_slot(1, &gitea));
-        assert_eq!(q.sr_slots_remaining(1), 1);
+        assert!(q.reserve_sr_slot(Some(1), &gitea));
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
         q.release_sr_slot(&gitea);
-        assert_eq!(q.sr_slots_remaining(1), 1);
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
         // A release with nothing reserved stays put, never underflows.
         q.release_sr_slot(&factory);
-        assert_eq!(q.sr_slots_remaining(1), 1);
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
         // A new run starts with none reserved: the reset drops a
         // reservation a failed run left behind (a dispatch error,
         // a deferred filing) instead of shrinking the next run's
         // cap until restart.
-        assert!(q.reserve_sr_slot(1, &factory));
-        assert_eq!(q.sr_slots_remaining(1), 0);
+        assert!(q.reserve_sr_slot(Some(1), &factory));
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(0));
         q.reset_sr_reservations();
-        assert_eq!(q.sr_slots_remaining(1), 1);
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
         // Reservations are run-local: a save and reload drops them,
         // so a restart never inherits a spent slot.
-        assert!(q.reserve_sr_slot(1, &factory));
+        assert!(q.reserve_sr_slot(Some(1), &factory));
         q.save(&live()).unwrap();
         drop(q);
         let q = Queue::open(&path).unwrap();
-        assert_eq!(q.sr_slots_remaining(1), 1);
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unlimited_cap_reserves_nothing_and_reports_none() {
+        // A 0 daily SR cap is unlimited (None): reservations always
+        // succeed and the remaining count is None, never 0.
+        let _clock = crate::observer::PinnedToday::pin();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let factory = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(q.reserve_sr_slot(None, &factory));
+        assert_eq!(q.sr_slots_remaining(None), None);
+        assert_eq!(q.cap_remaining(None), None);
     }
 
     #[test]
@@ -7695,11 +7723,11 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         );
-        assert_eq!(q.cap_remaining(5), 5);
-        assert!(q.reserve_sr_slot(5, &factory));
-        assert_eq!(q.cap_remaining(5), 4);
+        assert_eq!(q.cap_remaining(Some(5)), Some(5));
+        assert!(q.reserve_sr_slot(Some(5), &factory));
+        assert_eq!(q.cap_remaining(Some(5)), Some(4));
         q.release_sr_slot(&factory);
-        assert_eq!(q.cap_remaining(5), 5);
+        assert_eq!(q.cap_remaining(Some(5)), Some(5));
         drop(q);
         let _ = fs::remove_file(&path);
     }

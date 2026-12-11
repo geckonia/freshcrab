@@ -75,8 +75,8 @@ use crate::queue::{
     UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
-    action_cap_rows, enumerate_instances, today_action_usage, ActionCapRow, InstanceScan,
-    ReviewRecord, TERMINAL_RETENTION_DAYS,
+    action_cap_rows, enumerate_instances, format_cap, today_action_usage, ActionCapRow,
+    InstanceScan, ReviewRecord, TERMINAL_RETENTION_DAYS,
 };
 use crate::status::{
     credential_sources, escalated_entries, escalated_records, format_cycle_time, format_micros,
@@ -2418,10 +2418,10 @@ struct BudgetPanel {
     snapshot: BudgetSnapshot,
     caps: [ActionCapRow; 4],
     total_used: usize,
-    total_cap: usize,
+    total_cap: Option<usize>,
     total_reached: bool,
     srs_filed_today: usize,
-    daily_sr_cap: u32,
+    daily_sr_cap: Option<u32>,
     /// Whether the daily SR cap is reached: computed once in
     /// `from_snapshots`, so the HTML panel and the JSON API read
     /// the same bool (page/API invariant, no re-computed inline
@@ -2461,8 +2461,9 @@ impl BudgetPanel {
             total_reached: summary.total_reached,
             srs_filed_today: dashboard.snapshot.srs_filed_today,
             daily_sr_cap: config.daily_sr_cap,
-            daily_sr_cap_reached: dashboard.snapshot.srs_filed_today
-                >= config.daily_sr_cap as usize,
+            daily_sr_cap_reached: config
+                .daily_sr_cap
+                .is_some_and(|cap| dashboard.snapshot.srs_filed_today >= cap as usize),
             last_cycle: dashboard.snapshot.last_cycle_dispatch.clone(),
             degraded: dashboard.budget.degraded.clone(),
             config_warning: StatusData::config_warning_for(config_error),
@@ -2531,12 +2532,17 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
         if !kinds.is_empty() {
             kinds.push_str(", ");
         }
-        kinds.push_str(&format!("{} {}/{}", row.kind, row.used, row.day_cap));
+        kinds.push_str(&format!(
+            "{} {}/{}",
+            row.kind,
+            row.used,
+            format_cap(row.day_cap)
+        ));
         if row.cap_reached {
             kinds.push_str(" (cap reached)");
         }
     }
-    let total = format!("total {}/{}", panel.total_used, panel.total_cap);
+    let total = format!("total {}/{}", panel.total_used, format_cap(panel.total_cap));
     let total = if panel.total_reached {
         format!("{total} (cap reached)")
     } else {
@@ -2547,7 +2553,8 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
     ));
     let sr = format!(
         "{} filed today / {}",
-        panel.srs_filed_today, panel.daily_sr_cap
+        panel.srs_filed_today,
+        format_cap(panel.daily_sr_cap.map(|cap| cap as usize))
     );
     let sr = if panel.daily_sr_cap_reached {
         format!("{sr} (cap reached)")
@@ -4300,14 +4307,21 @@ mod tests {
         assert!(html.contains("live reservations: none"), "got: {html}");
         let kinds = format!(
             "comment 0/{}, request-changes 0/{}, follow-up 0/{}, accept 0/{}",
-            config.max_comment_actions_per_day,
-            config.max_request_changes_actions_per_day,
-            config.max_follow_up_actions_per_day,
-            config.max_accept_actions_per_day,
+            format_cap(config.max_comment_actions_per_day.map(|cap| cap as usize)),
+            format_cap(
+                config
+                    .max_request_changes_actions_per_day
+                    .map(|cap| cap as usize)
+            ),
+            format_cap(config.max_follow_up_actions_per_day.map(|cap| cap as usize)),
+            format_cap(config.max_accept_actions_per_day.map(|cap| cap as usize)),
         );
         assert!(html.contains(&kinds), "got: {html}");
         assert!(
-            html.contains(&format!("total 0/{}", config.max_review_actions_per_day)),
+            html.contains(&format!(
+                "total 0/{}",
+                format_cap(config.max_review_actions_per_day.map(|cap| cap as usize))
+            )),
             "got: {html}"
         );
         assert!(
@@ -4326,11 +4340,35 @@ mod tests {
     }
 
     #[test]
+    fn budget_panel_unlimited_sr_cap_never_reached() {
+        // A 0 daily SR cap is unlimited (None): the panel never
+        // marks it reached and renders "unlimited".
+        let mut snapshot = canned_snapshot();
+        snapshot.srs_filed_today = 10;
+        let config = Config {
+            daily_sr_cap: None,
+            ..Config::default()
+        };
+        let panel = canned_panel(&snapshot, &config);
+        assert!(!panel.daily_sr_cap_reached);
+        let html = render_budget_panel(&panel);
+        assert!(
+            html.contains("Daily SR cap: 10 filed today / unlimited"),
+            "got: {html}"
+        );
+        let response = route_test(&get("/api/budget"), &snapshot, &config);
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["daily_sr_cap"]["cap"], serde_json::Value::Null);
+        assert_eq!(json["daily_sr_cap"]["cap_reached"], false);
+    }
+
+    #[test]
     fn budget_panel_marks_daily_sr_cap_reached() {
         let mut snapshot = canned_snapshot();
         snapshot.srs_filed_today = 10;
         let config = canned_config();
-        assert_eq!(config.daily_sr_cap, 10);
+        assert_eq!(config.daily_sr_cap, Some(10));
         let panel = canned_panel(&snapshot, &config);
         assert!(panel.daily_sr_cap_reached);
         let html = render_budget_panel(&panel);
@@ -4392,8 +4430,8 @@ mod tests {
         ];
         snapshot.reviews.push(one);
         let mut config = canned_config();
-        config.max_comment_actions_per_day = 2;
-        config.max_review_actions_per_day = 2;
+        config.max_comment_actions_per_day = Some(2);
+        config.max_review_actions_per_day = Some(2);
         let html = render_budget_panel(&canned_panel(&snapshot, &config));
         assert!(html.contains("comment 2/2 (cap reached)"), "got: {html}");
         assert!(html.contains("total 2/2 (cap reached)"), "got: {html}");
