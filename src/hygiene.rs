@@ -33,8 +33,8 @@
 //! instead of reporting an unchecked result. A private home project
 //! is not swept until geectl grows an authenticated listing.
 
+use crate::error::map_obs_credentials_error;
 use crate::factory::FACTORY_PROJECT;
-use crate::http::map_obs_credentials_error;
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::membership::{

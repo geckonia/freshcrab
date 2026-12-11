@@ -663,73 +663,6 @@ impl HttpClient for FakeHttpClient {
     }
 }
 
-/// Map a freshcrab [`HttpError`] to a [`geectl::error::GeectlError`].
-/// An auth rejection is an auth failure; a 404 is a not-found, so
-/// geectl's devel-project lookup can read it as "no devel project"
-/// the way its own client does; any other failure is a network error,
-/// with the original message kept. The 404 mapping is by variant,
-/// not by the error text: the status decides it where the error is
-/// built (`canned`, `map_ureq_error`), so a message change cannot
-/// silently break the mapping.
-fn map_geectl_error(e: &HttpError) -> geectl::error::GeectlError {
-    use geectl::error::{ErrorKind, GeectlError};
-    match e {
-        HttpError::AuthRejected(msg) => GeectlError::new(ErrorKind::AuthFailed, msg.clone()),
-        HttpError::BadRequest(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
-        HttpError::NotFound(msg) => GeectlError::new(ErrorKind::NotFound, msg.clone()),
-        HttpError::RateLimited(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
-        HttpError::Other(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
-    }
-}
-
-/// Map a geectl error that names geectl's own credential variables
-/// (`GEECTL_OBS_*`) to freshcrab's (`OSC_*`). Freshcrab users set
-/// `OSC_USERNAME`/`OSC_PASSWORD`; geectl's no-credentials ConfigError
-/// names its own variables, and that text reaches the user verbatim
-/// through the open-SR check's warning. Only the variable names are
-/// rewritten — the kind and the rest of the message are preserved —
-/// and an error that names no `GEECTL_OBS_*` variable is returned
-/// unchanged. Used at the seams where freshcrab consumes geectl's
-/// no-credentials error for display (the open-SR check in `main`, the
-/// worker's OBS failure paths).
-///
-/// Coupling: the rename matches geectl's exact no-credentials wording
-/// by string replacement, so if geectl rewords that error the rename
-/// silently stops matching and freshcrab shows `GEECTL_OBS_*` to its
-/// users again. There is no structured form in-tree — a typed
-/// no-credentials error would have to come from geectl. The coupling
-/// is bounded by the pinning tests — `obs_credentials_error_names_osc_vars`
-/// in `http.rs` (both parentheticals) and
-/// `map_failure_to_outcome_maps_geectl_credential_names_and_preserves_kind`
-/// in `worker.rs` (the API-key parenthetical) — so a geectl reword
-/// fails the tests instead of passing silently.
-pub fn map_obs_credentials_error(e: &geectl::error::GeectlError) -> geectl::error::GeectlError {
-    use geectl::error::GeectlError;
-    // The parenthetical is geectl's fixed no-credentials wording
-    // (`ObsClient` in geectl's obs.rs): freshcrab has no password-file
-    // variable, so the whole phrase maps to the `OSC_*` pair. geectl
-    // 0.2.2 also offers an API-key alternative
-    // (`GEECTL_OBS_APIKEY[_FILE]`); freshcrab reads no API key, so
-    // that alternative is dropped from the phrase instead of named.
-    // The single-name replaces below cover any other `GEECTL_OBS_*`
-    // mention; `GEECTL_OBS_PASSWORD_FILE` goes first because it
-    // contains `GEECTL_OBS_PASSWORD` as a prefix.
-    let context = e
-        .context
-        .replace(
-            "(GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
-            "(OSC_USERNAME + OSC_PASSWORD)",
-        )
-        .replace(
-            "(GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            "(OSC_USERNAME + OSC_PASSWORD)",
-        )
-        .replace("GEECTL_OBS_PASSWORD_FILE", "OSC_PASSWORD")
-        .replace("GEECTL_OBS_PASSWORD", "OSC_PASSWORD")
-        .replace("GEECTL_OBS_USERNAME", "OSC_USERNAME");
-    GeectlError::new(e.kind(), context)
-}
-
 /// Implement geectl's HTTP client for the fake, so the geectl OBS
 /// client can run against canned responses in tests. This is NOT
 /// `#[cfg(test)]`: integration tests link the library without
@@ -739,7 +672,7 @@ pub fn map_obs_credentials_error(e: &geectl::error::GeectlError) -> geectl::erro
 /// `UreqClient` for the OBS client.
 impl geectl::http::HttpClient for FakeHttpClient {
     fn get(&self, url: &str) -> Result<String, geectl::error::GeectlError> {
-        <Self as HttpClient>::get(self, url).map_err(|e| map_geectl_error(&e))
+        <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e))
     }
 
     fn get_with(
@@ -753,7 +686,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
                 // and models a 401/403 as an auth rejection, exactly as
                 // the production path does.
                 <Self as HttpClient>::get_auth(self, url, username, password)
-                    .map_err(|e| map_geectl_error(&e))
+                    .map_err(|e| crate::error::http_to_geectl(&e))
             }
             // No credentials (or a non-Basic pair, which OBS cannot
             // use): a plain unauthenticated read. That matches
@@ -763,7 +696,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
             // no-credentials ConfigError is raised by `ObsClient`
             // methods (`has_open_sr`, `create_request`) before any
             // HTTP call, so the fake leaves it unproduced.
-            _ => <Self as HttpClient>::get(self, url).map_err(|e| map_geectl_error(&e)),
+            _ => <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e)),
         }
     }
 
@@ -824,7 +757,8 @@ impl geectl::http::HttpClient for FakeHttpClient {
             }
             _ => None,
         };
-        <Self as HttpClient>::post(self, url, body, auth).map_err(|e| map_geectl_error(&e))
+        <Self as HttpClient>::post(self, url, body, auth)
+            .map_err(|e| crate::error::http_to_geectl(&e))
     }
 
     // The remaining methods are unused by freshcrab's OBS flows (the
@@ -899,7 +833,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
             .push((url.to_string(), body.to_string()));
         let auth = matches!(credentials, geectl::auth::Credentials::Basic { .. });
         canned(&self.put_responses, url, "no canned put response", auth)
-            .map_err(|e| map_geectl_error(&e))
+            .map_err(|e| crate::error::http_to_geectl(&e))
     }
 
     fn put_file(
@@ -927,7 +861,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
             "no canned delete response",
             auth,
         )
-        .map_err(|e| map_geectl_error(&e))
+        .map_err(|e| crate::error::http_to_geectl(&e))
     }
 
     fn delete_json_with(
@@ -1363,6 +1297,7 @@ mod tests {
 
     #[test]
     fn obs_credentials_error_names_osc_vars() {
+        use crate::error::map_obs_credentials_error;
         use geectl::error::{ErrorKind, GeectlError};
         let err = GeectlError::new(
             ErrorKind::ConfigError,

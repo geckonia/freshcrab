@@ -29,9 +29,9 @@ use crate::discovery::{
 use crate::dispatcher::Dispatcher;
 use crate::dispatcher::GateSource;
 use crate::dry_run::DryRun;
+use crate::error::map_obs_credentials_error;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
-use crate::http::map_obs_credentials_error;
 use crate::notify::strip_newlines;
 use crate::observer::Observer;
 use crate::queue::{

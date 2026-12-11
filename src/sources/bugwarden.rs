@@ -28,11 +28,11 @@
 //! No severity, priority, or keyword selection — the queue does
 //! not triage by them, and keywords are empty on most bugs.
 
+use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    bugzilla_handle, map_keyed_error, parse_failure_description, ForgeDescription, ForgeKind,
-    ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
-    MAX_POLL_PAGES, POLL_LIMIT,
+    bugzilla_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
+    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 
