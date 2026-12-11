@@ -3136,7 +3136,7 @@ impl Queue {
     pub fn find_review(&self, instance: &str, reference: &str) -> Option<&ReviewRecord> {
         self.reviews
             .iter()
-            .find(|record| record.instance == instance && record.reference == reference)
+            .find(|record| record.matches_review(instance, reference))
     }
 
     /// The review record for (`instance`, `reference`), mutably, if
@@ -3151,7 +3151,7 @@ impl Queue {
     ) -> Option<&mut ReviewRecord> {
         self.reviews
             .iter_mut()
-            .find(|record| record.instance == instance && record.reference == reference)
+            .find(|record| record.matches_review(instance, reference))
     }
 
     /// The packages the cleanup sweep is currently watching under
