@@ -1260,15 +1260,17 @@ impl ReviewRecord {
     }
 
     /// The fingerprint a testing-review decision must carry to
-    /// answer this record's held forward (testing-operation leaf
-    /// 4, forward half): the `testing-review` step with the
-    /// forward fingerprint. None when the record is not held or
-    /// carries no forward fingerprint — there is nothing to
-    /// review. Mirrors `QueueEntry::testing_review_fingerprint`:
+    /// answer this record's withheld forward (testing-operation
+    /// leaf 4, forward half): the `testing-review` step with the
+    /// forward fingerprint. None when the record's forward is not
+    /// withheld or carries no forward fingerprint — there is
+    /// nothing to review. A refusal-only record answers once a
+    /// fingerprint arrives (R3b-L2); without one it still answers
+    /// nothing. Mirrors `QueueEntry::testing_review_fingerprint`:
     /// the same step, the same shape, the forward fingerprint
     /// in place of the tree.
     pub fn testing_review_fingerprint(&self) -> Option<String> {
-        if !self.testing_held {
+        if !self.forward_withheld() {
             return None;
         }
         let fingerprint = self.forward_fingerprint();
@@ -1282,7 +1284,7 @@ impl ReviewRecord {
     }
 
     /// Whether the record carries an approved testing review for
-    /// its held forward: a recorded decision whose value folds to
+    /// its withheld forward: a recorded decision whose value folds to
     /// `approve` (case-insensitive, like
     /// `QueueEntry::testing_review_approved`) and whose fingerprint
     /// is the testing-review fingerprint for the forward. Mirrors
@@ -1305,7 +1307,7 @@ impl ReviewRecord {
         decision.fingerprint == fingerprint
     }
 
-    /// Whether the record carries an explicit refusal of its held
+    /// Whether the record carries an explicit refusal of its withheld
     /// forward: a recorded decision whose value is not `approve`
     /// and whose fingerprint is the testing-review fingerprint for
     /// the forward. The mirror of `testing_review_approved` — a
@@ -36302,6 +36304,39 @@ mod tests {
         changed.build.status = "any_failed".to_string();
         record.signal_snapshot = Some(serde_json::to_value(changed).unwrap());
         assert!(!record.testing_review_approved());
+    }
+
+    #[test]
+    fn refused_forward_with_a_fingerprint_answers_a_decision() {
+        // R3b-L2: a refusal-only record answers a testing-review
+        // decision once a fingerprint arrives — the fingerprint
+        // rule gates on withheld in either form, not on the hold
+        // alone. Without a fingerprint there is still nothing to
+        // review, so the rule answers None.
+        let mut record = review_record("obs:123");
+        record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        record.ruleset_version = Some("1".to_string());
+        record.testing_hold_refused = true;
+        assert!(record.forward_withheld());
+        let fingerprint = record
+            .testing_review_fingerprint()
+            .expect("refused with a snapshot");
+        assert!(fingerprint.starts_with("testing-review:"));
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "approve",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(record.testing_review_approved());
+        // No snapshot, no fingerprint: the refusal alone answers
+        // nothing.
+        let mut bare = review_record("obs:124");
+        bare.testing_hold_refused = true;
+        assert!(bare.forward_withheld());
+        assert_eq!(bare.testing_review_fingerprint(), None);
+        assert!(!bare.testing_review_approved());
     }
 
     #[test]
