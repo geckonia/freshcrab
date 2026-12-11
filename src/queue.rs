@@ -137,6 +137,14 @@ pub struct ItemLock {
     /// Updated by heartbeat; a lock with no progress for the
     /// worker limit is stale.
     pub last_progress_at: String,
+    /// The mutating action the holder recorded before acting,
+    /// as pre-H8 queue files carry it (see `Queue::load`): the
+    /// intent moved onto the entry, but an old file's lock may
+    /// still carry one. Read on load and migrated onto the entry;
+    /// never written (`skip_serializing`), so the next save drops
+    /// it from the file. New code never sets it.
+    #[serde(default, skip_serializing)]
+    pub action_intent: Option<String>,
     /// The pipeline step the holder has reached (the step names
     /// the worker and the handoff already use: branch, bump,
     /// build, validate, file; the review stages use their stage
@@ -165,6 +173,7 @@ impl ItemLock {
             locked_by: executor.to_string(),
             locked_at: at.clone(),
             last_progress_at: at.clone(),
+            action_intent: None,
             // Content as old as the lock at take time: no step
             // reached, no refs produced yet.
             step: None,
@@ -2128,6 +2137,21 @@ impl Queue {
         // drop the rest, so the file converges to one entry per work
         // item on the next save.
         self.entries = compact(store.entries);
+        // Migrate lock-carried action intents (pre-H8 files): the
+        // intent moved onto the entry, but an old file's lock may
+        // still carry one — a crashed mid-filing entry's guard.
+        // Move it onto the entry (first-wins: an entry intent
+        // already recorded stands); the lock field is never
+        // written again, so the next save drops it from the file.
+        for entry in self.entries.iter_mut() {
+            if let Some(lock) = &mut entry.lock {
+                if let Some(intent) = lock.action_intent.take() {
+                    if entry.action_intent.is_none() {
+                        entry.action_intent = Some(intent);
+                    }
+                }
+            }
+        }
         // The same for review records: one record per (instance, ref).
         self.reviews = repair_review_records(compact_review_records(store.reviews));
         self.pool_stamps = store.pool_stamps;
@@ -8780,6 +8804,27 @@ mod tests {
     }
 
     #[test]
+    fn load_migrates_lock_carried_action_intent_onto_the_entry() {
+        // Pre-H8 files carry the intent on the lock; loading one
+        // moves it onto the entry, so a crashed mid-filing entry
+        // keeps its duplicate-filing guard across the upgrade —
+        // and the lock no longer carries it.
+        let path = tmp_path();
+        let text = r#"[{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"1000","updated_at":"1000","lock":{"locked_by":"worker-1","locked_at":"1000","last_progress_at":"1000","action_intent":"file SR 1401757 for foo"}}]"#;
+        fs::write(&path, text).unwrap();
+        let q = Queue::open(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(
+            entry.action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
+        assert!(entry.lock.as_ref().unwrap().action_intent.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn lock_without_content_fields_loads_empty() {
         // A lock written before the content fields exist loads
         // with no step, no refs, and content as old as the lock.
@@ -8791,6 +8836,7 @@ mod tests {
         assert_eq!(old.progress, HandoffProgress::default());
         assert_eq!(old.progress_at, "");
         assert_eq!(old.progress_at_secs(), 1000);
+        assert_eq!(old.action_intent, None);
     }
 
     #[test]
