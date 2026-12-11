@@ -76,6 +76,7 @@ const KNOWN_KEYS: &[&str] = &[
     "report_only",
     "dry_run",
     "testing",
+    "testing_graduate_after",
     "home_project",
     "review_comment_stage",
     "review_request_changes_stage",
@@ -327,6 +328,13 @@ pub struct Config {
     /// `--testing` / `--no-testing` and by the `FRESHCRAB_TESTING`
     /// env var.
     pub testing: bool,
+    /// Per-package graduation threshold (testing-operation leaf
+    /// 5): the count of consecutive clean-GO testing runs that
+    /// makes a package eligible for graduation. Unset means the
+    /// Q4 default of one clean GO; 0 counts as unset. Reaching
+    /// the threshold never graduates the package — a human still
+    /// confirms with a graduation decision.
+    pub testing_graduate_after: Option<u32>,
     /// The OBS home project the worker branches into (e.g.
     /// `home:scarabeus_iv`). Empty (the default) means "derive it from
     /// the OBS username" (`home:{OSC_USERNAME}`). The worker needs a
@@ -494,6 +502,7 @@ impl Default for Config {
             report_only: true,
             dry_run: true,
             testing: false,
+            testing_graduate_after: None,
             home_project: String::new(),
             review_comment_stage: false,
             review_request_changes_stage: false,
@@ -1136,6 +1145,25 @@ fn require_int(
     }
 }
 
+/// An optional count: absent or 0 means unset (None), a positive
+/// integer is the count, anything else errors — the observer caps'
+/// shape (0 counts as unset).
+fn require_opt_u32(map: &serde_yaml::Mapping, name: &str) -> Result<Option<u32>, ConfigError> {
+    match map.get(name) {
+        None => Ok(None),
+        Some(serde_yaml::Value::Number(n)) => {
+            let Some(n) = n.as_i64() else {
+                return Err(ConfigError(format!("{name}: expected an integer")));
+            };
+            if n < 0 {
+                return Err(ConfigError(format!("{name}: must be >= 0, got {n}")));
+            }
+            Ok(if n == 0 { None } else { Some(n as u32) })
+        }
+        Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
+    }
+}
+
 fn require_bool(map: &serde_yaml::Mapping, name: &str, default: bool) -> Result<bool, ConfigError> {
     match map.get(name) {
         None => Ok(default),
@@ -1250,6 +1278,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         report_only: require_bool(map, "report_only", true)?,
         dry_run: require_bool(map, "dry_run", true)?,
         testing: require_bool(map, "testing", false)?,
+        testing_graduate_after: require_opt_u32(map, "testing_graduate_after")?,
         home_project: validate_home_project(require_string(map, "home_project")?)?,
         review_comment_stage: require_bool(map, "review_comment_stage", false)?,
         review_request_changes_stage: require_bool(map, "review_request_changes_stage", false)?,
@@ -2450,6 +2479,19 @@ mod tests {
         assert!(cfg.testing);
         let cfg = load_config_text("testing: false\n").unwrap();
         assert!(!cfg.testing);
+    }
+
+    #[test]
+    fn testing_graduate_after_defaults_unset_and_loads() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.testing_graduate_after, None);
+        let cfg = load_config_text("testing_graduate_after: 3\n").unwrap();
+        assert_eq!(cfg.testing_graduate_after, Some(3));
+        // 0 counts as unset, like the observer caps.
+        let cfg = load_config_text("testing_graduate_after: 0\n").unwrap();
+        assert_eq!(cfg.testing_graduate_after, None);
+        assert!(load_config_text("testing_graduate_after: -1\n").is_err());
+        assert!(load_config_text("testing_graduate_after: three\n").is_err());
     }
 
     #[test]

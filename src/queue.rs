@@ -583,6 +583,19 @@ pub const HANDOFF_TEXT_CAP: usize = 2000;
 /// [`QueueEntry::testing_review_approved`]).
 pub const TESTING_REVIEW_STEP: &str = "testing-review";
 
+/// The graduation step: the fingerprint `testing-graduation:<package>`
+/// names the graduation question for a package — whether its
+/// consecutive clean-GO streak makes it eligible and a human confirms
+/// graduation (testing-operation leaf 5).
+pub const TESTING_GRADUATION_STEP: &str = "testing-graduation";
+
+/// The graduation fingerprint for a package:
+/// `testing-graduation:<package>` — the `freshcrab decide`
+/// fingerprint that names the graduation question.
+pub fn testing_graduation_fingerprint_for(package: &str) -> String {
+    HandoffRecord::fingerprint_for(TESTING_GRADUATION_STEP, package)
+}
+
 /// Truncate `text` to at most `HANDOFF_TEXT_CAP` characters.
 fn truncate_handoff_text(text: &str) -> String {
     if text.chars().count() <= HANDOFF_TEXT_CAP {
@@ -1068,6 +1081,23 @@ pub struct QueueEntry {
     /// Queue files without a `testing` field load with `false`.
     #[serde(default)]
     pub testing: bool,
+    /// Consecutive human-approved testing runs for this entry with a
+    /// clean GO verdict (testing-operation leaf 5): the confidence
+    /// instrument for per-package graduation. A decline resets it to
+    /// zero, a NO-GO verdict resets it, and an approve on a run
+    /// without a clean GO leaves it unchanged. Queue files without
+    /// this field load with 0.
+    #[serde(default)]
+    pub testing_graduation_streak: u32,
+    /// Whether a human confirmed this package's graduation: the
+    /// entry files live in a testing run while every other package
+    /// is still held. Set only by the graduation decision, never
+    /// automatically; survives a refresh (a new update does not
+    /// un-graduate the package). A later decline resets the streak
+    /// but does not revoke graduation — revocation is not this
+    /// leaf. Queue files without this field load with `false`.
+    #[serde(default)]
+    pub testing_graduated: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1274,6 +1304,8 @@ impl QueueEntry {
             ocr_verdict: None,
             pending_filing: None,
             testing: false,
+            testing_graduation_streak: 0,
+            testing_graduated: false,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -1411,6 +1443,27 @@ impl QueueEntry {
             return false;
         };
         decision.fingerprint == fingerprint
+    }
+
+    /// The graduation fingerprint for this entry:
+    /// `testing-graduation:<package>`. The `freshcrab decide`
+    /// fingerprint that names the graduation question (testing-
+    /// operation leaf 5).
+    pub fn testing_graduation_fingerprint(&self) -> String {
+        testing_graduation_fingerprint_for(&self.package)
+    }
+
+    /// Whether the entry is eligible for graduation: it has not
+    /// graduated already and its consecutive clean-GO streak meets
+    /// the threshold. The threshold is the configured
+    /// `testing_graduate_after` count; unset means the Q4 default
+    /// of one clean GO. Eligibility never graduates the package —
+    /// a human still confirms with a graduation decision.
+    pub fn testing_graduation_eligible(&self, threshold: Option<u32>) -> bool {
+        if self.testing_graduated {
+            return false;
+        }
+        self.testing_graduation_streak >= threshold.unwrap_or(1)
     }
 
     /// Record a GREEN run's tree (gate.sh `stamp()`): the files the
@@ -3066,7 +3119,16 @@ impl Queue {
                 verdict.tree()
             )));
         }
+        // A NO-GO verdict resets the graduation streak: the
+        // consecutive clean-GO run is broken (testing-operation
+        // leaf 5, Q4). A GO verdict leaves the streak alone — the
+        // bump happens on the human's approve, never on the
+        // verdict itself.
+        let is_no_go = verdict.kind() == OcrVerdictKind::NoGo;
         entry.ocr_verdict = Some(verdict);
+        if is_no_go {
+            entry.testing_graduation_streak = 0;
+        }
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -3483,7 +3545,25 @@ impl Queue {
             )) {
                 return Ok(false);
             }
+            // The graduation streak (testing-operation leaf 5):
+            // a decline breaks the consecutive run, so the streak
+            // resets to zero; an approve counts only on a clean GO
+            // for the held filing's tree (Q4: a GO with nits does
+            // not count, it waits for the fix loop) — an approve
+            // without a clean GO leaves the streak unchanged.
+            let is_approve = decision.decision == "approve";
+            let clean_go = self.entries[at]
+                .pending_filing
+                .as_ref()
+                .is_some_and(|filing| {
+                    self.entries[at].ocr_verdict_proof(filing) == VerdictProof::CleanGo
+                });
             let entry = &mut self.entries[at];
+            if !is_approve {
+                entry.testing_graduation_streak = 0;
+            } else if clean_go {
+                entry.testing_graduation_streak = entry.testing_graduation_streak.saturating_add(1);
+            }
             entry.handoff_decision = Some(decision);
             entry.updated_at = now_iso();
             return Ok(false);
@@ -3522,6 +3602,71 @@ impl Queue {
         entry.lock = None;
         entry.updated_at = now_iso();
         Ok(true)
+    }
+
+    /// Record a human's graduation decision for a package
+    /// (testing-operation leaf 5): the fingerprint
+    /// `testing-graduation:<package>` names the graduation
+    /// question, and the decision answers it. An `approve`
+    /// graduates the package — but only when it is eligible (its
+    /// consecutive clean-GO streak meets the threshold): an approve
+    /// for an ineligible package errors instead of recording. Any
+    /// other decision records as feedback: the package stays in
+    /// testing and the streak is untouched. Graduation is per
+    /// package, never per maintainer and never global. Returns true
+    /// when the package graduated, false when a non-approve
+    /// decision was recorded. The entry-existence, Hotfix,
+    /// fingerprint, and eligibility checks run before the dry-run
+    /// gate, so a dry-run decision errors the same way; a valid
+    /// decision in dry-run logs the would-do and changes nothing.
+    pub fn record_graduation_decision(
+        &mut self,
+        package: &str,
+        decision: HandoffDecision,
+        threshold: Option<u32>,
+        dry_run: &DryRun,
+    ) -> Result<bool, QueueError> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.package == package)
+            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        if self.entries[at].kind == UpdateKind::Hotfix {
+            return Err(QueueError(format!(
+                "cannot record graduation decision for {package}: Hotfix entries take no handoff decision; the fix work re-routes on new content"
+            )));
+        }
+        let expected = self.entries[at].testing_graduation_fingerprint();
+        if decision.fingerprint != expected {
+            return Err(QueueError(format!(
+                "graduation decision fingerprint {:?} does not match the graduation fingerprint {:?} for {package}",
+                decision.fingerprint, expected
+            )));
+        }
+        let is_approve = decision.decision == "approve";
+        if is_approve && self.entries[at].testing_graduated {
+            return Err(QueueError(format!("{package} is already graduated")));
+        }
+        if is_approve && !self.entries[at].testing_graduation_eligible(threshold) {
+            let required = threshold.unwrap_or(1);
+            return Err(QueueError(format!(
+                "cannot graduate {package}: not eligible (graduation streak {} of {required} clean GO(s))",
+                self.entries[at].testing_graduation_streak
+            )));
+        }
+        if !dry_run.allow(&format!(
+            "record graduation decision for {package}: {}",
+            decision.decision
+        )) {
+            return Ok(false);
+        }
+        let entry = &mut self.entries[at];
+        entry.handoff_decision = Some(decision);
+        if is_approve {
+            entry.testing_graduated = true;
+        }
+        entry.updated_at = now_iso();
+        Ok(is_approve)
     }
 
     /// Crash recovery: reset entries stranded in `in_progress` back to
@@ -7735,6 +7880,360 @@ mod tests {
     }
 
     #[test]
+    fn testing_approve_with_clean_go_bumps_graduation_streak() {
+        // An approve on a clean-GO run counts: the streak climbs
+        // one per consecutive approved run.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let fingerprint = q
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_approve_with_nits_does_not_bump_streak() {
+        // Q4: a GO with nits does not count — it waits for the fix
+        // loop. The streak stays put, it does not reset either.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_with_nits_verdict), 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_approve_without_verdict_does_not_bump_streak() {
+        // No verdict, no proof of a clean GO: the approve files
+        // the filing but counts nothing toward graduation.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_decline_resets_graduation_streak() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let fingerprint = q
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 2);
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "rework the bump", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.testing_graduation_streak, 0);
+        assert!(!entry.testing_review_approved());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ocr_no_go_verdict_resets_graduation_streak() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let tree = q
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .expect("filing present")
+            .tree
+            .clone();
+        q.record_ocr_verdict("foo", "", no_go_verdict(&tree), &tree, &live())
+            .expect("NO-GO records");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.testing_graduation_streak, 0);
+        assert_eq!(
+            entry.ocr_verdict.as_ref().unwrap().kind(),
+            OcrVerdictKind::NoGo
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn graduation_eligibility_follows_threshold() {
+        // The predicate, pinned directly: the Q4 default is one
+        // clean GO; a configured count needs that many; an already
+        // graduated package is never eligible again.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(!entry.testing_graduation_eligible(None));
+        assert!(!entry.testing_graduation_eligible(Some(3)));
+        entry.testing_graduation_streak = 1;
+        assert!(entry.testing_graduation_eligible(None));
+        assert!(!entry.testing_graduation_eligible(Some(3)));
+        entry.testing_graduation_streak = 3;
+        assert!(entry.testing_graduation_eligible(Some(3)));
+        entry.testing_graduated = true;
+        assert!(!entry.testing_graduation_eligible(None));
+        assert!(!entry.testing_graduation_eligible(Some(3)));
+    }
+
+    #[test]
+    fn record_graduation_decision_approves_when_eligible() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+        let graduated = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "approve", "tom", None, None),
+                None,
+                &live(),
+            )
+            .unwrap();
+        assert!(graduated);
+        let entry = q.find("foo").unwrap();
+        assert!(entry.testing_graduated);
+        assert_eq!(entry.handoff_decision.as_ref().unwrap().decision, "approve");
+        // The graduation survives a save + reload.
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        assert!(q.find("foo").unwrap().testing_graduated);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_graduation_decision_refuses_when_not_eligible() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_testing_held(&mut q);
+        let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+        let err = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "approve", "tom", None, None),
+                None,
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("not eligible"), "{err:?}");
+        assert!(err.0.contains("0 of 1"), "{err:?}");
+        // The eligibility check runs before the dry-run gate, so a
+        // dry-run decision for an ineligible package errors too.
+        let dry = DryRun::new(true);
+        let err = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "approve", "tom", None, None),
+                None,
+                &dry,
+            )
+            .unwrap_err();
+        assert!(err.0.contains("not eligible"), "{err:?}");
+        let entry = q.find("foo").unwrap();
+        assert!(!entry.testing_graduated);
+        assert!(entry.handoff_decision.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_graduation_decision_decline_records_without_graduating() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+        let graduated = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "not yet", "tom", None, None),
+                None,
+                &live(),
+            )
+            .unwrap();
+        assert!(!graduated);
+        let entry = q.find("foo").unwrap();
+        assert!(!entry.testing_graduated);
+        assert_eq!(entry.testing_graduation_streak, 1);
+        assert_eq!(entry.handoff_decision.as_ref().unwrap().decision, "not yet");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_graduation_decision_wrong_fingerprint_errors() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let review = q
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        let err = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&review, "approve", "tom", None, None),
+                None,
+                &live(),
+            )
+            .unwrap_err();
+        assert!(
+            err.0.contains("does not match the graduation fingerprint"),
+            "{err:?}"
+        );
+        assert!(!q.find("foo").unwrap().testing_graduated);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_graduation_decision_already_graduated_errors() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+        q.record_graduation_decision(
+            "foo",
+            HandoffDecision::new(&graduation, "approve", "tom", None, None),
+            None,
+            &live(),
+        )
+        .unwrap();
+        let err = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "approve", "tom", None, None),
+                None,
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("already graduated"), "{err:?}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_graduation_decision_dry_run_changes_nothing() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+        // The approve that built the streak is already recorded;
+        // the dry-run graduation must leave it exactly as it was.
+        let before = q
+            .find("foo")
+            .unwrap()
+            .handoff_decision
+            .as_ref()
+            .unwrap()
+            .clone();
+        let dry = DryRun::new(true);
+        let graduated = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "approve", "tom", None, None),
+                None,
+                &dry,
+            )
+            .unwrap();
+        assert!(!graduated);
+        let entry = q.find("foo").unwrap();
+        assert!(!entry.testing_graduated);
+        assert_eq!(entry.handoff_decision.as_ref().unwrap(), &before);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refresh_preserves_graduation_streak_and_flag() {
+        // Graduation is per package across updates: a refresh for a
+        // newer version drops the old filing, mark and decision, but
+        // the streak and the graduation survive — a graduated
+        // package does not un-graduate on a new update.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+        q.record_graduation_decision(
+            "foo",
+            HandoffDecision::new(&graduation, "approve", "tom", None, None),
+            None,
+            &live(),
+        )
+        .unwrap();
+        // A pending entry never refreshes, so the entry is escalated
+        // first — the refresh path the testing mark itself uses.
+        q.escalate_with_handoff("foo", "build failure needs judgment", None, &live())
+            .unwrap();
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.testing_graduation_streak, 1);
+        assert!(refreshed.testing_graduated);
+        assert!(refreshed.pending_filing.is_none());
+        assert!(!refreshed.testing);
+        assert!(refreshed.handoff_decision.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn graduation_fields_default_on_old_queue_files() {
+        // Queue files written before this leaf load with a zero
+        // streak and ungraduated, like every other serde-default
+        // field.
+        let legacy = tmp_path();
+        fs::write(
+            &legacy,
+            r#"{"entries":[{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"pending","created_at":"0","updated_at":"0"}]}"#,
+        )
+        .unwrap();
+        let q = Queue::open(&legacy).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.testing_graduation_streak, 0);
+        assert!(!entry.testing_graduated);
+        let _ = fs::remove_file(&legacy);
+    }
+
+    #[test]
     fn testing_review_approved_needs_approve_and_matching_fingerprint() {
         // The approval rule, pinned directly: only the `approve`
         // value (any casing, see
@@ -8838,6 +9337,62 @@ mod tests {
             None,
             "2026-12-09T17:30:00Z".to_string(),
         )
+    }
+
+    fn no_go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::no_go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![crate::worker::OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 1,
+                evidence: "the bump drops a patch".to_string(),
+                grade: crate::worker::OcrGrade::Low,
+            }],
+        )
+        .expect("a NO-GO with a low is valid")
+    }
+
+    fn go_with_nits_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go_with_nits(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![crate::worker::OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 1,
+                evidence: "nit: wording".to_string(),
+                grade: crate::worker::OcrGrade::Nit,
+            }],
+        )
+        .expect("a GO with nits only is valid")
+    }
+
+    /// Build a testing-held entry for `foo`, record the verdict
+    /// built from its filing's tree, then approve the held filing.
+    /// Returns the entry's graduation streak after the approve.
+    fn approve_held(q: &mut Queue, verdict: fn(&str) -> OcrVerdict) -> u32 {
+        let fingerprint = add_testing_held(q);
+        let tree = q
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .expect("filing present")
+            .tree
+            .clone();
+        q.record_ocr_verdict("foo", "", verdict(&tree), &tree, &live())
+            .expect("verdict records");
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live(),
+        )
+        .expect("approve records");
+        q.find("foo").unwrap().testing_graduation_streak
     }
 
     fn stamped_entry_with_verdict() -> QueueEntry {

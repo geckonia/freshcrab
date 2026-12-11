@@ -150,7 +150,7 @@ pub enum Commands {
         #[arg(value_name = "package")]
         package: String,
 
-        /// the fingerprint of the unknown the decision answers (step + question, as recorded on the entry)
+        /// the fingerprint of the unknown the decision answers (step + question, as recorded on the entry) — a testing review is `testing-review:<tree>`, a graduation decision is `testing-graduation:<package>`
         #[arg(long, value_name = "fingerprint")]
         fingerprint: String,
 
