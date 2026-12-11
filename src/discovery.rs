@@ -396,9 +396,12 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// groups carry neither, so an entry carrying either keeps its own
 /// grant alongside the group expansion (issue #274). A name with
 /// neither stays group-only: the flattened list cannot prove a
-/// person grant there, so the read fails closed on it. A failed
-/// member read is an error: the caller fails closed, never "not a
-/// maintainer".
+/// person grant there, so the helper drops it — it does not fail
+/// closed on it. Callers that answer a yes/no read from the
+/// expansion check the unprovable case themselves instead
+/// (`user_maintains_package` errs; `resolve_grace_tier` errs
+/// when the tier could shorten). A failed member read is an
+/// error: the caller fails closed, never "not a maintainer".
 pub(crate) fn expand_maintainer_logins(
     roles: Vec<NamedRole>,
     groups: &BTreeSet<String>,
@@ -966,12 +969,13 @@ fn user_maintains_package(
             // `user` is a group member; a No there would drop a
             // grant the read cannot disprove, so it fails closed:
             // UNKNOWN, never "not a maintainer".
-            let unprovable = maintainers.iter().any(|role| {
-                role.name == user
-                    && groups.contains(&role.name)
-                    && role.email.is_none()
-                    && role.realname.is_none()
-            });
+            // The short-circuits above already excluded an entry
+            // carrying either field or outside the directory, so
+            // the check below only needs the name and the
+            // directory.
+            let unprovable = maintainers
+                .iter()
+                .any(|role| role.name == user && groups.contains(&role.name));
             let logins =
                 expand_maintainer_logins(maintainers, groups, |group| source.group_members(group))
                     .map_err(|error| format!("maintainer read failed: {error}"))?;

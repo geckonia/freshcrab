@@ -11575,6 +11575,66 @@ fn act_accept_trivial_with_scan(
     )
 }
 
+/// True when the package tier the drop reading gives could
+/// shorten under another reading of the colliding entries, so
+/// the tier is unprovable and the caller must fail closed
+/// (issue #349).
+///
+/// The expansion drops a colliding entry it cannot prove
+/// (neither whois email nor realname). Dropping it from the
+/// package list can only shorten the grace; dropping it from
+/// the project list can lengthen it — the drop reading says
+/// package while the person reading says project. The tier
+/// could shorten when a reading puts every package login in
+/// the project list: a proven package person, or a name
+/// outside the directory, must be covered by the project
+/// logins or a colliding project name; a package group entry
+/// must be coverable by its name (read as the person) or its
+/// members (read as the group). The cover takes every
+/// colliding project name at once, which over-approximates
+/// what one reading can hold, so the check errs toward
+/// UNKNOWN — but it never misses a shortening reading: every
+/// login a shortening reading holds is in the cover.
+fn grace_tier_unprovable(
+    maintainers: &[NamedRole],
+    project_maintainers: &[NamedRole],
+    groups: &BTreeSet<String>,
+    members_by_group: &BTreeMap<String, Vec<String>>,
+    project_logins: &[String],
+) -> bool {
+    // A login the tier could still hold under another reading:
+    // the project logins plus the names of the colliding
+    // project entries (each could be the person of that name).
+    let mut cover: BTreeSet<&str> = project_logins.iter().map(String::as_str).collect();
+    for role in project_maintainers {
+        if groups.contains(&role.name) && role.email.is_none() && role.realname.is_none() {
+            cover.insert(role.name.as_str());
+        }
+    }
+    for role in maintainers {
+        if role.email.is_some() || role.realname.is_some() || !groups.contains(&role.name) {
+            // Certainly a package login: a proven person, or a
+            // name outside the directory (a person by
+            // elimination).
+            if !cover.contains(role.name.as_str()) {
+                return false;
+            }
+        } else {
+            // A colliding group entry: read as the person it
+            // could be, or as the group it could be.
+            let by_name = cover.contains(role.name.as_str());
+            let by_members = members_by_group
+                .get(&role.name)
+                .map(|members| members.iter().all(|member| cover.contains(member.as_str())))
+                .unwrap_or(false);
+            if !by_name && !by_members {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Resolve the trivial-fix grace tier for a snapshot from the
 /// authority indexes: the maintainers of the target package and
 /// of the target project. Returns the tier and its days from
@@ -11587,17 +11647,20 @@ fn act_accept_trivial_with_scan(
 /// expanding to no members is factory, not project). Both lists flatten persons and groups
 /// into one name list, so each expands through the group
 /// directory to member logins before the comparison: a group id
-/// never counts as a login, so a package-only person sharing a
-/// project group's id stays package-tier, and a package
-/// maintainer reached only through a project group still counts
-/// as a project maintainer. The package read is a union of the
+/// never counts as a login, and a package maintainer reached
+/// only through a project group still counts as a project
+/// maintainer. The expansion drops a colliding entry it cannot
+/// prove (neither whois email nor realname), so a package tier
+/// the drop reading gives is only kept when no reading of the
+/// colliding entries could shorten it (issue #349): otherwise
+/// the tier is unprovable and the read fails closed. The package read is a union of the
 /// package and project entries, so a non-empty package list
 /// alone never proves a package maintainer — the project read
 /// decides that. The days live in one place — the record's
 /// grace periods — never in stage constants. The error names
 /// why the tier could not be resolved: a target that does not
 /// split into project/package, or a failed maintainer or group
-/// read. Both fail closed in the caller.
+/// read, or an unprovable tier. All fail closed in the caller.
 fn resolve_grace_tier(
     source: &dyn PullRequestSource,
     snapshot: &SignalSnapshot,
@@ -11626,18 +11689,43 @@ fn resolve_grace_tier(
     }
     // Both lists flatten persons and groups into one name
     // list, so the comparison runs over expanded member logins:
-    // a group id never matches a person login.
+    // a group id never matches a person login. The expansion
+    // drops a colliding entry it cannot prove (neither whois
+    // email nor realname), and dropping it from the project
+    // list can lengthen the grace — so a package tier the drop
+    // reading gives is only kept when no reading of the
+    // colliding entries could shorten it (see below).
     let groups: BTreeSet<String> = match source.group_list() {
         Ok(groups) => groups.into_iter().collect(),
         Err(e) => return Err(format!("group list read failed: {e}")),
     };
-    let package_logins =
-        match expand_maintainer_logins(maintainers, &groups, |group| source.group_members(group)) {
-            Ok(logins) => logins,
-            Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
-        };
+    // Each group reads its members once, up front: the
+    // expansion below and the unprovability check after it
+    // share the reads (a group in both lists reads once, not
+    // once per list).
+    let mut members_by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for role in maintainers.iter().chain(project_maintainers.iter()) {
+        if groups.contains(&role.name) && !members_by_group.contains_key(&role.name) {
+            match source.group_members(&role.name) {
+                Ok(members) => {
+                    members_by_group.insert(role.name.clone(), members);
+                }
+                Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
+            }
+        }
+    }
+    // The check below still needs the role lists after the
+    // expansion moves them.
+    let maintainers_for_check = maintainers.clone();
+    let project_maintainers_for_check = project_maintainers.clone();
+    let package_logins = match expand_maintainer_logins(maintainers, &groups, |group| {
+        Ok(members_by_group.get(group).cloned().unwrap_or_default())
+    }) {
+        Ok(logins) => logins,
+        Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
+    };
     let project_logins = match expand_maintainer_logins(project_maintainers, &groups, |group| {
-        source.group_members(group)
+        Ok(members_by_group.get(group).cloned().unwrap_or_default())
     }) {
         Ok(logins) => logins,
         Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
@@ -11645,6 +11733,20 @@ fn resolve_grace_tier(
     let package_only = package_logins
         .iter()
         .any(|login| !project_logins.contains(login));
+    if package_only
+        && grace_tier_unprovable(
+            &maintainers_for_check,
+            &project_maintainers_for_check,
+            &groups,
+            &members_by_group,
+            &project_logins,
+        )
+    {
+        return Err(
+            "unprovable grace tier: a colliding maintainer grant could shorten the package tier"
+                .to_string(),
+        );
+    }
     if package_only {
         Ok(("package", grace_periods.package_maintainer_days))
     } else if !project_logins.is_empty() {
@@ -27768,6 +27870,195 @@ mod tests {
     }
 
     #[test]
+    fn grace_tier_colliding_project_entry_is_unknown() {
+        // The package maintainer is a proven person sharing a
+        // project group id (issue #349): the project entry
+        // carries neither whois email nor realname, so the
+        // flattened list cannot tell whether the grant belongs
+        // to the person or the group — the drop reading says
+        // package (7d) while the person reading says project
+        // (3d), so the tier is unprovable and the read fails
+        // closed instead of granting the longer grace.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: Some("team@example.com".to_string()),
+                    realname: None,
+                }]),
+            )
+            .with_project_maintainers(
+                "devel:foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members("team", Ok(vec!["carol".to_string()]));
+        assert!(resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).is_err());
+    }
+
+    #[test]
+    fn grace_tier_colliding_package_entry_is_unknown() {
+        // The package entry collides with a group id and the
+        // project list holds that login only through a group
+        // (issue #349): read as the person, the package login
+        // is also a project login, so the tier could be project
+        // while the drop reading says package — unprovable.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![
+                    NamedRole {
+                        name: "team".to_string(),
+                        role: "maintainer".to_string(),
+                        email: None,
+                        realname: None,
+                    },
+                    NamedRole {
+                        name: "carol".to_string(),
+                        role: "maintainer".to_string(),
+                        email: Some("carol@example.com".to_string()),
+                        realname: None,
+                    },
+                ]),
+            )
+            .with_project_maintainers(
+                "devel:foo",
+                Ok(vec![NamedRole {
+                    name: "devs".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_group_list(vec!["team".to_string(), "devs".to_string()])
+            .with_group_members("team", Ok(vec!["mallory".to_string()]))
+            .with_group_members("devs", Ok(vec!["team".to_string(), "carol".to_string()]));
+        assert!(resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).is_err());
+    }
+
+    #[test]
+    fn grace_tier_plain_groups_still_resolve() {
+        // No collision: a group grant on the package the
+        // project list does not share stays package-tier, and
+        // a shared member stays project-tier — the
+        // unprovability check fires only on colliding entries.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![NamedRole {
+                    name: "devs".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_project_maintainers(
+                "devel:foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_group_list(vec!["devs".to_string(), "team".to_string()])
+            .with_group_members("devs", Ok(vec!["alice".to_string()]))
+            .with_group_members("team", Ok(vec!["carol".to_string()]));
+        assert_eq!(
+            resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap(),
+            ("package", 7)
+        );
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![NamedRole {
+                    name: "devs".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_project_maintainers(
+                "devel:foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_group_list(vec!["devs".to_string(), "team".to_string()])
+            .with_group_members("devs", Ok(vec!["carol".to_string()]))
+            .with_group_members("team", Ok(vec!["carol".to_string()]));
+        assert_eq!(
+            resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap(),
+            ("project", 3)
+        );
+    }
+
+    #[test]
+    fn grace_tier_colliding_entry_with_uncovered_login_stays_package() {
+        // The project entry collides, but another package
+        // login is covered by no reading of it (issue #349):
+        // the tier stays package — the check errs only when
+        // a reading could actually shorten it.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![
+                    NamedRole {
+                        name: "team".to_string(),
+                        role: "maintainer".to_string(),
+                        email: Some("team@example.com".to_string()),
+                        realname: None,
+                    },
+                    NamedRole {
+                        name: "devs".to_string(),
+                        role: "maintainer".to_string(),
+                        email: None,
+                        realname: None,
+                    },
+                ]),
+            )
+            .with_project_maintainers(
+                "devel:foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_group_list(vec!["team".to_string(), "devs".to_string()])
+            .with_group_members("team", Ok(vec!["carol".to_string()]))
+            .with_group_members("devs", Ok(vec!["mallory".to_string()]));
+        assert_eq!(
+            resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap(),
+            ("package", 7)
+        );
+    }
+
+    #[test]
     fn grace_deadline_checked_arithmetic() {
         assert_eq!(grace_deadline(1000, 7), Some(1000 + 7 * 86_400));
         assert_eq!(grace_deadline(0, 0), Some(0));
@@ -28491,11 +28782,14 @@ mod tests {
     }
 
     #[test]
-    fn accept_trivial_on_starts_package_grace_when_a_package_login_matches_a_project_group_id() {
+    fn accept_trivial_on_skips_unprovable_grace_when_a_package_login_matches_a_project_group_id() {
         // The package-only person `alice` shares her login with
-        // a group maintaining the project: the flattened lists
-        // match by name, so the tier must still be package — the
-        // group id is not a login, only its members are.
+        // a group maintaining the project, and the project entry
+        // carries neither whois email nor realname (issue #349):
+        // the flattened list cannot tell whether the grant
+        // belongs to the person or the group, so the tier could
+        // be project instead of package — the grace is skipped
+        // instead of granting the longer package grace.
         let path = tmp_path("accept-package-group-collision");
         let live_run = live();
         accept_queue(&path);
@@ -28520,15 +28814,12 @@ mod tests {
             &ActionBudget::for_tests(),
             None,
         );
-        assert_eq!(report.posted, 1);
-        assert_eq!(report.graces_started, 1);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 7 days (package maintainer)"));
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
         let record = queue.find("default", "obs:123").unwrap();
-        assert_eq!(record.grace_tier.as_deref(), Some("package"));
-        assert_eq!(record.grace_until.as_deref(), Some("605800"));
+        assert!(record.grace_until.is_none());
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
