@@ -4898,6 +4898,32 @@ pub struct DiscoveryReport {
     pub unresolved: usize,
 }
 
+/// Warn about an unreadable wait: names the location, the field,
+/// and the value, plus the clear-backoff remedy when the wait is
+/// addressable by package. With no package the warning names the
+/// location and field only: no clear-backoff invocation can address
+/// it, and the warning says so instead of promising a remedy that
+/// does not exist. The wait still holds (fail-closed); this only
+/// surfaces it. Every wait reader warns through here, so the
+/// sentence lives in one place.
+pub(crate) fn warn_unreadable_wait_for(
+    location: &str,
+    field: &str,
+    value: Option<&str>,
+    package: Option<&str>,
+) {
+    match package {
+        Some(package) => eprintln!(
+            "warning: {field} unreadable for {location}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {package}",
+            value.unwrap_or_default()
+        ),
+        None => eprintln!(
+            "warning: {field} unreadable for {location}: {:?}; waiting (fail-closed); this record names no package, so clear-backoff cannot address it",
+            value.unwrap_or_default()
+        ),
+    }
+}
+
 /// Warn about an unreadable wait on a review record: names the
 /// record, the field, and the value, plus the clear-backoff remedy
 /// when the record is addressable by package (its binding names a
@@ -4915,18 +4941,7 @@ pub(crate) fn warn_unreadable_wait(record: &ReviewRecord, field: &str, value: Op
             Some(package)
         }
     });
-    match package {
-        Some(package) => eprintln!(
-            "warning: {field} unreadable for {}: {:?}; waiting (fail-closed), clear with freshcrab --live clear-backoff --package {package}",
-            record.location(),
-            value.unwrap_or_default()
-        ),
-        None => eprintln!(
-            "warning: {field} unreadable for {}: {:?}; waiting (fail-closed); this record names no package, so clear-backoff cannot address it",
-            record.location(),
-            value.unwrap_or_default()
-        ),
-    }
+    warn_unreadable_wait_for(&record.location(), field, value, package);
 }
 
 /// The record's forge for identity reads: an unparsable backend
@@ -14592,6 +14607,11 @@ mod tests {
         assert_eq!(unbound.location(), "default obs:43");
         assert!(unbound.binding.is_none());
         warn_unreadable_wait(&unbound, "cooldown_until", Some("garbage"));
+        // The core helper, pinned directly: the package arm names
+        // the clear-backoff remedy, the packageless arm says no
+        // remedy exists — the same two arms, without a record.
+        warn_unreadable_wait_for("foo", "retry backoff", Some("garbage"), Some("foo"));
+        warn_unreadable_wait_for("default obs:44", "retry backoff", Some("garbage"), None);
     }
 
     #[test]
@@ -14622,6 +14642,18 @@ mod tests {
         assert!(
             stderr.contains(
                 "warning: cooldown_until unreadable for default obs:43: \"garbage\"; waiting (fail-closed); this record names no package, so clear-backoff cannot address it"
+            ),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "warning: retry backoff unreadable for foo: \"garbage\"; waiting (fail-closed), clear with freshcrab --live clear-backoff --package foo"
+            ),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "warning: retry backoff unreadable for default obs:44: \"garbage\"; waiting (fail-closed); this record names no package, so clear-backoff cannot address it"
             ),
             "stderr was: {stderr}"
         );
