@@ -9374,6 +9374,80 @@ pub fn today_action_usage(records: &[ReviewRecord]) -> TodayActionUsage {
     usage
 }
 
+/// One row of the review-action cap table: a kind's landed
+/// actions today against its day cap. The shared row type: the
+/// status view and the budget panel both render these rows, so
+/// the kind list, the cap lookup, and the cap-reached rule live
+/// in one builder, not one per surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionCapRow {
+    /// The kind name, as recorded in `ReviewAction.action`.
+    pub kind: &'static str,
+    /// Landed actions of this kind today.
+    pub used: usize,
+    /// The config's day cap for this kind.
+    pub day_cap: usize,
+    /// True when the kind is at (or over) its day cap.
+    pub cap_reached: bool,
+}
+
+/// The review-action cap table for today: one row per kind plus
+/// the total across kinds, built from `today_action_usage`
+/// against the config's per-kind and total day caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionCapSummary {
+    /// One row per kind, in `ReviewActionKind` order.
+    pub rows: [ActionCapRow; 4],
+    /// All landed actions today, every kind.
+    pub total_used: usize,
+    /// The config's total day cap across kinds.
+    pub total_cap: usize,
+    /// True when the total is at (or over) its day cap.
+    pub total_reached: bool,
+}
+
+/// Build the review-action cap table for today: the 4-kind list,
+/// the config cap lookup, the kind name, and the `used >=
+/// day_cap` cap-reached rule — once, for the status view and the
+/// budget panel. A fifth `ReviewActionKind` or a changed cap rule
+/// lands here, and both surfaces follow.
+pub fn action_cap_rows(usage: &TodayActionUsage, config: &Config) -> ActionCapSummary {
+    let rows = [
+        (
+            ReviewActionKind::Comment,
+            config.max_comment_actions_per_day as usize,
+        ),
+        (
+            ReviewActionKind::RequestChanges,
+            config.max_request_changes_actions_per_day as usize,
+        ),
+        (
+            ReviewActionKind::FollowUp,
+            config.max_follow_up_actions_per_day as usize,
+        ),
+        (
+            ReviewActionKind::Accept,
+            config.max_accept_actions_per_day as usize,
+        ),
+    ]
+    .map(|(kind, day_cap)| {
+        let used = usage.count(kind);
+        ActionCapRow {
+            kind: kind.name(),
+            used,
+            day_cap,
+            cap_reached: used >= day_cap,
+        }
+    });
+    let total_cap = config.max_review_actions_per_day as usize;
+    ActionCapSummary {
+        rows,
+        total_used: usage.total,
+        total_cap,
+        total_reached: usage.total >= total_cap,
+    }
+}
+
 /// The reason the cap-then-canary gate stops one more action
 /// of a kind: a binding cap, or a pending canary.
 #[derive(Debug, PartialEq, Eq)]
@@ -35579,6 +35653,64 @@ mod tests {
         let usage = today_action_usage(&[record]);
         assert_eq!(usage.total, 1);
         assert_eq!(usage.count(ReviewActionKind::Comment), 1);
+    }
+
+    #[test]
+    fn action_cap_rows_builds_one_row_per_kind_plus_the_total() {
+        let _clock = crate::observer::PinnedToday::pin();
+        // Two comments today against a cap of two (reached), one
+        // request-changes against five (not reached), one unknown
+        // kind (total only): the rows, the total, and the
+        // cap-reached rule, pinned on the shared builder.
+        let now = crate::queue::now_unix();
+        let mut record = review_record("obs:123");
+        for (action, id) in [
+            ("comment", "c0"),
+            ("comment", "c1"),
+            ("request-changes", "r0"),
+            ("something-else", "x0"),
+        ] {
+            record.action_history.push(ReviewAction {
+                action: action.to_string(),
+                id: id.to_string(),
+                at: now.to_string(),
+                fingerprint: format!("fp-{id}"),
+            });
+        }
+        let config = Config {
+            max_comment_actions_per_day: 2,
+            max_request_changes_actions_per_day: 5,
+            max_follow_up_actions_per_day: 1,
+            max_accept_actions_per_day: 1,
+            max_review_actions_per_day: 5,
+            ..Config::default()
+        };
+        let summary = action_cap_rows(&today_action_usage(&[record]), &config);
+        assert_eq!(
+            summary.rows[0],
+            ActionCapRow {
+                kind: "comment",
+                used: 2,
+                day_cap: 2,
+                cap_reached: true,
+            }
+        );
+        assert_eq!(
+            summary.rows[1],
+            ActionCapRow {
+                kind: "request-changes",
+                used: 1,
+                day_cap: 5,
+                cap_reached: false,
+            }
+        );
+        assert_eq!(summary.rows[2].kind, "follow-up");
+        assert_eq!(summary.rows[2].used, 0);
+        assert_eq!(summary.rows[3].kind, "accept");
+        assert_eq!(summary.rows[3].used, 0);
+        assert_eq!(summary.total_used, 4);
+        assert_eq!(summary.total_cap, 5);
+        assert!(!summary.total_reached);
     }
 
     #[test]
