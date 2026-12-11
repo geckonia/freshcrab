@@ -20,12 +20,11 @@
 //! the shared HTTP client, following the collectors' pattern
 //! (`src/http.rs`). GitHub and GitLab are not geectl-covered
 //! either, so their sources read them directly over the shared
-//! HTTP client the same way. Jira is registered as an inert
-//! source: it reports NotConfigured and polls nothing — the poll
-//! is not built yet (gap 4 leaf 2). The client route is decided:
-//! direct REST over the shared HTTP client against
-//! `GET/POST /rest/api/3/search/jql`, Basic auth via `get_auth` —
-//! no client crate (see `jira.rs`).
+//! HTTP client the same way. Jira is not geectl-covered either,
+//! so its source reads it directly over the shared HTTP client
+//! against `GET/POST /rest/api/3/search/jql`, Basic auth via
+//! `get_auth` — no client crate (see `jira.rs`). An unconfigured
+//! Jira instance reports NotConfigured and polls nothing.
 //!
 //! These modules compute and describe; they do not persist. The
 //! daemon core wires polled items into the single queue store
@@ -57,10 +56,9 @@ pub enum ForgeKind {
     /// GitLab: polled directly over the shared HTTP client
     /// (GitLab is not geectl-covered).
     GitLab,
-    /// Jira: the source interface is built, but the poll is not
-    /// built yet (gap 4 leaf 2), so the source stays inert. The
-    /// route is decided — direct REST, no client crate — see
-    /// `jira.rs`.
+    /// Jira: polled directly over the shared HTTP client
+    /// (Jira is not geectl-covered). Direct REST, no client
+    /// crate — see `jira.rs`.
     Jira,
 }
 
@@ -83,24 +81,28 @@ impl ForgeKind {
         matches!(self, ForgeKind::Obs | ForgeKind::Gitea)
     }
 
-    /// True for the forges with no client yet: they register so the
-    /// poll report names them, but they poll nothing. Only Jira is
-    /// inert: GitHub and GitLab poll through their sources.
+    /// True for the forges with no live source: none. Every forge
+    /// kind has a live source now — Jira polls through its own
+    /// source since gap 4 leaf 2 — so no kind is inert. An
+    /// unconfigured instance still registers as an inert source
+    /// through `register_direct_source`, whatever its kind; that is
+    /// per-instance, not per-kind, and this predicate does not
+    /// read it.
     pub fn is_inert(&self) -> bool {
-        matches!(self, ForgeKind::Jira)
+        false
     }
 
     /// True for the forges whose records the terminal sweep retires
-    /// when a complete poll did not list them: GitHub, GitLab, and
-    /// Bugwarden. OBS and Gitea re-check their records through
-    /// `discover()` instead, so absence from a poll never retires
-    /// one; Jira polls nothing. Both the complete-poll filter and
-    /// the sweep itself read this one predicate, so the covered set
-    /// cannot drift apart again.
+    /// when a complete poll did not list them: GitHub, GitLab,
+    /// Bugwarden, and Jira. OBS and Gitea re-check their records
+    /// through `discover()` instead, so absence from a poll never
+    /// retires one. Both the complete-poll filter and the sweep
+    /// itself read this one predicate, so the covered set cannot
+    /// drift apart again.
     pub fn is_swept_on_absence(&self) -> bool {
         matches!(
             self,
-            ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::Bugwarden
+            ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::Bugwarden | ForgeKind::Jira
         )
     }
 
@@ -593,9 +595,10 @@ pub trait ForgeSource {
 }
 
 /// An inert source: registered so the poll report names the forge,
-/// but polling nothing. Used for the forges with no client yet
-/// (GitHub, GitLab); Jira has its own type (`src/sources/jira.rs`)
-/// because its inertness has its own reason (plusky's client).
+/// but polling nothing. Used when a forge's source is missing or
+/// NotConfigured — for any kind, including Jira, whose own type
+/// (`src/sources/jira.rs`) reports NotConfigured until its
+/// selection and credential land.
 pub struct InertSource {
     kind: ForgeKind,
     instance: String,
@@ -711,23 +714,26 @@ mod tests {
     }
 
     #[test]
-    fn only_jira_is_inert() {
+    fn no_forge_kind_is_inert() {
+        // Every kind has a live source now; inertness is
+        // per-instance (an unconfigured instance registers as an
+        // inert source), never per-kind.
         assert!(!ForgeKind::Obs.is_inert());
         assert!(!ForgeKind::Gitea.is_inert());
         assert!(!ForgeKind::Bugwarden.is_inert());
         assert!(!ForgeKind::GitHub.is_inert());
         assert!(!ForgeKind::GitLab.is_inert());
-        assert!(ForgeKind::Jira.is_inert());
+        assert!(!ForgeKind::Jira.is_inert());
     }
 
     #[test]
-    fn swept_on_absence_covers_github_gitlab_and_bugwarden() {
+    fn swept_on_absence_covers_github_gitlab_bugwarden_and_jira() {
         assert!(ForgeKind::GitHub.is_swept_on_absence());
         assert!(ForgeKind::GitLab.is_swept_on_absence());
         assert!(ForgeKind::Bugwarden.is_swept_on_absence());
+        assert!(ForgeKind::Jira.is_swept_on_absence());
         assert!(!ForgeKind::Obs.is_swept_on_absence());
         assert!(!ForgeKind::Gitea.is_swept_on_absence());
-        assert!(!ForgeKind::Jira.is_swept_on_absence());
     }
 
     #[test]

@@ -134,7 +134,7 @@ pub struct IngestReport {
     /// discovery would drop them before acting, so ingesting them
     /// only buys a wasted show/refresh per record.
     pub skipped_out_of_scope: usize,
-    /// GitHub, GitLab, or Bugwarden records marked terminal because the
+    /// GitHub, GitLab, Bugwarden, or Jira records marked terminal because the
     /// cycle's complete poll did not list them: the ref left the
     /// server (closed or merged) or the watch.
     pub marked_terminal: usize,
@@ -253,7 +253,7 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// anything else (`merged`, …) is terminal — `discover()` re-opens a record
 /// the server still shows open, and the upsert re-opens a
 /// terminal record the same way, so either order converges. A
-/// GitHub, GitLab, or Bugwarden record the cycle's complete poll
+/// GitHub, GitLab, Bugwarden, or Jira record the cycle's complete poll
 /// did not list is marked terminal: the polls list open items only,
 /// so a record absent from a complete, untruncated poll left the
 /// server (closed or merged) or the poll-level watch (its repo left
@@ -269,7 +269,7 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// names the (forge, instance alias) pairs that polled
 /// completely; a truncated, down, or unconfigured forge is never
 /// in it, so an absent record is never marked terminal on an
-/// incomplete read. The sweep covers GitHub, GitLab, and Bugwarden:
+/// incomplete read. The sweep covers GitHub, GitLab, Bugwarden, and Jira:
 /// the OBS/Gitea arms re-check their records through
 /// `discover()`. An
 /// existing record keeps its binding (and with it its
@@ -443,7 +443,7 @@ fn ingest_poll_items_with_vars(
             report.updated += 1;
         }
     }
-    // The terminal sweep: a GitHub, GitLab, or Bugwarden record a
+    // The terminal sweep: a GitHub, GitLab, Bugwarden, or Jira record a
     // complete poll did not list left the server or the poll-level watch.
     // The delivered set keys on (instance, reference), the record
     // key, and holds every polled item the ingest can key,
@@ -578,7 +578,7 @@ pub struct PollSummary {
     /// Items skipped because their target repository is outside
     /// the watch scope.
     pub skipped_out_of_scope: usize,
-    /// GitHub, GitLab, or Bugwarden records marked terminal because the
+    /// GitHub, GitLab, Bugwarden, or Jira records marked terminal because the
     /// cycle's complete poll did not list them.
     pub marked_terminal: usize,
 }
@@ -921,7 +921,7 @@ fn poll_and_ingest_with_tokens(
             rejected.join("; ")
         ));
     }
-    // The GitHub, GitLab, and Bugwarden polls that ran completely this cycle: a
+    // The GitHub, GitLab, Bugwarden, and Jira polls that ran completely this cycle: a
     // complete poll lists every open item on the instance, so a
     // record it did not list left the server or the watch. A
     // truncated, down, or unconfigured forge is never in the set.
