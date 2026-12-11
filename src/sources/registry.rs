@@ -425,16 +425,21 @@ impl DownSet {
     /// host, the geectl alias, or the forge name for the default
     /// instance) while `QueueEntry::instance` carries the alias, so
     /// an exact match across the two spellings would miss a down
-    /// instance whose label is not its alias. Labels with no alias
-    /// mapping stay as they are. Entries that map to the same
+    /// instance whose label is not its alias. The map is keyed per
+    /// (forge, label), like the ingest side: one host can serve two
+    /// forges under different aliases. Labels with no alias mapping
+    /// stay as they are. Entries that map to the same
     /// (forge, alias) dedupe, first-seen wins.
     pub fn normalize_instances(
         &mut self,
-        label_to_alias: &std::collections::HashMap<String, String>,
+        label_to_alias: &std::collections::HashMap<(ForgeKind, String), String>,
     ) {
         let mut seen: Vec<(ForgeKind, String)> = Vec::new();
         for (forge, instance) in self.entries.drain(..) {
-            let alias = label_to_alias.get(&instance).cloned().unwrap_or(instance);
+            let alias = label_to_alias
+                .get(&(forge, instance.clone()))
+                .cloned()
+                .unwrap_or(instance);
             if !seen.iter().any(|(f, i)| *f == forge && *i == alias) {
                 seen.push((forge, alias));
             }
@@ -902,11 +907,17 @@ mod tests {
                 },
             },
         ];
-        let mut label_to_alias: std::collections::HashMap<String, String> =
+        let mut label_to_alias: std::collections::HashMap<(ForgeKind, String), String> =
             std::collections::HashMap::new();
-        label_to_alias.insert("api.opensuse.org".to_string(), "default".to_string());
-        label_to_alias.insert("obs".to_string(), "default".to_string());
-        label_to_alias.insert("gitea".to_string(), "default".to_string());
+        label_to_alias.insert(
+            (ForgeKind::Obs, "api.opensuse.org".to_string()),
+            "default".to_string(),
+        );
+        label_to_alias.insert((ForgeKind::Obs, "obs".to_string()), "default".to_string());
+        label_to_alias.insert(
+            (ForgeKind::Gitea, "gitea".to_string()),
+            "default".to_string(),
+        );
         let mut down = DownSet::from_outcomes(&outcomes);
         down.normalize_instances(&label_to_alias);
         // Both OBS labels map to the one default alias (deduped);

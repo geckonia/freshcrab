@@ -217,26 +217,30 @@ pub struct IngestReport {
 /// `gitlab_handle` / `bugzilla_handle` in [`crate::sources`]; this
 /// is the inverse parse. `label_to_alias` maps the handle's label
 /// — the URL host, the geectl alias, or the forge name for the
-/// default instance — to the alias the record is keyed by. The
-/// GitLab reference keys on the project path (`item.target`) while
+/// default instance — to the alias the record is keyed by, keyed
+/// per (forge, label): one host can serve the OBS API and the Gitea
+/// API under different geectl aliases, and a forge-agnostic map
+/// would resolve the shared label first-wins to one alias for both
+/// forges.
+/// The GitLab reference keys on the project path (`item.target`) while
 /// the handle keys on the numeric project id: a merge request with
 /// no derivable path maps to no key, since path-less requests
 /// would collide on one reference.
 fn ingest_key(
     item: &SourceItem,
-    label_to_alias: &HashMap<String, String>,
+    label_to_alias: &HashMap<(ForgeKind, String), String>,
 ) -> Option<(String, String, String)> {
     match item.forge {
         ForgeKind::Obs => {
             let rest = item.handle.strip_prefix("obs:")?;
             let (label, id) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(label)?;
+            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
             Some((alias.clone(), format!("obs:{id}"), label.to_string()))
         }
         ForgeKind::Gitea => {
             let rest = item.handle.strip_prefix("gitea:")?;
             let (label, repo_ref) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(label)?;
+            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
             Some((
                 alias.clone(),
                 format!("gitea:{repo_ref}"),
@@ -246,7 +250,7 @@ fn ingest_key(
         ForgeKind::GitHub => {
             let rest = item.handle.strip_prefix("github:")?;
             let (label, repo_ref) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(label)?;
+            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
             Some((
                 alias.clone(),
                 format!("github:{repo_ref}"),
@@ -256,7 +260,7 @@ fn ingest_key(
         ForgeKind::GitLab => {
             let rest = item.handle.strip_prefix("gitlab:")?;
             let (label, project_ref) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(label)?;
+            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
             let (_, iid) = project_ref.split_once('!')?;
             if item.target.is_empty() {
                 return None;
@@ -270,7 +274,7 @@ fn ingest_key(
         ForgeKind::Bugwarden => {
             let rest = item.handle.strip_prefix("bugzilla:")?;
             let (label, id) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(label)?;
+            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
             Some((alias.clone(), format!("bugzilla:{id}"), label.to_string()))
         }
         _ => None,
@@ -350,7 +354,7 @@ fn item_is_open(item: &SourceItem) -> bool {
 pub fn ingest_poll_items(
     review: &mut ReviewQueue,
     items: &[SourceItem],
-    label_to_alias: &HashMap<String, String>,
+    label_to_alias: &HashMap<(ForgeKind, String), String>,
     label_to_host: &HashMap<(ForgeKind, String), String>,
     config: &Config,
     complete_polls: &[(ForgeKind, String)],
@@ -393,7 +397,7 @@ pub fn ingest_poll_items(
 fn ingest_poll_items_with_vars(
     review: &mut ReviewQueue,
     items: &[SourceItem],
-    label_to_alias: &HashMap<String, String>,
+    label_to_alias: &HashMap<(ForgeKind, String), String>,
     label_to_host: &HashMap<(ForgeKind, String), String>,
     config: &Config,
     complete_polls: &[(ForgeKind, String)],
@@ -546,7 +550,7 @@ fn ingest_poll_items_with_vars(
 /// (`client_for` matches the entry's instance exactly):
 /// registering only the host strands bare entries and
 /// alias-labeled entries. Mirrors `label_to_alias` (the ingest
-/// side), which maps the same labels to the alias.
+/// side), which maps the same labels, per forge, to the alias.
 fn client_labels(instance: &Instance, forge: &str) -> Vec<String> {
     let labels = vec![url_host(&instance.url).to_string(), instance.alias.clone()];
     let mut labels = if instance.alias == "default" {
@@ -557,6 +561,33 @@ fn client_labels(instance: &Instance, forge: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     labels.retain(|label| seen.insert(label.clone()));
     labels
+}
+
+/// The (forge, label) keys one instance contributes to
+/// `label_to_alias`, for the arms whose clients built. A label is
+/// the URL host, the geectl alias, or the forge name for the default
+/// instance — the same labels `client_for` resolves per forge. An
+/// arm that did not build contributes nothing: its labels must not
+/// claim the map, or a second instance at the same host would lose
+/// its own forge's entries first-wins to an instance that cannot
+/// serve them.
+fn built_label_keys(
+    instance: &Instance,
+    obs_built: bool,
+    gitea_built: bool,
+) -> Vec<(ForgeKind, String)> {
+    let mut keys = Vec::new();
+    if obs_built {
+        for label in client_labels(instance, "obs") {
+            keys.push((ForgeKind::Obs, label));
+        }
+    }
+    if gitea_built {
+        for label in client_labels(instance, "gitea") {
+            keys.push((ForgeKind::Gitea, label));
+        }
+    }
+    keys
 }
 
 /// What one registry poll produced, before the pipeline runs.
@@ -751,10 +782,12 @@ fn poll_and_ingest_with_tokens(
     let mut gitea_backends: Vec<GiteaClient> = Vec::new();
     let mut obs_labels: Vec<(String, usize)> = Vec::new();
     let mut gitea_labels: Vec<(String, usize)> = Vec::new();
-    let mut label_to_alias: HashMap<String, String> = HashMap::new();
+    let mut label_to_alias: HashMap<(ForgeKind, String), String> = HashMap::new();
     let mut label_to_host: HashMap<(ForgeKind, String), String> = HashMap::new();
     for instance in &scan.instances {
         let host = url_host(&instance.url).to_string();
+        let mut obs_built = false;
+        let mut gitea_built = false;
         if let Some(creds) = &instance.obs_credentials {
             match ObsClient::with_base_and_credentials(geectl_http, &instance.url, creds.clone()) {
                 Ok(obs) => {
@@ -766,6 +799,7 @@ fn poll_and_ingest_with_tokens(
                             .or_insert_with(|| host.clone());
                         obs_labels.push((label, index));
                     }
+                    obs_built = true;
                 }
                 Err(e) => eprintln!(
                     "cannot build the OBS client for {} ({e}): its OBS arm is not polled",
@@ -784,6 +818,7 @@ fn poll_and_ingest_with_tokens(
                             .or_insert_with(|| host.clone());
                         gitea_labels.push((label, index));
                     }
+                    gitea_built = true;
                 }
                 Err(e) => eprintln!(
                     "cannot build the Gitea client for {} ({e}): its Gitea arm is not polled",
@@ -791,18 +826,14 @@ fn poll_and_ingest_with_tokens(
                 ),
             }
         }
-        label_to_alias
-            .entry(host.clone())
-            .or_insert_with(|| instance.alias.clone());
-        label_to_alias
-            .entry(instance.alias.clone())
-            .or_insert_with(|| instance.alias.clone());
-        if instance.alias == "default" {
+        // `label_to_alias` takes its entries from the arms that
+        // built, first-wins within a forge: an OBS-only instance
+        // must not claim the (Gitea, host) entry, or a second
+        // instance at the same host would lose its Gitea entries
+        // to an instance that cannot serve them.
+        for (forge, label) in built_label_keys(instance, obs_built, gitea_built) {
             label_to_alias
-                .entry("obs".to_string())
-                .or_insert_with(|| instance.alias.clone());
-            label_to_alias
-                .entry("gitea".to_string())
+                .entry((forge, label))
                 .or_insert_with(|| instance.alias.clone());
         }
     }
@@ -828,7 +859,7 @@ fn poll_and_ingest_with_tokens(
         label_to_host
             .entry((kind, label.clone()))
             .or_insert_with(|| label.clone());
-        label_to_alias.entry(label.clone()).or_insert(label);
+        label_to_alias.entry((kind, label.clone())).or_insert(label);
     }
     let obs_clients: Vec<PullRequestClient> = obs_backends
         .iter()
@@ -884,7 +915,7 @@ fn poll_and_ingest_with_tokens(
                 if !outcome.forge.is_swept_on_absence() {
                     return None;
                 }
-                let alias = label_to_alias.get(outcome.instance.as_str())?;
+                let alias = label_to_alias.get(&(outcome.forge, outcome.instance.clone()))?;
                 Some((outcome.forge, alias.clone()))
             }
             _ => None,
@@ -1934,16 +1965,31 @@ mod tests {
         Queue::open(path.to_str().unwrap()).unwrap()
     }
 
-    fn labels() -> HashMap<String, String> {
+    fn labels() -> HashMap<(ForgeKind, String), String> {
         HashMap::from([
-            ("api.opensuse.org".to_string(), "default".to_string()),
-            ("src.opensuse.org".to_string(), "default".to_string()),
-            ("obs".to_string(), "default".to_string()),
-            ("gitea".to_string(), "default".to_string()),
-            ("github.com".to_string(), "default".to_string()),
-            ("gitlab.example.com".to_string(), "default".to_string()),
             (
-                "bugzilla.opensuse.org".to_string(),
+                (ForgeKind::Obs, "api.opensuse.org".to_string()),
+                "default".to_string(),
+            ),
+            (
+                (ForgeKind::Gitea, "src.opensuse.org".to_string()),
+                "default".to_string(),
+            ),
+            ((ForgeKind::Obs, "obs".to_string()), "default".to_string()),
+            (
+                (ForgeKind::Gitea, "gitea".to_string()),
+                "default".to_string(),
+            ),
+            (
+                (ForgeKind::GitHub, "github.com".to_string()),
+                "default".to_string(),
+            ),
+            (
+                (ForgeKind::GitLab, "gitlab.example.com".to_string()),
+                "default".to_string(),
+            ),
+            (
+                (ForgeKind::Bugwarden, "bugzilla.opensuse.org".to_string()),
                 "bugzilla.opensuse.org".to_string(),
             ),
         ])
@@ -2114,6 +2160,90 @@ mod tests {
         assert_eq!(
             client_labels(&named, "obs"),
             vec!["obs.example.com:8443", "staging"]
+        );
+    }
+
+    #[test]
+    fn built_label_keys_cover_only_built_arms() {
+        // The builder case the #347 re-OCR flagged: OBS
+        // https://forge.example.com and Gitea
+        // http://forge.example.com survive dedup as two instances
+        // with the same host label under different aliases. Each
+        // instance contributes keys only for the arm whose client
+        // built, so neither claims the other forge's entry
+        // first-wins.
+        let obs_only = Instance {
+            alias: "obs-prod".to_string(),
+            alias_configured: true,
+            url: "https://forge.example.com".to_string(),
+            obs_credentials: None,
+            gitea_credentials: None,
+            obs_error: None,
+            gitea_error: None,
+        };
+        assert_eq!(
+            built_label_keys(&obs_only, true, false),
+            vec![
+                (ForgeKind::Obs, "forge.example.com".to_string()),
+                (ForgeKind::Obs, "obs-prod".to_string()),
+            ]
+        );
+        let gitea_only = Instance {
+            alias: "gitea-prod".to_string(),
+            alias_configured: true,
+            url: "http://forge.example.com".to_string(),
+            obs_credentials: None,
+            gitea_credentials: None,
+            obs_error: None,
+            gitea_error: None,
+        };
+        assert_eq!(
+            built_label_keys(&gitea_only, false, true),
+            vec![
+                (ForgeKind::Gitea, "forge.example.com".to_string()),
+                (ForgeKind::Gitea, "gitea-prod".to_string()),
+            ]
+        );
+        // Merged first-wins into one map, the way the poll loop
+        // builds it: the shared host label resolves per forge.
+        let mut map: HashMap<(ForgeKind, String), String> = HashMap::new();
+        for (instance, obs_built, gitea_built) in
+            [(&obs_only, true, false), (&gitea_only, false, true)]
+        {
+            for (forge, label) in built_label_keys(instance, obs_built, gitea_built) {
+                map.entry((forge, label))
+                    .or_insert_with(|| instance.alias.clone());
+            }
+        }
+        assert_eq!(
+            map.get(&(ForgeKind::Obs, "forge.example.com".to_string())),
+            Some(&"obs-prod".to_string())
+        );
+        assert_eq!(
+            map.get(&(ForgeKind::Gitea, "forge.example.com".to_string())),
+            Some(&"gitea-prod".to_string())
+        );
+        // A default instance with both arms built also carries the
+        // forge-name labels, one per forge.
+        let default = Instance {
+            alias: "default".to_string(),
+            alias_configured: false,
+            url: "https://api.opensuse.org".to_string(),
+            obs_credentials: None,
+            gitea_credentials: None,
+            obs_error: None,
+            gitea_error: None,
+        };
+        assert_eq!(
+            built_label_keys(&default, true, true),
+            vec![
+                (ForgeKind::Obs, "api.opensuse.org".to_string()),
+                (ForgeKind::Obs, "default".to_string()),
+                (ForgeKind::Obs, "obs".to_string()),
+                (ForgeKind::Gitea, "api.opensuse.org".to_string()),
+                (ForgeKind::Gitea, "default".to_string()),
+                (ForgeKind::Gitea, "gitea".to_string()),
+            ]
         );
     }
 
@@ -2475,12 +2605,18 @@ mod tests {
         // The labels carry the production shape: a GitHub/GitLab
         // host maps to itself, an OBS host to its geectl alias.
         let labels = HashMap::from([
-            ("ghe.example.com".to_string(), "ghe.example.com".to_string()),
             (
-                "gitlab.example.com".to_string(),
+                (ForgeKind::GitHub, "ghe.example.com".to_string()),
+                "ghe.example.com".to_string(),
+            ),
+            (
+                (ForgeKind::GitLab, "gitlab.example.com".to_string()),
                 "gitlab.example.com".to_string(),
             ),
-            ("api.opensuse.org".to_string(), "default".to_string()),
+            (
+                (ForgeKind::Obs, "api.opensuse.org".to_string()),
+                "default".to_string(),
+            ),
         ]);
         let hosts = HashMap::from([
             (
@@ -2550,7 +2686,10 @@ mod tests {
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
-        let labels = HashMap::from([("api.opensuse.org".to_string(), "default".to_string())]);
+        let labels = HashMap::from([(
+            (ForgeKind::Obs, "api.opensuse.org".to_string()),
+            "default".to_string(),
+        )]);
         let hosts = HashMap::from([(
             (ForgeKind::Obs, "api.opensuse.org".to_string()),
             "api.opensuse.org".to_string(),
@@ -2601,8 +2740,14 @@ mod tests {
             ForgeKind::Gitea,
         );
         let labels = HashMap::from([
-            ("api.opensuse.org".to_string(), "default".to_string()),
-            ("src.opensuse.org".to_string(), "default".to_string()),
+            (
+                (ForgeKind::Obs, "api.opensuse.org".to_string()),
+                "default".to_string(),
+            ),
+            (
+                (ForgeKind::Gitea, "src.opensuse.org".to_string()),
+                "default".to_string(),
+            ),
         ]);
         let hosts = HashMap::from([
             (
@@ -2679,9 +2824,18 @@ mod tests {
             ForgeKind::Gitea,
         );
         let labels = HashMap::from([
-            ("gitea.example.com".to_string(), "default".to_string()),
-            ("src.opensuse.org".to_string(), "default".to_string()),
-            ("gitea".to_string(), "default".to_string()),
+            (
+                (ForgeKind::Gitea, "gitea.example.com".to_string()),
+                "default".to_string(),
+            ),
+            (
+                (ForgeKind::Gitea, "src.opensuse.org".to_string()),
+                "default".to_string(),
+            ),
+            (
+                (ForgeKind::Gitea, "gitea".to_string()),
+                "default".to_string(),
+            ),
         ]);
         let hosts = HashMap::from([
             (
@@ -2757,7 +2911,16 @@ mod tests {
             gitea_handle("default", "openSUSE", "foo", 7),
             ForgeKind::Gitea,
         );
-        let labels = HashMap::from([("default".to_string(), "default".to_string())]);
+        let labels = HashMap::from([
+            (
+                (ForgeKind::Obs, "default".to_string()),
+                "default".to_string(),
+            ),
+            (
+                (ForgeKind::Gitea, "default".to_string()),
+                "default".to_string(),
+            ),
+        ]);
         let hosts = HashMap::from([
             (
                 (ForgeKind::Obs, "default".to_string()),
@@ -2801,6 +2964,66 @@ mod tests {
                 .credential_ref,
             "gitea:default:GEECTL_GITEA_TOKEN_DEFAULT"
         );
+    }
+
+    #[test]
+    fn ingest_poll_items_with_vars_resolves_shared_host_label_per_forge() {
+        // The residual sharp edge the #347 re-OCR flagged: one URL
+        // host serves the OBS API and the Gitea API under different
+        // geectl aliases, so both items arrive under the shared
+        // host label. A forge-agnostic label map would resolve the
+        // label first-wins to one alias for both forges, and the
+        // second forge's record would key on the wrong alias. The
+        // ingest keys the label map per (forge, label), so each
+        // item resolves to the alias on its own forge.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let obs = submission(obs_handle("forge.example.com", 1400001), ForgeKind::Obs);
+        let gitea = submission(
+            gitea_handle("forge.example.com", "openSUSE", "foo", 7),
+            ForgeKind::Gitea,
+        );
+        let labels = HashMap::from([
+            (
+                (ForgeKind::Obs, "forge.example.com".to_string()),
+                "obs-prod".to_string(),
+            ),
+            (
+                (ForgeKind::Gitea, "forge.example.com".to_string()),
+                "gitea-prod".to_string(),
+            ),
+        ]);
+        let hosts = HashMap::from([
+            (
+                (ForgeKind::Obs, "forge.example.com".to_string()),
+                "forge.example.com".to_string(),
+            ),
+            (
+                (ForgeKind::Gitea, "forge.example.com".to_string()),
+                "forge.example.com".to_string(),
+            ),
+        ]);
+        let is_set = |_: &str| false;
+        let report = ingest_poll_items_with_vars(
+            &mut review,
+            &[obs, gitea],
+            &labels,
+            &hosts,
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+            &is_set,
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 2);
+        assert!(review.record("obs-prod", "obs:1400001").is_some());
+        assert!(review
+            .record("gitea-prod", "gitea:openSUSE/foo#7")
+            .is_some());
+        assert!(review.record("gitea-prod", "obs:1400001").is_none());
+        assert!(review.record("obs-prod", "gitea:openSUSE/foo#7").is_none());
     }
 
     #[test]
