@@ -1513,7 +1513,11 @@ fn effective_testing(testing_override: Option<bool>, config_testing: bool) -> bo
     testing_override.unwrap_or(config_testing)
 }
 
-/// Finish one cycle: persist what the cycle recorded. When the
+/// Finish one cycle: persist what the cycle recorded. The
+/// cycle-end save is not unconditional: it runs only when the
+/// cycle mutated state (or needs the rescue persist below) - an
+/// unchanged cycle flushes notifications and skips the save, so an
+/// idle daemon does not rewrite the store every cycle. When the
 /// cleanup recorded nothing and the queue entered the cycle clean,
 /// the save would persist nothing — and its failure path would
 /// discard the submitter's notifications for filings that already

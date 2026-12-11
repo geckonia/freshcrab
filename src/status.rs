@@ -716,25 +716,38 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
 /// config that cannot be read warns and the default (unlimited)
 /// budget shows, so a broken config never blocks the read-only
 /// view — but the caps shown are then the defaults, never the
-/// lab's tuned values, and the warning says so (the review
-/// action caps section above carries the same config warning for
-/// the caps). The section is not scoped by `--packages`: the
+/// lab's tuned values, and the warning says so, naming the
+/// default ledger path the numbers come from (the review action
+/// caps section above carries the same config warning for the
+/// caps). The section is not scoped by `--packages`: the
 /// budget is one global control, not per package. The read never
 /// writes: a stale-month rollover stays in memory, so a status
 /// run never persists a ledger change.
 fn budget_section(queue_path: &str, config_path: &str) -> String {
     let mut out = String::new();
-    let (config, config_warning) = match load_config(config_path) {
-        Ok(config) => (config, None),
-        Err(e) => (
-            Config::default(),
-            Some(format!(
-                "config unreadable: {} (showing default budget)",
-                strip_newlines(&e.to_string())
-            )),
-        ),
+    // The ledger path the section reads: from the loaded config, or
+    // from the defaults when the config cannot be read - the warning
+    // names it either way, so the operator sees which file the
+    // default budget comes from.
+    let (config, config_warning, ledger_path) = match load_config(config_path) {
+        Ok(config) => {
+            let ledger_path = Observer::ledger_path(&config.observer, queue_path);
+            (config, None, ledger_path)
+        }
+        Err(e) => {
+            let config = Config::default();
+            let ledger_path = Observer::ledger_path(&config.observer, queue_path);
+            (
+                config,
+                Some(format!(
+                    "config unreadable: {} (default budget from {})",
+                    strip_newlines(&e.to_string()),
+                    strip_newlines(&ledger_path.display().to_string())
+                )),
+                ledger_path,
+            )
+        }
     };
-    let ledger_path = Observer::ledger_path(&config.observer, queue_path);
     let observer = match Observer::load_readonly(&config.observer, queue_path) {
         Ok(observer) => observer,
         Err(e) => {
@@ -4164,8 +4177,11 @@ mod tests {
             "config warning missing; view was: {view}"
         );
         assert!(
-            view.contains("(showing default budget)"),
-            "default-budget disclosure missing; view was: {view}"
+            view.contains(&format!(
+                "(default budget from {})",
+                budget_dir(&queue_path).join("budget.json").display()
+            )),
+            "default-budget path disclosure missing; view was: {view}"
         );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
     }
@@ -4195,8 +4211,11 @@ mod tests {
             "config warning missing; view was: {view}"
         );
         assert!(
-            view.contains("(showing default budget)"),
-            "default-budget disclosure missing; view was: {view}"
+            view.contains(&format!(
+                "(default budget from {})",
+                budget_dir(&queue_path).join("budget.json").display()
+            )),
+            "default-budget path disclosure missing; view was: {view}"
         );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
     }
