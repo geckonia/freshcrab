@@ -1678,14 +1678,18 @@ struct QueueStoreFile {
 /// The last pipeline pass's per-forge dispatch counts (gap 10,
 /// leaf 3): what the cycle log printed and the status view shows.
 /// Persisted with the store (see `QueueStoreFile`), so a separate
-/// `freshcrab status` invocation reads the last daemon cycle's
-/// counts. None before the first pipeline pass has recorded. The
+/// `freshcrab status` invocation reads the last
+/// counts-changing pass's counts. None before the first
+/// pipeline pass has recorded. The
 /// time is the last pass that changed the counts: a pass with
 /// identical counts leaves the stored time alone (see
 /// `Queue::record_last_cycle_dispatch`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastCycleDispatch {
-    /// When the counts-changing cycle ran, as epoch seconds (see `now_iso`).
+    /// When the counts-changing pass ran, as epoch seconds:
+    /// the daemon passes `now_iso()`, the one-shot path
+    /// `now_unix()` — both epoch seconds as a string (see
+    /// `Queue::record_last_cycle_dispatch`).
     pub at: String,
     /// Per-forge dispatched/skipped counts, keyed
     /// `"{forge}/{instance}"` (see
