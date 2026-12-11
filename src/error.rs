@@ -7,10 +7,31 @@
 //! `FreshcrabError` is the shared vocabulary: one value that can be
 //! any module's error, with a matchable `kind()`, so a caller can
 //! decide on the kind instead of re-deriving it from error text.
+//!
+//! Shared error vocabulary.
+//!
+//! The one UNKNOWN rule lives here and nowhere else: every "cannot
+//! decide" outcome in the tree — a gate check that could not be
+//! proven on this host (`CheckOutcome::Unknown`), a discovery leg
+//! whose search failed (`LegOutcome::Unknown`), a forward verdict
+//! that cannot be decided from its inputs (`ForwardVerdict::Unknown`)
+//! — reads the same way: fail closed. Unknown is never proven,
+//! never permitted, never complete, and nothing is filed on it.
+//! Each enum keeps its own Unknown variant (the reason it carries
+//! differs per domain), but whether a value IS unknown is answered
+//! once, by [`IsUnknown`], so a new surface (a web-UI item page, a
+//! Jira leaf) inherits the rule instead of re-deciding UNKNOWN vs
+//! error vs default at its own call site. The watcher's
+//! `Partial`/`Complete` fold is the same rule applied to packages:
+//! any loss reads Partial, never Complete.
+//!
 
 use crate::config::ConfigError;
 use crate::cve::CveError;
 use crate::discovery::DiscoveryError;
+use crate::discovery::LegOutcome;
+use crate::forward::ForwardVerdict;
+use crate::gates::CheckOutcome;
 use crate::observer::BudgetError;
 use crate::queue::QueueError;
 use crate::review_queue::ReviewQueueError;
@@ -207,6 +228,34 @@ impl From<QueueError> for ReviewQueueError {
     }
 }
 
+/// Whether a value is an UNKNOWN outcome: "cannot decide from the
+/// inputs". The fail-closed reading is the same for every domain:
+/// an unknown outcome never counts as proven, permitted, or
+/// complete. Callers match on this predicate instead of restating
+/// the rule per enum and per call site.
+pub trait IsUnknown {
+    /// True when the value is an UNKNOWN outcome.
+    fn is_unknown(&self) -> bool;
+}
+
+impl IsUnknown for CheckOutcome {
+    fn is_unknown(&self) -> bool {
+        matches!(self, CheckOutcome::Unknown { .. })
+    }
+}
+
+impl IsUnknown for LegOutcome {
+    fn is_unknown(&self) -> bool {
+        matches!(self, LegOutcome::Unknown(_))
+    }
+}
+
+impl IsUnknown for ForwardVerdict {
+    fn is_unknown(&self) -> bool {
+        matches!(self, ForwardVerdict::Unknown)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +327,30 @@ mod tests {
         let review: ReviewQueueError = ReviewQueueError::from(QueueError("no store".to_string()));
         assert_eq!(review.0, "no store");
         assert_eq!(review.to_string(), "review queue error: no store");
+    }
+
+    #[test]
+    fn unknown_vocabulary_agrees_across_domains() {
+        assert!(CheckOutcome::Unknown {
+            reason: "no sandbox".to_string()
+        }
+        .is_unknown());
+        assert!(!CheckOutcome::Pass.is_unknown());
+        assert!(LegOutcome::Unknown("poll failed".to_string()).is_unknown());
+        assert!(!LegOutcome::Known.is_unknown());
+        assert!(!LegOutcome::Truncated { shown: 3 }.is_unknown());
+        assert!(ForwardVerdict::Unknown.is_unknown());
+        assert!(!ForwardVerdict::Due.is_unknown());
+    }
+
+    #[test]
+    fn truncated_leg_is_neither_known_nor_unknown() {
+        // The third leg state: a truncated leg is unproven like an
+        // unknown one, but it is not an UNKNOWN outcome — its rows
+        // are partial, not failed. `is_complete` requires Known,
+        // so a truncated leg still fails completeness.
+        let leg = LegOutcome::Truncated { shown: 3 };
+        assert!(!leg.is_unknown());
+        assert!(!leg.is_known());
     }
 }
