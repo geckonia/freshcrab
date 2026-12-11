@@ -975,9 +975,9 @@ mod tests {
             );
         let source = new_source(&http, &repos());
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert!(matches!(err, SourceError::Down(_)));
+        assert!(matches!(err, SourceError::AuthRejected(_)));
         let text = err.to_string();
-        assert_eq!(text, "source down: github token rejected");
+        assert_eq!(text, "source auth rejected: github token rejected");
         assert!(!text.contains(TOKEN));
         assert!(!text.contains("api.github.com"));
         // The same rejection on a repo list reads the same way.
@@ -990,7 +990,10 @@ mod tests {
             );
         let source = new_source(&http, &repos());
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert_eq!(err.to_string(), "source down: github token rejected");
+        assert_eq!(
+            err.to_string(),
+            "source auth rejected: github token rejected"
+        );
         assert!(!err.to_string().contains(TOKEN));
     }
 
@@ -1774,14 +1777,17 @@ mod tests {
     }
 
     #[test]
-    fn team_membership_rejection_is_down() {
+    fn team_membership_rejection_is_auth_rejected() {
         let url = "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat";
         let http = FakeHttpClient::new().with_status(url, 401, "unauthorized");
         let source = new_source(&http, &repos());
         let err = source
             .is_team_member("geckonia", "reviewers", "octocat")
             .unwrap_err();
-        assert_eq!(err.to_string(), "source down: github token rejected");
+        assert_eq!(
+            err.to_string(),
+            "source auth rejected: github token rejected"
+        );
         assert!(!err.to_string().contains(TOKEN));
     }
 }

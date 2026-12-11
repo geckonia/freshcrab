@@ -240,7 +240,11 @@ pub struct SourceItem {
 /// is a wrong response carrying only a fixed description — the
 /// registry records it as a per-forge outcome and keeps polling
 /// the other forges, instead of reading it as an empty list or
-/// failing the cycle.
+/// failing the cycle. An auth rejection is neither: the registry
+/// records it as an auth rejection and the poll stops the cycle
+/// loudly, the way the worker path aborts the run on
+/// `WorkerOutcome::AuthRejected` — a rotated token must never
+/// degrade to per-cycle skips with a green exit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
     /// The source is not configured (no client, no search). The
@@ -249,6 +253,11 @@ pub enum SourceError {
     /// The forge does not answer. The registry records the skip and
     /// keeps working on the other forges until it returns.
     Down(String),
+    /// The forge rejected the credentials (401/403). Never a skip:
+    /// the poll stops the cycle loudly instead of polling on with
+    /// the other forges; the forge's items wait until the token is
+    /// fixed.
+    AuthRejected(String),
     /// The forge answered with something unusable (a malformed
     /// response). Carries only a fixed description of the failure,
     /// never the forge's own text, so no proxy-echoed body can land
@@ -264,6 +273,9 @@ impl fmt::Display for SourceError {
                 write!(f, "source not configured: {reason}")
             }
             SourceError::Down(reason) => write!(f, "source down: {reason}"),
+            SourceError::AuthRejected(reason) => {
+                write!(f, "source auth rejected: {reason}")
+            }
             SourceError::WrongResponse(trace) => {
                 write!(f, "malformed forge response: {trace}")
             }

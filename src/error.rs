@@ -372,10 +372,9 @@ pub fn map_obs_credentials_error(e: &geectl::error::GeectlError) -> geectl::erro
 /// string, and the generic failure string. A forge with no
 /// distinct rate-limit string passes its generic string for both.
 /// This is the single mapping point for keyed source calls: a
-/// rate limit reads `Down` (skip, keep polling), and any other
-/// failure reads `Down` too — the auth-rejection distinction is
-/// added by the H5 commit, which routes it to
-/// `SourceError::AuthRejected` instead.
+/// rate limit reads `Down` (skip, keep polling), an auth rejection
+/// reads `AuthRejected` (stop the cycle, fail loudly), and any
+/// other failure reads `Down`.
 pub(crate) fn map_keyed_error(
     error: HttpError,
     rate_limited: &str,
@@ -386,7 +385,7 @@ pub(crate) fn map_keyed_error(
         return SourceError::Down(rate_limited.to_string());
     }
     match error {
-        HttpError::AuthRejected(_) => SourceError::Down(rejected.to_string()),
+        HttpError::AuthRejected(_) => SourceError::AuthRejected(rejected.to_string()),
         _ => SourceError::Down(failed.to_string()),
     }
 }
@@ -655,7 +654,17 @@ mod tests {
     }
 
     #[test]
-    fn map_keyed_error_collapses_everything_to_down() {
+    fn map_keyed_error_routes_auth_rejection_to_auth_rejected() {
+        // The H5 distinction: an auth rejection is never a skip.
+        assert!(matches!(
+            map_keyed_error(
+                HttpError::AuthRejected("http status: 401".to_string()),
+                "rate limited",
+                "auth rejected",
+                "failed",
+            ),
+            SourceError::AuthRejected(_)
+        ));
         assert!(matches!(
             map_keyed_error(
                 HttpError::RateLimited("http status: 429".to_string()),

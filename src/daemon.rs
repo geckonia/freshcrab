@@ -638,6 +638,11 @@ fn fold_poll_outcomes(outcomes: &[ForgePoll]) -> OutcomeCounts {
             PollOutcome::SkippedDown { .. } => counts.skipped_down += 1,
             PollOutcome::SkippedNotConfigured { .. } => counts.skipped_not_configured += 1,
             PollOutcome::SkippedWrongResponse { .. } => counts.skipped_wrong_response += 1,
+            // Unreachable: an auth rejection returns Err from
+            // `poll_and_ingest_with_tokens` before folding, so no
+            // summary ever counts one. The arm exists because the
+            // match is exhaustive.
+            PollOutcome::AuthRejected { .. } => {}
         }
     }
     counts
@@ -856,6 +861,32 @@ fn poll_and_ingest_with_tokens(
             scope.clone()
         }
     });
+    // An auth rejection stops the poll, loudly: a rotated token
+    // must never degrade to per-forge skips with a green exit (the
+    // worker path aborts the run on AuthRejected the same way).
+    // Nothing is ingested from this poll — not even the healthy
+    // forges' items: they wait for the next cycle, after the token
+    // is fixed. The cycle logs the failure and continues with the
+    // queue as-is; reviewer discovery re-polls and reads UNKNOWN
+    // legs, so nothing is misread as "nothing pending".
+    let rejected: Vec<String> = report
+        .outcomes
+        .iter()
+        .filter_map(|outcome| match &outcome.outcome {
+            PollOutcome::AuthRejected { reason } => Some(format!(
+                "{} on {} rejected the credentials ({reason})",
+                outcome.forge.as_str(),
+                outcome.instance
+            )),
+            _ => None,
+        })
+        .collect();
+    if !rejected.is_empty() {
+        return Err(format!(
+            "{}: refresh the forge token and retry; nothing was ingested from this poll",
+            rejected.join("; ")
+        ));
+    }
     // The GitHub, GitLab, and Bugwarden polls that ran completely this cycle: a
     // complete poll lists every open item on the instance, so a
     // record it did not list left the server or the watch. A
@@ -4227,6 +4258,51 @@ mod tests {
         assert_eq!(summary.skipped_not_configured, 2);
         assert_eq!(summary.items, 0);
         assert_eq!(summary.upserted, 0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn poll_and_ingest_with_tokens_auth_rejection_stops_the_poll() {
+        // A rotated GitHub token is a loud failure, never a skip:
+        // the poll stops, nothing is ingested — not even the
+        // healthy forges' items — and the error names the forge.
+        let config =
+            load_config_text("forges:\n  - github\ngithub_repos:\n  - geckonia/freshcrab\n")
+                .unwrap();
+        let http = FakeHttpClient::new()
+            .with_bearer(
+                "https://api.github.com/user",
+                "tok-github",
+                r#"{"login": "octocat"}"#,
+            )
+            .with_bearer(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                "tok-github",
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            );
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = tmp_poll_path("tokens-rejected");
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(true);
+        let err = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            &token_map("github.com", "tok-rotated"),
+            &HostTokens::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("github"), "{err}");
+        assert!(err.contains("token rejected"), "{err}");
+        assert!(err.contains("nothing was ingested"), "{err}");
+        // Nothing ingested: the polled PR never became a record.
+        let review = ReviewQueue::new(&mut queue);
+        assert!(review
+            .record("github.com", "github:geckonia/freshcrab#12")
+            .is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
