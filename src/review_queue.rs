@@ -9108,9 +9108,9 @@ impl ActionBudget {
 
     /// Mark one arm as unable to verify this run: its client
     /// failed to build, so no verification pass can re-read its
-    /// canary. The joined pass calls this for every arm without a
-    /// client (see `verify_canary_on_scan`); the gate then treats
-    /// the arm like one this run does not enumerate.
+    /// canary. The joined pass calls this for every arm whose
+    /// client failed to build (see `verify_canary_on_scan`); the
+    /// gate then treats the arm like one this run does not enumerate.
     pub(crate) fn mark_arm_unverifiable(&self, instance: &str, backend: &str) {
         self.unverifiable_arms
             .borrow_mut()
