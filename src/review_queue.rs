@@ -9459,6 +9459,10 @@ pub(crate) struct CanaryAction {
 /// every arm, as the fallback for a direct stage call. Past the
 /// canary it runs again on the next run, so a kind that acted
 /// past it re-verifies the first actions before acting further.
+/// The acting identity resolves lazily, after the early returns:
+/// an arm with no canary to verify never pays the Gitea `whoami`
+/// — the joined pass used to resolve it per arm before this
+/// function could return (issue #354, second half).
 #[allow(clippy::too_many_arguments)]
 fn verify_canary(
     source: &dyn PullRequestSource,
@@ -9467,7 +9471,7 @@ fn verify_canary(
     queue: &ReviewQueue,
     budget: &ActionBudget,
     kind: ReviewActionKind,
-    acting: &Option<String>,
+    acting: &dyn Fn() -> Option<String>,
     ruleset: &Ruleset,
     freshness: Option<&str>,
 ) {
@@ -9489,10 +9493,11 @@ fn verify_canary(
     if actions.is_empty() {
         return;
     }
+    let acting = acting();
     let mut failed: Option<(&CanaryAction, String)> = None;
     for action in &actions {
         if let Some(cause) = verify_canary_action(
-            source, backend, kind, queue, action, acting, ruleset, freshness,
+            source, backend, kind, queue, action, &acting, ruleset, freshness,
         ) {
             failed = Some((action, cause));
             break;
@@ -9822,7 +9827,9 @@ fn verify_canary_for_arms(
         return;
     }
     for arm in arms {
-        let acting = acting_login(arm.source, arm.backend, arm.instance);
+        // The acting identity resolves lazily inside the pass:
+        // an arm with no canary to verify never pays the Gitea
+        // `whoami` (issue #354, second half).
         verify_canary(
             arm.source,
             arm.backend,
@@ -9830,7 +9837,7 @@ fn verify_canary_for_arms(
             queue,
             budget,
             kind,
-            &acting,
+            &|| acting_login(arm.source, arm.backend, arm.instance),
             ruleset,
             freshness,
         );
@@ -9913,6 +9920,24 @@ fn verify_canary_on_scan(
 /// owner (`whoami`). None when it cannot be resolved (an OBS
 /// token with no username, a failed `whoami`): the caller fails
 /// closed on any check that needs the identity.
+/// True when the arm has anything to do this run: targets to act
+/// on, or a pending canary to verify. The one #354 guard, so a
+/// target-less arm with no pending canary returns before the
+/// acting identity is resolved — a wasted Gitea `whoami` per arm —
+/// and before `verify_canary` would return before reading
+/// anything anyway. The guard and the loop pause read the same
+/// predicate (`canary_pending`): the kind spends nothing past an
+/// unverified canary, so an outstanding-but-verified canary is
+/// still no work.
+fn arm_has_work(
+    targets: &[ReviewRecord],
+    kind: ReviewActionKind,
+    budget: &ActionBudget,
+    queue: &ReviewQueue,
+) -> bool {
+    !targets.is_empty() || budget.canary_pending(kind, queue)
+}
+
 pub(crate) fn acting_login(
     source: &dyn PullRequestSource,
     backend: PullRequestBackend,
@@ -10575,12 +10600,7 @@ pub fn comment_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
-    // The canary gate is checked before the acting identity is
-    // resolved: when the arm has no targets and the kind's
-    // canary is not pending, the Gitea `whoami` is a wasted
-    // server call per arm — and `verify_canary` would return
-    // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::Comment, queue) {
+    if !arm_has_work(&targets, ReviewActionKind::Comment, budget, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -10598,7 +10618,7 @@ pub fn comment_on(
         queue,
         budget,
         ReviewActionKind::Comment,
-        &acting,
+        &|| acting.clone(),
         ruleset,
         freshness,
     );
@@ -11292,12 +11312,7 @@ pub fn request_changes_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
-    // The canary gate is checked before the acting identity is
-    // resolved: when the arm has no targets and the kind's
-    // canary is not pending, the Gitea `whoami` is a wasted
-    // server call per arm — and `verify_canary` would return
-    // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::RequestChanges, queue) {
+    if !arm_has_work(&targets, ReviewActionKind::RequestChanges, budget, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -11315,7 +11330,7 @@ pub fn request_changes_on(
         queue,
         budget,
         ReviewActionKind::RequestChanges,
-        &acting,
+        &|| acting.clone(),
         ruleset,
         freshness,
     );
@@ -12304,12 +12319,7 @@ pub fn accept_trivial_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
-    // The canary gate is checked before the acting identity is
-    // resolved: when the arm has no targets and the kind's
-    // canary is not pending, the Gitea `whoami` is a wasted
-    // server call per arm — and `verify_canary` would return
-    // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::Accept, queue) {
+    if !arm_has_work(&targets, ReviewActionKind::Accept, budget, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -12327,7 +12337,7 @@ pub fn accept_trivial_on(
         queue,
         budget,
         ReviewActionKind::Accept,
-        &acting,
+        &|| acting.clone(),
         ruleset,
         freshness,
     );
@@ -12986,12 +12996,7 @@ pub fn follow_up_trivial_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
-    // The canary gate is checked before the acting identity is
-    // resolved: when the arm has no targets and the kind's
-    // canary is not pending, the Gitea `whoami` is a wasted
-    // server call per arm — and `verify_canary` would return
-    // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::FollowUp, queue) {
+    if !arm_has_work(&targets, ReviewActionKind::FollowUp, budget, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -13009,7 +13014,7 @@ pub fn follow_up_trivial_on(
         queue,
         budget,
         ReviewActionKind::FollowUp,
-        &acting,
+        &|| acting.clone(),
         ruleset,
         freshness,
     );
@@ -25743,6 +25748,91 @@ mod tests {
     }
 
     #[test]
+    fn verify_canary_for_arms_skips_whoami_when_nothing_to_verify() {
+        // The joined pass (H6, second half of #354): it resolved
+        // the acting identity per arm before `verify_canary`'s
+        // early returns — a target-less Gitea arm paid a `whoami`
+        // per stage even with no canary to verify. The identity
+        // now resolves lazily, inside the pass.
+        let path = tmp_path("canary-joined-no-whoami");
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let config = test_config();
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let budget = ActionBudget::from_config(&config);
+        verify_canary_for_arms(
+            &[CanaryArm {
+                source: &source,
+                backend: PullRequestBackend::Gitea,
+                instance: &test_instance(),
+            }],
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &ruleset,
+            None,
+        );
+        assert_eq!(source.whoami_calls(), 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_for_arms_resolves_whoami_when_canary_outstanding() {
+        // The laziness must not break verification: an outstanding
+        // canary still resolves the acting identity once, so the
+        // re-read can match the canary action's author.
+        let path = tmp_path("canary-joined-outstanding-resolves-whoami");
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let config = test_config();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let record = ReviewRecord::new(
+            "owner/repo#1",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            None,
+        );
+        queue.upsert(record);
+        for i in 0..3 {
+            assert!(queue.record_action(
+                "default",
+                "owner/repo#1",
+                "comment",
+                &format!("c{i}"),
+                "fp"
+            ));
+        }
+        let mut record = queue.find("default", "owner/repo#1").unwrap().clone();
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let budget = ActionBudget::from_config(&config);
+        assert!(budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        verify_canary_for_arms(
+            &[CanaryArm {
+                source: &source,
+                backend: PullRequestBackend::Gitea,
+                instance: &test_instance(),
+            }],
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &ruleset,
+            None,
+        );
+        assert_eq!(source.whoami_calls(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn comment_on_resumes_kind_after_canary_verifies() {
         // A later run re-reads the canary: both comments are on
         // the server, so the kind verifies and the third record
@@ -25959,7 +26049,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::RequestChanges,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -26009,7 +26099,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::RequestChanges,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -26053,7 +26143,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::RequestChanges,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -26102,7 +26192,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::FollowUp,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -26147,7 +26237,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::FollowUp,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -26202,7 +26292,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::FollowUp,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             Some("tok"),
         );
@@ -26253,7 +26343,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::FollowUp,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             Some("other"),
         );
@@ -26332,7 +26422,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::FollowUp,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             Some("tok"),
         );
@@ -27645,7 +27735,7 @@ mod tests {
                 &queue,
                 &budget,
                 ReviewActionKind::FollowUp,
-                &acting,
+                &|| acting.clone(),
                 &ruleset,
                 None,
             );
@@ -27694,7 +27784,7 @@ mod tests {
                 &queue,
                 &budget,
                 ReviewActionKind::FollowUp,
-                &acting,
+                &|| acting.clone(),
                 &ruleset,
                 None,
             );
@@ -27748,7 +27838,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::Comment,
-            &None,
+            &|| None,
             &ruleset,
             None,
         );
@@ -27764,7 +27854,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::Comment,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -27821,7 +27911,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::Comment,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -27891,7 +27981,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::Accept,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -27946,7 +28036,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::RequestChanges,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -27997,7 +28087,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::RequestChanges,
-            &None,
+            &|| None,
             &ruleset,
             None,
         );
@@ -28013,7 +28103,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::RequestChanges,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -28064,7 +28154,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::RequestChanges,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -28152,7 +28242,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::RequestChanges,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -28205,7 +28295,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::Comment,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -28217,7 +28307,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::Comment,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -35634,7 +35724,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::Comment,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
@@ -35653,7 +35743,7 @@ mod tests {
             &queue,
             &budget,
             ReviewActionKind::Comment,
-            &acting,
+            &|| acting.clone(),
             &ruleset,
             None,
         );
