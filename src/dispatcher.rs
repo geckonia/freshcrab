@@ -97,7 +97,7 @@ use crate::queue::{
     now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, Queue, QueueEntry, QueueError,
     UpdateKind,
 };
-use crate::sources::registry::DownSet;
+use crate::sources::registry::{DownMatch, DownSet};
 use crate::sources::ForgeKind;
 use crate::target::MaintenanceRoute;
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
@@ -1052,56 +1052,20 @@ impl<'a> Dispatcher<'a> {
             // next cycle re-evaluates anyway. The entry stays
             // pending; the cursor already advanced, so rotation
             // moves on. The skip is recorded in the report only —
-            // never as a persisted decision. Every entry checks
-            // OBS (the gate reads it first); a Gitea-routed entry
-            // also checks the maintenance Gitea instance, whose
-            // pool its worker reads (#264). An unstamped entry's
-            // OBS work runs on the filing instance, so its lookup
-            // uses the filing alias; a stamped entry checks its
-            // own instance first, then the filing one, since the
-            // gate's devel lookup always reads the filing
-            // instance's client.
-            let obs_instance = if entry.instance.is_empty() {
-                self.filing_alias.as_deref().unwrap_or("")
-            } else {
-                &entry.instance
-            };
-            let filing_instance = self.filing_alias.as_deref().unwrap_or("");
-            let down = self
-                .down_set
-                .matching(ForgeKind::Obs, obs_instance)
-                .or_else(|| {
-                    if !filing_instance.is_empty() && filing_instance != obs_instance {
-                        self.down_set.matching(ForgeKind::Obs, filing_instance)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    if matches!(entry.target.maintenance_route(), MaintenanceRoute::Gitea) {
-                        self.maintenance_gitea_alias
-                            .as_ref()
-                            .and_then(|alias| self.down_set.matching(ForgeKind::Gitea, alias))
-                    } else {
-                        None
-                    }
-                });
-            if let Some((forge, instance)) = down {
-                // An unstamped entry names no instance: the matched
-                // down entry is the forge's own label or a placeholder
-                // alias, so the reason names the forge only. A stamped
-                // entry's reason names its own instance only on a
-                // direct match; a fallback match names the alias the
-                // match ran under (filing or maintenance Gitea).
-                let reason = if entry.instance.is_empty() {
-                    format!("skipped (forge down): {} is down", forge.as_str())
-                } else {
-                    format!(
-                        "skipped (forge down): {} on {} is down",
-                        forge.as_str(),
-                        strip_newlines(&instance)
-                    )
-                };
+            // never as a persisted decision. Which down instance
+            // the entry checks is `DownSet::matching_for_entry`'s
+            // job, not the loop's.
+            let down = self.down_set.matching_for_entry(
+                entry,
+                self.filing_alias.as_deref(),
+                self.maintenance_gitea_alias.as_deref(),
+            );
+            if let Some(down) = down {
+                let DownMatch {
+                    forge,
+                    instance,
+                    reason,
+                } = down;
                 eprintln!("dispatch: {} {}", strip_newlines(&entry.package), reason);
                 // Like the five sibling skip arms: the pending
                 // filing was recorded under a previous attempt, and

@@ -33,6 +33,8 @@
 use crate::config::{Config, ForgeEntry};
 use crate::error::map_search_error;
 use crate::http::HttpClient;
+use crate::notify::strip_newlines;
+use crate::queue::QueueEntry;
 use crate::sources::bugwarden::BugwardenSource;
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -41,6 +43,7 @@ use crate::sources::{
     gitea_handle, obs_handle, ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource,
     ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
 };
+use crate::target::MaintenanceRoute;
 use geectl::error::ErrorKind;
 use geectl::pull_request::{
     PullRequestBackend, PullRequestClient, PullRequestRef, PullRequestSearch,
@@ -401,6 +404,79 @@ impl DownSet {
             .find(|(f, i)| *f == forge && i == instance)
             .map(|(forge, instance)| (*forge, instance.clone()))
     }
+
+    /// The down-forge match for one queue entry: which (forge,
+    /// instance) is down, and the skip reason naming it. Every
+    /// entry checks OBS (the gate reads it first); a Gitea-routed
+    /// entry also checks the maintenance Gitea instance, whose
+    /// pool its worker reads (#264). An unstamped entry's OBS
+    /// work runs on the filing instance, so its lookup uses the
+    /// filing alias; a stamped entry checks its own instance
+    /// first, then the filing one, since the gate's devel lookup
+    /// always reads the filing instance's client.
+    pub fn matching_for_entry(
+        &self,
+        entry: &QueueEntry,
+        filing_alias: Option<&str>,
+        maintenance_gitea_alias: Option<&str>,
+    ) -> Option<DownMatch> {
+        let filing_instance = filing_alias.unwrap_or("");
+        let obs_instance = if entry.instance.is_empty() {
+            filing_instance
+        } else {
+            &entry.instance
+        };
+        let matched = self
+            .matching(ForgeKind::Obs, obs_instance)
+            .or_else(|| {
+                if !filing_instance.is_empty() && filing_instance != obs_instance {
+                    self.matching(ForgeKind::Obs, filing_instance)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if matches!(entry.target.maintenance_route(), MaintenanceRoute::Gitea) {
+                    maintenance_gitea_alias.and_then(|alias| self.matching(ForgeKind::Gitea, alias))
+                } else {
+                    None
+                }
+            });
+        matched.map(|(forge, instance)| {
+            // An unstamped entry names no instance: the matched
+            // down entry is the forge's own label or a placeholder
+            // alias, so the reason names the forge only. A stamped
+            // entry's reason names the alias the match ran under
+            // (own, filing, or maintenance Gitea).
+            let reason = if entry.instance.is_empty() {
+                format!("skipped (forge down): {} is down", forge.as_str())
+            } else {
+                format!(
+                    "skipped (forge down): {} on {} is down",
+                    forge.as_str(),
+                    strip_newlines(&instance)
+                )
+            };
+            DownMatch {
+                forge,
+                instance,
+                reason,
+            }
+        })
+    }
+}
+
+/// A down-forge match for one queue entry (see
+/// `DownSet::matching_for_entry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownMatch {
+    /// The down forge.
+    pub forge: ForgeKind,
+    /// The down instance (the alias the match ran under).
+    pub instance: String,
+    /// The skip reason naming the forge (and instance, for a
+    /// stamped entry).
+    pub reason: String,
 }
 
 /// The registry: one boxed source per configured forge, in config
@@ -855,6 +931,97 @@ mod tests {
         assert_eq!(down.matching(ForgeKind::Obs, ""), None);
         assert_eq!(down.matching(ForgeKind::Gitea, ""), None);
         assert_eq!(down.matching(ForgeKind::GitHub, ""), None);
+    }
+
+    #[test]
+    fn down_set_matching_for_entry_resolves_entry_to_down_instance() {
+        use crate::queue::{QueueEntry, UpdateKind};
+        use crate::target::Target;
+        let outcomes = vec![
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "default".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "filing".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Gitea,
+                instance: "gitea-pool".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+        ];
+        let down = DownSet::from_outcomes(&outcomes);
+        let entry = |instance: &str, target: &Target| {
+            let mut entry =
+                QueueEntry::new("foo", "1.9", "2.0", "obs:42", target, UpdateKind::Routine);
+            entry.instance = instance.to_string();
+            entry
+        };
+        // Stamped entry: its own instance first.
+        let matched = down
+            .matching_for_entry(
+                &entry("default", &Target::Factory),
+                Some("filing"),
+                Some("gitea-pool"),
+            )
+            .unwrap();
+        assert_eq!(matched.forge, ForgeKind::Obs);
+        assert_eq!(matched.instance, "default");
+        assert_eq!(
+            matched.reason,
+            "skipped (forge down): obs on default is down"
+        );
+        // Stamped entry, own instance healthy: the filing fallback.
+        let matched = down
+            .matching_for_entry(
+                &entry("healthy", &Target::Factory),
+                Some("filing"),
+                Some("gitea-pool"),
+            )
+            .unwrap();
+        assert_eq!(matched.instance, "filing");
+        // Unstamped entry: the filing alias is its OBS instance,
+        // and the reason names the forge only.
+        let matched = down
+            .matching_for_entry(
+                &entry("", &Target::Factory),
+                Some("filing"),
+                Some("gitea-pool"),
+            )
+            .unwrap();
+        assert_eq!(matched.instance, "filing");
+        assert_eq!(matched.reason, "skipped (forge down): obs is down");
+        // Gitea-routed entry: the maintenance Gitea alias.
+        let gitea_target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        let matched = down
+            .matching_for_entry(
+                &entry("healthy", &gitea_target),
+                Some("healthy"),
+                Some("gitea-pool"),
+            )
+            .unwrap();
+        assert_eq!(matched.forge, ForgeKind::Gitea);
+        assert_eq!(matched.instance, "gitea-pool");
+        // No down instance anywhere: no match.
+        assert!(down
+            .matching_for_entry(&entry("healthy", &Target::Factory), Some("healthy"), None)
+            .is_none());
+        // No filing alias and a healthy own instance: no match.
+        assert!(down
+            .matching_for_entry(&entry("healthy", &Target::Factory), None, None)
+            .is_none());
     }
 
     #[test]
