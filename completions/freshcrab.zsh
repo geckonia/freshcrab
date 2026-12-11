@@ -74,7 +74,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (decide)
 _arguments "${_arguments_options[@]}" : \
-'--fingerprint=[the fingerprint of the unknown the decision answers (step + question, as recorded on the entry)]:fingerprint:_default' \
+'--fingerprint=[the fingerprint of the unknown the decision answers (step + question, as recorded on the entry) — a testing review is \`testing-review\:<tree>\`, a graduation decision is \`testing-graduation\:<package>\`]:fingerprint:_default' \
 '--decision=[the decision itself\: a value where the answer is one (approve / decline / a value), free text where it is not]:decision:_default' \
 '--decided-by=[who decided]:who:_default' \
 '--review-event-id=[the server-side review-event id (review items\: part of the approval-evidence triple with --snapshot-hash)]:id:_default' \

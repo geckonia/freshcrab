@@ -3568,9 +3568,10 @@ impl Queue {
             // the operator re-runs the same decide. Without this,
             // replaying an approve N times would graduate a package
             // after a single run.
-            let already_approved = self.entries[at].handoff_decision.as_ref().is_some_and(
-                |d| d.decision == "approve" && d.fingerprint == decision.fingerprint,
-            );
+            let already_approved = self.entries[at]
+                .handoff_decision
+                .as_ref()
+                .is_some_and(|d| d.decision == "approve" && d.fingerprint == decision.fingerprint);
             let entry = &mut self.entries[at];
             if !is_approve {
                 entry.testing_graduation_streak = 0;
