@@ -2188,10 +2188,11 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
             ));
             for (key, counts) in &dispatch.by_forge {
                 out.push_str(&format!(
-                    "<li>{}: {} dispatched, {} skipped</li>\n",
+                    "<li>{}: {} dispatched, {} skipped, {} cap-stopped</li>\n",
                     escape_html(key),
                     counts.dispatched,
                     counts.skipped,
+                    counts.cap_stopped,
                 ));
             }
             out.push_str("</ul>\n");
@@ -2242,10 +2243,12 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
         "last_cycle": panel.last_cycle.as_ref().map(|dispatch| {
             serde_json::json!({
                 "at": dispatch.at.clone(),
+                "cap_stopped": dispatch.cap_stopped,
                 "by_forge": dispatch.by_forge.iter().map(|(key, counts)| {
                     (key.clone(), serde_json::json!({
                         "dispatched": counts.dispatched,
                         "skipped": counts.skipped,
+                        "cap_stopped": counts.cap_stopped,
                     }))
                 }).collect::<serde_json::Map<String, serde_json::Value>>(),
             })
@@ -3613,7 +3616,7 @@ mod tests {
             "got: {html}"
         );
         assert!(
-            html.contains("obs/default: 2 dispatched, 1 skipped"),
+            html.contains("obs/default: 2 dispatched, 1 skipped, 0 cap-stopped"),
             "got: {html}"
         );
         assert!(
@@ -3662,10 +3665,34 @@ mod tests {
             "got: {html}"
         );
         assert!(
-            html.contains("obs/default: 2 dispatched, 1 skipped"),
+            html.contains("obs/default: 2 dispatched, 1 skipped, 0 cap-stopped"),
             "got: {html}"
         );
         assert!(!html.contains("budget ledger degraded"), "got: {html}");
+    }
+
+    #[test]
+    fn budget_panel_shows_cap_stopped() {
+        let mut snapshot = canned_snapshot();
+        let config = canned_config();
+        if let Some(dispatch) = &mut snapshot.last_cycle_dispatch {
+            dispatch.cap_stopped = 3;
+            if let Some(counts) = dispatch.by_forge.get_mut("obs/default") {
+                counts.cap_stopped = 3;
+            }
+        }
+        let html = render_budget_panel(&canned_panel(&snapshot, &config));
+        assert!(
+            html.contains("obs/default: 2 dispatched, 1 skipped, 3 cap-stopped"),
+            "got: {html}"
+        );
+        let response = route_test(&get("/api/budget"), &snapshot, &config);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            json["last_cycle"]["by_forge"]["obs/default"]["cap_stopped"],
+            3
+        );
+        assert_eq!(json["last_cycle"]["cap_stopped"], 3);
     }
 
     #[test]
@@ -3756,6 +3783,11 @@ mod tests {
             json["last_cycle"]["by_forge"]["obs/default"]["dispatched"],
             2
         );
+        assert_eq!(
+            json["last_cycle"]["by_forge"]["obs/default"]["cap_stopped"],
+            0
+        );
+        assert_eq!(json["last_cycle"]["cap_stopped"], 0);
         assert!(json["warning"].is_null());
     }
 
