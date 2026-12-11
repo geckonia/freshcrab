@@ -4540,7 +4540,8 @@ pub struct InstanceReport {
     pub alias: String,
     pub url: String,
     pub backend: String,
-    /// Summaries the search returned.
+    /// Summaries the search returned, or records re-read by id
+    /// (the bugwarden re-check arm runs no search).
     pub searched: usize,
     /// Summaries that passed the watch-scope filter.
     pub in_scope: usize,
@@ -5116,23 +5117,16 @@ pub fn discover(
     let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    let mut summary = discover_with_scan(config, own_filings, http, &mut queue, dry_run, scan)?;
-    // The Bugzilla re-check runs after the OBS/Gitea arms: it
-    // retires bug records the poll no longer lists, on a fresh
-    // by-id read, even when the poll truncated and the sweep never
-    // ran. An unconfigured bugwarden runs no arm and folds in no
-    // report.
-    if let Some(bugwarden) = discover_bugwarden(
-        forge_http,
+    discover_with_scan(
         config,
+        own_filings,
+        http,
+        forge_http,
         &mut queue,
         dry_run,
+        scan,
         crate::sources::env_token("BUGZILLA_API_KEY"),
-    )? {
-        summary.accumulate(&bugwarden);
-        summary.push_instance(bugwarden);
-    }
-    Ok(summary)
+    )
 }
 
 /// Run discovery over an already-enumerated scan, so tests drive
@@ -5428,15 +5422,32 @@ where
     Ok(summary)
 }
 
+/// After the instance arms, the Bugzilla re-check retires bug
+/// records the poll no longer lists, and its report folds into
+/// the summary (see [`discover_bugwarden`]).
+#[allow(clippy::too_many_arguments)]
 fn discover_with_scan(
     config: &Config,
     own_filings: &[OwnFiling],
     http: &dyn geectl::http::HttpClient,
+    forge_http: &dyn crate::http::HttpClient,
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
     scan: InstanceScan,
+    api_key: Option<String>,
 ) -> Result<DiscoveryReport, ReviewQueueError> {
-    run_arms(http, scan, config, own_filings, queue, dry_run, discover_on)
+    let mut summary: DiscoveryReport =
+        run_arms(http, scan, config, own_filings, queue, dry_run, discover_on)?;
+    // The Bugzilla re-check runs after the OBS/Gitea arms: it
+    // retires bug records the poll no longer lists, on a fresh
+    // by-id read, even when the poll truncated and the sweep never
+    // ran. An unconfigured bugwarden runs no arm and folds in no
+    // report.
+    if let Some(bugwarden) = discover_bugwarden(forge_http, config, queue, dry_run, api_key)? {
+        summary.accumulate(&bugwarden);
+        summary.push_instance(bugwarden);
+    }
+    Ok(summary)
 }
 
 /// The outcome of a signal-refresh run across all instances.
@@ -20318,7 +20329,18 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let report = discover_with_scan(&config, &[], &http, &mut queue, &dry(), scan).unwrap();
+        let forge_http = FakeHttpClient::new();
+        let report = discover_with_scan(
+            &config,
+            &[],
+            &http,
+            &forge_http,
+            &mut queue,
+            &dry(),
+            scan,
+            None,
+        )
+        .unwrap();
         assert_eq!(report.instances.len(), 1);
         let arm = &report.instances[0];
         assert_eq!(arm.alias, "staging");
@@ -20327,6 +20349,64 @@ mod tests {
         assert!(arm.error.as_ref().unwrap().contains("half-configured"));
         assert!(arm.skipped);
         assert_eq!(arm.searched, 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_folds_in_the_bugwarden_recheck_report() {
+        // The fold-in the direct discover_bugwarden tests cannot
+        // cover: discovery runs the re-check after the instance
+        // arms and folds its report into the summary, so a bug the
+        // poll no longer lists retires even when the poll truncated
+        // and the sweep never ran. An empty scan runs no instance
+        // arm, so the only report in the summary is the re-check's.
+        let path = tmp_path("discover-recheck-fold-in");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
+        let config = bugwarden_config();
+        let http = FailingHttp;
+        let forge_http = FakeHttpClient::new().with(
+            &crate::sources::bugwarden::bug_url(1234567),
+            &bug_json(
+                1234567,
+                "RESOLVED",
+                "alice@example.com",
+                "openSUSE Tumbleweed",
+                "foo",
+            ),
+        );
+        let scan = InstanceScan {
+            instances: Vec::new(),
+            unscannable: Vec::new(),
+        };
+        let report = discover_with_scan(
+            &config,
+            &[],
+            &http,
+            &forge_http,
+            &mut queue,
+            &dry(),
+            scan,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.instances.len(), 1);
+        let arm = &report.instances[0];
+        assert_eq!(arm.alias, "bugzilla.opensuse.org");
+        assert_eq!(arm.backend, "bugwarden");
+        assert_eq!(arm.searched, 1);
+        assert_eq!(arm.terminal_marked, 1);
+        assert_eq!(report.terminal_marked, 1);
+        assert_eq!(report.discovered, 0);
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            "terminal"
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
