@@ -1104,7 +1104,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
 
     let forges = validate_forges(require_list(map, "forges")?)?;
     let github_repos_by_host = validate_github_repos_by_host(map, &forges)?;
-    let jira_search = require_string(map, "jira_search")?;
+    let jira_search = validate_jira_search(require_string(map, "jira_search")?);
     let jira_assignees = validate_jira_assignees(require_list(map, "jira_assignees")?)?;
     let jira_projects = validate_jira_projects(require_list(map, "jira_projects")?)?;
     let jira_base_url = validate_jira_base_url(require_string(map, "jira_base_url")?)?;
@@ -1804,6 +1804,15 @@ pub(crate) fn build_jira_jql(base: &str, projects: &[String], assignees: &[Strin
     )
 }
 
+/// Validate the `jira_search` value at config load: the base JQL
+/// fragment, trimmed. A whitespace-only base is empty, not
+/// configured — the poll gates on `is_empty()`, so a blank base
+/// must not count as one. Trimming is safe: JQL ignores
+/// surrounding whitespace.
+fn validate_jira_search(raw: String) -> String {
+    raw.trim().to_string()
+}
+
 /// Validate the `jira_assignees` value at config load: every entry
 /// is a Jira accountId the Jira poll selects for (gap 4). An entry
 /// that is not an accountId — empty, whitespace, or an email
@@ -1828,21 +1837,24 @@ fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<String>, Config
 
 /// Validate the `jira_projects` value at config load: every entry
 /// is a Jira project key the Jira poll selects for (gap 4). A key
-/// is uppercase letters and digits (`[A-Z0-9]+`); a lowercase or
-/// punctuated key can never match a JQL `project IN`, so it fails
-/// here, not as a poll that silently selects nothing. Entries are
-/// trimmed.
+/// is at least two characters, starts with an uppercase letter,
+/// and contains only uppercase letters and digits
+/// (`[A-Z][A-Z0-9]+`) — the Jira Cloud key shape; a shorter,
+/// digit-leading, lowercase, or punctuated key can never match a
+/// JQL `project IN`, so it fails here, not as a poll that
+/// silently selects nothing. Entries are trimmed.
 fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
     let mut entries = Vec::new();
     for project in &projects {
         let trimmed = project.trim();
-        if trimmed.is_empty()
-            || !trimmed
+        let valid = trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_uppercase()
+            && trimmed
                 .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        if !valid {
             return Err(ConfigError(format!(
-                "invalid jira_projects entry {project:?}: expected a Jira project key ([A-Z0-9]+)"
+                "invalid jira_projects entry {project:?}: expected a Jira project key ([A-Z][A-Z0-9]+)"
             )));
         }
         entries.push(trimmed.to_string());
@@ -1852,32 +1864,38 @@ fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigEr
 
 /// Validate the `jira_base_url` value at config load: the Jira
 /// Cloud instance base URL, or empty (unset). A non-empty value
-/// must be an `https` URL with a host; `http://` is rejected
-/// explicitly with its own message, like the `forges` check — the
-/// loader never upgrades it to https. A trailing slash is
-/// stripped, so the stored value is always join-ready for the
-/// search path leaf 2 appends.
+/// must be an `https` URL with a bare host — no path, query, or
+/// fragment — so the stored value is always join-ready for the
+/// search path leaf 2 appends. The scheme check is
+/// case-insensitive (RFC 3986); `http://` is rejected explicitly
+/// with its own message, like the `forges` check — the loader
+/// never upgrades it to https. A trailing slash is stripped.
 fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if trimmed.to_ascii_lowercase().starts_with("http://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") {
         return Err(ConfigError(format!(
             "invalid jira_base_url {raw:?}: expected an https:// URL (http:// is not accepted)"
         )));
     }
-    let Some(rest) = trimmed.strip_prefix("https://") else {
+    if !lower.starts_with("https://") {
         return Err(ConfigError(format!(
             "invalid jira_base_url {raw:?}: expected an https:// URL (or empty to leave the Jira instance unnamed)"
         )));
-    };
-    if rest.is_empty() || rest.contains(char::is_whitespace) {
+    }
+    let host = trimmed["https://".len()..].trim_end_matches('/');
+    if host.is_empty()
+        || host.contains(char::is_whitespace)
+        || host.chars().any(|c| matches!(c, '/' | '?' | '#'))
+    {
         return Err(ConfigError(format!(
-            "invalid jira_base_url {raw:?}: expected an https:// URL with a host"
+            "invalid jira_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, or fragment)"
         )));
     }
-    Ok(trimmed.trim_end_matches('/').to_string())
+    Ok(format!("https://{host}"))
 }
 
 /// Check the built Jira JQL against `MAX_JIRA_BUILT_JQL_CHARS`
@@ -1890,10 +1908,10 @@ fn validate_jira_built_jql_len(
     assignees: &[String],
 ) -> Result<(), ConfigError> {
     let built = build_jira_jql(base, projects, assignees);
-    if built.len() > MAX_JIRA_BUILT_JQL_CHARS {
+    if built.chars().count() > MAX_JIRA_BUILT_JQL_CHARS {
         return Err(ConfigError(format!(
-            "invalid jira_search: the built JQL is {} characters, over the {} limit — shorten the base fragment or the project/assignee lists",
-            built.len(),
+            "invalid Jira selection: the built JQL is {} characters, over the {} limit — shorten the base fragment (jira_search) or the project/assignee lists",
+            built.chars().count(),
             MAX_JIRA_BUILT_JQL_CHARS
         )));
     }
@@ -2656,6 +2674,23 @@ mod tests {
         assert!(load_config_text("jira_projects:\n  - 'FACTORY-1'\n").is_err());
         assert!(load_config_text("jira_projects:\n  - ''\n").is_err());
         assert!(load_config_text("jira_projects:\n  - 'FACTORY PROJ'\n").is_err());
+        // A Jira Cloud key is at least two characters and starts
+        // with an uppercase letter: digit-leading and single
+        // characters can never match a real project.
+        assert!(load_config_text("jira_projects:\n  - '42'\n").is_err());
+        assert!(load_config_text("jira_projects:\n  - '4FACTORY'\n").is_err());
+        assert!(load_config_text("jira_projects:\n  - 'A'\n").is_err());
+    }
+
+    #[test]
+    fn jira_search_trimmed_to_empty() {
+        // A whitespace-only base is empty, not configured: the
+        // poll gates on is_empty(), so a blank base must not
+        // count as one.
+        let cfg = load_config_text("jira_search: '   '\n").unwrap();
+        assert_eq!(cfg.jira_search, "");
+        let cfg = load_config_text("jira_search: ' issuetype = Bug '\n").unwrap();
+        assert_eq!(cfg.jira_search, "issuetype = Bug");
     }
 
     #[test]
@@ -2664,8 +2699,16 @@ mod tests {
         assert!(load_config_text("jira_base_url: example.atlassian.net\n").is_err());
         assert!(load_config_text("jira_base_url: https://\n").is_err());
         assert!(load_config_text("jira_base_url: 'https://example.atlassian.net/a b'\n").is_err());
+        // A path, query, or fragment after the host is not a bare
+        // host: leaf 2 joins the search path onto the stored value.
+        assert!(load_config_text("jira_base_url: https://example.atlassian.net/jira\n").is_err());
+        assert!(load_config_text("jira_base_url: 'https://example.atlassian.net?x=1'\n").is_err());
         // A trailing slash is stripped, not rejected.
         let cfg = load_config_text("jira_base_url: https://example.atlassian.net/\n").unwrap();
+        assert_eq!(cfg.jira_base_url, "https://example.atlassian.net");
+        // The scheme is case-insensitive; the stored scheme is
+        // lowercase, the host kept as typed.
+        let cfg = load_config_text("jira_base_url: HTTPS://example.atlassian.net\n").unwrap();
         assert_eq!(cfg.jira_base_url, "https://example.atlassian.net");
     }
 
@@ -2673,7 +2716,7 @@ mod tests {
     fn jira_built_jql_length_bound() {
         // At the bound exactly: the base fills what the fixed
         // clauses leave. One character more fails at load.
-        let overhead = build_jira_jql("", &[], &[]).len();
+        let overhead = build_jira_jql("", &[], &[]).chars().count();
         let at_bound = "x".repeat(MAX_JIRA_BUILT_JQL_CHARS - overhead);
         assert!(load_config_text(&format!("jira_search: {at_bound}\n")).is_ok());
         let over_bound = "x".repeat(MAX_JIRA_BUILT_JQL_CHARS - overhead + 1);
