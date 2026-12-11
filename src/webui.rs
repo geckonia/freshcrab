@@ -185,20 +185,32 @@ pub(crate) fn spawn_ui_server(
     Ok(handle)
 }
 
+/// Whether an accept failure is worth logging: the first one
+/// always, then at most once a second, so a persistent failure
+/// (e.g. EMFILE) cannot flood stderr at the 10ms backoff rate.
+fn accept_log_due(last: Option<Instant>) -> bool {
+    last.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+}
+
 /// The accept loop: one connection at a time, each behind socket
 /// timeouts and a panic boundary, so a bad client or a handler
 /// panic drops that connection, never the loop.
 fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
     let mut cached: Option<Arc<QueueSnapshot>> = None;
     let mut config = initial;
+    let mut last_accept_log: Option<Instant> = None;
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(stream) => stream,
             Err(e) => {
                 // A persistent accept failure (e.g. EMFILE) must not
-                // busy-loop the thread: log the cause, back off
-                // briefly, and retry.
-                eprintln!("freshcrab-ui: accept failed ({e}), backing off");
+                // busy-loop the thread — or flood the log: log the
+                // cause at most once a second, back off briefly,
+                // and retry.
+                if accept_log_due(last_accept_log) {
+                    eprintln!("freshcrab-ui: accept failed ({e}), backing off");
+                    last_accept_log = Some(Instant::now());
+                }
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -2455,6 +2467,15 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "stalled client held the read for {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn accept_failures_log_at_most_once_a_second() {
+        assert!(accept_log_due(None));
+        assert!(!accept_log_due(Some(Instant::now())));
+        assert!(accept_log_due(Some(
+            Instant::now() - Duration::from_secs(2)
+        )));
     }
 
     #[test]
