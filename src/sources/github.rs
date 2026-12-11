@@ -32,6 +32,7 @@ use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
     SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
 };
+use crate::validate::no_whitespace;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -130,7 +131,7 @@ pub(crate) fn normalize_host(host: &str) -> String {
 /// empty selection.
 fn split_repo_entry(repo: &str) -> Option<(&str, &str)> {
     let trimmed = repo.trim();
-    if trimmed.contains(char::is_whitespace) {
+    if !no_whitespace(trimmed) {
         return None;
     }
     split_repository(ForgeKind::GitHub, trimmed)
