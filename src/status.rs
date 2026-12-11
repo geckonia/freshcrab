@@ -3706,6 +3706,10 @@ mod tests {
     /// section shows today's per-kind usage against the config
     /// day caps, and yesterday's action does not count.
     fn caps_store(path: &str, config: &str) -> String {
+        // Pin the test clock here, not in the caller: the
+        // stamps below read it, and a future caller that
+        // forgets to pin would let them straddle midnight.
+        let _clock = crate::observer::PinnedToday::pin_unless_pinned();
         let queue_path = path.to_string();
         let config_path = missing_config_path();
         std::fs::write(&config_path, config).unwrap();
