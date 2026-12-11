@@ -247,8 +247,9 @@ impl<'a> JiraSource<'a> {
 
     /// The Jira source for `instance`, with nothing configured:
     /// it reports NotConfigured until the selection and the
-    /// credential land. The registry registers this shape until
-    /// the wiring leaf constructs the live source (gap 4 leaf 3).
+    /// credential land. The registry builds the live source with
+    /// `new`; this is the unconfigured shape the tests pin the
+    /// NotConfigured behaviour on.
     pub fn with_instance(http: &'a dyn HttpClient, instance: &str) -> Self {
         JiraSource {
             http,
