@@ -3351,6 +3351,14 @@ mod tests {
                     reason.contains("not proven"),
                     "escalation names the unproven gate: {reason}"
                 );
+                assert!(
+                    reason.contains("changes-guard"),
+                    "escalation names the unproven changes-guard check: {reason}"
+                );
+                assert!(
+                    reason.contains("changes-entry"),
+                    "escalation names the unproven changes-entry check: {reason}"
+                );
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
