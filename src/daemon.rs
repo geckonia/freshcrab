@@ -1896,6 +1896,7 @@ mod tests {
     use crate::config::{load_config_text, ModelPrice, ObserverSettings};
     use crate::http::FakeHttpClient;
     use crate::hygiene::BROKEN_DURATION_SECS;
+    use crate::test_support::{live, tmp_queue, token_map};
     use geectl::auth::Credentials;
     use std::sync::Arc;
 
@@ -1924,20 +1925,6 @@ mod tests {
     use crate::target::Target;
     use std::collections::BTreeMap;
     use std::path::Path;
-
-    fn live() -> DryRun {
-        DryRun::new(false)
-    }
-
-    /// One host's token as a per-host map, for the single-host fixtures.
-    fn token_map(host: &str, token: &str) -> HostTokens {
-        HostTokens::from([(host.to_string(), Some(token.to_string()))])
-    }
-
-    fn tmp_queue(dir: &Path) -> Queue {
-        let path = dir.join("queue.json");
-        Queue::open(path.to_str().unwrap()).unwrap()
-    }
 
     fn labels() -> HashMap<(ForgeKind, String), String> {
         HashMap::from([
