@@ -1389,9 +1389,11 @@ impl QueueEntry {
     }
 
     /// Whether the entry carries an approved testing review for its
-    /// held filing: a recorded decision whose value is exactly
-    /// `approve` and whose fingerprint is the testing-review
-    /// fingerprint for the filing's tree. The single definition of
+    /// held filing: a recorded decision whose value is `approve`
+    /// (case-insensitive — operator free text, so `Approve` and
+    /// `APPROVE` approve too) and whose fingerprint is the
+    /// testing-review fingerprint for the filing's tree. The single
+    /// definition of
     /// the approval rule — the submitter's hold release and the
     /// dispatcher's no-re-run skip both read it, so an approval
     /// files in one place and waits in the other, never one without
@@ -1402,7 +1404,7 @@ impl QueueEntry {
         let Some(decision) = self.handoff_decision.as_ref() else {
             return false;
         };
-        if decision.decision != "approve" {
+        if !decision.decision.eq_ignore_ascii_case("approve") {
             return false;
         }
         let Some(fingerprint) = self.testing_review_fingerprint() else {
@@ -7636,8 +7638,10 @@ mod tests {
 
     #[test]
     fn testing_review_approved_needs_approve_and_matching_fingerprint() {
-        // The approval rule, pinned directly: only the literal
-        // `approve` value with the filing's own fingerprint approves.
+        // The approval rule, pinned directly: only the `approve`
+        // value (any casing, see
+        // `testing_review_approved_accepts_case_variants`) with the
+        // filing's own fingerprint approves.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let fingerprint = add_testing_held(&mut q);
@@ -7668,6 +7672,43 @@ mod tests {
         )
         .unwrap();
         assert!(q.find("foo").unwrap().testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_review_approved_accepts_case_variants() {
+        // Operator free text: `Approve`, `APPROVE`, and any other
+        // casing of `approve` approve too. Only the exact word
+        // (case-insensitively) approves — `approved` is feedback.
+        for value in ["Approve", "APPROVE", "aPpRoVe"] {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            let fingerprint = add_testing_held(&mut q);
+            q.record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, value, "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+            assert!(
+                q.find("foo").unwrap().testing_review_approved(),
+                "{value:?} should approve"
+            );
+            drop(q);
+            let _ = fs::remove_file(&path);
+        }
+        // A near-miss is still feedback, never an approval.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approved", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert!(!q.find("foo").unwrap().testing_review_approved());
         drop(q);
         let _ = fs::remove_file(&path);
     }
