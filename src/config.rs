@@ -1144,6 +1144,12 @@ fn require_opt_u32(map: &serde_yaml::Mapping, name: &str) -> Result<Option<u32>,
             if n < 0 {
                 return Err(ConfigError(format!("{name}: must be >= 0, got {n}")));
             }
+            if n > u32::MAX as i64 {
+                return Err(ConfigError(format!(
+                    "{name}: must be <= {}, got {n}",
+                    u32::MAX
+                )));
+            }
             Ok(if n == 0 { None } else { Some(n as u32) })
         }
         Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
@@ -2478,6 +2484,11 @@ mod tests {
         assert_eq!(cfg.testing_graduate_after, None);
         assert!(load_config_text("testing_graduate_after: -1\n").is_err());
         assert!(load_config_text("testing_graduate_after: three\n").is_err());
+        // Above u32::MAX refuses the load instead of wrapping
+        // through the `as u32` cast (cf. review_action_caps).
+        let cfg = load_config_text("testing_graduate_after: 4294967295\n").unwrap();
+        assert_eq!(cfg.testing_graduate_after, Some(u32::MAX));
+        assert!(load_config_text("testing_graduate_after: 4294967296\n").is_err());
     }
 
     #[test]
