@@ -39,7 +39,7 @@ use crate::cleanup::{
     plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason, CleanupState,
     CleanupTrigger, ExecutionFailure, ExecutionReport, HygienePartition,
 };
-use crate::config::{load_config, Config};
+use crate::config::{load_config, Config, ForgeScope};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
@@ -135,7 +135,7 @@ pub struct IngestReport {
     /// ingest does not know).
     pub skipped_unknown: usize,
     /// Items whose target repository is outside the watch scope
-    /// (see `Config::watched_repository`): the pipeline's
+    /// (see `Config::admits_target`): the pipeline's
     /// discovery would drop them before acting, so ingesting them
     /// only buys a wasted show/refresh per record.
     pub skipped_out_of_scope: usize,
@@ -374,20 +374,17 @@ fn ingest_poll_items_with_vars(
         if let Some((instance, reference, _)) = &key {
             delivered.insert((instance.clone(), reference.clone()));
         }
-        // A bug carries a `product/component` target, never an OBS
-        // `project/package`: the package list cannot name it, so
-        // only the exclusions check applies, on the component name
-        // — the quicksearch is the bug scope. A Jira issue carries
-        // a bare project key target, which the package list cannot
-        // name either: only the configured `jira_projects` list
-        // admits it.
-        let in_scope = if item.forge == ForgeKind::Bugwarden {
-            config.watched_bug(&item.target)
-        } else if item.forge == ForgeKind::Jira {
-            config.watched_jira_project(&item.target)
-        } else {
-            config.watched_repository(&item.target)
-        };
+        // The ingest-side scope check is the one per-forge rule
+        // (`Config::admits_target`): a bug carries a
+        // `product/component` target, never an OBS
+        // `project/package`, so only the exclusions check applies,
+        // on the component name — the quicksearch is the bug
+        // scope. A Jira issue carries a bare project key target,
+        // which the package list cannot name either: only the
+        // configured `jira_projects` list admits it. The poll
+        // reads the same rule through `scope_for_forge`, so the
+        // two halves cannot disagree about a forge's scope.
+        let in_scope = config.admits_target(item.forge, &item.target);
         if !in_scope {
             report.skipped_out_of_scope += 1;
             eprintln!(
@@ -630,7 +627,9 @@ fn watch_scope(config: &Config) -> PollScope {
     }
 }
 
-/// The poll scope for one forge: Bugwarden polls in the broad
+/// The poll scope for one forge, derived from the one per-forge
+/// scope rule (`Config::forge_scope`) the ingest filter reads
+/// through `Config::admits_target`: Bugwarden polls in the broad
 /// scope — its quicksearch vocabulary (`product/component`) never
 /// matches the package list, so the list must never filter bugs.
 /// Jira polls in a scope of just its configured project keys —
@@ -639,13 +638,13 @@ fn watch_scope(config: &Config) -> PollScope {
 /// the shared scope would narrow it to Jira keys only. Every
 /// other forge polls in the shared watch scope.
 fn scope_for_forge(config: &Config, shared: &PollScope, forge: ForgeKind) -> PollScope {
-    match forge {
-        ForgeKind::Bugwarden => PollScope::default(),
-        ForgeKind::Jira => PollScope {
-            repositories: config.jira_projects.clone(),
+    match config.forge_scope(forge) {
+        ForgeScope::ExclusionsOnly => PollScope::default(),
+        ForgeScope::Listed(projects) => PollScope {
+            repositories: projects.to_vec(),
             limit: None,
         },
-        _ => shared.clone(),
+        ForgeScope::Shared => shared.clone(),
     }
 }
 
@@ -920,8 +919,9 @@ fn poll_and_ingest_with_tokens(
     // ingest, on the component name. Jira's scope is just its
     // configured project keys, for the same reason in reverse: a
     // bare key never matches a `project/package` target, so the
-    // shared scope would admit no Jira issue. `scope_for_forge`
-    // owns the per-forge split.
+    // shared scope would admit no Jira issue.
+    // `Config::forge_scope` owns the per-forge split;
+    // `scope_for_forge` derives the poll scope from it.
     let scope = watch_scope(config);
     let report = registry.poll_all_scoped(|forge| scope_for_forge(config, &scope, forge));
     // An auth rejection stops the poll, loudly: a rotated token
@@ -4320,6 +4320,11 @@ mod tests {
         assert_eq!(jira.repositories, vec!["FACTORY".to_string()]);
         assert!(jira.admits("FACTORY"));
         assert!(!jira.admits("OTHER"));
+        // The poll scope and the ingest admission agree on Jira:
+        // both read the one per-forge rule, so a key the poll
+        // admits is a key ingest admits, and vice versa.
+        assert!(config.admits_target(ForgeKind::Jira, "FACTORY"));
+        assert!(!config.admits_target(ForgeKind::Jira, "OTHER"));
         let obs = scope_for_forge(&config, &shared, ForgeKind::Obs);
         assert!(obs.admits("devel:foo/foo"));
         assert!(obs.admits("FACTORY"));
