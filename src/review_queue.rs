@@ -718,6 +718,17 @@ pub struct ReviewRecord {
     /// clears it: the verdict was not spent, only observed.
     #[serde(default)]
     pub testing_held: bool,
+    /// True when a testing run escalated this record's forward for
+    /// a missing forward fingerprint (R3-M1): the hold could not be
+    /// recorded, so the refusal is the durable mark — a later live
+    /// run withholds the forward instead of filing it unreviewed.
+    /// The mark is sticky until a human decides: graduation
+    /// releases it (see `forward_released_by_graduation`), a
+    /// fingerprint arriving later lets the real hold land and
+    /// supersedes it (see `record_testing_held`), and filing
+    /// clears it (see `record_self_filed`).
+    #[serde(default)]
+    pub testing_hold_refused: bool,
     /// The recorded testing-review decision for a held forward: a
     /// human decision answering the `testing-review` fingerprint
     /// for the forward (see `testing_review_fingerprint`). None
@@ -1168,6 +1179,7 @@ impl ReviewRecord {
             self_filed_id: None,
             self_filed_at: None,
             testing_held: false,
+            testing_hold_refused: false,
             testing_review_decision: None,
             cooldown_expired_notified: false,
             grace_until: None,
@@ -2498,6 +2510,7 @@ impl<'a> ReviewQueue<'a> {
                 let self_filed_id = self.records[i].self_filed_id.clone();
                 let self_filed_at = self.records[i].self_filed_at.clone();
                 let testing_held = self.records[i].testing_held;
+                let testing_hold_refused = self.records[i].testing_hold_refused;
                 let testing_review_decision = self.records[i].testing_review_decision.clone();
                 // The marker carries across — consumed without
                 // notifying when the dropped record was hotfix
@@ -2517,6 +2530,7 @@ impl<'a> ReviewQueue<'a> {
                 record.self_filed_id = self_filed_id;
                 record.self_filed_at = self_filed_at;
                 record.testing_held = testing_held;
+                record.testing_hold_refused = testing_hold_refused;
                 record.testing_review_decision = testing_review_decision;
                 record.cooldown_expired_notified = notified;
                 record.audit_log.push(format!(
@@ -3134,12 +3148,13 @@ impl<'a> ReviewQueue<'a> {
         if clear_verdict {
             record.forward_verdict = None;
             record.forward_decided_at = None;
-            // Filing releases the testing hold (R-H2): the forward
-            // is filed, so there is nothing held anymore. The
-            // decision stays as the audit trail of what released
-            // it. A detection never clears it — see
-            // `record_self_filed_detected`.
+            // Filing releases the testing hold (R-H2) and any
+            // recorded refusal: the forward is filed, so there is
+            // nothing held anymore. The decision stays as the audit
+            // trail of what released it. A detection never clears
+            // it — see `record_self_filed_detected`.
             record.testing_held = false;
+            record.testing_hold_refused = false;
         }
         // Saturating: `now` is clock-derived, so overflow needs a
         // clock within a day of u64::MAX; saturating avoids an
@@ -3164,8 +3179,12 @@ impl<'a> ReviewQueue<'a> {
     /// snapshot, or one that does not parse) takes no hold: the
     /// hold would be unreleasable — `testing_review_fingerprint`
     /// is None, so no decision can approve it, and the sticky
-    /// skip would hold it forever. The forward stays evaluable
-    /// on its merits instead.
+    /// skip would hold it forever. The caller records the refusal
+    /// instead (see `record_testing_hold_refused`): the next live
+    /// run withholds the forward until a human decides, rather
+    /// than filing it unreviewed. A hold that lands supersedes a
+    /// recorded refusal — the record now has a fingerprint and a
+    /// real, releasable hold.
     pub fn record_testing_held(
         &mut self,
         instance: &str,
@@ -3183,6 +3202,39 @@ impl<'a> ReviewQueue<'a> {
         }
         let record = &mut self.records[i];
         record.testing_held = true;
+        record.testing_hold_refused = false;
+        record.updated_at = now_iso();
+        true
+    }
+
+    /// Record that a testing run refused this record's forward hold
+    /// (R3-M1): the record carries no forward fingerprint, so the
+    /// hold cannot be recorded — and the escalation alone is
+    /// report-only, so the next live run would file the forward
+    /// unreviewed. The refusal is sticky: a later live run
+    /// withholds the forward until a human decides (graduation
+    /// releases it; a fingerprint arriving later lets the real hold
+    /// land and supersedes the refusal), and filing clears it like
+    /// the hold. Only a fingerprint-less record takes the mark.
+    /// Dry-run plans, never marks: in dry-run nothing files, so
+    /// the mark has nothing to withhold.
+    pub fn record_testing_hold_refused(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        dry_run: &DryRun,
+    ) -> bool {
+        if !dry_run.allow(&format!("record {reference} testing hold refused")) {
+            return false;
+        }
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        if !self.records[i].forward_fingerprint().is_empty() {
+            return false;
+        }
+        let record = &mut self.records[i];
+        record.testing_hold_refused = true;
         record.updated_at = now_iso();
         true
     }
