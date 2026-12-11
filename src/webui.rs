@@ -33,7 +33,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
@@ -56,8 +56,12 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// serves GET only, so a body is never read for routing — the cap
 /// is the refusal boundary for a client that sends one anyway.
 const MAX_BODY_BYTES: usize = 64 * 1024;
-/// The socket timeout for one dashboard connection: a slow client
-/// holds the (single-threaded) accept loop for at most this long.
+/// The socket timeout for one dashboard connection, and the total
+/// deadline for reading its request: a slow client holds the
+/// (single-threaded) accept loop for at most this long in total.
+/// Each read is bounded by the socket timeout, and the read loop
+/// stops at the deadline, so a client that trickles one byte at a
+/// time cannot hold the loop past it.
 const CONNECTION_TIMEOUT_SECS: u64 = 10;
 /// The dashboard page size (§2.3): 100 rows, the cut disclosed.
 const PAGE_SIZE: usize = 100;
@@ -216,7 +220,10 @@ fn handle_connection(
     cached: &mut Option<Arc<QueueSnapshot>>,
     config: &mut Config,
 ) {
-    let response = match read_request(stream) {
+    let response = match read_request(
+        stream,
+        Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS),
+    ) {
         Ok(request) => {
             let Some(snapshot) = snapshot_for(&state.queue, cached) else {
                 respond(
@@ -301,12 +308,17 @@ fn is_api_target(target: Option<&str>) -> bool {
 }
 
 /// Read one request from a stream: the head first (capped), then
-/// exactly the Content-Length body (capped). Generic over `Read`
+/// exactly the Content-Length body (capped). The read stops at
+/// `deadline` with an `Incomplete`: the socket timeout bounds one
+/// read, the deadline bounds the whole request. Generic over `Read`
 /// so tests feed byte slices instead of binding a socket.
-fn read_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ParseError> {
+fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRequest, ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
+        if Instant::now() >= deadline {
+            return Err(ParseError::Incomplete);
+        }
         if head.len() > MAX_REQUEST_BYTES {
             return Err(ParseError::Oversized(None));
         }
@@ -327,6 +339,9 @@ fn read_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ParseError> {
     }
     let mut body: Vec<u8> = head.split_off(head_end);
     while body.len() < content_length {
+        if Instant::now() >= deadline {
+            return Err(ParseError::Incomplete);
+        }
         if body.len() > MAX_BODY_BYTES {
             return Err(ParseError::Oversized(Some(target.clone())));
         }
@@ -2319,7 +2334,7 @@ mod tests {
     fn read_request_reads_a_head_and_body_one_byte_at_a_time() {
         let raw = b"GET /?q=a+b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz";
         let mut reader = OneByteReader { bytes: raw, pos: 0 };
-        let request = read_request(&mut reader).unwrap();
+        let request = read_request(&mut reader, Instant::now() + Duration::from_secs(60)).unwrap();
         assert_eq!(request.path, "/");
         assert_eq!(request.query, vec![("q".to_string(), "a b".to_string())]);
         assert_eq!(request.body, b"xyz");
@@ -2330,7 +2345,23 @@ mod tests {
         let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
         raw.extend(std::iter::repeat_n(b'a', MAX_REQUEST_BYTES));
         let mut reader = raw.as_slice();
-        assert_eq!(read_request(&mut reader), Err(ParseError::Oversized(None)));
+        assert_eq!(
+            read_request(&mut reader, Instant::now() + Duration::from_secs(60)),
+            Err(ParseError::Oversized(None))
+        );
+    }
+
+    #[test]
+    fn read_request_stops_at_the_deadline() {
+        // A trickling client must not hold the accept loop past
+        // the total deadline: with the deadline already past, a
+        // well-formed request still in the reader is refused.
+        let raw = b"GET / HTTP/1.1\r\n\r\n";
+        let mut reader = raw.as_slice();
+        assert_eq!(
+            read_request(&mut reader, Instant::now() - Duration::from_secs(1)),
+            Err(ParseError::Incomplete)
+        );
     }
 
     #[test]
