@@ -1832,18 +1832,16 @@ impl<'a> Dispatcher<'a> {
                 return Err(e);
             }
             // Commit the reservation: the unit finished and its
-            // outcome is recorded, so its estimated spend is
-            // recorded too (the executor reports no real usage yet
-            // — the estimate is the recorded spend until the live
-            // executor meters it). A failed commit means the
-            // observer can no longer prove the spend: stop the
-            // batch, and the next cycle's headroom probe fails
-            // closed until the process restarts with a readable
-            // ledger.
+            // outcome is recorded, so its spend is recorded too
+            // (`commit_estimate`: the estimate stands in for the
+            // metered actual until the live executor reports one).
+            // A failed commit means the observer can no longer
+            // prove the spend: stop the batch, and the next
+            // cycle's headroom probe fails closed until the
+            // process restarts with a readable ledger.
             if let Some(res) = reservation {
                 if let Some(obs) = observer.as_deref_mut() {
-                    let actual = obs.action_unit_estimate();
-                    if let Err(e) = obs.commit(res.id, actual, self.dry_run) {
+                    if let Err(e) = obs.commit_estimate(res.id, self.dry_run) {
                         eprintln!("budget commit failed ({e}): stopping dispatch");
                         // The commit failed with the reservation still
                         // held: commit records the spend before dropping
