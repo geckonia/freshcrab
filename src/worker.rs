@@ -146,8 +146,10 @@ pub enum Execution {
     /// The steps the executor attests it performed, and the OCR verdict
     /// it reported for the exact final diff. The verdict is mandatory
     /// in Completed (#279): an executor that ran no grader reports no
-    /// Completed, it errors instead — a verdict-less filing never
-    /// reaches the submitter, so it can never loop as Stale. The gate
+    /// Completed, it errors instead — so a filing built from a Completed
+    /// always carries a verdict. A verdict-less filing persisted before
+    /// #279 still reaches the submitter and drops as Stale for want of
+    /// a verdict. The gate
     /// stamps a check Pass only for an attested step, and reads every
     /// other executor-bound check Unknown — a bare Completed with no
     /// attested steps proves nothing, so the run stays NOT-PROVEN.
