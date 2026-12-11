@@ -669,6 +669,26 @@ impl Response {
         }
     }
 
+    /// A 400 for a query matching more than one item: distinct
+    /// from `bad_request`, so an ambiguous lookup is never
+    /// confused with a malformed one.
+    fn ambiguous_item(json: bool) -> Self {
+        Self {
+            status: 400,
+            reason: "Bad Request",
+            content_type: if json {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            },
+            body: if json {
+                "{\"error\":\"ambiguous item\"}\n".to_string()
+            } else {
+                "ambiguous item\n".to_string()
+            },
+        }
+    }
+
     fn not_found(json: bool) -> Self {
         Self {
             status: 404,
@@ -848,7 +868,8 @@ fn route(
                 render_item(snapshot, config, item),
             ),
             Ok(None) => Response::not_found(false),
-            Err(_) => Response::bad_request(false),
+            Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(false),
+            Err(ItemLookupError::BadRequest) => Response::bad_request(false),
         },
         "/api/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(Item::Updater(entry))) => Response::ok(
@@ -868,7 +889,8 @@ fn route(
                 .unwrap_or_else(|_| "{}".to_string()),
             ),
             Ok(None) => Response::not_found(true),
-            Err(_) => Response::bad_request(true),
+            Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(true),
+            Err(ItemLookupError::BadRequest) => Response::bad_request(true),
         },
         _ => Response::not_found_route(json),
     }
@@ -881,49 +903,76 @@ enum Item<'a> {
     Reviewer(&'a ReviewRecord),
 }
 
+/// Why an item lookup failed: a malformed query, or a query that
+/// names more than one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemLookupError {
+    /// A missing or unknown `kind`, or a missing package/ref.
+    BadRequest,
+    /// More than one item matches: the query does not identify
+    /// one item. A query without `instance` matches any instance,
+    /// so a package or reference present in several instances is
+    /// ambiguous until the instance is named.
+    Ambiguous,
+}
+
 /// Find the item an `/item` or `/api/item` query names:
 /// `kind=updater&package=<package>&instance=<instance>` or
 /// `kind=review&ref=<reference>&instance=<instance>`. `Ok(None)`
-/// is a well-formed query naming nothing (404); `Err(())` is a
-/// missing or unknown `kind`, or a missing package/ref (400).
-/// The instance narrows within a package or ref; an empty or
-/// absent instance matches any, so an unstamped entry (whose
-/// instance is empty) is reachable by package alone.
+/// is a well-formed query naming nothing (404);
+/// `Err(ItemLookupError::BadRequest)` is a missing or unknown
+/// `kind`, or a missing package/ref (400);
+/// `Err(ItemLookupError::Ambiguous)` is a query matching more
+/// than one item (400). The instance narrows within a package
+/// or ref; an empty or absent instance matches any, so an
+/// unstamped entry (whose instance is empty) is reachable by
+/// package alone — and a package in several instances is
+/// ambiguous without one.
 fn item_from_query<'a>(
     snapshot: &'a QueueSnapshot,
     query: &[(String, String)],
-) -> Result<Option<Item<'a>>, ()> {
+) -> Result<Option<Item<'a>>, ItemLookupError> {
     let get = |key: &str| {
         query
             .iter()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value.as_str())
     };
-    let kind = get("kind").ok_or(())?;
+    let kind = get("kind").ok_or(ItemLookupError::BadRequest)?;
     let instance = get("instance").unwrap_or("");
     match kind {
         "updater" => {
-            let package = get("package").ok_or(())?;
-            Ok(snapshot
+            let package = get("package").ok_or(ItemLookupError::BadRequest)?;
+            let matches: Vec<&QueueEntry> = snapshot
                 .entries
                 .iter()
-                .find(|entry| {
+                .filter(|entry| {
                     entry.package == package && (instance.is_empty() || entry.instance == instance)
                 })
-                .map(Item::Updater))
+                .collect();
+            match matches.as_slice() {
+                [] => Ok(None),
+                [entry] => Ok(Some(Item::Updater(entry))),
+                _ => Err(ItemLookupError::Ambiguous),
+            }
         }
         "review" => {
-            let reference = get("ref").ok_or(())?;
-            Ok(snapshot
+            let reference = get("ref").ok_or(ItemLookupError::BadRequest)?;
+            let matches: Vec<&ReviewRecord> = snapshot
                 .reviews
                 .iter()
-                .find(|record| {
+                .filter(|record| {
                     record.reference == reference
                         && (instance.is_empty() || record.instance == instance)
                 })
-                .map(Item::Reviewer))
+                .collect();
+            match matches.as_slice() {
+                [] => Ok(None),
+                [record] => Ok(Some(Item::Reviewer(record))),
+                _ => Err(ItemLookupError::Ambiguous),
+            }
         }
-        _ => Err(()),
+        _ => Err(ItemLookupError::BadRequest),
     }
 }
 
@@ -2402,6 +2451,52 @@ mod tests {
         )
         .unwrap()
         .is_none());
+        // A query matching more than one item is ambiguous (400),
+        // not the first match: a package in two instances, or a
+        // reference in two instances, with no instance given.
+        let mut ambiguous = canned_snapshot();
+        let mut second_theta = test_entry("theta", UpdateKind::Routine);
+        second_theta.instance = "other".to_string();
+        ambiguous.entries.push(second_theta);
+        ambiguous.reviews.push(test_record("obs:1", "other"));
+        assert!(matches!(
+            item_from_query(&ambiguous, &parse_query("kind=updater&package=theta")),
+            Err(ItemLookupError::Ambiguous)
+        ));
+        assert!(matches!(
+            item_from_query(&ambiguous, &parse_query("kind=review&ref=obs:1")),
+            Err(ItemLookupError::Ambiguous)
+        ));
+        // Naming the instance disambiguates.
+        assert!(item_from_query(
+            &ambiguous,
+            &parse_query("kind=updater&package=theta&instance=other")
+        )
+        .unwrap()
+        .is_some());
+        assert!(item_from_query(
+            &ambiguous,
+            &parse_query("kind=review&ref=obs:1&instance=other")
+        )
+        .unwrap()
+        .is_some());
+        // And the route answers 400 with the ambiguous wording.
+        let config = canned_config();
+        let response = route_test(
+            &get("/api/item?kind=updater&package=theta"),
+            &ambiguous,
+            &config,
+        );
+        assert_eq!(response.status, 400);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["error"], "ambiguous item");
+        let response = route_test(
+            &get("/item?kind=review&ref=obs:1"),
+            &ambiguous,
+            &config,
+        );
+        assert_eq!(response.status, 400);
+        assert_eq!(response.body, "ambiguous item\n");
     }
 
     #[test]
