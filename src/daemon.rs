@@ -3611,8 +3611,8 @@ mod tests {
         // delivers the bug, cycle 2 delivers a complete bugwarden
         // poll without it (the bug closed, so the open-statuses
         // poll never lists it) -- the sweep marks its record
-        // terminal. The re-check arm is covered end-to-end
-        // through discover instead:
+        // terminal. The re-check arm is covered through the
+        // tested seam instead:
         // discover_folds_in_the_bugwarden_recheck_report.
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
         let path = format!(
