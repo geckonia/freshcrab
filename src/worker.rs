@@ -3344,7 +3344,12 @@ mod tests {
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
         match worker.run(&entry, &mut queue) {
-            WorkerOutcome::Escalated { .. } => {}
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("not proven"),
+                    "escalation names the unproven gate: {reason}"
+                );
+            }
             other => panic!("expected Escalated, got {other:?}"),
         }
         assert_eq!(
@@ -4480,9 +4485,9 @@ mod tests {
     fn run_maintenance_gitea_arm_never_resolves_changelog_target() {
         // The Gitea arm has no OBS target snapshot, so it never
         // calls the server-side resolution: the gate records with
-        // no target and the changelog reads UNKNOWN. A worker that
-        // resolved a target for the Gitea arm anyway would fail
-        // this pin on the empty call record.
+        // no target and the changelog check reads as a note, not
+        // proven. A worker that resolved a target for the Gitea
+        // arm anyway would fail this pin on the empty call record.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
