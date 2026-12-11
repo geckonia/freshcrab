@@ -74,11 +74,14 @@ const STORE_READ_NOTE: &str = "values reflect the last poll, not a fresh forge r
 const MAX_LOG_VALUE_CHARS: usize = 500;
 
 /// Render a value that may carry remote or request-derived bytes
-/// safe for a log line: every control character (newline,
-/// carriage return, NUL, ...) becomes U+FFFD and the result is
-/// capped, so a crafted value cannot forge a log line or flood
-/// the log. All request-fed log sites go through this — never
-/// interpolate raw remote data into a log message. Test-scoped:
+/// safe against log-line forging: every Cc control character
+/// (newline, carriage return, NUL, ...) becomes U+FFFD and the
+/// result is capped, so a crafted value cannot forge a log line
+/// or flood the log. Cf format characters (including bidi
+/// overrides) pass through unchanged: they cannot start a new
+/// log line, so they are outside this helper's scope. All
+/// request-fed log sites go through this — never interpolate
+/// raw remote data into a log message. Test-scoped:
 /// no production log site interpolates request data, so the
 /// helper's only callers are the socket smoke tests below.
 #[cfg(test)]
@@ -2568,6 +2571,9 @@ mod tests {
             !clean.contains('\n') && !clean.contains('\r'),
             "forged line break intact: {clean:?}"
         );
+        // Cf format characters pass through: a bidi override cannot
+        // start a new log line, so neutralizing it is out of scope.
+        assert_eq!(sanitize_for_log("a\u{202E}b"), "a\u{202E}b");
         let long = "x".repeat(2000);
         assert!(sanitize_for_log(&long).chars().count() <= 500);
     }
