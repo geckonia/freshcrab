@@ -596,6 +596,13 @@ pub fn testing_graduation_fingerprint_for(package: &str) -> String {
     HandoffRecord::fingerprint_for(TESTING_GRADUATION_STEP, package)
 }
 
+/// The handoff step for a GO-with-nits verdict waiting on the OCR
+/// fix loop (R-M2): `ocr-review:<filing tree>`, so the decision
+/// answers "these nits, on this tree" — never another tree, never
+/// a filing with no tree. The waiver value is the literal `approve`
+/// (see [`QueueEntry::ocr_nits_waived`]).
+pub const OCR_REVIEW_STEP: &str = "ocr-review";
+
 /// Truncate `text` to at most `HANDOFF_TEXT_CAP` characters.
 fn truncate_handoff_text(text: &str) -> String {
     if text.chars().count() <= HANDOFF_TEXT_CAP {
@@ -1506,6 +1513,39 @@ impl QueueEntry {
         // (The config loader already rejects 0 as unset and values
         // above u32::MAX — this holds the invariant for any caller.)
         self.testing_graduation_streak >= threshold.unwrap_or(1).max(1)
+    }
+
+    /// The fingerprint a decision must carry to waive this entry's
+    /// GO-with-nits verdict (R-M2): the `ocr-review` step with the
+    /// pending filing's tree. None when the entry carries no
+    /// pending filing — there is nothing to waive. Mirrors
+    /// `testing_review_fingerprint`: the same step shape, the
+    /// ocr-review step in place of the testing-review step.
+    pub fn ocr_review_fingerprint(&self) -> Option<String> {
+        self.pending_filing
+            .as_ref()
+            .map(|filing| HandoffRecord::fingerprint_for(OCR_REVIEW_STEP, &filing.tree))
+    }
+
+    /// Whether the entry carries an approved waiver for the
+    /// GO-with-nits verdict on `filing`'s tree: a recorded
+    /// decision whose value is exactly `approve` and whose
+    /// fingerprint is the ocr-review fingerprint for the filing's
+    /// tree. The single definition of the waiver rule —
+    /// `stamp_proves_tree` reads it, so a waived GO-with-nits
+    /// proves the tree. Any other decision value is feedback for
+    /// the worker, never a waiver; a fingerprint for another tree
+    /// waives nothing. The waiver does not survive a refresh: a
+    /// new upstream version clears the handoff and its decision,
+    /// so a new tree needs a new verdict and a new waiver.
+    pub fn ocr_nits_waived(&self, filing: &PendingFiling) -> bool {
+        let Some(decision) = self.handoff_decision.as_ref() else {
+            return false;
+        };
+        if decision.decision != "approve" {
+            return false;
+        }
+        decision.fingerprint == HandoffRecord::fingerprint_for(OCR_REVIEW_STEP, &filing.tree)
     }
 
     /// Record a GREEN run's tree (gate.sh `stamp()`): the files the
@@ -3688,6 +3728,23 @@ impl Queue {
             entry.escalated_at = None;
             entry.lock = None;
             return Ok(true);
+        }
+        // OCR-review path: a pending entry parked with an
+        // ocr-review handoff answers a decision for that
+        // handoff's fingerprint (R-M2) — the waiver for a
+        // GO-with-nits verdict. The fingerprint must match the
+        // stored handoff exactly, and the step must be the
+        // ocr-review step: a decision for another unknown never
+        // lands here. No unpark, no status change — the entry is
+        // already pending; the next cycle re-drives it with the
+        // decision, and the submitter files on a waived proof.
+        if let Some(handoff) = &self.entries[at].handoff {
+            if handoff.step == OCR_REVIEW_STEP
+                && truncate_handoff_text(&handoff.fingerprint) == decision.fingerprint
+            {
+                Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run);
+                return Ok(false);
+            }
         }
         // The entry is in no decidable state: the decision may
         // answer a held forward on a review record (R-H2).
@@ -8161,6 +8218,100 @@ mod tests {
         .unwrap();
         assert!(q.reviews()[0].testing_review_approved());
         assert_eq!(q.find("foo").unwrap().status, "done");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_answers_an_ocr_review_handoff() {
+        // R-M2: a decision for a parked ocr-review handoff records
+        // on the entry — the waiver for a GO-with-nits verdict. A
+        // wrong fingerprint errors, and a dry-run decision changes
+        // nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let tree = "a".repeat(64);
+        let entry = q.find("foo").unwrap().clone();
+        let handoff = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            OCR_REVIEW_STEP,
+            vec![],
+            &tree,
+            "foo.changes:3 (Nit)",
+            None,
+        );
+        let fingerprint = handoff.fingerprint.clone();
+        q.record_stuck_handoff_for("foo", "", handoff, &live())
+            .unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "pending");
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("ocr-review:deadbeef", "approve", "tom", None, None),
+                &live(),
+            )
+            .is_err());
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &dry(),
+            )
+            .is_ok());
+        assert_eq!(q.find("foo").unwrap().handoff_decision, None);
+        assert!(!q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap());
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .handoff_decision
+                .as_ref()
+                .unwrap()
+                .decision,
+            "approve"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_ignores_a_non_ocr_review_handoff() {
+        // R-M2: the OCR arm answers only an ocr-review handoff —
+        // a decision for another step's parked handoff falls
+        // through to the not-escalated error instead of recording
+        // a waiver against the wrong unknown.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let entry = q.find("foo").unwrap().clone();
+        let handoff = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            "build",
+            vec![],
+            "the build failed",
+            "build log line 42",
+            None,
+        );
+        let fingerprint = handoff.fingerprint.clone();
+        q.record_stuck_handoff_for("foo", "", handoff, &live())
+            .unwrap();
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("not escalated"), "{err:?}");
+        assert_eq!(q.find("foo").unwrap().handoff_decision, None);
         drop(q);
         let _ = fs::remove_file(&path);
     }

@@ -143,6 +143,10 @@ fn fold_submitter_report(
     // submitter's land here.
     report.cap_stopped += submitter.direct_cap_stopped + submitter.forwards_cap_stopped;
     report.held += submitter.direct_held + submitter.forwards_held;
+    // Filings waiting on the OCR fix loop park with a handoff
+    // record for re-spawn with context: they land in `stuck`,
+    // like the dispatcher's own parked handoffs.
+    report.stuck += submitter.direct_waiting_nits;
     report.escalated += submitter.escalated;
     // Merge the submitter's per-forge skipped counts: every skipped
     // count the submitter recorded has a row below, and the take-back
@@ -7089,6 +7093,7 @@ mod gate_tests {
                     forward: true,
                 },
             ],
+            direct_waiting_nits: 0,
             escalated: 1,
         };
         fold_submitter_report(&mut report, &submitter, 7);
@@ -7233,6 +7238,7 @@ mod gate_tests {
                 sr_id: Some("1400001".to_string()),
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 7);
@@ -7350,6 +7356,7 @@ mod gate_tests {
                 sr_id: Some("1400001".to_string()),
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 7);
@@ -7439,6 +7446,7 @@ mod gate_tests {
                 sr_id: Some("1400001".to_string()),
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 7);
@@ -7518,6 +7526,7 @@ mod gate_tests {
                 sr_id: Some("1400001".to_string()),
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 7);
@@ -7572,6 +7581,7 @@ mod gate_tests {
                 sr_id: Some("1400002".to_string()),
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &second, 7);
@@ -7672,6 +7682,7 @@ mod gate_tests {
                 sr_id: Some("1400001".to_string()),
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 7);
@@ -7741,6 +7752,7 @@ mod gate_tests {
                 sr_id: None,
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 7);
@@ -7819,6 +7831,7 @@ mod gate_tests {
                 sr_id: None,
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 10);
@@ -7832,6 +7845,80 @@ mod gate_tests {
             .find(|outcome| outcome.package == "foo")
             .expect("foo outcome");
         assert_eq!(foo.outcome, "held");
+        assert_eq!(foo.sr_id, None);
+    }
+
+    #[test]
+    fn fold_submitter_report_counts_waiting_nits_as_stuck() {
+        // R-M2: a GO-with-nits filing parked for the fix loop
+        // replaces the dispatcher's pending-filing outcome for the
+        // same package and counts once, in stuck.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 1,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            held: 0,
+            cap_remaining: 10,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 1,
+                    skipped: 0,
+                    cap_stopped: 0,
+                },
+            )]),
+            outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
+                package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
+                outcome: "pending-filing".to_string(),
+                reason: "submit request ready to file".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 0,
+            direct_planned: 0,
+            direct_skipped: 0,
+            direct_held: 0,
+            forwards_evaluated: 0,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
+            forwards_cap_stopped: 0,
+            forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::new(),
+            outcomes: vec![crate::submitter::SubmitterEntryOutcome {
+                package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "default".to_string(),
+                outcome: "stuck".to_string(),
+                reason: "OCR GO carries 1 nit for foo".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+            direct_waiting_nits: 1,
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 10);
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.cap_remaining, 10);
+        assert_eq!(report.outcomes.len(), 1);
+        let foo = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.package == "foo")
+            .expect("foo outcome");
+        assert_eq!(foo.outcome, "stuck");
         assert_eq!(foo.sr_id, None);
     }
 
@@ -7892,6 +7979,7 @@ mod gate_tests {
                 sr_id: None,
                 forward: true,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 10);
@@ -7975,6 +8063,7 @@ mod gate_tests {
                 sr_id: None,
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 0);
@@ -8073,6 +8162,7 @@ mod gate_tests {
                 sr_id: None,
                 forward: false,
             }],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 10);
@@ -8172,6 +8262,7 @@ mod gate_tests {
                     forward: true,
                 },
             ],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 0);
@@ -8253,6 +8344,7 @@ mod gate_tests {
                     forward: false,
                 },
             ],
+            direct_waiting_nits: 0,
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 7);
