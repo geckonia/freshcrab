@@ -81,17 +81,6 @@ impl ForgeKind {
         matches!(self, ForgeKind::Obs | ForgeKind::Gitea)
     }
 
-    /// True for the forges with no live source: none. Every forge
-    /// kind has a live source now — Jira polls through its own
-    /// source since gap 4 leaf 2 — so no kind is inert. An
-    /// unconfigured instance still registers as an inert source
-    /// through `register_direct_source`, whatever its kind; that is
-    /// per-instance, not per-kind, and this predicate does not
-    /// read it.
-    pub fn is_inert(&self) -> bool {
-        false
-    }
-
     /// True for the forges whose records the terminal sweep retires
     /// when a complete poll did not list them: GitHub, GitLab,
     /// Bugwarden, and Jira. OBS and Gitea re-check their records
@@ -709,19 +698,6 @@ mod tests {
         assert!(ForgeKind::Gitea.is_geectl_covered());
         assert!(!ForgeKind::Bugwarden.is_geectl_covered());
         assert!(!ForgeKind::GitHub.is_geectl_covered());
-    }
-
-    #[test]
-    fn no_forge_kind_is_inert() {
-        // Every kind has a live source now; inertness is
-        // per-instance (an unconfigured instance registers as an
-        // inert source), never per-kind.
-        assert!(!ForgeKind::Obs.is_inert());
-        assert!(!ForgeKind::Gitea.is_inert());
-        assert!(!ForgeKind::Bugwarden.is_inert());
-        assert!(!ForgeKind::GitHub.is_inert());
-        assert!(!ForgeKind::GitLab.is_inert());
-        assert!(!ForgeKind::Jira.is_inert());
     }
 
     #[test]
