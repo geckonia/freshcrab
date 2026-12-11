@@ -2254,6 +2254,27 @@ mod tests {
                 (ForgeKind::Gitea, "gitea".to_string()),
             ]
         );
+        // A default instance with only one arm built carries the
+        // forge-name label for that arm only: the unbuilt arm's
+        // forge name must not claim the map, or a second instance
+        // at the same host would lose its entries first-wins to
+        // an instance that cannot serve them.
+        assert_eq!(
+            built_label_keys(&default, true, false),
+            vec![
+                (ForgeKind::Obs, "api.opensuse.org".to_string()),
+                (ForgeKind::Obs, "default".to_string()),
+                (ForgeKind::Obs, "obs".to_string()),
+            ]
+        );
+        assert_eq!(
+            built_label_keys(&default, false, true),
+            vec![
+                (ForgeKind::Gitea, "api.opensuse.org".to_string()),
+                (ForgeKind::Gitea, "default".to_string()),
+                (ForgeKind::Gitea, "gitea".to_string()),
+            ]
+        );
     }
 
     #[test]
