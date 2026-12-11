@@ -694,12 +694,14 @@ impl Observer {
         self.settings = settings;
     }
 
-    /// Drop reservations whose lease has run out. The live paths
-    /// prune first, so a leaked hold stops counting against the
-    /// caps; `reserved` also filters expired holds without
-    /// mutating.
-    fn prune_expired_reservations(&mut self) {
-        let now = now_unix();
+    /// Drop reservations whose lease has run out as of `now`.
+    /// The caller supplies the instant so one decision reads
+    /// the clock once: `commit` passes the same `now` it used
+    /// for the expiry flag, so a TTL-boundary tick cannot split
+    /// the flag from the prune. The live paths prune first, so
+    /// a leaked hold stops counting against the caps; `reserved`
+    /// also filters expired holds without mutating.
+    fn prune_expired_reservations(&mut self, now: u64) {
         self.reservations.retain(|r| !r.is_expired(now));
     }
 
@@ -981,7 +983,7 @@ impl Observer {
         // date, so the gate cannot straddle a midnight boundary.
         let today = today_utc();
         self.maybe_rollover_at(today)?;
-        self.prune_expired_reservations();
+        self.prune_expired_reservations(now_unix());
         let estimate_micros = self.cost_of(model, estimate)?;
         let (spent_tokens, spent_micros) = self.spent_this_month();
         let (reserved_tokens, reserved_micros) = self.reserved();
@@ -1128,12 +1130,15 @@ impl Observer {
             .iter()
             .find(|r| r.id == reservation_id)
             .cloned();
+        // One clock read for the whole expiry decision: the flag
+        // and the prune below see the same instant, so a
+        // TTL-boundary tick cannot split them.
         let now = now_unix();
         let expired = match &found {
             Some(reservation) => reservation.is_expired(now),
             None => false,
         };
-        self.prune_expired_reservations();
+        self.prune_expired_reservations(now);
         let Some(reservation) = found else {
             self.ledger = ledger_before;
             self.reservations = reservations_before;
@@ -1241,7 +1246,7 @@ impl Observer {
     /// Release a reservation without recording spend (the action
     /// unit never started, or rolled back without spending).
     pub fn release(&mut self, reservation_id: u64) -> bool {
-        self.prune_expired_reservations();
+        self.prune_expired_reservations(now_unix());
         let Some(position) = self
             .reservations
             .iter()
@@ -1268,7 +1273,7 @@ impl Observer {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
-        self.prune_expired_reservations();
+        self.prune_expired_reservations(now_unix());
         let cost = self.record_spend_inner(client, model, tokens)?;
         self.save(dry_run)?;
         Ok(cost)
@@ -2497,6 +2502,80 @@ mod tests {
             .expect("reservation just granted");
         aged.created_secs = now_unix().saturating_sub(RESERVATION_TTL_SECS + 1);
         // The dispatcher passes the estimate as the actual spend.
+        let cost = observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(cost, 10);
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_this_month(), (10, 10));
+        assert!(observer.reservations.is_empty());
+    }
+
+    #[test]
+    fn prune_expired_reservations_uses_the_callers_instant() {
+        let dir = tmpdir();
+        let _clock = PinnedToday::pin();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let now = pinned_now().expect("clock pinned");
+        // A hold granted TTL+1 seconds ago is expired at the
+        // pinned now, but not yet one second earlier: the prune
+        // must judge by the instant it is given, not by a clock
+        // read of its own — with its own read it would drop the
+        // hold on the first call.
+        observer.reservations.push(Reservation {
+            id: 1,
+            client: BudgetClient::Obs,
+            model: "test-model".to_string(),
+            estimate: TokenUsage {
+                input: 10,
+                output: 0,
+            },
+            estimate_micros: 10,
+            created_secs: now.saturating_sub(RESERVATION_TTL_SECS + 1),
+        });
+        observer.prune_expired_reservations(now.saturating_sub(2));
+        assert_eq!(observer.reservations.len(), 1);
+        observer.prune_expired_reservations(now);
+        assert!(observer.reservations.is_empty());
+    }
+
+    #[test]
+    fn commit_at_the_exact_lease_boundary_takes_the_expired_path() {
+        let dir = tmpdir();
+        let _clock = PinnedToday::pin();
+        let mut observer = observer_in(dir.path(), settings(1_000_000, 1_000_000_000));
+        let dry = DryRun::new(false);
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected a reservation");
+        };
+        // Age the hold to exactly the lease: at the pinned now it
+        // is expired, and the flag and the prune must agree on
+        // that — the spend is recorded on the expired path and
+        // the hold is gone.
+        let now = pinned_now().expect("clock pinned");
+        let aged = observer
+            .reservations
+            .iter_mut()
+            .find(|r| r.id == reservation.id)
+            .expect("reservation just granted");
+        aged.created_secs = now.saturating_sub(RESERVATION_TTL_SECS);
         let cost = observer
             .commit(
                 reservation.id,
