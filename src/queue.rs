@@ -4530,6 +4530,15 @@ impl Queue {
         cap.saturating_sub((self.srs_filed_today() + self.reserved_sr_slots as usize) as u32)
     }
 
+    /// The daily SR cap remaining after this run: the one
+    /// remaining-cap read — the cap minus what was filed today and
+    /// what the dispatcher has reserved for handoffs. The
+    /// dispatcher and the pipeline fold both read it, so the
+    /// displayed remaining cap can never drift from the gate.
+    pub fn cap_remaining(&self, cap: u32) -> u32 {
+        self.sr_slots_remaining(cap)
+    }
+
     /// Count distinct OBS submit requests filed on the given UTC day
     /// (the day number from [`day_of_epoch`]). Direct filings count
     /// through the entry's `sr_id` and its `filed_at`; forward
@@ -7268,6 +7277,31 @@ mod tests {
         drop(q);
         let q = Queue::open(&path).unwrap();
         assert_eq!(q.sr_slots_remaining(1), 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cap_remaining_counts_reservations() {
+        // The one remaining-cap read is slot-aware: a reserved slot
+        // shrinks it, where the old filed-only fold formula would
+        // have read the full cap — the drift R-M12 filed.
+        let _clock = crate::observer::PinnedToday::pin();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let factory = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert_eq!(q.cap_remaining(5), 5);
+        assert!(q.reserve_sr_slot(5, &factory));
+        assert_eq!(q.cap_remaining(5), 4);
+        q.release_sr_slot(&factory);
+        assert_eq!(q.cap_remaining(5), 5);
         drop(q);
         let _ = fs::remove_file(&path);
     }

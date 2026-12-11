@@ -1543,9 +1543,7 @@ pub fn run_pipeline_once(
     fold_submitter_report(
         &mut report,
         &submitter_report,
-        config
-            .daily_sr_cap
-            .saturating_sub(queue.srs_filed_today() as u32),
+        queue.cap_remaining(config.daily_sr_cap),
     );
     // The submitter recorded notifications after the dispatcher's
     // end-of-dispatch flush: flush them now. No save here — the

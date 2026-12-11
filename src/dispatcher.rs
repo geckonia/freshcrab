@@ -833,7 +833,7 @@ impl<'a> Dispatcher<'a> {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: queue.sr_slots_remaining(self.config.daily_sr_cap),
+            cap_remaining: queue.cap_remaining(self.config.daily_sr_cap),
             dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
@@ -1956,7 +1956,7 @@ impl<'a> Dispatcher<'a> {
                 break;
             }
         }
-        report.cap_remaining = queue.sr_slots_remaining(self.config.daily_sr_cap);
+        report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
         // Decision ledger (issue #40, component 7): one record per
         // outcome, with the landed SR id when the decision filed
         // one. The ledger is the record of what the dispatcher
