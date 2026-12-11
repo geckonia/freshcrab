@@ -4747,14 +4747,8 @@ mod discovery_tests {
             None,
         ));
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
-            &http,
-            None,
-            None,
-            &mut queue,
-            &dry_run,
-            unscannable_scan(),
-        );
+        let (_identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, unscannable_scan());
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
         let gone = fresh
@@ -4800,14 +4794,8 @@ mod discovery_tests {
         let dry_run = DryRun::new(false);
         queue.record_reviewer_discovery(previous_record_with("gone"), &dry_run);
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
-            &http,
-            None,
-            None,
-            &mut queue,
-            &dry_run,
-            unscannable_scan(),
-        );
+        let (_identities, fresh, save_failed) =
+            run_reviewer_discovery_with(&http, &[], &[], &mut queue, &dry_run, unscannable_scan());
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
         assert!(
