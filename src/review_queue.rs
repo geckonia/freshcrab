@@ -4198,8 +4198,17 @@ impl<'a> ReviewQueue<'a> {
         match self.position(instance, reference) {
             Some(i) => {
                 let existing = &mut self.records[i];
+                // The decision time is the first evaluation that
+                // reached this verdict: a re-evaluation with the
+                // same verdict keeps it, so the per-day activity
+                // counts the decision on the day it was made, not
+                // on every re-evaluation. A changed verdict moves
+                // it. `last_checked`/`updated_at` still move on
+                // every evaluation.
+                if existing.forward_verdict.as_deref() != Some(decision.verdict.as_str()) {
+                    existing.forward_decided_at = Some(now.clone());
+                }
                 existing.forward_verdict = Some(decision.verdict.as_str().to_string());
-                existing.forward_decided_at = Some(now.clone());
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -17272,6 +17281,44 @@ mod tests {
         let fresh = ReviewRecord::new("obs:43", "default", "obs", "bump bar", "someone", None);
         assert_eq!(fresh.forward_verdict, None);
         assert_eq!(fresh.forward_decided_at, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_forward_verdict_preserves_decided_at_on_unchanged_verdict() {
+        use crate::forward::{ForwardFiling, ForwardVerdict};
+        let path = tmp_path("forward-verdict-preserve");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new("obs:42", "default", "obs", "bump foo", "someone", None);
+        record.forward_verdict = Some("DUE".to_string());
+        record.forward_decided_at = Some("1_700_000_000".to_string());
+        queue.upsert(record);
+        // A re-evaluation with the same verdict keeps the decision time.
+        assert!(queue.record_forward_verdict(
+            "default",
+            "obs:42",
+            &ForwardDecision {
+                verdict: ForwardVerdict::Due,
+                filing: ForwardFiling::WaitForProof,
+            },
+        ));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.forward_decided_at.as_deref(), Some("1_700_000_000"));
+        // A changed verdict moves it.
+        assert!(queue.record_forward_verdict(
+            "default",
+            "obs:42",
+            &ForwardDecision {
+                verdict: ForwardVerdict::Hold,
+                filing: ForwardFiling::Hold,
+            },
+        ));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.forward_verdict.as_deref(), Some("HOLD"));
+        assert_ne!(record.forward_decided_at.as_deref(), Some("1_700_000_000"));
+        assert!(record.forward_decided_at.is_some());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

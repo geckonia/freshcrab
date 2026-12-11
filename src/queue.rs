@@ -4724,7 +4724,9 @@ impl Queue {
 
 /// Whether a filed id counts against the daily SR cap: an OBS
 /// submit request id. A `gitea:` pull-request handle is not an SR.
-fn is_obs_sr_id(id: &str) -> bool {
+/// Shared with the activity view's `srs_filed`, so the display
+/// and the cap can never disagree about what an SR is.
+pub(crate) fn is_obs_sr_id(id: &str) -> bool {
     !id.starts_with("gitea:")
 }
 
