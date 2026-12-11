@@ -11133,11 +11133,6 @@ pub fn comment_on(
         return report;
     };
     let ArmSetup { targets, acting } = setup;
-    // The arm's shared group reads, read once on first need
-    // and shared by every grace-tier resolution on it, instead
-    // of re-read per record: the group list and each group's
-    // members are each read at most once per arm.
-    let mut memberships = GroupMemberships::new(source);
     for (i, record) in targets.iter().enumerate() {
         let pre = match pre_act_check(record, ruleset, "comment", freshness, now, instance_alias) {
             Ok(pre) => pre,
@@ -12599,6 +12594,11 @@ pub fn accept_trivial_on(
         return report;
     };
     let ArmSetup { targets, acting } = setup;
+    // The arm's shared group reads, read once on first need
+    // and shared by every grace-tier resolution on it, instead
+    // of re-read per record: the group list and each group's
+    // members are each read at most once per arm.
+    let mut memberships = GroupMemberships::new(source);
     for (i, record) in targets.iter().enumerate() {
         let pre = match pre_act_check(
             record,
