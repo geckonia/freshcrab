@@ -249,16 +249,26 @@ pub enum OcrGrade {
 }
 
 impl OcrVerdict {
-    /// A GO verdict for `tree`: zero findings by construction.
-    pub fn go(tree: String, grader: String, model: Option<String>, at: String) -> Self {
-        Self {
+    /// A GO verdict for `tree`: zero findings by construction, and
+    /// the grader named — the same validation as the other
+    /// constructors, so a GO without a grader cannot be built (a
+    /// verdict that cannot name its grader cannot gate a filing).
+    pub fn go(
+        tree: String,
+        grader: String,
+        model: Option<String>,
+        at: String,
+    ) -> Result<Self, String> {
+        let verdict = Self {
             verdict: OcrVerdictKind::Go,
             findings: Vec::new(),
             tree,
             grader,
             model,
             at,
-        }
+        };
+        verdict.validate()?;
+        Ok(verdict)
     }
 
     /// A GO verdict for `tree` carrying only nits: the Q4/Q6
@@ -317,10 +327,10 @@ impl OcrVerdict {
     /// comparison itself waits on the live executor supplying the
     /// fixer identity through the executor return (testing-operation
     /// Q9b); until then the gate enforces the identity is present.
-    /// The single enforcement point — the constructors (except
-    /// `go`, whose findings invariant is vacuous by construction),
-    /// deserialization, and `record_ocr_verdict` all route through
-    /// it.
+    /// The single enforcement point — every constructor,
+    /// deserialization, and `record_ocr_verdict` route through it;
+    /// `go`'s findings invariant is vacuous by construction (zero
+    /// findings), so the validation there is the grader check.
     pub fn validate(&self) -> Result<(), String> {
         if self.grader.trim().is_empty() {
             return Err(
@@ -4933,6 +4943,7 @@ mod tests {
             Some("ocr-model".to_string()),
             "2026-12-09T17:30:00Z".to_string(),
         )
+        .expect("grader names the OCR run")
     }
 
     fn test_finding() -> OcrFinding {

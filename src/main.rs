@@ -868,10 +868,24 @@ fn main() -> ExitCode {
                                 "recorded testing-review approval for {package}; the submitter files the held filing next cycle"
                             );
                         } else if queue.reviews().iter().any(|record| {
-                            record.testing_review_approved()
-                                && record.binding.as_ref().is_some_and(|binding| {
-                                    binding.target_repository.ends_with(&format!("/{package}"))
-                                })
+                            // Only the forward this decide just
+                            // recorded: the recorded decision's
+                            // fingerprint, an approved forward for
+                            // this package, and never a terminal
+                            // record (the submitter files no
+                            // terminal forward). The package read is
+                            // the unified forward-package
+                            // derivation, not a suffix match — so
+                            // no per-record format! either.
+                            record.status != "terminal"
+                                && record.testing_review_approved()
+                                && record
+                                    .testing_review_decision
+                                    .as_ref()
+                                    .is_some_and(|d| d.fingerprint == fingerprint)
+                                && record
+                                    .forward_package()
+                                    .is_some_and(|forward_package| forward_package == package)
                         }) {
                             eprintln!(
                                 "recorded testing-review approval for {package}; the submitter files the held forward next cycle"

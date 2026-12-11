@@ -669,11 +669,14 @@ pub(crate) fn held_filings(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &Pending
 /// submitter held in a testing run (R-H2). The store-read
 /// predicate, shared by the status view and the web UI dashboard
 /// like `held_filings`: both render the same sections from the
-/// same data, so the filtering lives once, here.
+/// same data, so the filtering lives once, here. A terminal
+/// record is never held: the submitter files no terminal
+/// forward, so the view filters terminal like the other
+/// predicates.
 pub(crate) fn held_forwards(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
     reviews
         .iter()
-        .filter(|record| record.testing_held)
+        .filter(|record| record.testing_held && record.status != "terminal")
         .collect()
 }
 
@@ -824,8 +827,10 @@ fn held_forwards_section(data: &StatusData, packages: Option<&[String]>) -> Stri
     out
 }
 
-/// One held forward, one line: devel package, reference, the
-/// fingerprint for the testing review (the handle for `freshcrab
+/// One held forward, one line: devel package, location
+/// (instance + reference — the reference alone does not
+/// identify the record across instances), the fingerprint for
+/// the testing review (the handle for `freshcrab
 /// decide --fingerprint`), and whether the exact forward is
 /// approved. Store-controlled fields render stripped, like the
 /// held-filings rows: a newline in a project name would forge
@@ -846,7 +851,7 @@ fn held_forward_row(record: &ReviewRecord) -> String {
     format!(
         "{} forward {} fingerprint {} {}",
         strip_newlines(package),
-        strip_newlines(&record.reference),
+        strip_newlines(&record.location()),
         fingerprint,
         state
     )
@@ -2236,6 +2241,7 @@ mod tests {
             None,
             "2026-12-09T17:30:00Z".to_string(),
         )
+        .expect("grader names the OCR run")
     }
 
     fn go_with_nits_verdict(tree: &str) -> OcrVerdict {
@@ -3588,11 +3594,62 @@ mod tests {
         );
         assert!(
             view.contains(&format!(
-                "foo forward obs:123 fingerprint {fingerprint} awaiting review"
+                "foo forward default obs:123 fingerprint {fingerprint} awaiting review"
             )),
             "view was: {view}"
         );
         assert!(!view.contains("obs:124"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_forwards_section_excludes_terminal_records() {
+        // A terminal record is never a held forward: the
+        // submitter files no terminal forward, so the section
+        // filters terminal like the other predicates.
+        let path = missing_queue_path();
+        let mut store = Queue::open(&path).unwrap();
+        let mut records = ReviewQueue::new(&mut store);
+        let mut terminal = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(crate::review_queue::ReviewBinding {
+                source_repository: "home:alice:branches:devel:languages:python".to_string(),
+                source_commit: Some("abc".to_string()),
+                target_repository: "devel:languages:python/foo".to_string(),
+                target_commit: Some("def".to_string()),
+            }),
+        );
+        terminal.signal_snapshot = Some(
+            serde_json::to_value(crate::review_queue::SignalSnapshot::unknown(vec![]))
+                .expect("snapshot serializes"),
+        );
+        terminal.ruleset_version = Some("1".to_string());
+        terminal.testing_held = true;
+        terminal.status = "terminal".to_string();
+        records.upsert(terminal);
+        records.save(&live()).unwrap();
+        drop(records);
+        drop(store);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "== held forwards (store-read from {path}): none held"
+            )),
+            "view was: {view}"
+        );
+        assert!(!view.contains("obs:123"), "view was: {view}");
         let _ = std::fs::remove_file(&path);
     }
 
