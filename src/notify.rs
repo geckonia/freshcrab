@@ -2038,6 +2038,7 @@ mod tests {
             target: Target::Factory,
             kind: crate::queue::UpdateKind::Routine,
             lock: None,
+            action_intent: None,
             attempts: 0,
             source_states: BTreeMap::new(),
             wait: None,

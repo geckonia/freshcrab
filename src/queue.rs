@@ -137,12 +137,6 @@ pub struct ItemLock {
     /// Updated by heartbeat; a lock with no progress for the
     /// worker limit is stale.
     pub last_progress_at: String,
-    /// The mutating action the holder is about to take, recorded
-    /// durably before acting (e.g. `file SR 1401757 for foo`).
-    /// None for read-only work. A reclaimed lock with an intent
-    /// parks for manual handling, never auto-retries.
-    #[serde(default)]
-    pub action_intent: Option<String>,
     /// The pipeline step the holder has reached (the step names
     /// the worker and the handoff already use: branch, bump,
     /// build, validate, file; the review stages use their stage
@@ -171,7 +165,6 @@ impl ItemLock {
             locked_by: executor.to_string(),
             locked_at: at.clone(),
             last_progress_at: at.clone(),
-            action_intent: None,
             // Content as old as the lock at take time: no step
             // reached, no refs produced yet.
             step: None,
@@ -313,12 +306,13 @@ impl ItemLock {
     /// reported, so the human triaging the escalation sees what
     /// the worker was doing and what it had produced. A lock
     /// that reached no step and produced no refs says so, never
-    /// renders an empty field. A lock carrying an unreconciled
-    /// action intent names it: the escalation drops the lock,
-    /// so the reason is the only record that a mutating action
-    /// may already have landed. The survival reclaim's park path
-    /// names the same intent (see `reclaim_stale`).
-    pub fn content_silence_reason(&self) -> String {
+    /// renders an empty field. An unreconciled action intent
+    /// names it: the escalation drops the lock, so the reason is
+    /// the only record that a mutating action may already have
+    /// landed. The survival reclaim's park path names the same
+    /// intent (see `reclaim_stale`). The intent arrives from the
+    /// caller — it lives on the entry (or record), not the lock.
+    pub fn content_silence_reason(&self, intent: Option<&str>) -> String {
         let mut parts: Vec<String> = Vec::new();
         match &self.step {
             Some(step) => parts.push(format!("frozen at step '{step}'")),
@@ -337,7 +331,7 @@ impl ItemLock {
             // Only the frozen-step part: no refs were recorded.
             parts.push("no refs recorded".to_string());
         }
-        if let Some(intent) = &self.action_intent {
+        if let Some(intent) = intent {
             parts.push(format!("unreconciled action intent: {intent}"));
         }
         format!(
@@ -955,6 +949,17 @@ pub struct QueueEntry {
     /// field load with `None`.
     #[serde(default)]
     pub lock: Option<ItemLock>,
+    /// The mutating action the lock holder recorded before acting
+    /// (e.g. `file SR 1401757 for foo`): the durable record of a
+    /// possibly-landed write. It lives on the entry, not on the
+    /// lock: unlocking, leaving `in_progress`, or escalating must
+    /// never lose the only guard against re-committing the action.
+    /// Only a reconciled action (`mark_filed`) or an explicit
+    /// clear (`clear_action_intent_for`) drops it. None for
+    /// read-only work. Queue files without an `action_intent`
+    /// field load with `None`.
+    #[serde(default)]
+    pub action_intent: Option<String>,
     /// How many times this entry was assigned to a worker. Survives
     /// reclaim: an already-attempted entry is prioritised in the
     /// processing schedule (it has partial work/state). Reset only
@@ -1245,6 +1250,7 @@ impl QueueEntry {
             target: target.clone(),
             kind,
             lock: None,
+            action_intent: None,
             attempts: 0,
             source_states: BTreeMap::new(),
             wait: None,
@@ -2877,6 +2883,10 @@ impl Queue {
         entry.filed_at = Some(now_iso());
         entry.status = "done".to_string();
         entry.lock = None;
+        // The action reconciled: the SR landed, so the intent
+        // clears with the lock — a later run never escalates over
+        // a landed filing.
+        entry.action_intent = None;
         entry.pending_filing = None;
         entry.testing = false;
         entry.updated_at = now_iso();
@@ -3589,7 +3599,10 @@ impl Queue {
 
     /// Release the assignment lock on the entry for the (package,
     /// instance) pair. Matches strictly (see
-    /// `QueueEntry::matches_identity`).
+    /// `QueueEntry::matches_identity`). A pending action intent
+    /// survives the unlock: it is the durable guard against
+    /// re-committing a possibly-landed write, cleared only by a
+    /// reconciled action or an escalation.
     pub fn unlock_entry_for(
         &mut self,
         package: &str,
@@ -3639,8 +3652,15 @@ impl Queue {
     /// Record the mutating action the lock holder is about to take
     /// (e.g. `file SR 1401757 for foo`): the durable action intent
     /// reclaim checks before auto-retrying (see `reclaim_stale`).
-    /// Errors when the entry has no lock (no assignment to attach
-    /// the intent to) or no such entry.
+    /// The intent lives on the entry, not the lock, and first wins:
+    /// an entry that already carries an intent keeps it — a second
+    /// intent means a previous run may already have acted, so
+    /// overwriting it would lose the only record of a
+    /// possibly-landed write. Callers check the intent first and
+    /// escalate instead of re-acting (the review side's rule, see
+    /// `ReviewQueue::record_action_intent`). Errors when the entry
+    /// has no lock (only the holder records an intent) or no such
+    /// entry, or when an intent is already recorded.
     pub fn record_action_intent(
         &mut self,
         package: &str,
@@ -3671,14 +3691,17 @@ impl Queue {
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
-        match &mut entry.lock {
-            Some(lock) => lock.action_intent = Some(intent.to_string()),
-            None => {
-                return Err(QueueError(format!(
-                    "cannot record action intent for {package}: entry is not locked"
-                )));
-            }
+        if entry.lock.is_none() {
+            return Err(QueueError(format!(
+                "cannot record action intent for {package}: entry is not locked"
+            )));
         }
+        if let Some(existing) = &entry.action_intent {
+            return Err(QueueError(format!(
+                "cannot record action intent for {package}: already recorded: {existing}"
+            )));
+        }
+        entry.action_intent = Some(intent.to_string());
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -3688,18 +3711,17 @@ impl Queue {
     /// intent for an action that never happened (a failed persist,
     /// a refused filing) and must not let a later save persist it
     /// — a stale intent would park the entry for escalation
-    /// instead of letting the next run retry it. Silent when the
-    /// entry has no lock or no such entry: clearing is a repair
-    /// step, never a store operation.
+    /// instead of letting the next run retry it. Silent when
+    /// there is no such entry: clearing is a repair step, never a
+    /// store operation. No lock needed: the intent lives on the
+    /// entry, not the lock.
     pub fn clear_action_intent_for(&mut self, package: &str, instance: &str) {
         if let Some(entry) = self
             .entries
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
         {
-            if let Some(lock) = &mut entry.lock {
-                lock.action_intent = None;
-            }
+            entry.action_intent = None;
         }
     }
 
@@ -3734,11 +3756,11 @@ impl Queue {
                 e.lock
                     .as_ref()
                     .filter(|lock| lock.reclaimable(now))
-                    .map(|lock| {
+                    .map(|_| {
                         (
                             e.package.clone(),
                             e.instance.clone(),
-                            lock.action_intent.clone(),
+                            e.action_intent.clone(),
                         )
                     })
             })
@@ -3801,7 +3823,7 @@ impl Queue {
                         (
                             e.package.clone(),
                             e.instance.clone(),
-                            lock.content_silence_reason(),
+                            lock.content_silence_reason(e.action_intent.as_deref()),
                         )
                     })
             })
@@ -8769,7 +8791,6 @@ mod tests {
         assert_eq!(old.progress, HandoffProgress::default());
         assert_eq!(old.progress_at, "");
         assert_eq!(old.progress_at_secs(), 1000);
-        assert_eq!(old.action_intent, None);
     }
 
     #[test]
@@ -9448,12 +9469,9 @@ mod tests {
         q.record_action_intent_for("foo", "github:example", "file SR for foo", &live())
             .unwrap();
         let github = q.find_for("foo", "github:example").unwrap();
-        assert_eq!(
-            github.lock.as_ref().unwrap().action_intent.as_deref(),
-            Some("file SR for foo")
-        );
+        assert_eq!(github.action_intent.as_deref(), Some("file SR for foo"));
         let gitlab = q.find_for("foo", "gitlab:example").unwrap();
-        assert!(gitlab.lock.as_ref().unwrap().action_intent.is_none());
+        assert!(gitlab.action_intent.is_none());
         assert!(q
             .record_action_intent_for("foo", "nowhere:example", "file SR for foo", &live())
             .is_err());
@@ -9505,10 +9523,10 @@ mod tests {
     }
 
     #[test]
-    fn mark_filed_for_clears_intent_with_lock() {
+    fn mark_filed_for_clears_intent() {
         // The success path: the filed id is marked, the lock
-        // drops, and the intent it carried drops with it — a
-        // later run never escalates over a landed filing.
+        // drops, and the intent clears as reconciled — the SR
+        // landed, so a later run never escalates over it.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
@@ -9520,10 +9538,59 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.lock.is_none());
+        assert!(entry.action_intent.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
+    #[test]
+    fn record_action_intent_for_is_first_wins_and_survives_unlock() {
+        // The review side's rule, now shared by the updater side:
+        // a second intent never replaces the first — the first may
+        // already have landed, and overwriting it would lose the
+        // only record of a possibly-landed write. The intent lives
+        // on the entry, not the lock: unlocking or leaving
+        // in_progress never drops it. Only a reconciled action
+        // (mark_filed) clears it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_action_intent("foo", "file SR 1 for foo", &live())
+            .unwrap();
+        assert!(q
+            .record_action_intent("foo", "file SR 2 for foo", &live())
+            .is_err());
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1 for foo")
+        );
+        q.unlock_entry("foo", &live()).unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1 for foo")
+        );
+        q.set_status("foo", "pending", &live()).unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1 for foo")
+        );
+        // Durable: a save and reload keeps the intent.
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1 for foo")
+        );
+        drop(q);
+        let mut q = Queue::open(&path).unwrap();
+        q.mark_filed_for("foo", "", "1400001", &live()).unwrap();
+        assert!(q.find("foo").unwrap().action_intent.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
     #[test]
     fn reclaim_requeues_only_its_instance() {
         let path = tmp_path();
@@ -9597,14 +9664,13 @@ mod tests {
         q.lock_entry_for("foo", "gitlab:example", "worker-2", 4000, &live())
             .unwrap();
         // No `record_action_intent_for` exists: attach the intent
-        // to the stale lock directly.
+        // to the entry directly — it lives there, not on the lock.
         let at = q
             .entries
             .iter()
             .position(|e| e.matches_identity("foo", "github:example"))
             .unwrap();
-        q.entries[at].lock.as_mut().unwrap().action_intent =
-            Some("file SR 1401757 for foo".to_string());
+        q.entries[at].action_intent = Some("file SR 1401757 for foo".to_string());
         let report = q.reclaim_stale(4600, &live()).unwrap();
         assert_eq!(
             report,
@@ -9711,7 +9777,7 @@ mod tests {
             },
             1000,
         );
-        let reason = lock.content_silence_reason();
+        let reason = lock.content_silence_reason(None);
         assert!(reason.contains("frozen at step 'build'"), "{reason}");
         assert!(
             reason.contains("branch project home:foo:branches:bar"),
@@ -9720,15 +9786,14 @@ mod tests {
         assert!(reason.contains("gate stamp tree deadbeef"), "{reason}");
         assert!(reason.contains("filing pending"), "{reason}");
         let bare = ItemLock::new("worker-1", 1000);
-        let reason = bare.content_silence_reason();
+        let reason = bare.content_silence_reason(None);
         assert!(reason.contains("frozen before any step"), "{reason}");
         assert!(reason.contains("no refs recorded"), "{reason}");
         // An unreconciled intent survives in the reason: the
         // escalation drops the lock, so the reason is the only
         // record a mutating action may already have landed.
-        let mut intent = ItemLock::new("worker-1", 1000);
-        intent.action_intent = Some("file SR 1401757 for foo".to_string());
-        let reason = intent.content_silence_reason();
+        let intent = ItemLock::new("worker-1", 1000);
+        let reason = intent.content_silence_reason(Some("file SR 1401757 for foo"));
         assert!(
             reason.contains("unreconciled action intent: file SR 1401757 for foo"),
             "{reason}"
