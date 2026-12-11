@@ -1252,6 +1252,17 @@ impl ReviewRecord {
         }
     }
 
+    /// Whether this record's forward is withheld from filing
+    /// pending human review (R3b-M1): held for testing review,
+    /// or refused a hold for a missing fingerprint. The one
+    /// withheld-forward definition: the submitter's live-run
+    /// skip and the held-forwards listing both read it, so the
+    /// withheld set gains a third arm in one place instead of
+    /// one spelling per reader.
+    pub fn forward_withheld(&self) -> bool {
+        self.testing_held || self.testing_hold_refused
+    }
+
     /// The fingerprint a testing-review decision must carry to
     /// answer this record's held forward (testing-operation leaf
     /// 4, forward half): the `testing-review` step with the

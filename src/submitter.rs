@@ -1930,7 +1930,7 @@ fn run_forward_evaluations(
             .find_review(&candidate.instance, &candidate.reference)
             .is_some_and(|record| {
                 testing_hold_withholds(
-                    record.testing_held || record.testing_hold_refused,
+                    record.forward_withheld(),
                     record.testing_review_approved(),
                     forward_released_by_graduation(queue, record),
                 )
