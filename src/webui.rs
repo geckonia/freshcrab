@@ -616,6 +616,11 @@ struct HttpRequest {
     /// reads it; every other route ignores it. The value is a
     /// credential: it is compared, never logged.
     authorization: Option<String>,
+    /// The `Content-Type` header value, if one was sent
+    /// (trimmed). Only the priority mutation reads it: a POST
+    /// without `application/json` is refused (415), so a
+    /// cross-origin text/plain body can never land the mutation.
+    content_type: Option<String>,
 }
 
 /// Why a request could not be parsed: malformed (a bad request
@@ -733,7 +738,7 @@ fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpReques
             break end + 4;
         }
     };
-    let (_, target, content_length, _) = parse_head(&head[..head_end])?;
+    let (_, target, content_length, _, _) = parse_head(&head[..head_end])?;
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
     }
@@ -762,7 +767,7 @@ fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpReques
 /// tests pin this directly; `read_request` feeds it.
 fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
     let end = find_subslice(bytes, b"\r\n\r\n").ok_or(ParseError::Incomplete)?;
-    let (method, target, expected, authorization) = parse_head(&bytes[..end + 4])?;
+    let (method, target, expected, authorization, content_type) = parse_head(&bytes[..end + 4])?;
     if expected > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target)));
     }
@@ -780,17 +785,23 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
         query: parse_query(query),
         body: body[..expected].to_vec(),
         authorization,
+        content_type,
     })
 }
 
 /// Parse the request line and the headers of one head (including
 /// its trailing blank line): the method, the target, the
-/// Content-Length (0 when absent), and the `Authorization`
-/// header value (None when absent). A duplicate Content-Length
-/// or `Authorization`, a non-numeric Content-Length, a bad
-/// version, or a malformed line is a 400, never a guess: an
-/// ambiguous auth header must not be resolved by picking one.
-fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), ParseError> {
+/// Content-Length (0 when absent), the `Authorization` header
+/// value (None when absent), and the `Content-Type` header value
+/// (None when absent). A duplicate Content-Length,
+/// `Authorization`, or `Content-Type`, a non-numeric
+/// Content-Length, a bad version, or a malformed line is a 400,
+/// never a guess: an ambiguous header must not be resolved by
+/// picking one.
+#[allow(clippy::type_complexity)]
+fn parse_head(
+    bytes: &[u8],
+) -> Result<(String, String, usize, Option<String>, Option<String>), ParseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
     let mut lines = text.lines();
     let request_line = lines.next().ok_or(ParseError::Malformed(None))?;
@@ -808,6 +819,7 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), P
     }
     let mut content_length: Option<usize> = None;
     let mut authorization: Option<String> = None;
+    let mut content_type: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             // The blank line terminates the headers.
@@ -830,6 +842,11 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), P
                 return Err(ParseError::Malformed(Some(target.to_string())));
             }
             authorization = Some(value.trim().to_string());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(ParseError::Malformed(Some(target.to_string())));
+            }
+            content_type = Some(value.trim().to_string());
         }
     }
     Ok((
@@ -837,6 +854,7 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), P
         target.to_string(),
         content_length.unwrap_or(0),
         authorization,
+        content_type,
     ))
 }
 
@@ -997,6 +1015,19 @@ impl Response {
         )
     }
 
+    /// A 415 for a mutation whose body is not JSON: the message
+    /// names the required content type, so a refused text/plain
+    /// body is never confused with a malformed one.
+    fn unsupported_media_type(json: bool) -> Self {
+        Self::error(
+            415,
+            "Unsupported Media Type",
+            json,
+            "{\"error\":\"unsupported media type, use application/json\"}",
+            "unsupported media type, use application/json",
+        )
+    }
+
     /// A 403 for a mutation refused by the auth rule: loopback
     /// or a valid token, nothing else.
     fn forbidden(json: bool) -> Self {
@@ -1110,11 +1141,26 @@ fn parse_priority_body(body: &[u8]) -> Option<(String, String)> {
     Some((handle, priority))
 }
 
+/// Whether a `Content-Type` header value names JSON: the media
+/// type before any `;` parameters, case-insensitive. A missing
+/// header is not JSON.
+fn is_json_content_type(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+    })
+}
+
 /// The one mutation (§2.6): `POST /api/priority
 /// {handle, priority}` stores a priority override through the
 /// same `config::set_priority_override` the CLI uses — one path,
 /// not two. Auth (§2.7) runs before the body is read: loopback
-/// or a valid token, else 403 + log. The response is
+/// or a valid token, else 403 + log. After auth, a POST whose
+/// `Content-Type` is not `application/json` is refused with 415,
+/// before the body is read: a cross-origin text/plain body can
+/// never land the mutation. The response is
 /// `{handle, priority, effective}` after read-back, plus the
 /// next-cycle bound; a handle matching no current item warns,
 /// never refuses. Each adjustment is logged to stderr (handle,
@@ -1139,6 +1185,12 @@ fn handle_priority(
             "freshcrab-ui: refused priority mutation from {remote_str} (not loopback, no valid token)"
         );
         return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        eprintln!(
+            "freshcrab-ui: refused priority mutation from {remote_str} (content type is not application/json)"
+        );
+        return Response::unsupported_media_type(true);
     }
     let Some((handle, word)) = parse_priority_body(&request.body) else {
         return Response::bad_request(true);
@@ -3665,12 +3717,13 @@ mod tests {
             query: parse_query(query),
             body: Vec::new(),
             authorization: None,
+            content_type: None,
         }
     }
 
     /// Build a priority-mutation request in tests: a POST to
-    /// `/api/priority` with a JSON body and an optional
-    /// `Authorization` header.
+    /// `/api/priority` with a JSON body (Content-Type:
+    /// `application/json`) and an optional `Authorization` header.
     fn post_priority(body: &str, authorization: Option<&str>) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
@@ -3678,6 +3731,20 @@ mod tests {
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
             authorization: authorization.map(|value| value.to_string()),
+            content_type: Some("application/json".to_string()),
+        }
+    }
+
+    /// Build a priority-mutation request with an explicit
+    /// `Content-Type` (None = the header is absent).
+    fn post_priority_content_type(body: &str, content_type: Option<&str>) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            path: "/api/priority".to_string(),
+            query: Vec::new(),
+            body: body.as_bytes().to_vec(),
+            authorization: None,
+            content_type: content_type.map(str::to_string),
         }
     }
 
@@ -4800,6 +4867,88 @@ mod tests {
     }
 
     #[test]
+    fn priority_text_plain_content_type_is_415_and_stores_nothing() {
+        // The CSRF case: a cross-origin text/plain POST carries a
+        // well-formed JSON body, but the content type is not JSON.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "").unwrap();
+        let response = route_priority_test(
+            &post_priority_content_type(
+                r#"{"handle":"alpha","priority":"security"}"#,
+                Some("text/plain"),
+            ),
+            &canned_snapshot(),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 415);
+        assert_eq!(
+            response.body,
+            "{\"error\":\"unsupported media type, use application/json\"}\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn priority_missing_content_type_is_415() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "").unwrap();
+        let response = route_priority_test(
+            &post_priority_content_type(r#"{"handle":"alpha","priority":"security"}"#, None),
+            &canned_snapshot(),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 415);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn priority_json_content_type_with_parameters_is_accepted() {
+        // Parameters (and case) do not change the media type.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "").unwrap();
+        let response = route_priority_test(
+            &post_priority_content_type(
+                r#"{"handle":"alpha","priority":"security"}"#,
+                Some("Application/JSON; charset=utf-8"),
+            ),
+            &canned_snapshot(),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("alpha:security"),
+            "config was not stored"
+        );
+    }
+
+    #[test]
+    fn json_content_type_names_json_only() {
+        assert!(is_json_content_type(Some("application/json")));
+        assert!(is_json_content_type(Some(
+            "Application/JSON; charset=utf-8"
+        )));
+        assert!(is_json_content_type(Some("  application/json  ")));
+        assert!(!is_json_content_type(None));
+        assert!(!is_json_content_type(Some("text/plain")));
+        assert!(!is_json_content_type(Some("application/json-patch+json")));
+        assert!(!is_json_content_type(Some("")));
+    }
+
+    #[test]
     fn priority_malformed_bodies_are_400() {
         for body in [
             "{not json",
@@ -5072,6 +5221,19 @@ mod tests {
             self.pos += 1;
             Ok(1)
         }
+    }
+
+    #[test]
+    fn parse_request_captures_content_type_and_refuses_a_duplicate() {
+        let request = parse_request(
+            b"POST /api/priority HTTP/1.1\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(request.content_type.as_deref(), Some("application/json"));
+        assert!(parse_request(
+            b"POST /api/priority HTTP/1.1\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\n\r\n{}",
+        )
+        .is_err());
     }
 
     #[test]
