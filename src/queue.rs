@@ -1464,16 +1464,24 @@ impl QueueEntry {
     /// worker, never an approval; a fingerprint for another tree
     /// approves nothing.
     pub fn testing_review_approved(&self) -> bool {
-        let Some(decision) = self.handoff_decision.as_ref() else {
-            return false;
-        };
-        if !decision.decision.eq_ignore_ascii_case("approve") {
-            return false;
-        }
         let Some(fingerprint) = self.testing_review_fingerprint() else {
             return false;
         };
-        decision.fingerprint == fingerprint
+        self.has_recorded_approve_for(&fingerprint)
+    }
+
+    /// Whether the entry carries a recorded approve for
+    /// `fingerprint`: a recorded decision whose value is `approve`
+    /// (case-insensitive — operator free text, so `Approve` and
+    /// `APPROVE` approve too) and whose fingerprint is
+    /// `fingerprint`. The one spelling of "recorded approve for
+    /// this fingerprint", read by the approval rule, the streak
+    /// replay guard, and the stale-approve clear, so the three
+    /// agree on case as well as on shape (R2-L4).
+    pub fn has_recorded_approve_for(&self, fingerprint: &str) -> bool {
+        self.handoff_decision.as_ref().is_some_and(|decision| {
+            decision.decision.eq_ignore_ascii_case("approve") && decision.fingerprint == fingerprint
+        })
     }
 
     /// Whether the entry carries an explicit refusal of its held
@@ -3230,10 +3238,9 @@ impl Queue {
             // approve. A decline is feedback for the worker and
             // stays — it never interacts with the replay guard.
             let fingerprint = entry.testing_review_fingerprint();
-            let stale_approve = entry.handoff_decision.as_ref().is_some_and(|d| {
-                d.decision.eq_ignore_ascii_case("approve")
-                    && fingerprint.as_deref() == Some(d.fingerprint.as_str())
-            });
+            let stale_approve = fingerprint
+                .as_deref()
+                .is_some_and(|fingerprint| entry.has_recorded_approve_for(fingerprint));
             if stale_approve {
                 entry.handoff_decision = None;
             }
@@ -3714,9 +3721,7 @@ impl Queue {
             // the operator re-runs the same decide. Without this,
             // replaying an approve N times would graduate a package
             // after a single run.
-            let already_approved = self.entries[at].handoff_decision.as_ref().is_some_and(|d| {
-                d.decision.eq_ignore_ascii_case("approve") && d.fingerprint == decision.fingerprint
-            });
+            let already_approved = self.entries[at].has_recorded_approve_for(&decision.fingerprint);
             if !Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run) {
                 return Ok(false);
             }
@@ -8605,6 +8610,64 @@ mod tests {
         q.record_handoff_decision(
             "foo",
             HandoffDecision::new(&fingerprint, "Approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn has_recorded_approve_for_folds_case() {
+        // R2-L4: the one "recorded approve for this fingerprint"
+        // predicate folds case — a capitalized `Approve` recorded
+        // for the fingerprint counts, while a non-approve value or
+        // a fingerprint for another tree does not.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let mut entry = q.find("foo").unwrap().clone();
+        assert!(!entry.has_recorded_approve_for("fp"));
+        entry.handoff_decision = Some(HandoffDecision::new("fp", "Approve", "tom", None, None));
+        assert!(entry.has_recorded_approve_for("fp"));
+        assert!(!entry.has_recorded_approve_for("other"));
+        entry.handoff_decision = Some(HandoffDecision::new("fp", "APPROVE", "tom", None, None));
+        assert!(entry.has_recorded_approve_for("fp"));
+        entry.handoff_decision = Some(HandoffDecision::new("fp", "rework", "tom", None, None));
+        assert!(!entry.has_recorded_approve_for("fp"));
+        entry.handoff_decision = None;
+        assert!(!entry.has_recorded_approve_for("fp"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replayed_capitalized_approve_does_not_inflate_streak() {
+        // R2-L4: the replay guard reads the shared predicate, so a
+        // capitalized `Approve` recorded for the fingerprint counts
+        // as an approve — re-approving the same clean-GO run does
+        // not bump the streak again.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let fingerprint = q
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        q.entries
+            .iter_mut()
+            .find(|entry| entry.package == "foo")
+            .expect("foo entry")
+            .handoff_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "Approve",
+            "tom",
+            None,
+            None,
+        ));
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
             &live(),
         )
         .unwrap();
