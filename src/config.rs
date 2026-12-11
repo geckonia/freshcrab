@@ -79,6 +79,10 @@ const KNOWN_KEYS: &[&str] = &[
     "maintenance_gitea_host",
     "bugzilla_search",
     "bugzilla_assignees",
+    "jira_search",
+    "jira_assignees",
+    "jira_projects",
+    "jira_base_url",
     "github_repos",
     "cleanup_interval_hours",
     "cleanup_usage_items_threshold",
@@ -364,6 +368,36 @@ pub struct Config {
     /// list (the default) leaves the source unconfigured with
     /// the search, so a search without assignees polls nothing.
     pub bugzilla_assignees: Vec<String>,
+    /// The base JQL fragment the Jira source polls with (gap 4):
+    /// the operator's issue selection, e.g. an issuetype
+    /// narrowing (`issuetype = Bug`). The source parenthesises
+    /// it and appends the invariant clauses (`project IN`,
+    /// `statusCategory != Done`, `assignee IN`), so an operator
+    /// `OR` in the base cannot escape them. Empty (the default)
+    /// leaves the Jira source unconfigured: it reports
+    /// NotConfigured and polls nothing.
+    pub jira_search: String,
+    /// The Jira accountIds the Jira source polls for (gap 4):
+    /// the poll selects issues assigned to one of these
+    /// accountIds (JQL `assignee IN`). Assignee-only: unassigned
+    /// issues do not enter, and an empty list (the default)
+    /// leaves the source unconfigured with the search, so a
+    /// search without assignees polls nothing. An email address
+    /// can never match a JQL assignee, so it fails at load.
+    pub jira_assignees: Vec<String>,
+    /// The Jira project keys the Jira source polls (gap 4):
+    /// the poll selects issues in one of these projects (JQL
+    /// `project IN`). Empty (the default) leaves the source
+    /// unconfigured: a Jira entry with no projects polls
+    /// nothing, instead of polling every project the
+    /// credential can see.
+    pub jira_projects: Vec<String>,
+    /// The Jira Cloud instance base URL (gap 4), e.g.
+    /// `https://<site>.atlassian.net`, validated at load as
+    /// an `https` URL. Empty (the default) leaves the
+    /// instance unnamed; when gap 6 lifts the Jira instance
+    /// ban, this becomes the default instance's URL.
+    pub jira_base_url: String,
     /// The GitHub repos the GitHub source polls (`owner/repo`
     /// spellings). Empty (the default) leaves the GitHub source
     /// unconfigured: a GitHub entry with no repos polls nothing.
@@ -428,6 +462,10 @@ impl Default for Config {
             maintenance_gitea_host: String::new(),
             bugzilla_search: String::new(),
             bugzilla_assignees: Vec::new(),
+            jira_search: String::new(),
+            jira_assignees: Vec::new(),
+            jira_projects: Vec::new(),
+            jira_base_url: String::new(),
             github_repos: Vec::new(),
             github_repos_by_host: BTreeMap::new(),
             cleanup_interval_hours: 168,
@@ -1066,6 +1104,11 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
 
     let forges = validate_forges(require_list(map, "forges")?)?;
     let github_repos_by_host = validate_github_repos_by_host(map, &forges)?;
+    let jira_search = require_string(map, "jira_search")?;
+    let jira_assignees = validate_jira_assignees(require_list(map, "jira_assignees")?)?;
+    let jira_projects = validate_jira_projects(require_list(map, "jira_projects")?)?;
+    let jira_base_url = validate_jira_base_url(require_string(map, "jira_base_url")?)?;
+    validate_jira_built_jql_len(&jira_search, &jira_projects, &jira_assignees)?;
 
     Ok(Config {
         packages: validate_packages(require_list(map, "packages")?)?,
@@ -1143,6 +1186,10 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         )?)?,
         bugzilla_search: require_string(map, "bugzilla_search")?,
         bugzilla_assignees: validate_bugzilla_assignees(require_list(map, "bugzilla_assignees")?)?,
+        jira_search,
+        jira_assignees,
+        jira_projects,
+        jira_base_url,
         github_repos: validate_github_repos("github_repos", require_list(map, "github_repos")?)?,
         github_repos_by_host,
         cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0, u32::MAX as i64)?
@@ -1731,6 +1778,126 @@ fn validate_bugzilla_assignees(assignees: Vec<String>) -> Result<Vec<String>, Co
         entries.push(trimmed.to_string());
     }
     Ok(entries)
+}
+
+/// The longest JQL the Jira source may execute, in characters: the
+/// base fragment plus the three invariant clauses (gap-4 design
+/// §2.2). The bound is fail-closed at config load: a selection
+/// that would build a longer query is a config error, not a poll
+/// that fails every cycle. 4096 stays far above any real selection
+/// — a base fragment plus full project and assignee lists — while
+/// keeping the GET form inside practical URL limits.
+pub const MAX_JIRA_BUILT_JQL_CHARS: usize = 4096;
+
+/// The JQL the Jira source executes for this config (gap-4 design
+/// §2.2): the base fragment, parenthesised so an operator `OR`
+/// cannot escape the appended clauses, plus the three invariant
+/// clauses the source owns (project scope, open rule, assignee
+/// rule). This is the single definition of the built shape: the
+/// load-time length bound checks this string, and leaf 2's poll
+/// executes it.
+pub(crate) fn build_jira_jql(base: &str, projects: &[String], assignees: &[String]) -> String {
+    format!(
+        "({base}) AND project IN ({}) AND statusCategory != Done AND assignee IN ({})",
+        projects.join(", "),
+        assignees.join(", ")
+    )
+}
+
+/// Validate the `jira_assignees` value at config load: every entry
+/// is a Jira accountId the Jira poll selects for (gap 4). An entry
+/// that is not an accountId — empty, whitespace, or an email
+/// address — can never match a JQL assignee, so it fails here, not
+/// as a poll that silently selects nothing. Entries are trimmed —
+/// a padded accountId never matches either. This mirrors
+/// `validate_bugzilla_assignees` with the Jira shape: the
+/// accountId has no `@`, and no email form is accepted.
+fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    let mut entries = Vec::new();
+    for assignee in &assignees {
+        let trimmed = assignee.trim();
+        if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.contains('@') {
+            return Err(ConfigError(format!(
+                "invalid jira_assignees entry {assignee:?}: expected a Jira accountId (no whitespace, no '@' — an email address can never match a JQL assignee)"
+            )));
+        }
+        entries.push(trimmed.to_string());
+    }
+    Ok(entries)
+}
+
+/// Validate the `jira_projects` value at config load: every entry
+/// is a Jira project key the Jira poll selects for (gap 4). A key
+/// is uppercase letters and digits (`[A-Z0-9]+`); a lowercase or
+/// punctuated key can never match a JQL `project IN`, so it fails
+/// here, not as a poll that silently selects nothing. Entries are
+/// trimmed.
+fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    let mut entries = Vec::new();
+    for project in &projects {
+        let trimmed = project.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err(ConfigError(format!(
+                "invalid jira_projects entry {project:?}: expected a Jira project key ([A-Z0-9]+)"
+            )));
+        }
+        entries.push(trimmed.to_string());
+    }
+    Ok(entries)
+}
+
+/// Validate the `jira_base_url` value at config load: the Jira
+/// Cloud instance base URL, or empty (unset). A non-empty value
+/// must be an `https` URL with a host; `http://` is rejected
+/// explicitly with its own message, like the `forges` check — the
+/// loader never upgrades it to https. A trailing slash is
+/// stripped, so the stored value is always join-ready for the
+/// search path leaf 2 appends.
+fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.to_ascii_lowercase().starts_with("http://") {
+        return Err(ConfigError(format!(
+            "invalid jira_base_url {raw:?}: expected an https:// URL (http:// is not accepted)"
+        )));
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(ConfigError(format!(
+            "invalid jira_base_url {raw:?}: expected an https:// URL (or empty to leave the Jira instance unnamed)"
+        )));
+    };
+    if rest.is_empty() || rest.contains(char::is_whitespace) {
+        return Err(ConfigError(format!(
+            "invalid jira_base_url {raw:?}: expected an https:// URL with a host"
+        )));
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Check the built Jira JQL against `MAX_JIRA_BUILT_JQL_CHARS`
+/// at config load (gap-4 design §2.2): the executed query stays
+/// short — base plus three short clauses — and a bound breach is
+/// a config error, not a poll that fails every cycle.
+fn validate_jira_built_jql_len(
+    base: &str,
+    projects: &[String],
+    assignees: &[String],
+) -> Result<(), ConfigError> {
+    let built = build_jira_jql(base, projects, assignees);
+    if built.len() > MAX_JIRA_BUILT_JQL_CHARS {
+        return Err(ConfigError(format!(
+            "invalid jira_search: the built JQL is {} characters, over the {} limit — shorten the base fragment or the project/assignee lists",
+            built.len(),
+            MAX_JIRA_BUILT_JQL_CHARS
+        )));
+    }
+    Ok(())
 }
 
 /// Validate a `github_repos` value at config load (`key` names the
@@ -2431,6 +2598,89 @@ mod tests {
         assert!(load_config_text("bugzilla_assignees:\n  - 'a@@b'\n").is_err());
         assert!(load_config_text("bugzilla_assignees:\n  - '   '\n").is_err());
         assert!(load_config_text("bugzilla_assignees:\n  - alice\n").is_err());
+    }
+
+    #[test]
+    fn jira_keys_default_off() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.jira_search, "");
+        assert_eq!(cfg.jira_assignees, Vec::<String>::new());
+        assert_eq!(cfg.jira_projects, Vec::<String>::new());
+        assert_eq!(cfg.jira_base_url, "");
+    }
+
+    #[test]
+    fn jira_keys_parse() {
+        let cfg = load_config_text(
+            "jira_search: issuetype = Bug\njira_assignees:\n  - 557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\n  - 5b10ac8d82e05b22cc7d4ef5\njira_projects:\n  - FACTORY\n  - OBS42\njira_base_url: https://example.atlassian.net\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.jira_search, "issuetype = Bug");
+        assert_eq!(
+            cfg.jira_assignees,
+            vec![
+                "557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0".to_string(),
+                "5b10ac8d82e05b22cc7d4ef5".to_string()
+            ]
+        );
+        assert_eq!(
+            cfg.jira_projects,
+            vec!["FACTORY".to_string(), "OBS42".to_string()]
+        );
+        assert_eq!(cfg.jira_base_url, "https://example.atlassian.net");
+        // The built JQL is the gap-4 design §2.2 shape exactly.
+        assert_eq!(
+            build_jira_jql(&cfg.jira_search, &cfg.jira_projects, &cfg.jira_assignees),
+            "(issuetype = Bug) AND project IN (FACTORY, OBS42) AND statusCategory != Done AND assignee IN (557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0, 5b10ac8d82e05b22cc7d4ef5)"
+        );
+    }
+
+    #[test]
+    fn jira_assignees_trimmed_and_rejected() {
+        // A padded entry is stored trimmed: the poll matches the
+        // accountId exactly with no trim of its own.
+        let cfg = load_config_text("jira_assignees:\n  - ' 5b10ac8d82e05b22cc7d4ef5 '\n").unwrap();
+        assert_eq!(
+            cfg.jira_assignees,
+            vec!["5b10ac8d82e05b22cc7d4ef5".to_string()]
+        );
+        assert!(load_config_text("jira_assignees:\n  - ''\n").is_err());
+        assert!(load_config_text("jira_assignees:\n  - '   '\n").is_err());
+        assert!(load_config_text("jira_assignees:\n  - 'alice@example.com'\n").is_err());
+        assert!(load_config_text("jira_assignees:\n  - '5b10 ac8d'\n").is_err());
+    }
+
+    #[test]
+    fn jira_projects_rejected() {
+        assert!(load_config_text("jira_projects:\n  - factory\n").is_err());
+        assert!(load_config_text("jira_projects:\n  - 'FACTORY-1'\n").is_err());
+        assert!(load_config_text("jira_projects:\n  - ''\n").is_err());
+        assert!(load_config_text("jira_projects:\n  - 'FACTORY PROJ'\n").is_err());
+    }
+
+    #[test]
+    fn jira_base_url_rejected() {
+        assert!(load_config_text("jira_base_url: http://example.atlassian.net\n").is_err());
+        assert!(load_config_text("jira_base_url: example.atlassian.net\n").is_err());
+        assert!(load_config_text("jira_base_url: https://\n").is_err());
+        assert!(load_config_text("jira_base_url: 'https://example.atlassian.net/a b'\n").is_err());
+        // A trailing slash is stripped, not rejected.
+        let cfg = load_config_text("jira_base_url: https://example.atlassian.net/\n").unwrap();
+        assert_eq!(cfg.jira_base_url, "https://example.atlassian.net");
+    }
+
+    #[test]
+    fn jira_built_jql_length_bound() {
+        // At the bound exactly: the base fills what the fixed
+        // clauses leave. One character more fails at load.
+        let overhead = build_jira_jql("", &[], &[]).len();
+        let at_bound = "x".repeat(MAX_JIRA_BUILT_JQL_CHARS - overhead);
+        assert!(load_config_text(&format!("jira_search: {at_bound}\n")).is_ok());
+        let over_bound = "x".repeat(MAX_JIRA_BUILT_JQL_CHARS - overhead + 1);
+        assert!(load_config_text(&format!("jira_search: {over_bound}\n")).is_err());
+        // The lists count toward the bound too.
+        let many = "a".repeat(MAX_JIRA_BUILT_JQL_CHARS);
+        assert!(load_config_text(&format!("jira_assignees:\n  - {many}\n")).is_err());
     }
 
     #[test]
