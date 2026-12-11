@@ -4404,18 +4404,61 @@ pub fn is_today(at: &str, now: u64) -> bool {
         .map_or(true, |ts| day_of_epoch(ts) >= day_of_epoch(now))
 }
 
+/// Seconds in a UTC day: the one day length every day-window
+/// computation derives from.
+pub const DAY_SECS: u64 = 86_400;
+
 /// The UTC day number for an epoch-seconds timestamp (seconds / 86400).
 /// Days are UTC days; the daily SR cap counts SRs filed on the current
 /// UTC day.
 pub fn day_of_epoch(secs: u64) -> u64 {
-    secs / 86_400
+    secs / DAY_SECS
+}
+
+/// The start (00:00 UTC) of the day an epoch timestamp falls on:
+/// the day-start helper M17's home named, derived from the one
+/// `day_of_epoch` primitive so a window change lands once.
+pub fn day_start(ts: u64) -> u64 {
+    day_of_epoch(ts) * DAY_SECS
+}
+
+/// A UTC day as `YYYY-MM-DD`, the day key for the per-day table
+/// and the `day` list filter. Built from the observer's civil
+/// conversion, the one civil-date implementation in the crate —
+/// the web UI's private `day_key`/`parse_day` pair is gone; this
+/// is the shared home.
+pub fn day_key(ts: u64) -> String {
+    let (year, month, day) = crate::observer::civil_from_days(day_of_epoch(ts) as i64);
+    crate::observer::day_key_from_civil(year, month, day)
+}
+
+/// Parse a `YYYY-MM-DD` date as the start of that UTC day, or
+/// None when malformed or not a real date (a bad month, a day past
+/// the month's end, a year outside 0-9999).
+pub fn parse_day(value: &str) -> Option<u64> {
+    let (year, rest) = value.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    let year: i64 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    let day: u32 = day.parse().ok()?;
+    if !(0..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    if day > crate::observer::days_in_month(year as u32, month) {
+        return None;
+    }
+    let days = crate::observer::days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * DAY_SECS)
 }
 
 /// The current UTC day number.
 fn today_day() -> u64 {
     // From `now_epoch`, so a pinned test clock pins the day
     // too instead of reading the clock a second time.
-    now_epoch() / 86_400
+    now_epoch() / DAY_SECS
 }
 
 /// Unique temp path for tests, built from pid + thread id + a
@@ -7080,6 +7123,28 @@ mod tests {
         assert_eq!(day_of_epoch(0), 0);
         assert_eq!(day_of_epoch(86_399), 0);
         assert_eq!(day_of_epoch(86_400), 1);
+    }
+
+    #[test]
+    fn day_start_and_day_key_and_parse_day_round_trip() {
+        assert_eq!(day_start(0), 0);
+        assert_eq!(day_start(86_399), 0);
+        assert_eq!(day_start(86_400), 86_400);
+        assert_eq!(day_key(0), "1970-01-01");
+        assert_eq!(day_key(1_700_000_000), "2023-11-14");
+        assert_eq!(
+            parse_day(&day_key(1_700_000_000)),
+            Some(day_start(1_700_000_000))
+        );
+        assert_eq!(parse_day("2026-13-01"), None);
+        assert_eq!(parse_day("2026-02-30"), None);
+        assert_eq!(parse_day("2024-02-29"), Some(day_start(1_709_164_800)));
+        assert_eq!(parse_day("2023-02-29"), None);
+        assert_eq!(parse_day("2026-12"), None);
+        assert_eq!(parse_day("not-a-date"), None);
+        assert_eq!(parse_day("2026-12-11T00:00:00Z"), None);
+        assert_eq!(parse_day("1960-01-01"), None);
+        assert_eq!(parse_day("10000-01-01"), None);
     }
 
     #[test]
