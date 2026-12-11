@@ -748,9 +748,9 @@ fn status_ignores_unimplemented_leap_target() {
     // Status runs before the Leap gate too: a config naming a
     // Leap target (which the pipeline refuses) still renders the
     // read-only view. (Before the move, the gate failed first
-    // with exit 1.) The run is cwd-based: a top-level --config
-    // before status is passed, so the Leap config is the
-    // default config.yaml in the run directory.
+    // with exit 1.) The run is cwd-based: no --config is passed,
+    // so the Leap config is the default config.yaml in the run
+    // directory.
     let dir = std::env::temp_dir().join(format!(
         "freshcrab-test-cli-status-leap-{}.d",
         std::process::id()
