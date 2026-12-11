@@ -78,6 +78,25 @@ pub trait ObsGateway {
         project: &str,
         package: &str,
     ) -> Result<Option<(String, String)>, GeectlError>;
+    /// Resolve the changelog target from the server, for a caller
+    /// with no checkout: geectl's resolve_changelog_target_server
+    /// precedence - the branch package's maintenance link origin
+    /// wins, else the supplied devel when it names another project,
+    /// else None (a new package has no other project to compare
+    /// against; never origin-or-own). `own` is the project the
+    /// checkout would commit to, `package` the branch package,
+    /// `devel` the already-resolved (devel project, devel package),
+    /// or None when the caller resolved none. The devel is an
+    /// input, never re-read: re-reading package_meta would lose
+    /// the git-index fallback the caller's step-1 resolution
+    /// already applied. A failed read is an error: an unresolvable
+    /// target is UNKNOWN, never targetless-green.
+    fn resolve_changelog_target_server(
+        &self,
+        own: &str,
+        package: &str,
+        devel: Option<(&str, &str)>,
+    ) -> Result<Option<(String, String)>, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -356,6 +375,22 @@ impl ObsGateway for GeectlObsGateway<'_> {
             .map(|record| record.map(|r| (r.project, r.package)))
     }
 
+    fn resolve_changelog_target_server(
+        &self,
+        own: &str,
+        package: &str,
+        devel: Option<(&str, &str)>,
+    ) -> Result<Option<(String, String)>, GeectlError> {
+        // The gateway's contract is the borrowed pair; geectl's fn
+        // takes the owned pair.
+        geectl::changelog::target::resolve_changelog_target_server(
+            self.obs,
+            own,
+            package,
+            devel.map(|(project, package)| (project.to_string(), package.to_string())),
+        )
+    }
+
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
         self.obs.devel_version(package)
     }
@@ -629,6 +664,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
     }
 }
 
+/// One recorded `resolve_changelog_target_server` call:
+/// (own, package, devel).
+#[cfg(test)]
+type ChangelogTargetCall = (String, String, Option<(String, String)>);
+
 /// A fake gateway for tests: canned results per operation, returned
 /// on every call. The filed-submit result carries the request id and
 /// the superseded ids (`FiledRequest` is not `Clone`, so the fake
@@ -645,6 +685,16 @@ pub struct FakeObsGateway {
     /// canned answer.
     pub devel_project_by_key: BTreeMap<String, (String, String)>,
     pub devel_version: Result<Option<String>, GeectlError>,
+    /// The canned resolve_changelog_target_server answer: the
+    /// server-side changelog target, or the canned error. The
+    /// default is Ok(None) - no resolvable target - so a test
+    /// that needs a target pins it here.
+    pub resolve_changelog_target_server: Result<Option<(String, String)>, GeectlError>,
+    /// (own, package, devel) triples resolve_changelog_target_server
+    /// was called with, in call order (test pin: the worker must
+    /// resolve the target through the gateway with the plan's
+    /// step-1 pair, never re-read it or pass the plan target).
+    pub resolve_changelog_target_server_calls: std::cell::RefCell<Vec<ChangelogTargetCall>>,
     pub has_open_sr: Result<bool, GeectlError>,
     pub owners: Result<Vec<Owner>, GeectlError>,
     pub group_members: Result<Vec<String>, GeectlError>,
@@ -749,6 +799,8 @@ impl FakeObsGateway {
             devel_project: Ok(None),
             devel_project_by_key: BTreeMap::new(),
             devel_version: Ok(None),
+            resolve_changelog_target_server: Ok(None),
+            resolve_changelog_target_server_calls: std::cell::RefCell::new(Vec::new()),
             has_open_sr: Ok(false),
             owners: Ok(Vec::new()),
             group_members: Ok(Vec::new()),
@@ -826,6 +878,12 @@ impl FakeObsGateway {
         self.has_open_sr_calls.borrow().clone()
     }
 
+    /// (own, package, devel) triples resolve_changelog_target_server
+    /// was called with, in call order.
+    pub fn resolve_changelog_target_server_calls(&self) -> Vec<ChangelogTargetCall> {
+        self.resolve_changelog_target_server_calls.borrow().clone()
+    }
+
     /// (owner, repo) pairs `maintainership` was called for, in call order.
     pub fn maintainership_calls(&self) -> Vec<(String, String)> {
         self.maintainership_calls.borrow().clone()
@@ -880,6 +938,22 @@ impl ObsGateway for FakeObsGateway {
             return Ok(Some(pair.clone()));
         }
         self.devel_project.clone()
+    }
+
+    fn resolve_changelog_target_server(
+        &self,
+        own: &str,
+        package: &str,
+        devel: Option<(&str, &str)>,
+    ) -> Result<Option<(String, String)>, GeectlError> {
+        self.resolve_changelog_target_server_calls
+            .borrow_mut()
+            .push((
+                own.to_string(),
+                package.to_string(),
+                devel.map(|(project, package)| (project.to_string(), package.to_string())),
+            ));
+        self.resolve_changelog_target_server.clone()
     }
 
     fn devel_version(&self, _package: &str) -> Result<Option<String>, GeectlError> {

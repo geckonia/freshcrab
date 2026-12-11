@@ -1000,16 +1000,38 @@ impl<'a> Worker<'a> {
                         None,
                     );
                 };
-                // The changelog target is the devel package
-                // under its own name: a renamed devel package's
-                // files carry the devel name, not the Factory name,
-                // so addressing the target by the entry name 404s
-                // into Unknown instead of reading the baseline.
+                // The changelog target comes from the server now:
+                // geectl's resolve_changelog_target_server
+                // resolves the branch package's maintenance link
+                // origin, else the devel pair the step-1 lookup
+                // already resolved - never re-read, never the plan
+                // target as `explicit`. A failed read escalates:
+                // an unresolvable target is UNKNOWN, never
+                // targetless-green.
+                let resolved_target = match self.gateway.resolve_changelog_target_server(
+                    geectl::obs::FACTORY_PROJECT,
+                    &entry.package,
+                    Some((devel_project.as_str(), devel_package.as_str())),
+                ) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        return self.escalate_failure(
+                            entry,
+                            &e,
+                            &format!("changelog target resolution failed for {}", plan.package),
+                            AuthForge::Obs,
+                            "target",
+                            plan.branch_project.as_deref(),
+                        );
+                    }
+                };
                 let tree = match self.record_gate_for_completed(
                     queue,
                     &plan,
                     &steps,
-                    Some((&devel_project, devel_package.as_str())),
+                    resolved_target
+                        .as_ref()
+                        .map(|(project, package)| (project.as_str(), package.as_str())),
                     None,
                 ) {
                     Ok(tree) => tree,
@@ -1257,15 +1279,61 @@ impl<'a> Worker<'a> {
                 };
                 // Record the gate run for the completed plan first:
                 // the pool gate below reads the stamp, and the
-                // filing carries its tree. The changelog target is
-                // the maintained package for the OBS arm; the Gitea
-                // arm has no OBS target snapshot.
-                let changelog_target = match &target {
-                    MaintenanceTarget::Obs(_) => {
-                        instance.map(|i| (i.source_project.as_str(), i.source_package.as_str()))
+                // filing carries its tree. The changelog target
+                // comes from the server for the OBS arm: the branch
+                // package's link origin (the maintained source)
+                // via geectl's resolve_changelog_target_server,
+                // never the plan's instance pair; the Gitea arm has
+                // no OBS target snapshot. A missing branch project
+                // reads as no target - UNKNOWN, never
+                // targetless-green.
+                let resolved_target: Option<(String, String)> = match &target {
+                    MaintenanceTarget::Obs(payload) => {
+                        let branch_package = match payload.source_packages().first() {
+                            Some(package) => package.as_str(),
+                            None => {
+                                return self.escalate(
+                                    entry,
+                                    "target",
+                                    format!(
+                                        "cannot record the gate run for {}: maintenance payload names no source package",
+                                        plan.package
+                                    ),
+                                    plan.branch_project.as_deref(),
+                                );
+                            }
+                        };
+                        match plan.branch_project.as_deref() {
+                            Some(branch_project) => {
+                                match self.gateway.resolve_changelog_target_server(
+                                    branch_project,
+                                    branch_package,
+                                    None,
+                                ) {
+                                    Ok(target) => target,
+                                    Err(e) => {
+                                        return self.escalate_failure(
+                                            entry,
+                                            &e,
+                                            &format!(
+                                                "changelog target resolution failed for {}",
+                                                plan.package
+                                            ),
+                                            AuthForge::Obs,
+                                            "target",
+                                            plan.branch_project.as_deref(),
+                                        );
+                                    }
+                                }
+                            }
+                            None => None,
+                        }
                     }
                     MaintenanceTarget::Gitea { .. } => None,
                 };
+                let changelog_target = resolved_target
+                    .as_ref()
+                    .map(|(project, package)| (project.as_str(), package.as_str()));
                 let tree = match self.record_gate_for_completed(
                     queue,
                     &plan,
@@ -2415,6 +2483,13 @@ mod tests {
             "devel:languages:python".to_string(),
             "foo".to_string(),
         )));
+        // The server-side target for the fixture: no link on
+        // Factory foo, so the devel pair the step-1 lookup
+        // already resolved.
+        gateway.resolve_changelog_target_server = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo".to_string(),
+        )));
         gateway.devel_version = Ok(Some(devel_version.to_string()));
         gateway.has_open_sr = Ok(open_sr);
         gateway
@@ -3209,6 +3284,128 @@ mod tests {
     }
 
     #[test]
+    fn run_factory_resolves_changelog_target_through_gateway() {
+        // The Factory path resolves the changelog target through
+        // the gateway's server-side precedence, not the plan: the
+        // call names Factory as `own`, the entry package, and the
+        // devel pair the step-1 lookup already resolved. A worker
+        // that answered the plan target instead would fail this
+        // pin on the args, not on the outcome.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(None),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { .. } => {}
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.resolve_changelog_target_server_calls(),
+            vec![(
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                Some(("devel:languages:python".to_string(), "foo".to_string(),)),
+            )],
+            "the target resolves through the gateway with the step-1 pair"
+        );
+    }
+
+    #[test]
+    fn run_factory_target_resolution_failure_escalates() {
+        // A failed target resolution escalates fail-closed: no gate
+        // run is recorded and no filing is handed over. The
+        // escalation names the target step, so the remediation
+        // points at the resolution read, not the gate.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.resolve_changelog_target_server =
+            Err(GeectlError::new(ErrorKind::InternalError, "boom"));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("changelog target resolution failed for foo"),
+                    "escalation names the target step: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.resolve_changelog_target_server_calls().len(),
+            1,
+            "the resolution was attempted once before escalating"
+        );
+    }
+
+    #[test]
     fn run_renamed_devel_reads_target_by_devel_name() {
         // A renamed devel package (Factory `foo`, devel
         // `foo-renamed`): the changelog target reads under the
@@ -3235,6 +3432,10 @@ mod tests {
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo-renamed".to_string(),
+        )));
+        gateway.resolve_changelog_target_server = Ok(Some((
             "devel:languages:python".to_string(),
             "foo-renamed".to_string(),
         )));
@@ -3314,6 +3515,10 @@ mod tests {
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo-renamed".to_string(),
+        )));
+        gateway.resolve_changelog_target_server = Ok(Some((
             "devel:languages:python".to_string(),
             "foo-renamed".to_string(),
         )));
@@ -3771,6 +3976,12 @@ mod tests {
     fn gateway_for_leap_foo() -> FakeObsGateway {
         let mut gateway = FakeObsGateway::new();
         gateway.maintained_instances = Ok(vec![leap_15_6_instance(), leap_15_5_instance()]);
+        // The server-side target for the fixture: the branch
+        // package's link origin is the maintained source.
+        gateway.resolve_changelog_target_server = Ok(Some((
+            "openSUSE:Leap:15.6:Update".to_string(),
+            "foo".to_string(),
+        )));
         gateway
     }
 
@@ -3945,6 +4156,95 @@ mod tests {
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_maintenance_resolves_changelog_target_through_gateway() {
+        // The OBS maintenance arm resolves the changelog target
+        // through the gateway's server-side precedence, not the
+        // plan's instance pair: the call names the branch project
+        // as `own`, the dotted branch package, and no devel - a
+        // Leap plan has none. A worker that answered the instance
+        // pair instead would fail this pin on the args.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_foo();
+        gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no listing canned"));
+        gateway.source_files_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            gate_tree_files(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(Some("CVE-2026-12345")),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = leap_entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("not proven"),
+                    "escalation names the unproven gate: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.resolve_changelog_target_server_calls(),
+            vec![(
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                None,
+            )],
+            "the target resolves through the gateway with the branch pair"
+        );
     }
 
     #[test]
@@ -4175,6 +4475,68 @@ mod tests {
                 .pool_stamp(&crate::gates::pool_stamp_key(&tree, "slfo-1.2"))
                 .is_none(),
             "no pool stamp without a proven gate"
+        );
+    }
+
+    #[test]
+    fn run_maintenance_gitea_arm_never_resolves_changelog_target() {
+        // The Gitea arm has no OBS target snapshot, so it never
+        // calls the server-side resolution: the gate records with
+        // no target and the changelog reads UNKNOWN. A worker that
+        // resolved a target for the Gitea arm anyway would fail
+        // this pin on the empty call record.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.gitea_branch_files = Ok(gate_tree_files());
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(Some("CVE-2026-12345")),
+        );
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = stamped_leap_16_entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("not proven"),
+                    "escalation names the unproven gate: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert!(
+            gateway.resolve_changelog_target_server_calls().is_empty(),
+            "the Gitea arm never resolves an OBS changelog target"
         );
     }
 
