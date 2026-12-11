@@ -440,6 +440,11 @@ pub struct Config {
     /// lab maps the port at the podman level. Read at startup —
     /// changing it needs a restart, since the listener is bound
     /// once. An IP literal only: a hostname is a config error.
+    /// Startup requires the port: if the address cannot be bound,
+    /// the daemon exits 1 rather than running without the
+    /// dashboard. An off-loopback bind exposes the full queue
+    /// state unauthenticated — bind loopback unless the network
+    /// is trusted.
     pub ui_bind: String,
     /// The web UI port (issue #39, leaf 1). Default `8080`. Read at
     /// startup — changing it needs a restart, since the listener is

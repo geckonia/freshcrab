@@ -147,7 +147,9 @@ pub(crate) fn lock_queue(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
 /// Seeding from the loaded config (rather than the defaults)
 /// means the first request already renders the real priorities
 /// and kill-switch state, even if the config file is unreadable
-/// at that moment.
+/// at that moment. A bind failure is fatal: the daemon exits 1,
+/// since startup requires the port — the dashboard is not
+/// optional.
 pub(crate) fn spawn_ui_server(
     state: Arc<UiState>,
     bind: &str,
