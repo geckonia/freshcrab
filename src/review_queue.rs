@@ -9725,6 +9725,9 @@ fn verify_canary_action(
     _ruleset: &Ruleset,
     freshness: Option<&str>,
 ) -> Option<String> {
+    // The forge's login rule for the adoption compare below: a
+    // comment author matches the acting login folded per forge.
+    let forge = forge_of_backend(backend.as_str());
     let Some(record) = queue.find(&action.instance, &action.reference) else {
         return Some("record missing".to_string());
     };
@@ -9763,7 +9766,7 @@ fn verify_canary_action(
             Ok(comments) => {
                 if comments
                     .iter()
-                    .any(|c| comment_is_ours(c, acting.as_deref(), Some(&action.id), None))
+                    .any(|c| comment_is_ours(forge, c, acting.as_deref(), Some(&action.id), None))
                 {
                     None
                 } else {
@@ -9928,7 +9931,7 @@ fn verify_canary_action(
                 Ok(comments) => {
                     if !comments
                         .iter()
-                        .any(|c| comment_is_ours(c, acting.as_deref(), Some(comment_id), None))
+                        .any(|c| comment_is_ours(forge, c, acting.as_deref(), Some(comment_id), None))
                     {
                         return Some("comment not on server".to_string());
                     }
@@ -10479,12 +10482,13 @@ fn reviewer_names(reviewer: &str, asked: &str) -> bool {
 /// this way; the comment arm now agrees instead of re-posting a
 /// duplicate after an edit.
 fn comment_is_ours(
+    forge: ForgeKind,
     comment: &ReviewComment,
     acting: Option<&str>,
     id: Option<&str>,
     body: Option<&str>,
 ) -> bool {
-    acting.is_some_and(|login| comment.author == login)
+    acting.is_some_and(|login| forge.logins_equal(login, &comment.author))
         && (id.is_some_and(|id| comment.id.to_string() == id)
             || (comment.body.starts_with("freshcrab triage: ")
                 && comment.parent_id.is_none()
@@ -11107,6 +11111,9 @@ pub fn comment_on(
         backend: backend.as_str().to_string(),
         ..CommentInstanceReport::default()
     };
+    // The forge's login rule for the adoption compare below: a
+    // comment author matches the acting login folded per forge.
+    let forge = forge_of_backend(backend.as_str());
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     let Some(setup) = ArmSetup::prepare(
         source,
@@ -11199,7 +11206,7 @@ pub fn comment_on(
         if !budget.canary_pending(ReviewActionKind::Comment, queue) {
             if let Some(existing) = server_comments
                 .iter()
-                .find(|c| comment_is_ours(c, acting.as_deref(), None, Some(&body)))
+                .find(|c| comment_is_ours(forge, c, acting.as_deref(), None, Some(&body)))
             {
                 queue.record_action(
                     instance_alias,
@@ -12567,6 +12574,9 @@ pub fn accept_trivial_on(
         backend: backend.as_str().to_string(),
         ..AcceptInstanceReport::default()
     };
+    // The forge's login rule for the adoption compare below: a
+    // comment author matches the acting login folded per forge.
+    let forge = forge_of_backend(backend.as_str());
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     let Some(setup) = ArmSetup::prepare(
         source,
@@ -12754,7 +12764,7 @@ pub fn accept_trivial_on(
             if !budget.canary_pending(ReviewActionKind::Accept, queue) {
                 if let Some(existing) = server_comments
                     .iter()
-                    .find(|c| comment_is_ours(c, acting.as_deref(), None, Some(&body)))
+                    .find(|c| comment_is_ours(forge, c, acting.as_deref(), None, Some(&body)))
                 {
                     queue.record_action(
                         instance_alias,
@@ -29096,6 +29106,53 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.action_history.len(), 1);
         assert_eq!(record.action_history[0].id, "99");
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_does_not_adopt_case_variant_author_on_obs() {
+        // OBS logins compare exactly: a server comment by
+        // "FreshCrab" is not the acting login "freshcrab", so it
+        // is not adopted — the arm posts its own comment instead.
+        let path = tmp_path("comment-adopt-case");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let snapshot = base_snapshot();
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        let server_comment = ReviewComment {
+            id: 99,
+            author: "FreshCrab".to_string(),
+            created: "0".to_string(),
+            body,
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.skipped_adopted, 0);
+        assert_eq!(source.posted().len(), 1);
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
