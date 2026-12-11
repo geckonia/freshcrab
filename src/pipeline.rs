@@ -1605,19 +1605,15 @@ impl ProjectMetaRead for NoMeta {
     }
 }
 
-fn leg_string(outcome: &LegOutcome) -> String {
+/// The stored form of one leg outcome at the persistence
+/// boundary: the typed outcome, with the unknown reason's
+/// newlines stripped so a hostile reason cannot forge lines in
+/// the persisted record.
+fn stored_leg(outcome: &LegOutcome) -> LegOutcome {
     match outcome {
-        LegOutcome::Known => "known".to_string(),
-        LegOutcome::Unknown(reason) => format!("unknown: {reason}"),
-        LegOutcome::Truncated { shown } => format!("truncated: {shown}"),
+        LegOutcome::Unknown(reason) => LegOutcome::Unknown(strip_newlines(reason)),
+        leg => leg.clone(),
     }
-}
-
-/// True when a stored per-host leg string reads Known: the
-/// per-host maps record `leg_string` values, and only "known" is
-/// complete — "unknown: ..." and "truncated: ..." are not.
-fn leg_string_is_known(value: &str) -> bool {
-    value == "known"
 }
 
 /// The stored bucket items for a leg's summaries: the reference
@@ -1661,10 +1657,10 @@ fn review_bucket_items(forge: ForgeKind, rows: &[ReviewRow]) -> Vec<ReviewerDisc
 }
 
 /// An explicit unknown reviewer-discovery entry for an instance
-/// this run could not scan: empty buckets, `complete` false, and
-/// the reason in all four leg strings and `unknown_items`, so the
-/// dispatch gate fails closed on it instead of reading the
-/// previous run's buckets — or an empty list — as current.
+/// this run could not scan: empty buckets, all four legs UNKNOWN,
+/// and the reason in `unknown_items`, so the dispatch gate fails
+/// closed on it instead of reading the previous run's buckets —
+/// or an empty list — as current.
 fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryInstance {
     // The alias is the stored key and stays as-is; the reason and
     // the rendered warning are stripped, so a hostile scan reason
@@ -1673,16 +1669,15 @@ fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryIns
     ReviewerDiscoveryInstance {
         alias: alias.to_string(),
         user: String::new(),
-        obs_leg: format!("unknown: {reason}"),
-        gitea_leg: format!("unknown: {reason}"),
-        github_leg: format!("unknown: {reason}"),
-        gitlab_leg: format!("unknown: {reason}"),
+        obs_leg: LegOutcome::Unknown(reason.to_string()),
+        gitea_leg: LegOutcome::Unknown(reason.to_string()),
+        github_leg: LegOutcome::Unknown(reason.to_string()),
+        gitlab_leg: LegOutcome::Unknown(reason.to_string()),
         unknown_items: vec![reason.to_string()],
         warnings: vec![format!(
             "reviewer discovery: {} skipped: {reason}",
             strip_newlines(alias)
         )],
-        complete: false,
         ..Default::default()
     }
 }
@@ -2122,7 +2117,7 @@ fn run_direct_forge_legs<S, H, I, C>(
     row_limit: usize,
     packages: &std::collections::BTreeSet<String>,
     discovery: &mut ReviewerDiscovery,
-    legs: &mut std::collections::BTreeMap<String, String>,
+    legs: &mut std::collections::BTreeMap<String, LegOutcome>,
     buckets: &mut std::collections::BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
     host_of: H,
     identity: I,
@@ -2174,7 +2169,7 @@ fn run_direct_forge_legs<S, H, I, C>(
             let rows = leg_discovery.take_bucket_rows_for(forge);
             discovery.set_bucket_rows_for(forge, rows);
         }
-        legs.insert(strip_newlines(host), strip_newlines(&leg_string(&leg)));
+        legs.insert(strip_newlines(host), stored_leg(&leg));
         buckets.insert(strip_newlines(host), bucket_items);
     }
 }
@@ -2394,7 +2389,7 @@ fn run_reviewer_discovery_with(
         // primary host's leg and buckets stay on the single
         // fields so existing consumers do not move; every host's
         // leg and buckets also land on the per-host maps below.
-        let mut github_legs: std::collections::BTreeMap<String, String> =
+        let mut github_legs: std::collections::BTreeMap<String, LegOutcome> =
             std::collections::BTreeMap::new();
         let mut github_buckets: std::collections::BTreeMap<
             String,
@@ -2426,7 +2421,7 @@ fn run_reviewer_discovery_with(
             },
         );
         // One arm per configured GitLab host, as for GitHub above.
-        let mut gitlab_legs: std::collections::BTreeMap<String, String> =
+        let mut gitlab_legs: std::collections::BTreeMap<String, LegOutcome> =
             std::collections::BTreeMap::new();
         let mut gitlab_buckets: std::collections::BTreeMap<
             String,
@@ -2450,60 +2445,18 @@ fn run_reviewer_discovery_with(
             },
         );
         discovery.user = user.clone();
-        // The single leg fields stay the primary host's legs, so
-        // `is_complete` alone cannot see a secondary host fail:
-        // fold the per-host leg outcomes already recorded in the
-        // maps into completeness — any secondary host UNKNOWN or
-        // truncated makes the run incomplete, as a single-host
-        // failure did before per-host discovery.
-        let complete = discovery.is_complete()
-            && github_legs.values().all(|leg| leg_string_is_known(leg))
-            && gitlab_legs.values().all(|leg| leg_string_is_known(leg));
-        // The warnings already carry their own `WARNING: `
-        // prefix — no second one — and the leg reasons are
-        // forge-influenced, so every line is stripped.
-        for warning in &discovery.warnings {
-            eprintln!(
-                "reviewer discovery: {} {}",
-                strip_newlines(alias),
-                strip_newlines(warning)
-            );
-        }
-        for item in &discovery.unknown_items {
-            eprintln!(
-                "reviewer discovery: {} unknown item {}: {}",
-                strip_newlines(alias),
-                strip_newlines(&item.handle),
-                strip_newlines(&item.reason)
-            );
-        }
-        eprintln!(
-            "reviewer discovery: {} obs={} gitea={} github={} gitlab={} buckets A={} B={} C={} github={} gitlab={} unknown={} complete={complete}",
-            strip_newlines(alias),
-            strip_newlines(&leg_string(&discovery.obs_leg)),
-            strip_newlines(&leg_string(&discovery.gitea_leg)),
-            strip_newlines(&leg_string(&discovery.github_leg)),
-            strip_newlines(&leg_string(&discovery.gitlab_leg)),
-            discovery.bucket_a.len(),
-            discovery.bucket_b.len(),
-            discovery.bucket_c.len(),
-            discovery.bucket_github.len(),
-            discovery.bucket_gitlab.len(),
-            discovery.unknown_items.len(),
-        );
-        if !complete {
-            eprintln!(
-                "reviewer discovery: {} incomplete: nothing pending cannot be read from this run",
-                strip_newlines(alias)
-            );
-        }
+        // The stored record is the single completeness judgment:
+        // the four legs and the per-host maps are typed outcomes,
+        // so `is_complete` over the record sees a secondary host
+        // fail the way it sees a primary leg fail — no second
+        // judgment from string spellings.
         let record = ReviewerDiscoveryInstance {
             alias: alias.clone(),
             user,
-            obs_leg: strip_newlines(&leg_string(&discovery.obs_leg)),
-            gitea_leg: strip_newlines(&leg_string(&discovery.gitea_leg)),
-            github_leg: strip_newlines(&leg_string(&discovery.github_leg)),
-            gitlab_leg: strip_newlines(&leg_string(&discovery.gitlab_leg)),
+            obs_leg: stored_leg(&discovery.obs_leg),
+            gitea_leg: stored_leg(&discovery.gitea_leg),
+            github_leg: stored_leg(&discovery.github_leg),
+            gitlab_leg: stored_leg(&discovery.gitlab_leg),
             bucket_a: bucket_items(ForgeKind::Obs, &discovery.bucket_a),
             bucket_b: bucket_items(ForgeKind::Obs, &discovery.bucket_b),
             bucket_c: bucket_items(ForgeKind::Gitea, &discovery.bucket_c),
@@ -2529,8 +2482,46 @@ fn run_reviewer_discovery_with(
                 .iter()
                 .map(|warning| strip_newlines(warning))
                 .collect(),
-            complete,
         };
+        let complete = record.is_complete();
+        // The warnings already carry their own `WARNING: `
+        // prefix — no second one — and the leg reasons are
+        // forge-influenced, so every line is stripped.
+        for warning in &discovery.warnings {
+            eprintln!(
+                "reviewer discovery: {} {}",
+                strip_newlines(alias),
+                strip_newlines(warning)
+            );
+        }
+        for item in &discovery.unknown_items {
+            eprintln!(
+                "reviewer discovery: {} unknown item {}: {}",
+                strip_newlines(alias),
+                strip_newlines(&item.handle),
+                strip_newlines(&item.reason)
+            );
+        }
+        eprintln!(
+            "reviewer discovery: {} obs={} gitea={} github={} gitlab={} buckets A={} B={} C={} github={} gitlab={} unknown={} complete={complete}",
+            strip_newlines(alias),
+            strip_newlines(&discovery.obs_leg.to_string()),
+            strip_newlines(&discovery.gitea_leg.to_string()),
+            strip_newlines(&discovery.github_leg.to_string()),
+            strip_newlines(&discovery.gitlab_leg.to_string()),
+            discovery.bucket_a.len(),
+            discovery.bucket_b.len(),
+            discovery.bucket_c.len(),
+            discovery.bucket_github.len(),
+            discovery.bucket_gitlab.len(),
+            discovery.unknown_items.len(),
+        );
+        if !complete {
+            eprintln!(
+                "reviewer discovery: {} incomplete: nothing pending cannot be read from this run",
+                strip_newlines(alias)
+            );
+        }
         instances.push(record);
     }
     for (alias, reason) in &scan.unscannable {
@@ -3558,23 +3549,31 @@ impl GateSource for PipelineGateSource<'_, '_> {
                         instance.unknown_items[0]
                     ));
                 }
-                for (leg, outcome) in [("obs", &instance.obs_leg), ("gitea", &instance.gitea_leg)] {
-                    if outcome != "known" {
+                for (leg, outcome) in [
+                    ("obs", &instance.obs_leg),
+                    ("gitea", &instance.gitea_leg),
+                    ("github", &instance.github_leg),
+                    ("gitlab", &instance.gitlab_leg),
+                ] {
+                    if !outcome.is_known() {
                         input_errors.push(format!(
                             "reviewer discovery: {leg} leg not known on instance {}: {outcome}",
                             instance.alias
                         ));
                     }
                 }
-                if !instance.complete
-                    && instance.unknown_items.is_empty()
-                    && instance.obs_leg == "known"
-                    && instance.gitea_leg == "known"
-                {
-                    input_errors.push(format!(
-                        "reviewer discovery: instance {} marked incomplete",
-                        instance.alias
-                    ));
+                for (forge, legs) in [
+                    ("github", &instance.github_legs),
+                    ("gitlab", &instance.gitlab_legs),
+                ] {
+                    for (host, leg) in legs {
+                        if !leg.is_known() {
+                            input_errors.push(format!(
+                                "reviewer discovery: {forge} leg not known on host {host} on instance {}: {leg}",
+                                instance.alias
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -4842,17 +4841,17 @@ mod discovery_tests {
         let record = queue.reviewer_discovery().expect("discovery record stored");
         assert_eq!(record.instances.len(), 2);
         for instance in &record.instances {
-            assert!(!instance.complete, "{} reads complete", instance.alias);
+            assert!(!instance.is_complete(), "{} reads complete", instance.alias);
             assert!(instance.bucket_a.is_empty());
             assert!(instance.bucket_b.is_empty());
             assert!(instance.bucket_c.is_empty());
             assert!(instance.bucket_github.is_empty());
             assert!(instance.bucket_gitlab.is_empty());
             assert!(!instance.unknown_items.is_empty());
-            assert!(instance.obs_leg.starts_with("unknown:"));
-            assert!(instance.gitea_leg.starts_with("unknown:"));
-            assert!(instance.github_leg.starts_with("unknown:"));
-            assert!(instance.gitlab_leg.starts_with("unknown:"));
+            assert!(matches!(instance.obs_leg, LegOutcome::Unknown(_)));
+            assert!(matches!(instance.gitea_leg, LegOutcome::Unknown(_)));
+            assert!(matches!(instance.github_leg, LegOutcome::Unknown(_)));
+            assert!(matches!(instance.gitlab_leg, LegOutcome::Unknown(_)));
         }
         // The counterfactual: without the unknown entries the run
         // records nothing, and the gate keeps reading the previous
@@ -4876,15 +4875,14 @@ mod discovery_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: alias.to_string(),
                 user: "scarabeusiv".to_string(),
-                obs_leg: "known".to_string(),
-                gitea_leg: "known".to_string(),
-                github_leg: "known".to_string(),
-                gitlab_leg: "known".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
+                github_leg: LegOutcome::Known,
+                gitlab_leg: LegOutcome::Known,
                 bucket_a: vec![ReviewerDiscoveryBucketItem {
                     reference: "obs:42".to_string(),
                     package: "foo".to_string(),
                 }],
-                complete: true,
                 ..Default::default()
             }],
             unresolved_devel_packages: Vec::new(),
@@ -4921,19 +4919,19 @@ mod discovery_tests {
             .iter()
             .find(|instance| instance.alias == "gone")
             .expect("removed instance carried forward in the record");
-        assert!(!gone.complete, "removed instance reads complete");
+        assert!(!gone.is_complete(), "removed instance reads complete");
         assert!(gone.bucket_a.is_empty(), "last-known buckets discarded");
         assert!(gone.bucket_b.is_empty());
         assert!(gone.bucket_c.is_empty());
         assert!(gone.bucket_github.is_empty());
         assert!(gone.bucket_gitlab.is_empty());
         assert!(!gone.unknown_items.is_empty());
-        assert!(gone.obs_leg.starts_with("unknown:"));
-        assert!(gone.gitea_leg.starts_with("unknown:"));
-        assert!(gone.github_leg.starts_with("unknown:"));
-        assert!(gone.gitlab_leg.starts_with("unknown:"));
+        assert!(matches!(gone.obs_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(gone.gitea_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(gone.github_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(gone.gitlab_leg, LegOutcome::Unknown(_)));
         assert!(
-            gone.obs_leg.contains("removed from the config"),
+            gone.obs_leg.to_string().contains("removed from the config"),
             "removal named in the leg: {}",
             gone.obs_leg
         );
@@ -5007,20 +5005,20 @@ mod discovery_tests {
             .iter()
             .find(|instance| instance.alias == "production")
             .expect("synthetic production instance in the record");
-        assert!(!production.complete);
-        assert!(production.obs_leg.starts_with("unknown:"));
-        assert!(production.gitea_leg.starts_with("unknown:"));
-        assert!(production.github_leg.starts_with("unknown:"));
-        assert!(production.gitlab_leg.starts_with("unknown:"));
-        assert!(!production.obs_leg.contains('\n'));
-        assert!(!production.gitea_leg.contains('\n'));
-        assert!(!production.github_leg.contains('\n'));
-        assert!(!production.gitlab_leg.contains('\n'));
-        assert!(!instance.obs_leg.contains('\n'));
-        assert!(!instance.gitea_leg.contains('\n'));
-        assert!(!instance.github_leg.contains('\n'));
-        assert!(!instance.gitlab_leg.contains('\n'));
-        assert!(instance.obs_leg.contains("no credsforged line"));
+        assert!(!production.is_complete());
+        assert!(matches!(production.obs_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(production.gitea_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(production.github_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(production.gitlab_leg, LegOutcome::Unknown(_)));
+        assert!(!production.obs_leg.to_string().contains('\n'));
+        assert!(!production.gitea_leg.to_string().contains('\n'));
+        assert!(!production.github_leg.to_string().contains('\n'));
+        assert!(!production.gitlab_leg.to_string().contains('\n'));
+        assert!(!instance.obs_leg.to_string().contains('\n'));
+        assert!(!instance.gitea_leg.to_string().contains('\n'));
+        assert!(!instance.github_leg.to_string().contains('\n'));
+        assert!(!instance.gitlab_leg.to_string().contains('\n'));
+        assert!(instance.obs_leg.to_string().contains("no credsforged line"));
         assert!(instance
             .unknown_items
             .iter()
@@ -5046,7 +5044,10 @@ mod discovery_tests {
         assert!(queue.reviewer_discovery().is_none());
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 2);
-        assert!(fresh.instances.iter().all(|instance| !instance.complete));
+        assert!(fresh
+            .instances
+            .iter()
+            .all(|instance| !instance.is_complete()));
     }
 
     fn gitea_instance(alias: &str, url: &str) -> Instance {
@@ -5275,18 +5276,18 @@ mod discovery_tests {
             .iter()
             .find(|instance| instance.alias == "default")
             .expect("staging instance in the record");
-        assert_eq!(staging.obs_leg, "known");
-        assert_eq!(staging.gitea_leg, "known");
-        assert!(staging.complete);
+        assert_eq!(staging.obs_leg, LegOutcome::Known);
+        assert_eq!(staging.gitea_leg, LegOutcome::Known);
+        assert!(staging.is_complete());
         let production = fresh
             .instances
             .iter()
             .find(|instance| instance.alias == "production")
             .expect("synthetic production instance in the record");
-        assert!(!production.complete);
-        assert!(production.obs_leg.starts_with("unknown:"));
-        assert!(production.gitea_leg.starts_with("unknown:"));
-        assert!(production.obs_leg.contains("production"));
+        assert!(!production.is_complete());
+        assert!(matches!(production.obs_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(production.gitea_leg, LegOutcome::Unknown(_)));
+        assert!(production.obs_leg.to_string().contains("production"));
         assert!(!production.unknown_items.is_empty());
         assert!(production.bucket_a.is_empty());
         assert!(production.bucket_b.is_empty());
@@ -5367,9 +5368,9 @@ mod discovery_tests {
         assert_eq!(fresh.instances.len(), 1);
         let instance = &fresh.instances[0];
         assert_eq!(instance.alias, "default");
-        assert_eq!(instance.obs_leg, "known");
-        assert_eq!(instance.gitea_leg, "known");
-        assert!(instance.complete);
+        assert_eq!(instance.obs_leg, LegOutcome::Known);
+        assert_eq!(instance.gitea_leg, LegOutcome::Known);
+        assert!(instance.is_complete());
     }
 
     /// The geectl HTTP fake for a default dual-forge scan: the OBS
@@ -5818,8 +5819,8 @@ mod discovery_tests {
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 1);
         let instance = &fresh.instances[0];
-        assert_eq!(instance.github_leg, "known");
-        assert!(instance.complete);
+        assert_eq!(instance.github_leg, LegOutcome::Known);
+        assert!(instance.is_complete());
         // The single fields stay the default host's: the direct
         // ask on github.com buckets there, and the enterprise
         // host's rows never land on them.
@@ -5830,15 +5831,12 @@ mod discovery_tests {
         );
         // Each host's leg and buckets land on the per-host maps.
         assert_eq!(
-            instance.github_legs.get("github.com").map(String::as_str),
-            Some("known")
+            instance.github_legs.get("github.com"),
+            Some(&LegOutcome::Known)
         );
         assert_eq!(
-            instance
-                .github_legs
-                .get("ghe.example.com")
-                .map(String::as_str),
-            Some("known")
+            instance.github_legs.get("ghe.example.com"),
+            Some(&LegOutcome::Known)
         );
         assert_eq!(
             instance
@@ -5927,17 +5925,16 @@ mod discovery_tests {
         let instance = &fresh.instances[0];
         // The primary host's leg stays Known; the secondary
         // host's leg reads UNKNOWN from the failed poll.
-        assert_eq!(instance.github_leg, "known");
+        assert_eq!(instance.github_leg, LegOutcome::Known);
         assert!(
             instance
                 .github_legs
                 .get("ghe.example.com")
-                .map(String::as_str)
-                .is_some_and(|leg| leg.starts_with("unknown")),
+                .is_some_and(|leg| matches!(leg, LegOutcome::Unknown(_))),
             "secondary leg: {:?}",
             instance.github_legs.get("ghe.example.com")
         );
-        assert!(!instance.complete);
+        assert!(!instance.is_complete());
         assert!(
             instance
                 .warnings
@@ -6007,15 +6004,12 @@ mod discovery_tests {
         let instance = &fresh.instances[0];
         // The primary host's leg stays Known; the secondary
         // host's leg reads Truncated from the capped poll.
-        assert_eq!(instance.github_leg, "known");
+        assert_eq!(instance.github_leg, LegOutcome::Known);
         assert_eq!(
-            instance
-                .github_legs
-                .get("ghe.example.com")
-                .map(String::as_str),
-            Some("truncated: 50")
+            instance.github_legs.get("ghe.example.com"),
+            Some(&LegOutcome::Truncated { shown: 50 })
         );
-        assert!(!instance.complete);
+        assert!(!instance.is_complete());
         // The truncation warning names the host it came from:
         // the primary host's poll was fine, so a host-less
         // warning could not say which leg truncated.
@@ -6106,19 +6100,16 @@ mod discovery_tests {
         // Both legs are known — the budget cut hits items, never
         // the legs — but the run is incomplete: the second host's
         // row went UNKNOWN on the shared budget.
-        assert_eq!(instance.github_leg, "known");
+        assert_eq!(instance.github_leg, LegOutcome::Known);
         assert_eq!(
-            instance.github_legs.get("github.com").map(String::as_str),
-            Some("known")
+            instance.github_legs.get("github.com"),
+            Some(&LegOutcome::Known)
         );
         assert_eq!(
-            instance
-                .github_legs
-                .get("ghe.example.com")
-                .map(String::as_str),
-            Some("known")
+            instance.github_legs.get("ghe.example.com"),
+            Some(&LegOutcome::Known)
         );
-        assert!(!instance.complete);
+        assert!(!instance.is_complete());
         assert_eq!(instance.unknown_items.len(), 1);
         assert!(instance.unknown_items[0]
             .starts_with("github:ghe.example.com:geckonia/other#31: detail budget reached"));
@@ -6181,8 +6172,8 @@ mod discovery_tests {
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
         let instance = &fresh.instances[0];
-        assert_eq!(instance.gitlab_leg, "known");
-        assert!(instance.complete);
+        assert_eq!(instance.gitlab_leg, LegOutcome::Known);
+        assert!(instance.is_complete());
         // The single fields stay the default host's buckets.
         assert_eq!(instance.bucket_gitlab.len(), 1);
         assert_eq!(
@@ -6190,15 +6181,12 @@ mod discovery_tests {
             "gitlab:group/project!7"
         );
         assert_eq!(
-            instance.gitlab_legs.get("gitlab.com").map(String::as_str),
-            Some("known")
+            instance.gitlab_legs.get("gitlab.com"),
+            Some(&LegOutcome::Known)
         );
         assert_eq!(
-            instance
-                .gitlab_legs
-                .get("gitlab.example.org")
-                .map(String::as_str),
-            Some("known")
+            instance.gitlab_legs.get("gitlab.example.org"),
+            Some(&LegOutcome::Known)
         );
         assert_eq!(
             instance
@@ -6269,11 +6257,11 @@ mod discovery_tests {
         let instance = &fresh.instances[0];
         assert_eq!(instance.alias, "default");
         assert_eq!(instance.user, "scarabeusiv");
-        assert_eq!(instance.obs_leg, "known");
-        assert_eq!(instance.gitea_leg, "known");
-        assert_eq!(instance.github_leg, "known");
-        assert_eq!(instance.gitlab_leg, "known");
-        assert!(instance.complete);
+        assert_eq!(instance.obs_leg, LegOutcome::Known);
+        assert_eq!(instance.gitea_leg, LegOutcome::Known);
+        assert_eq!(instance.github_leg, LegOutcome::Known);
+        assert_eq!(instance.gitlab_leg, LegOutcome::Known);
+        assert!(instance.is_complete());
         assert!(instance.unknown_items.is_empty());
         assert!(instance.warnings.is_empty());
         assert!(instance.bucket_a.is_empty());
@@ -6367,11 +6355,11 @@ mod discovery_tests {
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 1);
         let instance = &fresh.instances[0];
-        assert_eq!(instance.obs_leg, "known");
-        assert_eq!(instance.gitea_leg, "known");
-        assert!(instance.github_leg.starts_with("unknown:"));
-        assert_eq!(instance.gitlab_leg, "known");
-        assert!(!instance.complete);
+        assert_eq!(instance.obs_leg, LegOutcome::Known);
+        assert_eq!(instance.gitea_leg, LegOutcome::Known);
+        assert!(matches!(instance.github_leg, LegOutcome::Unknown(_)));
+        assert_eq!(instance.gitlab_leg, LegOutcome::Known);
+        assert!(!instance.is_complete());
         assert!(instance.bucket_github.is_empty());
         assert!(instance.bucket_gitlab.is_empty());
         assert!(instance
@@ -6421,9 +6409,9 @@ mod discovery_tests {
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 1);
         let instance = &fresh.instances[0];
-        assert_eq!(instance.github_leg, "truncated: 50");
-        assert_eq!(instance.gitlab_leg, "known");
-        assert!(!instance.complete);
+        assert_eq!(instance.github_leg, LegOutcome::Truncated { shown: 50 });
+        assert_eq!(instance.gitlab_leg, LegOutcome::Known);
+        assert!(!instance.is_complete());
         assert_eq!(instance.bucket_github.len(), 50);
         assert!(instance
             .warnings
@@ -6522,8 +6510,8 @@ mod discovery_tests {
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 2);
         for instance in &fresh.instances {
-            assert_eq!(instance.github_leg, "known");
-            assert_eq!(instance.gitlab_leg, "known");
+            assert_eq!(instance.github_leg, LegOutcome::Known);
+            assert_eq!(instance.gitlab_leg, LegOutcome::Known);
             assert_eq!(instance.bucket_github.len(), 2);
             assert_eq!(instance.bucket_gitlab.len(), 2);
         }
@@ -6532,9 +6520,9 @@ mod discovery_tests {
             .iter()
             .find(|instance| instance.alias == "default")
             .expect("default instance in the record");
-        assert_eq!(default.obs_leg, "known");
-        assert_eq!(default.gitea_leg, "known");
-        assert!(default.complete);
+        assert_eq!(default.obs_leg, LegOutcome::Known);
+        assert_eq!(default.gitea_leg, LegOutcome::Known);
+        assert!(default.is_complete());
         let other = fresh
             .instances
             .iter()
@@ -6543,9 +6531,9 @@ mod discovery_tests {
         // The other group has no OBS arm, so its OBS leg reads
         // UNKNOWN and the group is incomplete — while its
         // GitHub/GitLab arms still ran.
-        assert!(other.obs_leg.starts_with("unknown:"));
-        assert_eq!(other.gitea_leg, "known");
-        assert!(!other.complete);
+        assert!(matches!(other.obs_leg, LegOutcome::Unknown(_)));
+        assert_eq!(other.gitea_leg, LegOutcome::Known);
+        assert!(!other.is_complete());
     }
 
     #[test]
@@ -8421,14 +8409,13 @@ mod gate_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "api".to_string(),
                 user: "scarabeusiv".to_string(),
-                obs_leg: "known".to_string(),
-                gitea_leg: "known".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
                 bucket_a,
                 bucket_b,
                 bucket_c,
                 bucket_github,
                 bucket_gitlab,
-                complete: true,
                 ..Default::default()
             }],
         }
@@ -8444,11 +8431,10 @@ mod gate_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "api".to_string(),
                 user: "scarabeusiv".to_string(),
-                obs_leg: "known".to_string(),
-                gitea_leg: "known".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
                 bucket_github_by_host,
                 bucket_gitlab_by_host,
-                complete: true,
                 ..Default::default()
             }],
         }
@@ -8782,9 +8768,8 @@ mod gate_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "default".to_string(),
                 user: "scarabeusiv".to_string(),
-                obs_leg: "known".to_string(),
-                gitea_leg: "known".to_string(),
-                complete: true,
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
                 ..Default::default()
             }],
         };
@@ -8813,17 +8798,17 @@ mod gate_tests {
                 ReviewerDiscoveryInstance {
                     alias: "default".to_string(),
                     user: "scarabeusiv".to_string(),
-                    obs_leg: "known".to_string(),
-                    gitea_leg: "unknown: no acting identity on the Gitea arm".to_string(),
-                    complete: false,
+                    obs_leg: LegOutcome::Known,
+                    gitea_leg: LegOutcome::Unknown(
+                        "no acting identity on the Gitea arm".to_string(),
+                    ),
                     ..Default::default()
                 },
                 ReviewerDiscoveryInstance {
                     alias: "default".to_string(),
                     user: "scarabeusiv".to_string(),
-                    obs_leg: "unknown: no acting identity on the OBS arm".to_string(),
-                    gitea_leg: "known".to_string(),
-                    complete: false,
+                    obs_leg: LegOutcome::Unknown("no acting identity on the OBS arm".to_string()),
+                    gitea_leg: LegOutcome::Known,
                     ..Default::default()
                 },
             ],
@@ -8898,12 +8883,11 @@ mod gate_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "api".to_string(),
                 user: String::new(),
-                obs_leg: "unknown: instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string(),
-                gitea_leg: "unknown: instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string(),
-                github_leg: "unknown: instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string(),
-                gitlab_leg: "unknown: instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string(),
+                obs_leg: LegOutcome::Unknown("instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string()),
+                gitea_leg: LegOutcome::Unknown("instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string()),
+                github_leg: LegOutcome::Unknown("instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string()),
+                gitlab_leg: LegOutcome::Unknown("instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string()),
                 unknown_items: vec!["instance removed from the config: its records are orphaned and their last-known buckets are discarded".to_string()],
-                complete: false,
                 ..Default::default()
             }],
             unresolved_devel_packages: Vec::new(),
@@ -9239,8 +9223,8 @@ mod gate_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "other".to_string(),
                 user: "scarabeusiv".to_string(),
-                obs_leg: "known".to_string(),
-                gitea_leg: "known".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
                 bucket_github: vec![ReviewerDiscoveryBucketItem {
                     reference: "github:geckonia/freshcrab#7".to_string(),
                     package: "foo".to_string(),
@@ -9249,7 +9233,6 @@ mod gate_tests {
                     reference: "gitlab:group/sub/foo!7".to_string(),
                     package: "foo".to_string(),
                 }],
-                complete: true,
                 ..Default::default()
             }],
         };
@@ -9584,18 +9567,16 @@ mod gate_tests {
                 ReviewerDiscoveryInstance {
                     alias: "api".to_string(),
                     user: "scarabeusiv".to_string(),
-                    obs_leg: "known".to_string(),
-                    gitea_leg: "known".to_string(),
-                    complete: true,
+                    obs_leg: LegOutcome::Known,
+                    gitea_leg: LegOutcome::Known,
                     ..Default::default()
                 },
                 ReviewerDiscoveryInstance {
                     alias: "other".to_string(),
                     user: "scarabeusiv".to_string(),
-                    obs_leg: "unknown: search failed".to_string(),
-                    gitea_leg: "known".to_string(),
+                    obs_leg: LegOutcome::Unknown("search failed".to_string()),
+                    gitea_leg: LegOutcome::Known,
                     unknown_items: vec!["obs:1: detail read failed".to_string()],
-                    complete: false,
                     ..Default::default()
                 },
             ],
@@ -9633,18 +9614,16 @@ mod gate_tests {
                 ReviewerDiscoveryInstance {
                     alias: "api".to_string(),
                     user: "scarabeusiv".to_string(),
-                    obs_leg: "unknown: search failed".to_string(),
-                    gitea_leg: "known".to_string(),
+                    obs_leg: LegOutcome::Unknown("search failed".to_string()),
+                    gitea_leg: LegOutcome::Known,
                     unknown_items: vec!["obs:1: detail read failed".to_string()],
-                    complete: false,
                     ..Default::default()
                 },
                 ReviewerDiscoveryInstance {
                     alias: "other".to_string(),
                     user: "scarabeusiv".to_string(),
-                    obs_leg: "known".to_string(),
-                    gitea_leg: "known".to_string(),
-                    complete: true,
+                    obs_leg: LegOutcome::Known,
+                    gitea_leg: LegOutcome::Known,
                     ..Default::default()
                 },
             ],
@@ -9678,9 +9657,8 @@ mod gate_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "api".to_string(),
                 user: "scarabeusiv".to_string(),
-                obs_leg: "known".to_string(),
-                gitea_leg: "known".to_string(),
-                complete: true,
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
                 ..Default::default()
             }],
         };
@@ -9737,13 +9715,12 @@ mod gate_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "other".to_string(),
                 user: "scarabeusiv".to_string(),
-                obs_leg: "known".to_string(),
-                gitea_leg: "known".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
                 bucket_a: vec![ReviewerDiscoveryBucketItem {
                     reference: "obs:9".to_string(),
                     package: "foo".to_string(),
                 }],
-                complete: true,
                 ..Default::default()
             }],
         };
@@ -9969,10 +9946,9 @@ mod gate_tests {
             instances: vec![ReviewerDiscoveryInstance {
                 alias: "api".to_string(),
                 user: "scarabeusiv".to_string(),
-                obs_leg: "unknown: search failed".to_string(),
-                gitea_leg: "known".to_string(),
+                obs_leg: LegOutcome::Unknown("search failed".to_string()),
+                gitea_leg: LegOutcome::Known,
                 unknown_items: vec!["obs:1: detail read failed".to_string()],
-                complete: false,
                 ..Default::default()
             }],
         };
@@ -10149,9 +10125,8 @@ mod gate_tests {
             instances: vec![
                 ReviewerDiscoveryInstance {
                     alias: "default".to_string(),
-                    obs_leg: "known".to_string(),
-                    gitea_leg: "known".to_string(),
-                    complete: true,
+                    obs_leg: LegOutcome::Known,
+                    gitea_leg: LegOutcome::Known,
                     ..Default::default()
                 },
                 unknown_discovery_instance(
@@ -10196,9 +10171,8 @@ mod gate_tests {
             instances: vec![
                 ReviewerDiscoveryInstance {
                     alias: "default".to_string(),
-                    obs_leg: "known".to_string(),
-                    gitea_leg: "known".to_string(),
-                    complete: true,
+                    obs_leg: LegOutcome::Known,
+                    gitea_leg: LegOutcome::Known,
                     ..Default::default()
                 },
                 unknown_discovery_instance(
