@@ -259,6 +259,47 @@ impl ReviewerDiscovery {
             && self.gitlab_leg.is_known()
     }
 
+    /// The rows this forge's leg classified into buckets, for the
+    /// per-host leg driver: GitHub and GitLab bucket review rows;
+    /// the OBS/Gitea arms bucket summaries elsewhere, so they read
+    /// no rows here.
+    pub fn bucket_rows_for(&self, forge: ForgeKind) -> &[ReviewRow] {
+        match forge {
+            ForgeKind::GitHub => &self.bucket_github,
+            ForgeKind::GitLab => &self.bucket_gitlab,
+            _ => &[],
+        }
+    }
+
+    /// Take the rows this forge's leg classified into buckets.
+    pub fn take_bucket_rows_for(&mut self, forge: ForgeKind) -> Vec<ReviewRow> {
+        match forge {
+            ForgeKind::GitHub => std::mem::take(&mut self.bucket_github),
+            ForgeKind::GitLab => std::mem::take(&mut self.bucket_gitlab),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Replace the rows this forge's leg classified into buckets.
+    pub fn set_bucket_rows_for(&mut self, forge: ForgeKind, rows: Vec<ReviewRow>) {
+        match forge {
+            ForgeKind::GitHub => self.bucket_github = rows,
+            ForgeKind::GitLab => self.bucket_gitlab = rows,
+            _ => {}
+        }
+    }
+
+    /// Record one leg's outcome on the forge's own field.
+    pub fn set_leg_for(&mut self, forge: ForgeKind, leg: LegOutcome) {
+        match forge {
+            ForgeKind::Obs => self.obs_leg = leg,
+            ForgeKind::Gitea => self.gitea_leg = leg,
+            ForgeKind::GitHub => self.github_leg = leg,
+            ForgeKind::GitLab => self.gitlab_leg = leg,
+            _ => {}
+        }
+    }
+
     /// Fail closed on a partial read: an empty-buckets report from
     /// an UNKNOWN or truncated leg — or with unreadable items —
     /// is never "nothing pending".
