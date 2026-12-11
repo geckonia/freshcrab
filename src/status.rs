@@ -53,7 +53,7 @@ use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
     enumerate_instances, instance_clients, parked_follow_up_intent, target_package,
-    today_action_usage, Instance, InstanceScan, ReviewActionKind, ReviewRecord,
+    today_action_usage, CredentialRef, Instance, InstanceScan, ReviewActionKind, ReviewRecord,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
@@ -1222,16 +1222,11 @@ fn parked_section(queue_path: &str) -> String {
 /// The credential source a stored credential reference names:
 /// the source component of "<forge>:<instance>:<source>" — the
 /// environment variable name, never the value. A malformed or
-/// empty reference names nothing.
-fn credential_ref_source(credential_ref: &str) -> Option<(&str, &str)> {
-    let mut parts = credential_ref.split(':');
-    let forge = parts.next()?;
-    let _instance = parts.next()?;
-    let source = parts.next()?;
-    if forge.is_empty() || source.is_empty() {
-        return None;
-    }
-    Some((forge, source))
+/// empty reference names nothing. Parsed through the shared
+/// `CredentialRef` codec, so a `:` in the instance cannot shift
+/// the source.
+fn credential_ref_source(credential_ref: &str) -> Option<(String, String)> {
+    CredentialRef::parse(credential_ref).map(|parsed| (parsed.forge, parsed.source))
 }
 
 /// The distinct credential sources a set of records names, as
@@ -1241,10 +1236,7 @@ fn credential_ref_source(credential_ref: &str) -> Option<(&str, &str)> {
 pub(crate) fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
     let mut sources: Vec<(String, String)> = records
         .iter()
-        .filter_map(|record| {
-            credential_ref_source(&record.credential_ref)
-                .map(|(forge, source)| (forge.to_string(), source.to_string()))
-        })
+        .filter_map(|record| credential_ref_source(&record.credential_ref))
         .collect();
     sources.sort();
     sources.dedup();
@@ -3085,7 +3077,7 @@ mod tests {
         assert_eq!(credential_ref_source("obs:default:"), None);
         assert_eq!(
             credential_ref_source("obs:default:GEECTL_OBS_USERNAME"),
-            Some(("obs", "GEECTL_OBS_USERNAME"))
+            Some(("obs".to_string(), "GEECTL_OBS_USERNAME".to_string()))
         );
     }
 
