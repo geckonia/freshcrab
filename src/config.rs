@@ -28,9 +28,11 @@
 //! other invalid value.
 
 use crate::collectors::valid_obs_name;
-use crate::ident::{last_segment_package, split_repository};
-use crate::sources::ForgeKind;
+use crate::ident::last_segment_package;
 use crate::target::Target;
+use crate::validate::{
+    is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
+};
 use noyalib::compat::serde_yaml;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -1510,11 +1512,10 @@ fn join_config_lines(lines: &[String]) -> String {
 /// OBS name with no colon. A stray `:` (e.g. `home:foo:bar`) or a
 /// missing name would only fail at the OBS API, after the update was
 /// built. A whitespace-only value is treated as unset.
-fn validate_home_project(raw: String) -> Result<String, ConfigError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+pub(crate) fn validate_home_project(raw: String) -> Result<String, ConfigError> {
+    let Some(trimmed) = trimmed_nonempty(&raw) else {
         return Ok(String::new());
-    }
+    };
     let Some(name) = trimmed.strip_prefix("home:") else {
         return Err(ConfigError(format!(
             "invalid home_project {raw:?}: expected \"home:<username>\" (or empty to derive it from OSC_USERNAME)"
@@ -1532,12 +1533,11 @@ fn validate_home_project(raw: String) -> Result<String, ConfigError> {
 /// geectl alias of the pool host, or empty (unset). A non-empty
 /// value with whitespace can never match an instance alias, so it
 /// fails the config.
-fn validate_maintenance_gitea_host(raw: String) -> Result<String, ConfigError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+pub(crate) fn validate_maintenance_gitea_host(raw: String) -> Result<String, ConfigError> {
+    let Some(trimmed) = trimmed_nonempty(&raw) else {
         return Ok(String::new());
-    }
-    if trimmed.contains(char::is_whitespace) {
+    };
+    if !no_whitespace(trimmed) {
         return Err(ConfigError(format!(
             "invalid maintenance_gitea_host {raw:?}: expected a geectl alias with no whitespace (or empty to leave the pool host unnamed)"
         )));
@@ -1550,7 +1550,7 @@ fn validate_maintenance_gitea_host(raw: String) -> Result<String, ConfigError> {
 /// segment (`.` or `..`) would otherwise reach the collectors
 /// verbatim and request a different resource than the one named (a
 /// front end normalizes a dot segment away even when percent-encoded).
-fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, ConfigError> {
     for package in &packages {
         if !valid_package_entry(package) {
             return Err(ConfigError(format!(
@@ -1568,7 +1568,7 @@ fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, ConfigError> 
 /// The qualified form is what `watched_repository` matches
 /// against, so rejecting it here would break narrowing the watch
 /// to one repository.
-fn valid_package_entry(entry: &str) -> bool {
+pub(crate) fn valid_package_entry(entry: &str) -> bool {
     if valid_obs_name(entry) {
         return true;
     }
@@ -1580,7 +1580,7 @@ fn valid_package_entry(entry: &str) -> bool {
 /// `devel:languages:python`). The list is the exclusion list for
 /// the auto-populated sweep (issue #119); an empty list excludes
 /// nothing.
-fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
     for project in &projects {
         if !valid_obs_name(project) {
             return Err(ConfigError(format!(
@@ -1878,20 +1878,13 @@ pub struct ForgeEntry {
 /// `a@@b`) is rejected the same way: the poll matches with
 /// `eq_ignore_ascii_case`, so a double-`@` entry would poll
 /// silently-empty instead of failing here.
-fn validate_bugzilla_assignees(assignees: Vec<String>) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn validate_bugzilla_assignees(
+    assignees: Vec<String>,
+) -> Result<Vec<String>, ConfigError> {
     let mut entries = Vec::new();
     for assignee in &assignees {
         let trimmed = assignee.trim();
-        let valid = match trimmed.split_once('@') {
-            Some((local, domain)) => {
-                !local.is_empty()
-                    && !domain.is_empty()
-                    && !domain.contains('@')
-                    && !trimmed.contains(char::is_whitespace)
-            }
-            None => false,
-        };
-        if !valid {
+        if !is_email_like(trimmed) {
             return Err(ConfigError(format!(
                 "invalid bugzilla_assignees entry {assignee:?}: expected an email address"
             )));
@@ -2054,18 +2047,14 @@ fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
 /// a padded accountId never matches either. This mirrors
 /// `validate_bugzilla_assignees` with the Jira shape: the
 /// accountId has no `@`, and no email form is accepted.
-fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<String>, ConfigError> {
     let mut entries = Vec::new();
     for assignee in &assignees {
         let trimmed = assignee.trim();
         let has_metachar = trimmed
             .chars()
             .any(|c| c.is_control() || matches!(c, ',' | '(' | ')' | '"' | '\'' | '\\'));
-        if trimmed.is_empty()
-            || trimmed.contains(char::is_whitespace)
-            || trimmed.contains('@')
-            || has_metachar
-        {
+        if trimmed.is_empty() || !no_whitespace(trimmed) || trimmed.contains('@') || has_metachar {
             return Err(ConfigError(format!(
                 "invalid jira_assignees entry {assignee:?}: expected a Jira accountId (no whitespace, no '@', and no JQL metacharacters — ',', '(', ')', quotes, or backslash)"
             )));
@@ -2083,16 +2072,11 @@ fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<String>, Config
 /// digit-leading, lowercase, or punctuated key can never match a
 /// JQL `project IN`, so it fails here, not as a poll that
 /// silently selects nothing. Entries are trimmed.
-fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
     let mut entries = Vec::new();
     for project in &projects {
         let trimmed = project.trim();
-        let valid = trimmed.len() >= 2
-            && trimmed.as_bytes()[0].is_ascii_uppercase()
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-        if !valid {
+        if !is_project_key(trimmed) {
             return Err(ConfigError(format!(
                 "invalid jira_projects entry {project:?}: expected a Jira project key ([A-Z][A-Z0-9]+)"
             )));
@@ -2168,13 +2152,14 @@ fn validate_jira_built_jql_len(
 /// target, so it fails here, not as a poll that silently selects
 /// nothing. Entries are trimmed, and duplicates are dropped,
 /// first-seen wins (like `forges`).
-fn validate_github_repos(key: &str, repos: Vec<String>) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn validate_github_repos(
+    key: &str,
+    repos: Vec<String>,
+) -> Result<Vec<String>, ConfigError> {
     let mut entries = Vec::new();
     for repo in &repos {
         let trimmed = repo.trim();
-        let valid = split_repository(ForgeKind::GitHub, trimmed).is_some()
-            && !trimmed.contains(char::is_whitespace);
-        if !valid {
+        if !is_owner_repo(trimmed) {
             return Err(ConfigError(format!(
                 "invalid {key} entry {repo:?}: expected owner/repo"
             )));
