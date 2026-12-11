@@ -5113,6 +5113,7 @@ mod tests {
             handle: "github:github.com:geckonia/freshcrab#12".to_string(),
             forge: ForgeKind::GitHub,
             instance: "github.com".to_string(),
+            instance_url: String::new(),
             title: "fix the thing".to_string(),
             author: "alice".to_string(),
             kind: crate::sources::ItemKind::Submission,

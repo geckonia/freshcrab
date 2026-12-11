@@ -441,16 +441,17 @@ fn ingest_poll_items_with_vars(
         if item.forge == ForgeKind::Bugwarden {
             record.bugzilla_status = item.status.clone();
         }
-        // The Jira browse link needs the site root: a
-        // poll-ingested record carries no instance URL, and the
-        // Jira instance label is always the forge name, never a
-        // host, so the link builder has nothing to build from
-        // unless ingest stamps the configured base URL here. An
-        // empty base (Jira unnamed) leaves the record link-less,
-        // like before; a non-empty one is carried by the upsert
-        // the same way the other forges' instance URLs are.
-        if item.forge == ForgeKind::Jira {
-            record.instance_url = config.jira_base_url.clone();
+        // The instance base rides on the item: the source that
+        // polled it stamps its own base URL (Jira: its
+        // `base_url`), so ingest stamps the record's instance URL
+        // forge-agnostically instead of re-reading the config
+        // per forge. The Jira browse link needs the site root —
+        // the Jira instance label is always the forge name, never
+        // a host, so the link builder has nothing to build from
+        // unless the item carries it. An empty base (Jira
+        // unnamed) leaves the record link-less, like before.
+        if !item.instance_url.is_empty() {
+            record.instance_url = item.instance_url.clone();
         }
         if !item_is_open(item) {
             record.status = "terminal".to_string();
@@ -2132,6 +2133,7 @@ mod tests {
             handle,
             forge,
             instance: "default".to_string(),
+            instance_url: String::new(),
             title: "title".to_string(),
             author: "author".to_string(),
             kind: ItemKind::Submission,
@@ -2148,6 +2150,7 @@ mod tests {
             handle,
             forge: ForgeKind::Bugwarden,
             instance: "bugzilla.opensuse.org".to_string(),
+            instance_url: String::new(),
             title: "a bug".to_string(),
             author: "reporter".to_string(),
             kind: ItemKind::Bug,
@@ -2164,6 +2167,7 @@ mod tests {
             handle,
             forge: ForgeKind::Jira,
             instance: "jira".to_string(),
+            instance_url: String::new(),
             title: "a jira issue".to_string(),
             author: "reporter".to_string(),
             kind: ItemKind::Bug,
@@ -2723,6 +2727,7 @@ mod tests {
             handle: obs_handle("api.opensuse.org", 1400001),
             forge: ForgeKind::Obs,
             instance: "default".to_string(),
+            instance_url: String::new(),
             title: "new title".to_string(),
             author: "author".to_string(),
             kind: ItemKind::Submission,
@@ -4178,6 +4183,7 @@ mod tests {
             handle: obs_handle("api.opensuse.org", 1400002),
             forge: ForgeKind::Obs,
             instance: "default".to_string(),
+            instance_url: String::new(),
             title: "title".to_string(),
             author: "author".to_string(),
             kind: ItemKind::Submission,
@@ -4213,9 +4219,10 @@ mod tests {
         // With `packages:` non-empty, a Jira issue in a configured
         // project is in scope (the shared repository check would
         // drop it — a bare key never equals a `project/package`
-        // entry), and the ingested record carries the configured
-        // Jira base URL, so the browse link resolves through the
-        // record path, not just the link builder.
+        // entry), and the ingested record carries the Jira base
+        // URL the item brought from its source, so the browse link
+        // resolves through the record path, not just the link
+        // builder.
         let dir = tempfile::TempDir::new().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
@@ -4223,7 +4230,11 @@ mod tests {
             "packages:\n  - devel:foo/foo\njira_projects:\n  - FACTORY\njira_base_url: https://example.atlassian.net\n",
         )
         .unwrap();
-        let listed = jira_bug(jira_handle("jira", "FACTORY-1"));
+        let mut listed = jira_bug(jira_handle("jira", "FACTORY-1"));
+        // The item carries the base URL from the source that
+        // polled it; ingest stamps the record from the item,
+        // never from the config.
+        listed.instance_url = "https://example.atlassian.net".to_string();
         let mut unlisted = jira_bug(jira_handle("jira", "OTHER-1"));
         unlisted.target = "OTHER".to_string();
         let items = vec![listed, unlisted];

@@ -447,6 +447,7 @@ impl ForgeSource for JiraSource<'_> {
                     handle: jira_handle(&self.instance, &key),
                     forge: ForgeKind::Jira,
                     instance: self.instance.clone(),
+                    instance_url: self.base_url.clone(),
                     title: fields.summary,
                     // The reporter accountId is the author
                     // identity: a display name is display-only,
@@ -914,6 +915,9 @@ mod tests {
         let page = source.poll(&scope).unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
+        // The item carries the source's base URL for ingest to
+        // stamp on the record.
+        assert_eq!(page.items[0].instance_url, "https://example.atlassian.net");
     }
 
     #[test]

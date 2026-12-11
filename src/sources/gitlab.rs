@@ -342,6 +342,7 @@ impl ForgeSource for GitLabSource<'_> {
                     handle: gitlab_handle(&self.host, mr.project_id, mr.iid),
                     forge: ForgeKind::GitLab,
                     instance: self.host.clone(),
+                    instance_url: String::new(),
                     title: mr.title,
                     author: mr.author.username,
                     kind: ItemKind::Submission,

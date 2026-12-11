@@ -553,6 +553,7 @@ impl ForgeSource for GitHubSource<'_> {
                         handle: github_handle(&self.host, owner, name, pull.number),
                         forge: ForgeKind::GitHub,
                         instance: self.host.clone(),
+                        instance_url: String::new(),
                         title: pull.title,
                         author: pull.user.login,
                         kind: ItemKind::Submission,
