@@ -377,9 +377,14 @@ fn ingest_poll_items_with_vars(
         // A bug carries a `product/component` target, never an OBS
         // `project/package`: the package list cannot name it, so
         // only the exclusions check applies, on the component name
-        // — the quicksearch is the bug scope.
+        // — the quicksearch is the bug scope. A Jira issue carries
+        // a bare project key target, which the package list cannot
+        // name either: only the configured `jira_projects` list
+        // admits it.
         let in_scope = if item.forge == ForgeKind::Bugwarden {
             config.watched_bug(&item.target)
+        } else if item.forge == ForgeKind::Jira {
+            config.watched_jira_project(&item.target)
         } else {
             config.watched_repository(&item.target)
         };
@@ -438,6 +443,17 @@ fn ingest_poll_items_with_vars(
         // carry one; every other forge leaves it empty.
         if item.forge == ForgeKind::Bugwarden {
             record.bugzilla_status = item.status.clone();
+        }
+        // The Jira browse link needs the site root: a
+        // poll-ingested record carries no instance URL, and the
+        // Jira instance label is always the forge name, never a
+        // host, so the link builder has nothing to build from
+        // unless ingest stamps the configured base URL here. An
+        // empty base (Jira unnamed) leaves the record link-less,
+        // like before; a non-empty one is carried by the upsert
+        // the same way the other forges' instance URLs are.
+        if item.forge == ForgeKind::Jira {
+            record.instance_url = config.jira_base_url.clone();
         }
         if !item_is_open(item) {
             record.status = "terminal".to_string();
@@ -4191,6 +4207,51 @@ mod tests {
     }
 
     #[test]
+    fn ingest_admits_listed_jira_issue_and_carries_base_url() {
+        // With `packages:` non-empty, a Jira issue in a configured
+        // project is in scope (the shared repository check would
+        // drop it — a bare key never equals a `project/package`
+        // entry), and the ingested record carries the configured
+        // Jira base URL, so the browse link resolves through the
+        // record path, not just the link builder.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let config = load_config_text(
+            "packages:\n  - devel:foo/foo\njira_projects:\n  - FACTORY\njira_base_url: https://example.atlassian.net\n",
+        )
+        .unwrap();
+        let listed = jira_bug(jira_handle("jira", "FACTORY-1"));
+        let mut unlisted = jira_bug(jira_handle("jira", "OTHER-1"));
+        unlisted.target = "OTHER".to_string();
+        let items = vec![listed, unlisted];
+        let report = ingest_poll_items(
+            &mut review,
+            &items,
+            &labels(),
+            &label_hosts(),
+            &config,
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.skipped_out_of_scope, 1);
+        let record = review
+            .record("jira", "jira:FACTORY-1")
+            .expect("listed Jira issue ingested");
+        assert_eq!(record.instance_url, "https://example.atlassian.net");
+        assert_eq!(
+            crate::notify::NotifyItem::from_record(record)
+                .url
+                .as_deref(),
+            Some("https://example.atlassian.net/browse/FACTORY-1")
+        );
+        assert!(review.record("jira", "jira:OTHER-1").is_none());
+    }
+
+    #[test]
     fn watch_scope_keeps_only_qualified_entries() {
         // A bare project name in `packages:` no longer loads: the
         // pre-pass fails it fast (#116), so only the bare name pins
@@ -4575,10 +4636,12 @@ mod tests {
     fn poll_and_ingest_with_tokens_polls_jira_when_configured() {
         // The credentials pass through to the source: the poll
         // reads through Basic auth (never a plain GET) off the
-        // fake, and the Jira arm polls live. The item itself is
-        // skipped out of scope at ingest — its target is the
-        // project key, which names no package — until leaf 4
-        // wires the Jira scope.
+        // fake, and the Jira arm polls live. The item is ingested:
+        // its target is the project key, which names no package,
+        // so the ingest scope gate admits it on the Jira arm
+        // (a configured `jira_projects` key), not the shared
+        // repository check — and the record carries the Jira base
+        // URL, so its browse link resolves.
         let config = load_config_text(jira_config_text()).unwrap();
         let http = FakeHttpClient::new().with(&jira_search_url(), &jira_search_body());
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
@@ -4598,10 +4661,15 @@ mod tests {
         .unwrap();
         assert_eq!(summary.polled_forges, 1);
         assert_eq!(summary.items, 1);
-        assert_eq!(summary.skipped_out_of_scope, 1);
-        assert_eq!(summary.upserted, 0);
+        assert_eq!(summary.skipped_out_of_scope, 0);
+        assert_eq!(summary.upserted, 1);
         assert!(http.gets().is_empty());
         assert_eq!(http.authed_gets(), vec![jira_search_url()]);
+        let review = ReviewQueue::new(&mut queue);
+        let record = review
+            .record("jira", "jira:FACTORY-1")
+            .expect("polled Jira issue ingested");
+        assert_eq!(record.instance_url, "https://example.atlassian.net");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }

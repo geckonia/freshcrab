@@ -636,6 +636,15 @@ impl Config {
         };
         !component.is_empty() && !self.exclusions.iter().any(|e| e == component)
     }
+
+    /// True when a Jira project key is in scope: Jira issues carry
+    /// a bare project key target, never an OBS `project/package`,
+    /// so the package list cannot name them — only the configured
+    /// `jira_projects` list admits them. An empty list admits
+    /// nothing: Jira is off unless keys are configured.
+    pub fn watched_jira_project(&self, target: &str) -> bool {
+        !target.is_empty() && self.jira_projects.iter().any(|p| p == target)
+    }
 }
 
 /// Strip a trailing comment (`# ...`) that is preceded by whitespace and
@@ -2772,6 +2781,24 @@ mod tests {
         // segment; an empty target names nothing.
         assert!(cfg.watched_bug("openSUSE Tumbleweed"));
         assert!(!cfg.watched_bug(""));
+    }
+
+    #[test]
+    fn watched_jira_project_admits_listed_keys_only() {
+        // A Jira target is a bare project key, never an OBS
+        // `project/package`: the package list cannot name it, so
+        // only the configured `jira_projects` list admits it —
+        // even with `packages:` non-empty, when the shared
+        // repository check would drop every Jira issue.
+        let cfg = load_config_text("packages:\n  - devel:foo/foo\njira_projects:\n  - FACTORY\n")
+            .unwrap();
+        assert!(cfg.watched_jira_project("FACTORY"));
+        assert!(!cfg.watched_jira_project("OTHER"));
+        assert!(!cfg.watched_jira_project(""));
+        // An empty list admits nothing: Jira is off unless keys
+        // are configured, whatever the package list says.
+        let cfg = load_config_text("packages:\n  - devel:foo/foo\n").unwrap();
+        assert!(!cfg.watched_jira_project("FACTORY"));
     }
 
     #[test]
