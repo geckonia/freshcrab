@@ -254,6 +254,7 @@
 //! failed re-check leaves the record as it is.
 
 use crate::config::{Config, Priority};
+use crate::discovery::expand_maintainer_logins;
 use crate::dry_run::DryRun;
 use crate::forward::ForwardDecision;
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
@@ -282,7 +283,7 @@ use geectl::pull_request::{
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use tempfile::TempDir;
 
@@ -11400,18 +11401,25 @@ fn act_accept_trivial_with_scan(
 /// authority indexes: the maintainers of the target package and
 /// of the target project. Returns the tier and its days from
 /// the record's `GracePeriods` (package 7, project 3, factory
-/// 1): the package tier when the package list holds a name the
+/// 1): the package tier when the package list holds a login the
 /// project list does not (a package-only maintainer); the
-/// project tier when every package name is also a project name
-/// and the project list is non-empty; the factory tier when
-/// both lists are empty. The package read is a union of the
+/// project tier when every package login is also a project login
+/// and the expanded project list is non-empty; the factory tier
+/// when both lists are empty (a project held only by groups
+/// expanding to no members is factory, not project). Both lists flatten persons and groups
+/// into one name list, so each expands through the group
+/// directory to member logins before the comparison: a group id
+/// never counts as a login, so a package-only person sharing a
+/// project group's id stays package-tier, and a package
+/// maintainer reached only through a project group still counts
+/// as a project maintainer. The package read is a union of the
 /// package and project entries, so a non-empty package list
 /// alone never proves a package maintainer — the project read
 /// decides that. The days live in one place — the record's
 /// grace periods — never in stage constants. The error names
 /// why the tier could not be resolved: a target that does not
-/// split into project/package, or a failed maintainer read.
-/// Both fail closed in the caller.
+/// split into project/package, or a failed maintainer or group
+/// read. Both fail closed in the caller.
 fn resolve_grace_tier(
     source: &dyn PullRequestSource,
     snapshot: &SignalSnapshot,
@@ -11431,14 +11439,37 @@ fn resolve_grace_tier(
         Ok(project_maintainers) => project_maintainers,
         Err(e) => return Err(format!("project maintainer read failed: {e}")),
     };
-    let package_only = maintainers.iter().any(|maintainer| {
-        !project_maintainers
-            .iter()
-            .any(|project| project.name == maintainer.name)
-    });
+    // Both lists empty is the factory tier regardless of the
+    // group directory: no expansion can add a login, so the group
+    // read is skipped — a group-directory outage must not stall a
+    // grace the tier resolves without it.
+    if maintainers.is_empty() && project_maintainers.is_empty() {
+        return Ok(("factory", grace_periods.factory_maintainer_days));
+    }
+    // Both lists flatten persons and groups into one name
+    // list, so the comparison runs over expanded member logins:
+    // a group id never matches a person login.
+    let groups: BTreeSet<String> = match source.group_list() {
+        Ok(groups) => groups.into_iter().collect(),
+        Err(e) => return Err(format!("group list read failed: {e}")),
+    };
+    let package_logins =
+        match expand_maintainer_logins(maintainers, &groups, |group| source.group_members(group)) {
+            Ok(logins) => logins,
+            Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
+        };
+    let project_logins = match expand_maintainer_logins(project_maintainers, &groups, |group| {
+        source.group_members(group)
+    }) {
+        Ok(logins) => logins,
+        Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
+    };
+    let package_only = package_logins
+        .iter()
+        .any(|login| !project_logins.contains(login));
     if package_only {
         Ok(("package", grace_periods.package_maintainer_days))
-    } else if !project_maintainers.is_empty() {
+    } else if !project_logins.is_empty() {
         Ok(("project", grace_periods.project_maintainer_days))
     } else {
         Ok(("factory", grace_periods.factory_maintainer_days))
@@ -13687,6 +13718,10 @@ mod tests {
         group_members_answers: Vec<(String, Result<Vec<String>, GeectlError>)>,
         /// The OBS group names `group_list` returns.
         group_list_answer: Vec<String>,
+        /// A canned `group_list` error: a group-directory failure
+        /// the tier resolution must survive when the tier resolves
+        /// without it.
+        group_list_error: Option<GeectlError>,
         /// When true, `show` does not append the reviews
         /// recorded by `request_changes`: the post-read then
         /// does not see the review that was just posted, which
@@ -13729,6 +13764,7 @@ mod tests {
                 team_member_answers: Vec::new(),
                 group_members_answers: Vec::new(),
                 group_list_answer: Vec::new(),
+                group_list_error: None,
                 suppress_posted_reviews: false,
                 posted_comments: std::cell::RefCell::new(Vec::new()),
                 next_comment_id: std::cell::Cell::new(0),
@@ -13811,6 +13847,16 @@ mod tests {
             answer: Result<Vec<String>, GeectlError>,
         ) -> Self {
             self.group_members_answers.push((group.to_string(), answer));
+            self
+        }
+
+        fn with_group_list(mut self, groups: Vec<String>) -> Self {
+            self.group_list_answer = groups;
+            self
+        }
+
+        fn with_group_list_error(mut self, error: GeectlError) -> Self {
+            self.group_list_error = Some(error);
             self
         }
 
@@ -14219,6 +14265,9 @@ mod tests {
         }
 
         fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+            if let Some(error) = &self.group_list_error {
+                return Err(GeectlError::new(error.kind(), error.to_string()));
+            }
             Ok(self.group_list_answer.clone())
         }
     }
@@ -21532,6 +21581,18 @@ mod tests {
         }
     }
 
+    fn named_person(name: &str) -> NamedRole {
+        // A person entry as the owner search returns it: the
+        // whois email proves the person grant, so a group sharing
+        // the id expands alongside it instead of swallowing it.
+        NamedRole {
+            name: name.to_string(),
+            role: "maintainer".to_string(),
+            email: Some(format!("{name}@example.com")),
+            realname: None,
+        }
+    }
+
     #[test]
     fn read_signals_maintainer_check() {
         // The author is a maintainer of the target package.
@@ -27839,6 +27900,186 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("package"));
         assert_eq!(record.grace_until.as_deref(), Some("605800"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_starts_package_grace_when_a_package_login_matches_a_project_group_id() {
+        // The package-only person `alice` shares her login with
+        // a group maintaining the project: the flattened lists
+        // match by name, so the tier must still be package — the
+        // group id is not a login, only its members are.
+        let path = tmp_path("accept-package-group-collision");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_person("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]))
+            .with_group_list(vec!["alice".to_string()])
+            .with_group_members("alice", Ok(vec!["carol".to_string()]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert!(source.posted()[0]
+            .1
+            .body
+            .contains("grace: the owner has 7 days (package maintainer)"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_tier.as_deref(), Some("package"));
+        assert_eq!(record.grace_until.as_deref(), Some("605800"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_starts_project_grace_when_the_package_maintainer_is_a_project_group_member(
+    ) {
+        // The package maintainer `alice` holds the project role
+        // only through the group `team`: the expansion proves the
+        // membership, so the tier is project, not package.
+        let path = tmp_path("accept-project-group-member");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("team")]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members("team", Ok(vec!["alice".to_string()]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert!(source.posted()[0]
+            .1
+            .body
+            .contains("grace: the owner has 3 days (project maintainer)"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_tier.as_deref(), Some("project"));
+        assert_eq!(record.grace_until.as_deref(), Some("260200"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_starts_factory_grace_when_the_group_list_read_fails() {
+        // Both maintainer lists are empty, so the tier is factory
+        // regardless of the group directory: a group-list failure
+        // must not stall a grace the tier resolves without it.
+        let path = tmp_path("accept-factory-group-fail");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![]))
+            .with_project_maintainers("devel:foo", Ok(vec![]))
+            .with_group_list_error(GeectlError::new(
+                ErrorKind::ServerError,
+                "group list failed",
+            ));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert_eq!(report.skipped_other, 0);
+        assert!(source.posted()[0]
+            .1
+            .body
+            .contains("grace: the owner has 1 day (factory maintainer)"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_tier.as_deref(), Some("factory"));
+        assert_eq!(record.grace_until.as_deref(), Some("87400"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_skips_when_the_grace_group_read_fails() {
+        // The project list names a group whose member read fails:
+        // the tier cannot be resolved, so the record is skipped
+        // instead of acted on with a guessed tier.
+        let path = tmp_path("accept-grace-group-fail");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("team")]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members(
+                "team",
+                Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "group read failed",
+                )),
+            );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.grace_tier.is_none());
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

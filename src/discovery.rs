@@ -399,7 +399,7 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// person grant there, so the read fails closed on it. A failed
 /// member read is an error: the caller fails closed, never "not a
 /// maintainer".
-fn expand_maintainer_logins(
+pub(crate) fn expand_maintainer_logins(
     roles: Vec<NamedRole>,
     groups: &BTreeSet<String>,
     members: impl Fn(&str) -> Result<Vec<String>, GeectlError>,
