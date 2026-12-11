@@ -556,8 +556,10 @@ impl Config {
         handle: &str,
         default: Priority,
     ) -> (Priority, bool) {
-        let overridden = self.priority_override(handle).is_some();
-        (self.effective_priority(handle, default), overridden)
+        match self.priority_override(handle) {
+            Some(priority) => (priority, true),
+            None => (default, false),
+        }
     }
 
     /// The GitHub repo list for `host`: the default host reads
@@ -3614,6 +3616,19 @@ mod tests {
         assert!(load_config_text("priority_overrides:\n  - my pkg:security\n").is_err());
         // Empty list is the default.
         assert!(load_config_text("").unwrap().priority_overrides.is_empty());
+    }
+
+    #[test]
+    fn effective_priority_with_override_reads_the_override_once() {
+        let cfg = load_config_text("priority_overrides:\n  - vim:security\n").unwrap();
+        assert_eq!(
+            cfg.effective_priority_with_override("vim", Priority::Routine),
+            (Priority::Security, true)
+        );
+        assert_eq!(
+            cfg.effective_priority_with_override("other", Priority::Routine),
+            (Priority::Routine, false)
+        );
     }
 
     #[test]
