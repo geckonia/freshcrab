@@ -454,6 +454,17 @@ fn main() -> ExitCode {
         ) {
             return code;
         }
+        // `--packages` is refused before `--queue`: the old
+        // hand-written blocks refused it first, and the table
+        // below runs in order, so the first refused flag wins.
+        if let Some(code) = refuse_unused_flag(
+            &matches,
+            "packages",
+            "hygiene",
+            "the sweeps read their projects from the config",
+        ) {
+            return code;
+        }
         if let Some(code) = refuse_unused(
             matches.value_source("queue") == Some(ValueSource::CommandLine) && !enforce,
             "queue",
@@ -466,7 +477,6 @@ fn main() -> ExitCode {
             &matches,
             "hygiene",
             &[
-                ("packages", "the sweeps read their projects from the config"),
                 ("review_ruleset", "the sweeps take no review ruleset"),
                 ("review_decide", "the sweeps record no human decision"),
                 ("testing", "the sweeps file nothing"),
