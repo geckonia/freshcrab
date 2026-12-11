@@ -1090,10 +1090,10 @@ impl Observer {
 
     /// The token estimate for one action unit, from the settings:
     /// the configured input/output tokens, or zero when the lab
-    /// configures no estimate. The dispatcher commits this estimate
-    /// as the unit's spend (the executor reports no real usage yet
-    /// — the estimate is the recorded spend until the live executor
-    /// meters it).
+    /// configures no estimate. The observer commits this estimate
+    /// as the unit's spend through `commit_estimate` (the executor
+    /// reports no real usage yet — the estimate is the recorded
+    /// spend until the live executor meters it).
     pub fn action_unit_estimate(&self) -> TokenUsage {
         TokenUsage {
             input: self.settings.action_unit_estimate_input_tokens,
@@ -1306,6 +1306,25 @@ impl Observer {
     /// polls) need no price. Every mutation goes through the
     /// dry-run guard: in dry-run the spend is recorded in memory
     /// only and nothing is written.
+    /// Finish a reserved action unit without metered usage:
+    /// record the configured action-unit estimate as the actual
+    /// spend. The executor reports no real usage yet, so the
+    /// estimate is the recorded spend until the live executor
+    /// meters it — the metering seam is `commit`'s `actual`
+    /// argument, and this is the one producer-facing shape for an
+    /// unmetered commit, so a second commit caller cannot
+    /// independently decide what the estimate-as-actual fallback
+    /// is. When the live executor reports metered actuals,
+    /// callers pass them to `commit` instead.
+    pub fn commit_estimate(
+        &mut self,
+        reservation_id: u64,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
+        let actual = self.action_unit_estimate();
+        self.commit(reservation_id, actual, dry_run)
+    }
+
     pub fn record_spend(
         &mut self,
         client: BudgetClient,
@@ -2768,6 +2787,28 @@ mod tests {
             .unwrap();
         assert_eq!(cost, 20);
         assert_eq!(observer.spent_in_current_month(), (20, 20));
+    }
+
+    #[test]
+    fn commit_estimate_records_the_configured_estimate() {
+        // The unmetered path: no live executor reports usage yet,
+        // so the commit records the configured action-unit
+        // estimate as the spend — the observer owns that fallback,
+        // not the caller.
+        let dir = tmpdir();
+        let mut s = settings(1_000_000, 1_000_000_000);
+        s.action_unit_model = "test-model".to_string();
+        s.action_unit_estimate_input_tokens = 20;
+        s.action_unit_estimate_output_tokens = 10;
+        let mut observer = observer_in(dir.path(), s);
+        let dry = DryRun::new(false);
+        let BudgetDecision::Proceed(reservation) = observer.check_action_unit().unwrap() else {
+            panic!("expected a reservation");
+        };
+        let cost = observer.commit_estimate(reservation.id, &dry).unwrap();
+        // 20 input tokens at 1 micro each + 10 output at 2 micros.
+        assert_eq!(cost, 40);
+        assert_eq!(observer.spent_this_month(), (30, 40));
     }
 
     #[test]
