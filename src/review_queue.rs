@@ -826,6 +826,45 @@ pub struct ReviewRecord {
 /// the alias's URL is the default URL, and the reference cannot know
 /// the URL from the alias alone. Empty when no variable supplied the
 /// credentials: never a guess.
+/// One credential reference: `"<forge>:<instance>:<source>"`, the
+/// environment variable name that supplied the credentials, never
+/// the value. The builder and the parser are one codec: the format
+/// is `forge` before the first `:` and `source` after the last `:`,
+/// so a `:` inside the instance (a geectl alias) parses back to the
+/// same three parts instead of shifting the source.
+/// `validate_forges` rejects `:` in `forges:` instance labels, so a
+/// colon-bearing instance reaches a record only through a geectl
+/// alias today; the codec does not depend on that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRef {
+    pub forge: String,
+    pub instance: String,
+    pub source: String,
+}
+
+impl CredentialRef {
+    /// Format the three parts into a reference.
+    pub fn format(forge: &str, instance: &str, source: &str) -> String {
+        format!("{forge}:{instance}:{source}")
+    }
+
+    /// Parse a reference into its three parts. A malformed or empty
+    /// reference, or an empty forge, instance, or source, names
+    /// nothing.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (forge, rest) = text.split_once(':')?;
+        let (instance, source) = rest.rsplit_once(':')?;
+        if forge.is_empty() || instance.is_empty() || source.is_empty() {
+            return None;
+        }
+        Some(CredentialRef {
+            forge: forge.to_string(),
+            instance: instance.to_string(),
+            source: source.to_string(),
+        })
+    }
+}
+
 pub fn credential_ref_for(
     forge: &str,
     instance: &str,
@@ -852,7 +891,7 @@ pub fn credential_ref_for(
     if source.is_empty() {
         String::new()
     } else {
-        format!("{forge}:{instance}:{source}")
+        CredentialRef::format(forge, instance, &source)
     }
 }
 
@@ -19292,6 +19331,33 @@ mod tests {
             credential_ref_for("obs", "staging", false, &is_set),
             "obs:staging:GEECTL_OBS_APIKEY_STAGING"
         );
+    }
+
+    #[test]
+    fn credential_ref_round_trips_a_colon_in_the_instance() {
+        // The builder and the parser are one codec: a `:` in the
+        // instance parses back to the same three parts instead of
+        // shifting the source.
+        let formatted = CredentialRef::format("obs", "we:ird", "GEECTL_OBS_USERNAME");
+        assert_eq!(formatted, "obs:we:ird:GEECTL_OBS_USERNAME");
+        assert_eq!(
+            CredentialRef::parse(&formatted),
+            Some(CredentialRef {
+                forge: "obs".to_string(),
+                instance: "we:ird".to_string(),
+                source: "GEECTL_OBS_USERNAME".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn credential_ref_parse_names_nothing_for_a_malformed_reference() {
+        assert_eq!(CredentialRef::parse(""), None);
+        assert_eq!(CredentialRef::parse("obs"), None);
+        assert_eq!(CredentialRef::parse("obs:default"), None);
+        assert_eq!(CredentialRef::parse(":default:GEECTL_OBS_USERNAME"), None);
+        assert_eq!(CredentialRef::parse("obs:default:"), None);
+        assert_eq!(CredentialRef::parse("obs::GEECTL_OBS_USERNAME"), None);
     }
 
     #[test]
