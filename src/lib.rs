@@ -23,6 +23,7 @@ pub mod daemon;
 pub mod discovery;
 pub mod dispatcher;
 pub mod dry_run;
+pub mod error;
 pub mod factory;
 pub mod forward;
 pub mod gates;
