@@ -9992,6 +9992,232 @@ impl ArmSetup {
     }
 }
 
+/// The outcome of the shared per-record pre-act check (M8): the
+/// parsed inputs the arm-specific middle and the binding re-check
+/// act on. The four arm drivers used to repeat this prefix —
+/// cooldown, snapshot parse, freshness, reference parse, verdict
+/// re-derive — with only the expected action string varying.
+pub struct PreAct {
+    /// The parsed signal snapshot.
+    pub snapshot: SignalSnapshot,
+    /// The parsed review reference.
+    pub reference: PullRequestRef,
+    /// The verdict re-derived from the snapshot and the ruleset.
+    pub verdict: Classification,
+    /// The classification fingerprint (ruleset version, snapshot,
+    /// recorded binding).
+    pub fingerprint: String,
+}
+
+/// Which counter a `pre_act_check` / `recheck_open_binding` skip
+/// counts as. The helper prints the warning; the caller bumps
+/// the counter and continues.
+pub enum PreActSkip {
+    /// Counted as `skipped_other`.
+    Other,
+    /// Counted as `skipped_not_refreshed` (a snapshot this run
+    /// did not refresh).
+    NotRefreshed,
+}
+
+impl PreActSkip {
+    /// Bump the report counter this skip counts as.
+    pub fn count(self, skipped_other: &mut usize, skipped_not_refreshed: &mut usize) {
+        match self {
+            PreActSkip::Other => *skipped_other += 1,
+            PreActSkip::NotRefreshed => *skipped_not_refreshed += 1,
+        }
+    }
+}
+
+/// The shared per-record pre-act check (M8): cooldown, snapshot
+/// parse, freshness, reference parse, verdict re-derive. Returns
+/// the parsed inputs, or the skip (with its warning already
+/// printed) when the record must not be acted on. The arm-specific
+/// middle (body check, already-recorded, grace) runs after this,
+/// and the binding re-check (`recheck_open_binding`) after that —
+/// the order is the arms' old order, so a record failing both the
+/// middle and the binding check keeps its old skip.
+pub fn pre_act_check(
+    record: &ReviewRecord,
+    ruleset: &Ruleset,
+    expected_action: &str,
+    freshness: Option<&str>,
+    now: u64,
+    instance_alias: &str,
+) -> Result<PreAct, PreActSkip> {
+    // A record still in its self-filed cooldown is never
+    // acted on: the cooldown is a timer before the reviewer
+    // acts, and the actionable list excludes it. Records
+    // already actioned re-scan regardless: the cooldown
+    // expired before they were acted on (or a hotfix
+    // bypassed it), and re-scanning re-verifies them, it is
+    // not a new action.
+    if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+        // An unreadable cooldown waits like a live one
+        // (fail-closed) — but say so loudly: the record waits
+        // forever on this value until an operator clears it.
+        if unreadable_wait(record.cooldown_until.as_deref()) {
+            warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
+        }
+        return Err(PreActSkip::Other);
+    }
+    let Some(stored) = &record.signal_snapshot else {
+        return Err(PreActSkip::Other);
+    };
+    let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            eprintln!(
+                "warning: cannot parse stored signal snapshot for {} on {instance_alias}: {e}; skipping",
+                record.reference
+            );
+            return Err(PreActSkip::Other);
+        }
+    };
+    // A snapshot this run did not refresh is stale: skip it
+    // rather than acting on last run's signals after a
+    // failed refresh.
+    if let Some(token) = freshness {
+        if snapshot.freshness != token {
+            eprintln!(
+                "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
+                record.reference
+            );
+            return Err(PreActSkip::NotRefreshed);
+        }
+    }
+    let reference: PullRequestRef = match record.reference.parse() {
+        Ok(reference) => reference,
+        Err(e) => {
+            eprintln!(
+                "warning: cannot parse stored review ref {:?} on {instance_alias}: {e}; skipping",
+                record.reference
+            );
+            return Err(PreActSkip::Other);
+        }
+    };
+    // Re-derive the verdict: the stored one may be stale.
+    let verdict = classify(ruleset, &snapshot);
+    if verdict.action != expected_action
+        || verdict.tier != record.tier
+        || verdict.rule.as_deref() != record.matched_rule.as_deref()
+    {
+        eprintln!(
+            "warning: stored verdict for {} on {instance_alias} no longer matches the ruleset; skipping",
+            record.reference
+        );
+        return Err(PreActSkip::Other);
+    }
+    let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
+    Ok(PreAct {
+        snapshot,
+        reference,
+        verdict,
+        fingerprint,
+    })
+}
+
+/// Which warning words the binding re-check uses: the first
+/// check's plain words, or the re-read-before-the-write words.
+pub enum RecheckContext {
+    /// The first check, before the arm acts.
+    First,
+    /// The re-read immediately before the write.
+    BeforeWrite,
+}
+
+/// The outcome of the binding re-check: the recorded binding
+/// (borrowed from the record) and the freshly re-read pull
+/// request.
+pub struct OpenBinding<'a> {
+    /// The recorded binding the fresh read matched.
+    pub binding: &'a ReviewBinding,
+    /// The freshly re-read pull request: Open, with the exact
+    /// recorded binding.
+    pub fresh: PullRequest,
+}
+
+/// The live binding and status re-check, right before acting
+/// (M8): the pull request is re-read and its fresh binding
+/// compared with the recorded one — a head or base change or a
+/// close between classify and act produces a stale verdict, so
+/// anything but Open with the exact recorded binding fails
+/// closed and the item is skipped. No binding recorded: nothing
+/// to re-check against — fail closed, never act unpinned. The
+/// four arms shared this block; the follow-up arm calls it twice
+/// (first check and re-read before the write), with `context`
+/// selecting the warning words.
+pub fn recheck_open_binding<'a>(
+    source: &dyn PullRequestSource,
+    record: &'a ReviewRecord,
+    reference: &PullRequestRef,
+    instance_alias: &str,
+    context: RecheckContext,
+) -> Result<OpenBinding<'a>, PreActSkip> {
+    let (when, since) = match context {
+        RecheckContext::First => ("", "since classification"),
+        RecheckContext::BeforeWrite => (" before the write", "since the first read"),
+    };
+    let Some(stored_binding) = &record.binding else {
+        eprintln!(
+            "warning: no binding recorded for {} on {instance_alias}; skipping (cannot re-check before acting)",
+            record.reference
+        );
+        return Err(PreActSkip::Other);
+    };
+    let fresh = match source.show(reference) {
+        Ok(pr) => pr,
+        Err(e) => {
+            eprintln!(
+                "warning: cannot re-read {} on {instance_alias}{when}: {e}; skipping (never act unverified)",
+                record.reference
+            );
+            return Err(PreActSkip::Other);
+        }
+    };
+    if fresh.status != PullRequestStatus::Open {
+        eprintln!(
+            "warning: {} on {instance_alias} is no longer open ({}); skipping{when}",
+            record.reference,
+            fresh.status.as_str()
+        );
+        return Err(PreActSkip::Other);
+    }
+    if binding_of(&fresh) != *stored_binding {
+        eprintln!(
+            "warning: binding for {} on {instance_alias} changed {since}; skipping{when}",
+            record.reference
+        );
+        return Err(PreActSkip::Other);
+    }
+    Ok(OpenBinding {
+        binding: stored_binding,
+        fresh,
+    })
+}
+
+/// Select the approval authorizing a follow-up write from a fresh
+/// read (M8): the freshest non-self approval whose timestamp binds
+/// to the running grace. With `fallback`, a stale first approval
+/// stands in so the staleness warning below can name it — the
+/// first check waits on a stale approval with its reason, while
+/// the re-read before the write accepts only a fresh one.
+pub fn select_approval_for_write<'a>(
+    review: &'a ReviewSignal,
+    asked: &str,
+    grace_seed: Option<u64>,
+    now: u64,
+    fallback: bool,
+) -> Option<&'a ReviewEntry> {
+    let fresh = select_fresh_approval(review, asked, grace_seed, now);
+    if fallback {
+        fresh.or(non_self_approvals(review, asked).first().copied())
+    } else {
+        fresh
+    }
+}
+
 /// The reviewer string an outstanding ask must carry for the
 /// acting identity to hold it: geectl reads an OBS review's
 /// asked-of target as `user <login>` (see
@@ -10605,75 +10831,19 @@ pub fn comment_on(
     };
     let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
-        // A record still in its self-filed cooldown is never
-        // acted on: the cooldown is a timer before the reviewer
-        // acts, and the actionable list excludes it. Records
-        // already actioned re-scan regardless: the cooldown
-        // expired before they were acted on (or a hotfix
-        // bypassed it), and their skip/adopt accounting is
-        // re-verification, not a new action.
-        if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
-            // An unreadable cooldown waits like a live one
-            // (fail-closed) — but say so loudly: the record waits
-            // forever on this value until an operator clears it.
-            if unreadable_wait(record.cooldown_until.as_deref()) {
-                warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
-            }
-            report.skipped_other += 1;
-            continue;
-        }
-        let Some(stored) = &record.signal_snapshot else {
-            report.skipped_other += 1;
-            continue;
-        };
-        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot parse stored signal snapshot for {} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
+        let pre = match pre_act_check(record, ruleset, "comment", freshness, now, instance_alias) {
+            Ok(pre) => pre,
+            Err(skip) => {
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        // A snapshot this run did not refresh is stale: skip it
-        // rather than acting on last run's signals after a
-        // failed refresh.
-        if let Some(token) = freshness {
-            if snapshot.freshness != token {
-                eprintln!(
-                    "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
-                    record.reference
-                );
-                report.skipped_not_refreshed += 1;
-                continue;
-            }
-        }
-        let reference: PullRequestRef = match record.reference.parse() {
-            Ok(reference) => reference,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot parse stored review ref {:?} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
-                continue;
-            }
-        };
-        // Re-derive the verdict: the stored one may be stale.
-        let verdict = classify(ruleset, &snapshot);
-        if verdict.action != "comment"
-            || verdict.tier != record.tier
-            || verdict.rule.as_deref() != record.matched_rule.as_deref()
-        {
-            eprintln!(
-                "warning: stored verdict for {} on {instance_alias} no longer matches the ruleset; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
+        let PreAct {
+            snapshot,
+            reference,
+            verdict,
+            fingerprint,
+        } = pre;
         let body = triage_comment_body(&snapshot, &verdict);
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
@@ -10683,53 +10853,23 @@ pub fn comment_on(
             report.skipped_other += 1;
             continue;
         }
-        let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
         if queue.action_recorded(instance_alias, &record.reference, "comment", &fingerprint) {
             report.skipped_unchanged += 1;
             continue;
         }
-        // Live binding and status re-check, right before acting:
-        // the pull request is re-read and its fresh binding
-        // compared with the recorded one — a head or base change
-        // or a close between classify and post produces a stale
-        // verdict, so anything but Open with the exact recorded
-        // binding fails closed and the item is skipped.
-        let Some(stored_binding) = &record.binding else {
-            eprintln!(
-                "warning: no binding recorded for {} on {instance_alias}; skipping (cannot re-check before acting)",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        };
-        let fresh = match source.show(&reference) {
-            Ok(pr) => pr,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot re-read {} on {instance_alias}: {e}; skipping (never act unverified)",
-                    record.reference
-                );
-                report.skipped_other += 1;
+        let OpenBinding { .. } = match recheck_open_binding(
+            source,
+            record,
+            &reference,
+            instance_alias,
+            RecheckContext::First,
+        ) {
+            Ok(open) => open,
+            Err(skip) => {
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        if fresh.status != PullRequestStatus::Open {
-            eprintln!(
-                "warning: {} on {instance_alias} is no longer open ({}); skipping",
-                record.reference,
-                fresh.status.as_str()
-            );
-            report.skipped_other += 1;
-            continue;
-        }
-        if binding_of(&fresh) != *stored_binding {
-            eprintln!(
-                "warning: binding for {} on {instance_alias} changed since classification; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
         let server_comments = match source.comments(&reference) {
             Ok(comments) => comments,
             Err(e) => {
@@ -11259,75 +11399,26 @@ pub fn request_changes_on(
     };
     let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
-        // A record still in its self-filed cooldown is never
-        // acted on: the cooldown is a timer before the reviewer
-        // acts, and the actionable list excludes it. Records
-        // already actioned re-scan regardless: the cooldown
-        // expired before they were acted on (or a hotfix
-        // bypassed it), and their skip/adopt accounting is
-        // re-verification, not a new action.
-        if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
-            // An unreadable cooldown waits like a live one
-            // (fail-closed) — but say so loudly: the record waits
-            // forever on this value until an operator clears it.
-            if unreadable_wait(record.cooldown_until.as_deref()) {
-                warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
-            }
-            report.skipped_other += 1;
-            continue;
-        }
-        let Some(stored) = &record.signal_snapshot else {
-            report.skipped_other += 1;
-            continue;
-        };
-        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot parse stored signal snapshot for {} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
+        let pre = match pre_act_check(
+            record,
+            ruleset,
+            "request-changes",
+            freshness,
+            now,
+            instance_alias,
+        ) {
+            Ok(pre) => pre,
+            Err(skip) => {
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        // A snapshot this run did not refresh is stale: skip it
-        // rather than acting on last run's signals after a
-        // failed refresh.
-        if let Some(token) = freshness {
-            if snapshot.freshness != token {
-                eprintln!(
-                    "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
-                    record.reference
-                );
-                report.skipped_not_refreshed += 1;
-                continue;
-            }
-        }
-        let reference: PullRequestRef = match record.reference.parse() {
-            Ok(reference) => reference,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot parse stored review ref {:?} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
-                continue;
-            }
-        };
-        // Re-derive the verdict: the stored one may be stale.
-        let verdict = classify(ruleset, &snapshot);
-        if verdict.action != "request-changes"
-            || verdict.tier != record.tier
-            || verdict.rule.as_deref() != record.matched_rule.as_deref()
-        {
-            eprintln!(
-                "warning: stored verdict for {} on {instance_alias} no longer matches the ruleset; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
+        let PreAct {
+            snapshot,
+            reference,
+            verdict,
+            fingerprint,
+        } = pre;
         let body = triage_comment_body(&snapshot, &verdict);
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
@@ -11337,7 +11428,6 @@ pub fn request_changes_on(
             report.skipped_other += 1;
             continue;
         }
-        let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
         if queue.action_recorded(
             instance_alias,
             &record.reference,
@@ -11347,47 +11437,22 @@ pub fn request_changes_on(
             report.skipped_unchanged += 1;
             continue;
         }
-        // No binding recorded: nothing to re-check against —
-        // fail closed, never act unpinned.
-        let Some(stored_binding) = &record.binding else {
-            eprintln!(
-                "warning: no binding recorded for {} on {instance_alias}; skipping (cannot re-check before acting)",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        };
-        // Binding re-check, right before acting: re-read the
-        // pull request and compare its fresh binding with the
-        // recorded one.
-        let fresh = match source.show(&reference) {
-            Ok(pr) => pr,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot re-read {} on {instance_alias}: {e}; skipping (never act unverified)",
-                    record.reference
-                );
-                report.skipped_other += 1;
+        let OpenBinding {
+            binding: stored_binding,
+            fresh,
+        } = match recheck_open_binding(
+            source,
+            record,
+            &reference,
+            instance_alias,
+            RecheckContext::First,
+        ) {
+            Ok(open) => open,
+            Err(skip) => {
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        if fresh.status != PullRequestStatus::Open {
-            eprintln!(
-                "warning: {} on {instance_alias} is no longer open ({}); skipping",
-                record.reference,
-                fresh.status.as_str()
-            );
-            report.skipped_other += 1;
-            continue;
-        }
-        if binding_of(&fresh) != *stored_binding {
-            eprintln!(
-                "warning: binding for {} on {instance_alias} changed since classification; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
         // The head the review would pin to: the Gitea head, or
         // the OBS binding's source revision (None when the
         // request carries no pinned rev).
@@ -12208,76 +12273,26 @@ pub fn accept_trivial_on(
     };
     let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
-        // A record still in its self-filed cooldown is never
-        // acted on: the cooldown is a timer before the reviewer
-        // acts, and the actionable list excludes it. Records
-        // already actioned re-scan regardless: the cooldown
-        // expired before they were acted on (or a hotfix
-        // bypassed it), and their skip/adopt accounting is
-        // re-verification, not a new action.
-        if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
-            // An unreadable cooldown waits like a live one
-            // (fail-closed) — but say so loudly: the record waits
-            // forever on this value until an operator clears it.
-            if unreadable_wait(record.cooldown_until.as_deref()) {
-                warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
-            }
-            report.skipped_other += 1;
-            continue;
-        }
-        let Some(stored) = &record.signal_snapshot else {
-            report.skipped_other += 1;
-            continue;
-        };
-        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot parse stored signal snapshot for {} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
+        let pre = match pre_act_check(
+            record,
+            ruleset,
+            "accept-trivial",
+            freshness,
+            now,
+            instance_alias,
+        ) {
+            Ok(pre) => pre,
+            Err(skip) => {
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        // A snapshot this run did not refresh is stale: skip it
-        // rather than acting on last run's signals after a
-        // failed refresh.
-        if let Some(token) = freshness {
-            if snapshot.freshness != token {
-                eprintln!(
-                    "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
-                    record.reference
-                );
-                report.skipped_not_refreshed += 1;
-                continue;
-            }
-        }
-        let reference: PullRequestRef = match record.reference.parse() {
-            Ok(reference) => reference,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot parse stored review ref {:?} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
-                continue;
-            }
-        };
-        // Re-derive the verdict: the stored one may be stale.
-        let verdict = classify(ruleset, &snapshot);
-        if verdict.action != "accept-trivial"
-            || verdict.tier != record.tier
-            || verdict.rule.as_deref() != record.matched_rule.as_deref()
-        {
-            eprintln!(
-                "warning: stored verdict for {} on {instance_alias} no longer matches the ruleset; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
-        let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
+        let PreAct {
+            snapshot,
+            reference,
+            verdict,
+            fingerprint,
+        } = pre;
         // The grace is seeded for the content fingerprint, not
         // the full one (see `content_fingerprint`): a review-only
         // change moves the full fingerprint but never the grace.
@@ -12318,48 +12333,19 @@ pub fn accept_trivial_on(
             report.skipped_unchanged += 1;
             continue;
         }
-        // Live binding and status re-check, right before acting:
-        // the pull request is re-read and its fresh binding
-        // compared with the recorded one — a head or base change
-        // or a close between classify and post produces a stale
-        // verdict, so anything but Open with the exact recorded
-        // binding fails closed and the item is skipped.
-        let Some(stored_binding) = &record.binding else {
-            eprintln!(
-                "warning: no binding recorded for {} on {instance_alias}; skipping (cannot re-check before acting)",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        };
-        let fresh = match source.show(&reference) {
-            Ok(pr) => pr,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot re-read {} on {instance_alias}: {e}; skipping (never act unverified)",
-                    record.reference
-                );
-                report.skipped_other += 1;
+        let OpenBinding { .. } = match recheck_open_binding(
+            source,
+            record,
+            &reference,
+            instance_alias,
+            RecheckContext::First,
+        ) {
+            Ok(open) => open,
+            Err(skip) => {
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        if fresh.status != PullRequestStatus::Open {
-            eprintln!(
-                "warning: {} on {instance_alias} is no longer open ({}); skipping",
-                record.reference,
-                fresh.status.as_str()
-            );
-            report.skipped_other += 1;
-            continue;
-        }
-        if binding_of(&fresh) != *stored_binding {
-            eprintln!(
-                "warning: binding for {} on {instance_alias} changed since classification; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
         // The grace tier is a read, not a guess. On Gitea no
         // maintainer read covers the arm, so the record is
         // escalated for a human instead of acted on.
@@ -12849,76 +12835,26 @@ pub fn follow_up_trivial_on(
         if now < grace_deadline {
             continue;
         }
-        // A record still in its self-filed cooldown is never
-        // acted on: the cooldown is a timer before the reviewer
-        // acts, and the actionable list excludes it. Records
-        // already actioned re-scan regardless: the cooldown
-        // expired before they were acted on (or a hotfix
-        // bypassed it), and their skip accounting is
-        // re-verification, not a new action.
-        if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
-            // An unreadable cooldown waits like a live one
-            // (fail-closed) — but say so loudly: the record waits
-            // forever on this value until an operator clears it.
-            if unreadable_wait(record.cooldown_until.as_deref()) {
-                warn_unreadable_wait(record, "cooldown_until", record.cooldown_until.as_deref());
-            }
-            report.skipped_other += 1;
-            continue;
-        }
-        let Some(stored) = &record.signal_snapshot else {
-            report.skipped_other += 1;
-            continue;
-        };
-        let snapshot: SignalSnapshot = match serde_json::from_value(stored.clone()) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot parse stored signal snapshot for {} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
+        let pre = match pre_act_check(
+            record,
+            ruleset,
+            "accept-trivial",
+            freshness,
+            now,
+            instance_alias,
+        ) {
+            Ok(pre) => pre,
+            Err(skip) => {
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        // A snapshot this run did not refresh is stale: skip it
-        // rather than acting on last run's signals after a
-        // failed refresh.
-        if let Some(token) = freshness {
-            if snapshot.freshness != token {
-                eprintln!(
-                    "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
-                    record.reference
-                );
-                report.skipped_not_refreshed += 1;
-                continue;
-            }
-        }
-        let reference: PullRequestRef = match record.reference.parse() {
-            Ok(reference) => reference,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot parse stored review ref {:?} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
-                continue;
-            }
-        };
-        // Re-derive the verdict: the stored one may be stale.
-        let verdict = classify(ruleset, &snapshot);
-        if verdict.action != "accept-trivial"
-            || verdict.tier != record.tier
-            || verdict.rule.as_deref() != record.matched_rule.as_deref()
-        {
-            eprintln!(
-                "warning: stored verdict for {} on {instance_alias} no longer matches the ruleset; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
-        let fingerprint = classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
+        let PreAct {
+            snapshot,
+            reference,
+            verdict,
+            fingerprint,
+        } = pre;
         // The grace comparison reads the content fingerprint, not
         // the full one: an approval arrival must not move it (see
         // `content_fingerprint`).
@@ -12973,42 +12909,22 @@ pub fn follow_up_trivial_on(
         // (the approval timestamp gates it below), and escalating
         // every during-grace move would contradict the
         // cancellation rule.
-        let Some(stored_binding) = &record.binding else {
-            eprintln!(
-                "warning: no binding recorded for {} on {instance_alias}; skipping (cannot re-check before acting)",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        };
-        let fresh = match source.show(&reference) {
-            Ok(pr) => pr,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot re-read {} on {instance_alias}: {e}; skipping (never act unverified)",
-                    record.reference
-                );
-                report.skipped_other += 1;
+        let OpenBinding {
+            binding: stored_binding,
+            fresh,
+        } = match recheck_open_binding(
+            source,
+            record,
+            &reference,
+            instance_alias,
+            RecheckContext::First,
+        ) {
+            Ok(open) => open,
+            Err(skip) => {
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        if fresh.status != PullRequestStatus::Open {
-            eprintln!(
-                "warning: {} on {instance_alias} is no longer open ({}); skipping",
-                record.reference,
-                fresh.status.as_str()
-            );
-            report.skipped_other += 1;
-            continue;
-        }
-        if binding_of(&fresh) != *stored_binding {
-            eprintln!(
-                "warning: binding for {} on {instance_alias} changed since classification; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
-        }
         // On Gitea the follow-up cannot run: the accept stage
         // escalates every Gitea record, so a Gitea record with
         // an expired grace needs a human, never a write.
@@ -13075,9 +12991,7 @@ pub fn follow_up_trivial_on(
             // waits forever for a re-approval nothing prompts. Fall back
             // to the first approved review so the staleness warning
             // below still names an approval.
-            let approved = non_self_approvals(&fresh_review, &asked);
-            select_fresh_approval(&fresh_review, &asked, grace_seed, now)
-                .or(approved.first().copied())
+            select_approval_for_write(&fresh_review, &asked, grace_seed, now, true)
         } else {
             None
         };
@@ -13265,40 +13179,25 @@ pub fn follow_up_trivial_on(
         // non-self approval, or the item waits — a mismatch skips
         // without recording an intent, so the next run re-checks
         // instead of escalating a record nothing wrote.
-        let fresh_again = match source.show(&reference) {
-            Ok(pr) => pr,
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot re-read {} on {instance_alias} before the write: {e}; skipping (never act unverified)",
-                    record.reference
-                );
+        let OpenBinding {
+            fresh: fresh_again, ..
+        } = match recheck_open_binding(
+            source,
+            record,
+            &reference,
+            instance_alias,
+            RecheckContext::BeforeWrite,
+        ) {
+            Ok(open) => open,
+            Err(skip) => {
                 queue.unlock_record(instance_alias, &record.reference, dry_run);
-                report.skipped_other += 1;
+                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
                 continue;
             }
         };
-        if fresh_again.status != PullRequestStatus::Open {
-            eprintln!(
-                "warning: {} on {instance_alias} is no longer open ({}); skipping before the write",
-                record.reference,
-                fresh_again.status.as_str()
-            );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.skipped_other += 1;
-            continue;
-        }
-        if binding_of(&fresh_again) != *stored_binding {
-            eprintln!(
-                "warning: binding for {} on {instance_alias} changed since the first read; skipping before the write",
-                record.reference
-            );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.skipped_other += 1;
-            continue;
-        }
         let fresh_review_again = review_state(&fresh_again);
         let approver_again = if fresh_review_again.state == "approved" {
-            select_fresh_approval(&fresh_review_again, &asked, grace_seed, now)
+            select_approval_for_write(&fresh_review_again, &asked, grace_seed, now, false)
         } else {
             None
         };
