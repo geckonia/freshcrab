@@ -245,8 +245,9 @@ pub struct SourceItem {
     /// What the item is.
     pub kind: ItemKind,
     /// The forge-native state spelling (`open`, `opened` on
-    /// GitLab, `merged`, …) or the Bugzilla status (`CONFIRMED`,
-    /// …).
+    /// GitLab, `merged`, …), the Bugzilla status (`CONFIRMED`,
+    /// …), or the Jira status category key (`new`,
+    /// `indeterminate`, `done`).
     pub status: String,
     /// Where the change goes to: `project/package` on OBS,
     /// `owner/repo` on Gitea, `product/component` on Bugzilla.
