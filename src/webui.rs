@@ -2425,6 +2425,31 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
     }
 
+    /// An ephemeral loopback port for the socket tests: bind :0
+    /// and read the port back. The probe listener is dropped
+    /// before the server re-binds, so another process can steal
+    /// the port in between (TOCTOU) — `spawn_ui_on_free_port`
+    /// retries on AddrInUse instead of failing the test.
+    fn ephemeral_port(bind: &str) -> u16 {
+        let ip: IpAddr = bind.parse().unwrap();
+        let listener = TcpListener::bind(SocketAddr::new(ip, 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// Spawn the dashboard on a free loopback port, retrying
+    /// when the probed port is stolen before the bind.
+    fn spawn_ui_on_free_port(state: Arc<UiState>, bind: &str) -> (JoinHandle<()>, u16) {
+        for _ in 0..16 {
+            let port = ephemeral_port(bind);
+            match spawn_ui_server(Arc::clone(&state), bind, port, Config::default()) {
+                Ok(handle) => return (handle, port),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("spawn_ui_server failed: {e}"),
+            }
+        }
+        panic!("could not bind a free loopback port after 16 attempts");
+    }
+
     #[test]
     fn server_serves_the_dashboard_over_loopback() {
         // The one test that binds a port: it pins the socket path
@@ -2446,12 +2471,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
         });
-        let port = {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let _server =
-            spawn_ui_server(Arc::clone(&state), "127.0.0.1", port, Config::default()).unwrap();
+        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -2509,11 +2529,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
         });
-        let port = {
-            let listener = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let _server = spawn_ui_server(Arc::clone(&state), "::1", port, Config::default()).unwrap();
+        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "::1");
         let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -2553,12 +2569,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
         });
-        let port = {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let _server =
-            spawn_ui_server(Arc::clone(&state), "127.0.0.1", port, Config::default()).unwrap();
+        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
         let request = |raw: &[u8]| -> String {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream
