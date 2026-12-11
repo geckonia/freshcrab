@@ -5650,6 +5650,35 @@ pub struct SignalInstanceReport {
 /// every snapshot this read returns carries it, including unknown
 /// ones, so classification can tell a snapshot this run read from
 /// one an earlier run left behind.
+/// The maintainer logins for a package's roles, groups expanded
+/// to their members by the shared query (`expand_maintainer_logins`,
+/// the same expansion `user_maintains_package` runs): a
+/// group-member author is a maintainer here, not unknown. None on
+/// a failed group read, the reason joining the read errors —
+/// membership can only be proven, never disproven, so a failed
+/// expansion reads unknown, never "not a maintainer". The group
+/// list is read here per call.
+fn maintainer_logins(
+    source: &dyn PullRequestSource,
+    roles: Vec<NamedRole>,
+    read_errors: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let groups: BTreeSet<String> = match source.group_list() {
+        Ok(groups) => groups.into_iter().collect(),
+        Err(e) => {
+            read_errors.push(format!("group list: {e}"));
+            return None;
+        }
+    };
+    match expand_maintainer_logins(roles, &groups, |group| source.group_members(group)) {
+        Ok(logins) => Some(logins),
+        Err(e) => {
+            read_errors.push(format!("maintainer group expansion: {e}"));
+            None
+        }
+    }
+}
+
 pub fn read_signals(
     source: &dyn PullRequestSource,
     record: &ReviewRecord,
@@ -5775,23 +5804,33 @@ pub fn read_signals(
         .any(|f| f.matches(&reference, &record.instance_url));
     // The author maintains the target package when their login is
     // among its maintainers (OBS arm, via geectl's
-    // `ObsClient::maintainers`). Membership can only be proven,
+    // `ObsClient::maintainers`), groups expanded to their members
+    // by the shared query (`maintainer_logins`, the same expansion
+    // `user_maintains_package` runs): a group-member author reads
+    // as a maintainer here too. Membership can only be proven,
     // never disproven: the list flattens persons and groups with
-    // no discriminator, so a group-member author who matches no
-    // name reads as unknown, not as a non-maintainer. An empty
-    // list proves no maintainer in the package/project ancestry
-    // the owner search walks. Gitea has no such read here.
+    // no discriminator, so an author matching no expanded login
+    // reads as unknown, not as a non-maintainer. An empty list
+    // proves no maintainer in the package/project ancestry the
+    // owner search walks. Gitea has no such read here.
     let is_package_maintainer = match record.backend.as_str() {
         "obs" => match split_repository(ForgeKind::Obs, &pr.target.repository) {
             Some((target_project, target_package)) => {
                 match source.maintainers(target_project, target_package) {
                     Ok(maintainers) => {
-                        if maintainers.iter().any(|m| m.name == pr.author) {
-                            Some(true)
-                        } else if maintainers.is_empty() {
+                        if maintainers.is_empty() {
                             Some(false)
                         } else {
-                            None
+                            match maintainer_logins(source, maintainers, &mut read_errors) {
+                                Some(logins) => {
+                                    if logins.iter().any(|login| login == &pr.author) {
+                                        Some(true)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => None,
+                            }
                         }
                     }
                     Err(e) => {
@@ -22231,6 +22270,37 @@ mod tests {
             .read_errors
             .iter()
             .any(|e| e.starts_with("maintainers: ")));
+        // A group-member author reads as a maintainer: the group
+        // grant expands to its members, like discovery proves.
+        let group_member = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("team")]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members("team", Ok(vec!["someone".to_string()]));
+        let snapshot = read_signals(&group_member, &record, &test_config(), &[], "test-token");
+        assert_eq!(snapshot.author.is_package_maintainer, Some(true));
+        // A failed group expansion is unknown, never a false claim.
+        let expansion_failed = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("team")]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members("team", Err(err(ErrorKind::ServerError, "boom")));
+        let snapshot = read_signals(
+            &expansion_failed,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+        );
+        assert_eq!(snapshot.author.is_package_maintainer, None);
+        assert!(snapshot
+            .read_errors
+            .iter()
+            .any(|e| e.starts_with("maintainer group expansion: ")));
     }
 
     #[test]
