@@ -35,7 +35,7 @@ use crate::http::map_obs_credentials_error;
 use crate::notify::strip_newlines;
 use crate::observer::Observer;
 use crate::queue::{
-    now_iso, now_unix, DedupChecks, Queue, QueueEntry, ReviewerDiscoveryBucketItem,
+    now_iso, now_unix, DedupChecks, Queue, QueueEntry, ReclaimSummary, ReviewerDiscoveryBucketItem,
     ReviewerDiscoveryInstance, ReviewerDiscoveryRecord, SubmissionBaseline,
 };
 use crate::review_queue::{
@@ -44,7 +44,7 @@ use crate::review_queue::{
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
     post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
     review_stage_ready, route_hotfix_fix_work, ActionBudget, Instance, InstanceScan,
-    PullRequestSource, ReviewActionKind, ReviewStage,
+    PullRequestSource, ReviewActionKind, ReviewQueue, ReviewStage,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -412,6 +412,67 @@ fn maintenance_gitea_client<'a>(
     select_maintenance_gitea_client(&scan, geectl_http, pool_host)
 }
 
+/// Reclaim stale locks and escalate content-silence once per
+/// pipeline run, for both stores: the updater queue and the review
+/// records. The one reclaim pass (M1): the dispatcher and the
+/// four review arms used to run this prologue themselves — the
+/// arms re-ran it per instance per cycle, after the first arm
+/// had already reclaimed everything — so the pass runs here,
+/// before the acting stages and before the dispatcher's
+/// `in_progress` reset, and the arms consume it instead of
+/// re-running it. The per-store filter and exemption differences
+/// stay in the two store methods (`Queue::reclaim_stale` filters
+/// `in_progress`/`pending` with the build-step exemption;
+/// `ReviewQueue::reclaim_stale_records` filters non-terminal
+/// records and parks under the reclaim fingerprint): the pass is
+/// the one driver over both halves, not a second implementation
+/// of either. The review half saves like the startup reclaim
+/// did, so the pass's mutations persist even when every stage is
+/// skipped. The daemon's cycle runs this pipeline once per
+/// cycle, and the one-shot path runs the same pipeline, so one
+/// pass covers both.
+pub(crate) fn reclaim_for_cycle(
+    queue: &mut Queue,
+    now: u64,
+    dry_run: &DryRun,
+) -> Result<ReclaimSummary, String> {
+    let queue_report = queue
+        .reclaim_stale(now, dry_run)
+        .map_err(|e| format!("reclaim failed: {e}"))?;
+    let queue_silence = queue
+        .escalate_content_silence(now, dry_run)
+        .map_err(|e| format!("reclaim failed: {e}"))?;
+    let (review_report, review_silence) = {
+        let mut review = ReviewQueue::new(queue);
+        let report = review.reclaim_stale_records(now, dry_run);
+        let silence = review.escalate_content_silence_records(now, dry_run);
+        // The reclaim may have queued escalation notifications
+        // (see `reclaim_stale_records`): flush them after the
+        // save lands, like every pipeline stage — a save that
+        // succeeded must send what it recorded, and a save that
+        // failed must drop the pending events instead of leaving
+        // them to be sent for state that never landed.
+        match review.save(dry_run) {
+            Ok(()) => {
+                review.notifier().flush(dry_run);
+                (report, silence)
+            }
+            Err(e) => {
+                review.notifier().discard_pending();
+                return Err(format!("reclaim failed: {}", e.0));
+            }
+        }
+    };
+    Ok(ReclaimSummary {
+        queue_requeued: queue_report.requeued,
+        queue_parked: queue_report.parked,
+        review_requeued: review_report.requeued,
+        review_parked: review_report.parked,
+        queue_content_silence: queue_silence,
+        review_content_silence: review_silence,
+    })
+}
+
 /// Run one full pipeline pass over `queue` with `config`.
 ///
 /// The clients (`geectl_http`, `obs`, `factory`, `watcher`) are
@@ -427,6 +488,7 @@ fn maintenance_gitea_client<'a>(
 /// and `report_only` suppresses the acting stages (no comments
 /// posted, no changes requested) as well as the dispatcher (no
 /// submit requests filed).
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
@@ -992,6 +1054,46 @@ pub fn run_pipeline_once(
         Err(e) => {
             eprintln!("review queue handoff report failed: {e}");
         }
+    }
+
+    // Lock recovery, once per pipeline run: stale locks in both
+    // stores are reclaimed here, before the acting stages and
+    // before the dispatcher's `in_progress` reset — the four
+    // review arms used to run this prologue per instance, and the
+    // dispatcher ran its own copy, so the first arm had already
+    // reclaimed everything the rest re-scanned for. The daemon's
+    // cycle runs this pipeline once per cycle, and the one-shot
+    // path runs the same pipeline, so one pass covers both. A
+    // reclaim failure is fatal: the run must not act on locks
+    // nobody holds.
+    let reclaim = reclaim_for_cycle(queue, now, dry_run)?;
+    if dry_run.live() && (reclaim.queue_requeued > 0 || reclaim.queue_parked > 0) {
+        eprintln!(
+            "reclaimed {} stale locks ({} requeued, {} parked with unreconciled intent)",
+            reclaim.queue_requeued + reclaim.queue_parked,
+            reclaim.queue_requeued,
+            reclaim.queue_parked
+        );
+    }
+    if dry_run.live() && reclaim.queue_content_silence > 0 {
+        eprintln!(
+            "escalated {} locks with content unchanged for the reclaim window while heartbeating",
+            reclaim.queue_content_silence
+        );
+    }
+    if dry_run.live() && (reclaim.review_requeued > 0 || reclaim.review_parked > 0) {
+        eprintln!(
+            "reclaimed {} stale record locks ({} requeued, {} parked with unreconciled intent)",
+            reclaim.review_requeued + reclaim.review_parked,
+            reclaim.review_requeued,
+            reclaim.review_parked
+        );
+    }
+    if dry_run.live() && reclaim.review_content_silence > 0 {
+        eprintln!(
+            "escalated {} record locks with content unchanged for the reclaim window while heartbeating",
+            reclaim.review_content_silence
+        );
     }
 
     // The review queue posts triage comments (step 5,

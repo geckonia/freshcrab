@@ -3215,8 +3215,9 @@ impl<'a> ReviewQueue<'a> {
     /// at the build step escalates like any other — the
     /// exemption is updater-only (see
     /// `ItemLock::content_silent_updater`). Runs alongside
-    /// `reclaim_stale_records` at each arm. In dry-run nothing
-    /// moves and the count is zero.
+    /// `reclaim_stale_records` in the pipeline reclaim pass
+    /// (`reclaim_for_cycle`). In dry-run nothing moves and the
+    /// count is zero.
     pub fn escalate_content_silence_records(&mut self, now: u64, dry_run: &DryRun) -> usize {
         let silent: Vec<(String, String, String, String, Option<String>)> = self
             .records
@@ -10489,8 +10490,8 @@ fn post_comments_with_scan(
 /// and releases it once the outcome is recorded, mirroring the
 /// dispatcher's queue-item locking: a record locked by another
 /// executor is skipped, never stolen. Stale record locks are
-/// reclaimed at the start of the arm, like the dispatcher's
-/// per-run reclaim.
+/// reclaimed once per pipeline run, before the stages
+/// (`reclaim_for_cycle`).
 //
 // The arm drivers take their inputs flat, like the other drivers
 // here; the budget and the freshness token push this one past
@@ -10514,28 +10515,6 @@ pub fn comment_on(
         backend: backend.as_str().to_string(),
         ..CommentInstanceReport::default()
     };
-    // Lock recovery, like the dispatcher's per-run reclaim: locks
-    // a crashed run left behind are reclaimed (requeued, or parked
-    // when they carry an unreconciled action intent) before the arm
-    // acts, so a stale lock never pins a record past a restart.
-    let reclaimed = queue.reclaim_stale_records(now, dry_run);
-    if dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
-        eprintln!(
-            "reclaimed {} stale record locks ({} requeued, {} parked with unreconciled intent)",
-            reclaimed.requeued + reclaimed.parked,
-            reclaimed.requeued,
-            reclaimed.parked
-        );
-    }
-    // Content silence, like reclaim, runs before the arm acts: a
-    // lock heartbeating with frozen content escalates for human
-    // judgment (see `ReviewQueue::escalate_content_silence_records`).
-    let silenced = queue.escalate_content_silence_records(now, dry_run);
-    if dry_run.live() && silenced > 0 {
-        eprintln!(
-            "escalated {silenced} record locks with content unchanged for the reclaim window while heartbeating"
-        );
-    }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
@@ -11201,8 +11180,8 @@ fn request_changes_with_scan(
 /// and releases it once the outcome is recorded, mirroring the
 /// dispatcher's queue-item locking: a record locked by another
 /// executor is skipped, never stolen. Stale record locks are
-/// reclaimed at the start of the arm, like the dispatcher's
-/// per-run reclaim.
+/// reclaimed once per pipeline run, before the stages
+/// (`reclaim_for_cycle`).
 //
 // The arm drivers take their inputs flat, like the other drivers
 // here; the budget and the freshness token push this one past
@@ -11226,28 +11205,6 @@ pub fn request_changes_on(
         backend: backend.as_str().to_string(),
         ..RequestChangesInstanceReport::default()
     };
-    // Lock recovery, like the dispatcher's per-run reclaim: locks
-    // a crashed run left behind are reclaimed (requeued, or parked
-    // when they carry an unreconciled action intent) before the arm
-    // acts, so a stale lock never pins a record past a restart.
-    let reclaimed = queue.reclaim_stale_records(now, dry_run);
-    if dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
-        eprintln!(
-            "reclaimed {} stale record locks ({} requeued, {} parked with unreconciled intent)",
-            reclaimed.requeued + reclaimed.parked,
-            reclaimed.requeued,
-            reclaimed.parked
-        );
-    }
-    // Content silence, like reclaim, runs before the arm acts: a
-    // lock heartbeating with frozen content escalates for human
-    // judgment (see `ReviewQueue::escalate_content_silence_records`).
-    let silenced = queue.escalate_content_silence_records(now, dry_run);
-    if dry_run.live() && silenced > 0 {
-        eprintln!(
-            "escalated {silenced} record locks with content unchanged for the reclaim window while heartbeating"
-        );
-    }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
@@ -12197,8 +12154,8 @@ fn select_fresh_approval<'a>(
 /// `reviewer`) and releases it once the outcome is recorded,
 /// mirroring the dispatcher's queue-item locking: a record
 /// locked by another executor is skipped, never stolen. Stale
-/// record locks are reclaimed at the start of the arm, like the
-/// dispatcher's per-run reclaim. A snapshot this run did not
+/// record locks are reclaimed once per pipeline run, before
+/// the stages (`reclaim_for_cycle`). A snapshot this run did not
 /// refresh is stale: the acting stage skips it, like
 /// classification does, so a refresh outage for an instance
 /// never leaves last run's signals driving an action. The stage
@@ -12233,28 +12190,6 @@ pub fn accept_trivial_on(
         backend: backend.as_str().to_string(),
         ..AcceptInstanceReport::default()
     };
-    // Lock recovery, like the dispatcher's per-run reclaim: locks
-    // a crashed run left behind are reclaimed (requeued, or parked
-    // when they carry an unreconciled action intent) before the arm
-    // acts, so a stale lock never pins a record past a restart.
-    let reclaimed = queue.reclaim_stale_records(now, dry_run);
-    if dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
-        eprintln!(
-            "reclaimed {} stale record locks ({} requeued, {} parked with unreconciled intent)",
-            reclaimed.requeued + reclaimed.parked,
-            reclaimed.requeued,
-            reclaimed.parked
-        );
-    }
-    // Content silence, like reclaim, runs before the arm acts: a
-    // lock heartbeating with frozen content escalates for human
-    // judgment (see `ReviewQueue::escalate_content_silence_records`).
-    let silenced = queue.escalate_content_silence_records(now, dry_run);
-    if dry_run.live() && silenced > 0 {
-        eprintln!(
-            "escalated {silenced} record locks with content unchanged for the reclaim window while heartbeating"
-        );
-    }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
@@ -12862,8 +12797,9 @@ fn act_follow_up_with_scan(
 /// act (`lock_record`, executor `reviewer`) and releases it once
 /// the outcome is recorded, mirroring the dispatcher's queue-item
 /// locking: a record locked by another executor is skipped, never
-/// stolen. Stale record locks are reclaimed at the start of the arm,
-/// like the dispatcher's per-run reclaim. A snapshot this run did
+/// stolen. Stale record locks are reclaimed once per pipeline
+/// run, before the stages (`reclaim_for_cycle`). A snapshot this
+/// run did
 /// not refresh is stale: the acting stage skips it, like
 /// classification does, so a refresh outage for an instance never
 /// leaves last run's signals driving an action. The stage dispatches
@@ -12900,28 +12836,6 @@ pub fn follow_up_trivial_on(
         backend: backend.as_str().to_string(),
         ..FollowUpInstanceReport::default()
     };
-    // Lock recovery, like the dispatcher's per-run reclaim: locks
-    // a crashed run left behind are reclaimed (requeued, or parked
-    // when they carry an unreconciled action intent) before the arm
-    // acts, so a stale lock never pins a record past a restart.
-    let reclaimed = queue.reclaim_stale_records(now, dry_run);
-    if dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
-        eprintln!(
-            "reclaimed {} stale record locks ({} requeued, {} parked with unreconciled intent)",
-            reclaimed.requeued + reclaimed.parked,
-            reclaimed.requeued,
-            reclaimed.parked
-        );
-    }
-    // Content silence, like reclaim, runs before the arm acts: a
-    // lock heartbeating with frozen content escalates for human
-    // judgment (see `ReviewQueue::escalate_content_silence_records`).
-    let silenced = queue.escalate_content_silence_records(now, dry_run);
-    if dry_run.live() && silenced > 0 {
-        eprintln!(
-            "escalated {silenced} record locks with content unchanged for the reclaim window while heartbeating"
-        );
-    }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
@@ -25623,7 +25537,6 @@ mod tests {
         // per stage even with no canary to verify. The identity
         // now resolves lazily, inside the pass.
         let path = tmp_path("canary-joined-no-whoami");
-        let live_run = live();
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![]);
         let config = test_config();
@@ -28453,7 +28366,7 @@ mod tests {
     }
 
     #[test]
-    fn comment_on_reclaims_a_stale_lock_then_posts() {
+    fn comment_on_posts_after_pipeline_reclaim_of_stale_lock() {
         let path = tmp_path("comment-lock-stale");
         let live_run = live();
         comment_queue(&path);
@@ -28463,10 +28376,17 @@ mod tests {
         let mut queue = ReviewQueue::new(&mut store);
         // A lock taken at 100 with no progress is stale by 5000
         // (held over an hour, no progress for over half an hour):
-        // the arm reclaims it, then acts on the record.
+        // the pipeline reclaim drops it before the stages, then
+        // the arm acts on the record.
         assert!(queue
             .lock_record("default", "obs:123", "other", 100, &live_run)
             .unwrap());
+        // The reclaim runs in the pipeline before the stages (see
+        // `reclaim_for_cycle`): the stale lock is dropped there,
+        // so the arm can take the record.
+        drop(queue);
+        crate::pipeline::reclaim_for_cycle(&mut store, 5000, &live_run).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -31629,7 +31549,7 @@ mod tests {
     }
 
     #[test]
-    fn follow_up_trivial_on_escalates_a_record_with_a_persisted_follow_up_intent() {
+    fn pipeline_reclaim_parks_a_record_with_a_persisted_follow_up_intent() {
         // The previous run crashed between the commit and the
         // save: the intent it recorded before writing is still
         // on the record, so the next run parks the record instead
@@ -31655,6 +31575,13 @@ mod tests {
         let source = FakeSource::new(vec![]);
         let http = FakeHttpClient::new();
         let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // The reclaim runs in the pipeline before the stages (see
+        // `reclaim_for_cycle`): the stale lock with its persisted
+        // intent parks the record there, so the arm never writes
+        // the follow-up twice.
+        drop(queue);
+        crate::pipeline::reclaim_for_cycle(&mut store, 1000 + 3600, &live_run).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = follow_up_trivial_on(
             &source,

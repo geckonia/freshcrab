@@ -516,6 +516,29 @@ pub struct ReclaimReport {
     pub parked: usize,
 }
 
+/// What one reclaim pass did, across both stores: the updater
+/// queue and the review records. The startup reclaim and the
+/// per-cycle reclaim are the same pass (`reclaim_for_cycle` in
+/// `pipeline.rs`), so the one summary covers both callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReclaimSummary {
+    /// Queue entries requeued (their lock dropped).
+    pub queue_requeued: usize,
+    /// Queue entries parked (reclaimed with an unreconciled
+    /// action intent — escalated, never auto-retried).
+    pub queue_parked: usize,
+    /// Review records requeued.
+    pub review_requeued: usize,
+    /// Review records parked.
+    pub review_parked: usize,
+    /// Queue entries escalated for content silence (alive but
+    /// not advancing for the reclaim window — escalated for
+    /// human judgment, never auto-retried).
+    pub queue_content_silence: usize,
+    /// Review records escalated for content silence.
+    pub review_content_silence: usize,
+}
+
 /// The handoff caps: a handoff record is a summary, never a
 /// transcript — the tried list keeps the last actions, and the
 /// free-text fields are capped so one record cannot bloat the queue
@@ -3606,10 +3629,10 @@ impl Queue {
     /// the long-build rule). A lock waiting on the build step is
     /// never content-silent (see `ItemLock::content_silent_updater`), so
     /// a healthy build longer than the window never escalates.
-    /// Runs alongside `reclaim_stale` in
-    /// the daemon cycle, before the `in_progress` reset (see
-    /// `Dispatcher::dispatch`): the reset drops locks, so
-    /// escalating after it would see nothing. Only `in_progress`
+    /// Runs alongside `reclaim_stale` in the pipeline reclaim
+    /// pass (`reclaim_for_cycle` in `pipeline.rs`), before the
+    /// `in_progress` reset: the reset drops locks, so escalating
+    /// after it would see nothing. Only `in_progress`
     /// and `pending` entries carry locks; a stale lock is not
     /// content-silent (reclaim owns it). Returns the escalated
     /// count; in dry-run nothing moves and the count is zero.
