@@ -10409,10 +10409,10 @@ pub fn comment_on(
     });
     // The canary gate is checked before the acting identity is
     // resolved: when the arm has no targets and the kind's
-    // canary is not outstanding, the Gitea `whoami` is a wasted
+    // canary is not pending, the Gitea `whoami` is a wasted
     // server call per arm — and `verify_canary` would return
     // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_outstanding(ReviewActionKind::Comment, queue) {
+    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::Comment, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -11068,10 +11068,10 @@ pub fn request_changes_on(
     });
     // The canary gate is checked before the acting identity is
     // resolved: when the arm has no targets and the kind's
-    // canary is not outstanding, the Gitea `whoami` is a wasted
+    // canary is not pending, the Gitea `whoami` is a wasted
     // server call per arm — and `verify_canary` would return
     // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_outstanding(ReviewActionKind::RequestChanges, queue) {
+    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::RequestChanges, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -11956,10 +11956,10 @@ pub fn accept_trivial_on(
     });
     // The canary gate is checked before the acting identity is
     // resolved: when the arm has no targets and the kind's
-    // canary is not outstanding, the Gitea `whoami` is a wasted
+    // canary is not pending, the Gitea `whoami` is a wasted
     // server call per arm — and `verify_canary` would return
     // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_outstanding(ReviewActionKind::Comment, queue) {
+    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::Comment, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -12638,10 +12638,10 @@ pub fn follow_up_trivial_on(
     });
     // The canary gate is checked before the acting identity is
     // resolved: when the arm has no targets and the kind's
-    // canary is not outstanding, the Gitea `whoami` is a wasted
+    // canary is not pending, the Gitea `whoami` is a wasted
     // server call per arm — and `verify_canary` would return
     // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_outstanding(ReviewActionKind::FollowUp, queue) {
+    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::FollowUp, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -25155,6 +25155,62 @@ mod tests {
             None,
         );
         assert_eq!(source.whoami_calls(), 1);
+        assert_eq!(report.posted, 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_skips_whoami_when_canary_verified_without_targets() {
+        // A verified canary is outstanding but no longer pending:
+        // the re-read already ran this run, so the arm resolves
+        // no acting identity when it has no targets.
+        let path = tmp_path("comment-verified-canary-no-whoami");
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let config = test_config();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let record = ReviewRecord::new(
+            "owner/repo#1",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            None,
+        );
+        queue.upsert(record);
+        for i in 0..3 {
+            assert!(queue.record_action(
+                "default",
+                "owner/repo#1",
+                "comment",
+                &format!("c{i}"),
+                "fp"
+            ));
+        }
+        let mut record = queue.find("default", "owner/repo#1").unwrap().clone();
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let budget = ActionBudget::from_config(&config);
+        budget.set_canary_verified(ReviewActionKind::Comment, "default", "gitea", true);
+        assert!(budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &budget,
+            None,
+        );
+        assert_eq!(source.whoami_calls(), 0);
         assert_eq!(report.posted, 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
