@@ -5287,6 +5287,58 @@ impl ArmSummary<SignalInstanceReport> for SignalReport {
     }
 }
 
+/// Generate the `ArmReport` and `ArmSummary` impls for one review
+/// stage: the per-arm `failed`/`set_url` pair and the summary's
+/// `set_unscannable`/`push_instance` pair are identical for every
+/// stage, and `accumulate` sums the listed counters — the same
+/// names on both sides — plus the one renamed counter, the
+/// summary's `skipped` from the instance's `skipped_other`. The
+/// four stages used to repeat both impls with only the type names
+/// and the counter list varying. The field list is the
+/// accumulation: a counter added to an instance report belongs
+/// here, or the summary silently under-counts it.
+macro_rules! review_stage_reports {
+    ($summary:ident, $instance:ident, $($field:ident),* $(,)?) => {
+        impl ArmReport for $instance {
+            fn failed(
+                alias: String,
+                url: String,
+                backend: String,
+                error: String,
+                skipped: bool,
+            ) -> Self {
+                $instance {
+                    alias,
+                    url,
+                    backend,
+                    error: Some(error),
+                    skipped,
+                    ..$instance::default()
+                }
+            }
+
+            fn set_url(&mut self, url: String) {
+                self.url = url;
+            }
+        }
+
+        impl ArmSummary<$instance> for $summary {
+            fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
+                self.unscannable = unscannable;
+            }
+
+            fn push_instance(&mut self, report: $instance) {
+                self.instances.push(report);
+            }
+
+            fn accumulate(&mut self, report: &$instance) {
+                $(self.$field += report.$field;)*
+                self.skipped += report.skipped_other;
+            }
+        }
+    };
+}
+
 /// The per-arm clients for one instance (issue #40): the OBS
 /// and Gitea clients from whatever arms have credentials,
 /// mirroring `run_arms`. An arm without credentials yields None —
@@ -10500,44 +10552,18 @@ pub struct CommentInstanceReport {
     pub skipped: bool,
 }
 
-impl ArmReport for CommentInstanceReport {
-    fn failed(alias: String, url: String, backend: String, error: String, skipped: bool) -> Self {
-        CommentInstanceReport {
-            alias,
-            url,
-            backend,
-            error: Some(error),
-            skipped,
-            ..CommentInstanceReport::default()
-        }
-    }
-
-    fn set_url(&mut self, url: String) {
-        self.url = url;
-    }
-}
-
-impl ArmSummary<CommentInstanceReport> for CommentReport {
-    fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
-        self.unscannable = unscannable;
-    }
-
-    fn push_instance(&mut self, report: CommentInstanceReport) {
-        self.instances.push(report);
-    }
-
-    fn accumulate(&mut self, report: &CommentInstanceReport) {
-        self.posted += report.posted;
-        self.skipped_unchanged += report.skipped_unchanged;
-        self.skipped_adopted += report.skipped_adopted;
-        self.skipped_not_refreshed += report.skipped_not_refreshed;
-        self.planned += report.planned;
-        self.skipped += report.skipped_other;
-        self.failed += report.failed;
-        self.cap_stopped += report.cap_stopped;
-        self.canary_stopped += report.canary_stopped;
-    }
-}
+review_stage_reports!(
+    CommentReport,
+    CommentInstanceReport,
+    posted,
+    skipped_unchanged,
+    skipped_adopted,
+    skipped_not_refreshed,
+    planned,
+    failed,
+    cap_stopped,
+    canary_stopped,
+);
 
 /// The outcome of the trivial-fix grace stage (step 7, accept
 /// stage) over all instances.
@@ -10616,46 +10642,20 @@ pub struct AcceptInstanceReport {
     pub skipped: bool,
 }
 
-impl ArmReport for AcceptInstanceReport {
-    fn failed(alias: String, url: String, backend: String, error: String, skipped: bool) -> Self {
-        AcceptInstanceReport {
-            alias,
-            url,
-            backend,
-            error: Some(error),
-            skipped,
-            ..AcceptInstanceReport::default()
-        }
-    }
-
-    fn set_url(&mut self, url: String) {
-        self.url = url;
-    }
-}
-
-impl ArmSummary<AcceptInstanceReport> for AcceptReport {
-    fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
-        self.unscannable = unscannable;
-    }
-
-    fn push_instance(&mut self, report: AcceptInstanceReport) {
-        self.instances.push(report);
-    }
-
-    fn accumulate(&mut self, report: &AcceptInstanceReport) {
-        self.posted += report.posted;
-        self.graces_started += report.graces_started;
-        self.skipped_unchanged += report.skipped_unchanged;
-        self.skipped_adopted += report.skipped_adopted;
-        self.skipped_not_refreshed += report.skipped_not_refreshed;
-        self.planned += report.planned;
-        self.skipped += report.skipped_other;
-        self.failed += report.failed;
-        self.cap_stopped += report.cap_stopped;
-        self.canary_stopped += report.canary_stopped;
-        self.escalated += report.escalated;
-    }
-}
+review_stage_reports!(
+    AcceptReport,
+    AcceptInstanceReport,
+    posted,
+    graces_started,
+    skipped_unchanged,
+    skipped_adopted,
+    skipped_not_refreshed,
+    planned,
+    failed,
+    cap_stopped,
+    canary_stopped,
+    escalated,
+);
 
 /// The outcome of a follow-up run across all instances.
 #[derive(Debug, Default)]
@@ -10735,45 +10735,19 @@ pub struct FollowUpInstanceReport {
     pub skipped: bool,
 }
 
-impl ArmReport for FollowUpInstanceReport {
-    fn failed(alias: String, url: String, backend: String, error: String, skipped: bool) -> Self {
-        FollowUpInstanceReport {
-            alias,
-            url,
-            backend,
-            error: Some(error),
-            skipped,
-            ..FollowUpInstanceReport::default()
-        }
-    }
-
-    fn set_url(&mut self, url: String) {
-        self.url = url;
-    }
-}
-
-impl ArmSummary<FollowUpInstanceReport> for FollowUpReport {
-    fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
-        self.unscannable = unscannable;
-    }
-
-    fn push_instance(&mut self, report: FollowUpInstanceReport) {
-        self.instances.push(report);
-    }
-
-    fn accumulate(&mut self, report: &FollowUpInstanceReport) {
-        self.followed_up += report.followed_up;
-        self.skipped_unchanged += report.skipped_unchanged;
-        self.awaiting_approval += report.awaiting_approval;
-        self.skipped_not_refreshed += report.skipped_not_refreshed;
-        self.planned += report.planned;
-        self.skipped += report.skipped_other;
-        self.failed += report.failed;
-        self.cap_stopped += report.cap_stopped;
-        self.canary_stopped += report.canary_stopped;
-        self.escalated += report.escalated;
-    }
-}
+review_stage_reports!(
+    FollowUpReport,
+    FollowUpInstanceReport,
+    followed_up,
+    skipped_unchanged,
+    awaiting_approval,
+    skipped_not_refreshed,
+    planned,
+    failed,
+    cap_stopped,
+    canary_stopped,
+    escalated,
+);
 
 /// The executor id the review stages lock records under: the
 /// assignment lock names the executor holding the item.
@@ -11389,44 +11363,18 @@ pub struct RequestChangesInstanceReport {
     pub skipped: bool,
 }
 
-impl ArmReport for RequestChangesInstanceReport {
-    fn failed(alias: String, url: String, backend: String, error: String, skipped: bool) -> Self {
-        RequestChangesInstanceReport {
-            alias,
-            url,
-            backend,
-            error: Some(error),
-            skipped,
-            ..RequestChangesInstanceReport::default()
-        }
-    }
-
-    fn set_url(&mut self, url: String) {
-        self.url = url;
-    }
-}
-
-impl ArmSummary<RequestChangesInstanceReport> for RequestChangesReport {
-    fn set_unscannable(&mut self, unscannable: Vec<(String, String)>) {
-        self.unscannable = unscannable;
-    }
-
-    fn push_instance(&mut self, report: RequestChangesInstanceReport) {
-        self.instances.push(report);
-    }
-
-    fn accumulate(&mut self, report: &RequestChangesInstanceReport) {
-        self.requested += report.requested;
-        self.skipped_unchanged += report.skipped_unchanged;
-        self.skipped_already_requested += report.skipped_already_requested;
-        self.skipped_not_refreshed += report.skipped_not_refreshed;
-        self.planned += report.planned;
-        self.skipped += report.skipped_other;
-        self.failed += report.failed;
-        self.cap_stopped += report.cap_stopped;
-        self.canary_stopped += report.canary_stopped;
-    }
-}
+review_stage_reports!(
+    RequestChangesReport,
+    RequestChangesInstanceReport,
+    requested,
+    skipped_unchanged,
+    skipped_already_requested,
+    skipped_not_refreshed,
+    planned,
+    failed,
+    cap_stopped,
+    canary_stopped,
+);
 
 /// Request changes (step 6, reject stage): records whose decided
 /// action is `request-changes`, on every scannable instance arm,
