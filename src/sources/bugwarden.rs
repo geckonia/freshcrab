@@ -28,6 +28,7 @@
 //! No severity, priority, or keyword selection — the queue does
 //! not triage by them, and keywords are empty on most bugs.
 
+use crate::collectors::encode_query;
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
@@ -65,23 +66,6 @@ pub(crate) fn is_open_status(status: &str) -> bool {
 /// severity, priority, or keywords, so that field stays unread.
 const INCLUDE_FIELDS: &str = "id,summary,status,creator,assigned_to,product,component";
 
-/// Percent-encode a query value (RFC 3986 unreserved set kept
-/// bare). The standard library has no URL encoder; the search text
-/// is user input through the config, so it is encoded rather than
-/// interpolated raw.
-fn percent_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
-
 /// The search URL for `search`, without any API key. Public reads
 /// use this URL as-is; a configured key is appended by
 /// [`BugwardenSource::poll`] at request time. `limit` is the most
@@ -96,10 +80,10 @@ fn percent_encode(value: &str) -> String {
 fn search_url(search: &str, assignees: &[String], limit: u32) -> String {
     let mut url = format!(
         "https://{BUGZILLA_HOST}/rest/bug?quicksearch={}&include_fields={INCLUDE_FIELDS}&bug_status={OPEN_STATUSES}&limit={limit}",
-        percent_encode(search)
+        encode_query(search)
     );
     for assignee in assignees {
-        url.push_str(&format!("&assigned_to={}", percent_encode(assignee)));
+        url.push_str(&format!("&assigned_to={}", encode_query(assignee)));
     }
     url
 }
@@ -201,7 +185,7 @@ impl<'a> BugwardenSource<'a> {
         // built here and never logged or carried into an error.
         if let Some(key) = &self.api_key {
             url.push_str("&Bugzilla_api_key=");
-            url.push_str(&percent_encode(key));
+            url.push_str(&encode_query(key));
         }
         let body = self.http.get(&url).map_err(|e| match e {
             HttpError::NotFound(_) => {
@@ -255,7 +239,7 @@ impl<'a> BugwardenSource<'a> {
         // built here and never logged or carried into an error.
         if let Some(key) = &self.api_key {
             url.push_str("&Bugzilla_api_key=");
-            url.push_str(&percent_encode(key));
+            url.push_str(&encode_query(key));
         }
         let body = match self.http.get(&url) {
             Ok(body) => body,
@@ -493,7 +477,7 @@ mod tests {
         let url = format!(
             "{}&Bugzilla_api_key={}",
             search_url(search, &assignees(), POLL_LIMIT + 1),
-            percent_encode(key)
+            encode_query(key)
         );
         let http = FakeHttpClient::new().with(&url, bugs_json());
         let source = BugwardenSource::new(&http, search, &assignees(), Some(key.to_string()));
@@ -536,7 +520,7 @@ mod tests {
         let url = format!(
             "{}&Bugzilla_api_key={}",
             bug_url(1285892),
-            percent_encode(key)
+            encode_query(key)
         );
         let http = FakeHttpClient::new().with(
             &url,
@@ -753,15 +737,6 @@ mod tests {
     }
 
     #[test]
-    fn percent_encode_keeps_unreserved_bare() {
-        assert_eq!(percent_encode("a b:c/d"), "a%20b%3Ac%2Fd");
-        assert_eq!(
-            percent_encode("openSUSE_Tumbleweed-1.0~x"),
-            "openSUSE_Tumbleweed-1.0~x"
-        );
-    }
-
-    #[test]
     fn rejected_key_never_reaches_the_error() {
         // A rejected key arrives as a plain failure: the HTTP
         // client maps 401/403 on this unauthenticated read to
@@ -773,7 +748,7 @@ mod tests {
         let url = format!(
             "{}&Bugzilla_api_key={}",
             search_url(search, &assignees(), POLL_LIMIT + 1),
-            percent_encode(key)
+            encode_query(key)
         );
         let http = FakeHttpClient::new().with_status(&url, 401, "unauthorized");
         let source = BugwardenSource::new(&http, search, &assignees(), Some(key.to_string()));
@@ -801,7 +776,7 @@ mod tests {
         let url = format!(
             "{}&Bugzilla_api_key={}",
             search_url(search, &assignees(), POLL_LIMIT + 1),
-            percent_encode(key)
+            encode_query(key)
         );
         let http = FakeHttpClient::new().with_status(&url, 500, "internal error");
         let source = BugwardenSource::new(&http, search, &assignees(), Some(key.to_string()));

@@ -34,6 +34,7 @@
 //! endpoint (wrong deployment or wrong base URL), 400 a rejected
 //! JQL — all as fixed strings, never the forge's text.
 
+use crate::collectors::encode_query;
 use crate::config::build_jira_jql;
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
@@ -78,23 +79,6 @@ pub(crate) fn is_open_category_key(key: &str) -> bool {
     key == NEW_CATEGORY_KEY || key == INDETERMINATE_CATEGORY_KEY
 }
 
-/// Percent-encode a query value (RFC 3986 unreserved set kept
-/// bare). The standard library has no URL encoder; the JQL is
-/// user input through the config, so it is encoded rather than
-/// interpolated raw.
-fn percent_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
-
 /// The search URL for `jql`, without credentials: the credentials
 /// travel in the `Authorization` header, so this URL is safe to
 /// record in tests. The first page omits `nextPageToken`, so a
@@ -105,10 +89,10 @@ fn percent_encode(value: &str) -> String {
 fn search_url(base_url: &str, jql: &str, next_page_token: Option<&str>) -> String {
     let mut url = format!(
         "{base_url}{SEARCH_JQL_PATH}?jql={}&fields={INCLUDE_FIELDS}&maxResults={POLL_LIMIT}",
-        percent_encode(jql)
+        encode_query(jql)
     );
     if let Some(token) = next_page_token {
-        url.push_str(&format!("&nextPageToken={}", percent_encode(token)));
+        url.push_str(&format!("&nextPageToken={}", encode_query(token)));
     }
     url
 }
@@ -651,7 +635,7 @@ mod tests {
             "{}{}?jql={}&fields={INCLUDE_FIELDS}&maxResults={POLL_LIMIT}",
             base_url(),
             "/rest/api/3/search",
-            percent_encode(&jql)
+            encode_query(&jql)
         );
         let body = page(
             vec![issue(
