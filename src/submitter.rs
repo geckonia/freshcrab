@@ -318,6 +318,15 @@ fn run_direct_filings(
         })
         .collect();
     for (package, instance, filing) in pending {
+        let Some(entry) = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.matches_identity(&package, &instance))
+            .cloned()
+        else {
+            report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
+            continue;
+        };
         // The retry backoff: a filing the server refused transiently
         // waits an hour before the submitter touches it again. An
         // unreadable backoff waits too (see `still_waiting`).
@@ -331,6 +340,15 @@ fn run_direct_filings(
                     filing.retry_after.as_deref().unwrap_or_default()
                 );
             }
+            // A deferred filing holds its dispatch-run cap slot
+            // until the submitter decides it: the backoff skip is
+            // a decision, so release the slot before continuing —
+            // without the release the slot stays reserved for the
+            // rest of the run and the cap stops filings that should
+            // file. The filing keeps its backoff (see
+            // `record_pending_filing_for`): the release frees the
+            // slot, never the wait.
+            queue.release_sr_slot(&entry);
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
@@ -346,15 +364,6 @@ fn run_direct_filings(
             });
             continue;
         }
-        let Some(entry) = queue
-            .entries()
-            .iter()
-            .find(|entry| entry.matches_identity(&package, &instance))
-            .cloned()
-        else {
-            report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
-            continue;
-        };
         // Testing mode holds the filing: the work is real, the filing
         // is not filed. The hold reads the run's mode or the entry's
         // mark — a filing recorded in a testing run stays held even
@@ -375,6 +384,11 @@ fn run_direct_filings(
                     store_error(&format!("cannot mark {package} as a testing entry: {err}"))
                 })?;
             eprintln!("submitter: holding the filing for {package} (testing mode)");
+            // A held filing spends none of the daily SR cap: release
+            // its dispatch-run slot before continuing, like the
+            // backoff skip above — without the release the slot
+            // stays reserved for the rest of the run.
+            queue.release_sr_slot(&entry);
             report.direct_held += 1;
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
@@ -2986,6 +3000,60 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn direct_backoff_filing_releases_reserved_slot() {
+        // A filing waiting out its retry backoff holds its
+        // dispatch-run cap slot until the submitter decides it:
+        // the backoff skip is a decision, so the slot is released
+        // before continuing — without the release the slot stays
+        // reserved for the rest of the run and the cap stops
+        // filings that should file.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        let mut filing = submit_filing(tree);
+        filing.retry_after = Some((crate::queue::now_unix() + 3600).to_string());
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        let entry = queue.find("foo").expect("entry").clone();
+        assert!(queue.reserve_sr_slot(10, &entry));
+        assert_eq!(queue.sr_slots_remaining(10), 9);
+        let gateway = FakeObsGateway::new();
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0].reason.contains("retry backoff"),
+            "the skip names the backoff: {}",
+            report.outcomes[0].reason
+        );
+        assert_eq!(queue.sr_slots_remaining(10), 10);
+    }
+
+    #[test]
+    fn direct_testing_hold_releases_reserved_slot() {
+        // A filing held in testing mode spends none of the daily
+        // SR cap: its dispatch-run slot is released before the
+        // hold continues, like the backoff skip above.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let entry = queue.find("foo").expect("entry").clone();
+        assert!(queue.reserve_sr_slot(10, &entry));
+        assert_eq!(queue.sr_slots_remaining(10), 9);
+        let gateway = FakeObsGateway::new();
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.outcomes[0].outcome, "held");
+        assert_eq!(queue.sr_slots_remaining(10), 10);
     }
 
     #[test]
