@@ -9009,8 +9009,7 @@ impl ActionBudget {
     /// instance with no usable credentials on a backend has no
     /// live arm there — the stage driver skips that arm, so no
     /// run ever re-reads its canary — and an unscannable
-    /// instance has no live arm on either backend; only an
-    /// instance gone from the config entirely drops out. A
+    /// instance has no live arm on either backend. A
     /// canary action on a dropped arm is noted once per run: the
     /// kind no longer pauses on it, and the note names the arm
     /// so the retirement is visible.
@@ -25265,6 +25264,63 @@ mod tests {
         let acting = Some("freshcrab".to_string());
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                ReviewActionKind::FollowUp,
+                &queue,
+                &CanaryAction {
+                    instance: "default".to_string(),
+                    reference: "obs:123".to_string(),
+                    backend: "obs".to_string(),
+                    id: "r123".to_string(),
+                    fingerprint: follow_up_fingerprint(),
+                },
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("follow-up not landed")
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_follow_up_stays_paused_when_a_merged_request_still_carries_the_fix() {
+        // The diff proof runs on a merged request too: the
+        // merge alone does not prove the write landed — the
+        // follow-up could have been reverted before the merge,
+        // or never landed at all. When the merged request's
+        // diff still carries only the trivial fix, the kind
+        // stays paused.
+        let path = tmp_path("canary-verify-follow-up-merged-still-waiting");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let acting = Some("freshcrab".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(123),
+                    PullRequestStatus::Merged,
+                    "devel:foo/foo",
+                    None,
+                )),
+            )
             .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
         assert_eq!(
             verify_canary_action(
