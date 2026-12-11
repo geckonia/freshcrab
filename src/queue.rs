@@ -937,7 +937,9 @@ impl HandoffDecision {
     ) -> Self {
         HandoffDecision {
             fingerprint: truncate_handoff_text(fingerprint),
-            decision: truncate_handoff_text(decision),
+            // Operator free text: surrounding whitespace is not part
+            // of the decision, so "approve " records as "approve".
+            decision: truncate_handoff_text(decision.trim()),
             decided_by: truncate_handoff_text(decided_by),
             decided_at: now_iso(),
             review_event_id,
@@ -8983,6 +8985,27 @@ mod tests {
         )
         .unwrap();
         assert!(!q.find("foo").unwrap().testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_review_approved_accepts_surrounding_whitespace() {
+        // Operator free text: surrounding whitespace is not part of
+        // the decision, so " approve " approves like "approve",
+        // and the stored value is the trimmed one.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, " approve ", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.testing_review_approved());
+        assert_eq!(entry.handoff_decision.as_ref().unwrap().decision, "approve");
         drop(q);
         let _ = fs::remove_file(&path);
     }
