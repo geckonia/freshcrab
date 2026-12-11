@@ -2198,6 +2198,26 @@ const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1
 /// stages record the same reason for one entry.
 pub const DAILY_SR_CAP_REASON: &str = "daily SR cap reached";
 
+/// A record a decision can be recorded on: the tail stamps
+/// it after the assignment. Both record types carry
+/// `updated_at`; the trait is the one place the tail learns
+/// how to stamp.
+trait DecisionTarget {
+    fn stamp_updated_at(&mut self);
+}
+
+impl DecisionTarget for QueueEntry {
+    fn stamp_updated_at(&mut self) {
+        self.updated_at = now_iso();
+    }
+}
+
+impl DecisionTarget for ReviewRecord {
+    fn stamp_updated_at(&mut self) {
+        self.updated_at = now_iso();
+    }
+}
+
 impl Queue {
     /// Open the queue at `path`. A missing file is an empty queue.
     ///
@@ -3581,26 +3601,77 @@ impl Queue {
         Ok(())
     }
 
-    /// The shared record tail of `record_handoff_decision`'s arms:
-    /// the dry-run gate, the decision assignment, and the
-    /// `updated_at` stamp. Returns false when the dry-run gate
-    /// refuses (nothing recorded); the arms supply only their
-    /// status transition and return value.
-    fn record_handoff_tail(
-        entry: &mut QueueEntry,
-        package: &str,
+    /// The shared record tail of the decide paths: the dry-run
+    /// gate, the decision assignment, and the `updated_at` stamp.
+    /// Returns false when the dry-run gate refuses (nothing
+    /// recorded); the arms supply only their status transition and
+    /// return value. The assignment is a closure — which decision
+    /// field gets the value, plus the graduation flag where
+    /// applicable — so the handoff arms, the graduation path, and
+    /// the forward path all record through this one tail instead
+    /// of restating its three steps (R2-M2).
+    fn record_decision_tail<T: DecisionTarget>(
+        target: &mut T,
+        action: &str,
+        subject: &str,
         decision: HandoffDecision,
         dry_run: &DryRun,
+        assign: impl FnOnce(&mut T, HandoffDecision),
     ) -> bool {
-        if !dry_run.allow(&format!(
-            "record handoff decision for {package}: {}",
-            decision.decision
-        )) {
+        if !dry_run.allow(&format!("{action} for {subject}: {}", decision.decision)) {
             return false;
         }
-        entry.handoff_decision = Some(decision);
-        entry.updated_at = now_iso();
+        assign(target, decision);
+        target.stamp_updated_at();
         true
+    }
+
+    /// The entry a decision may be recorded on: the lookup plus
+    /// the Hotfix guard, one refusal spelling for both decide
+    /// functions (R2-M7). `record_handoff_decision` calls it only
+    /// after its no-entry forward fallback: a decision for a
+    /// package with no entry may answer a held forward, so the
+    /// prelude errors only when nothing answers.
+    fn decidable_entry(&mut self, package: &str, kind: &str) -> Result<usize, QueueError> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.package == package)
+            .ok_or_else(|| Self::no_entry_error(package, ""))?;
+        if self.entries[at].kind == UpdateKind::Hotfix {
+            return Err(Self::refuse_hotfix_decision(package, kind));
+        }
+        Ok(at)
+    }
+
+    /// The Hotfix refusal for a decision: no worker applies a
+    /// decision to a Hotfix entry, so recording one would silently
+    /// discard it. One constructor, so both decide functions
+    /// refuse a Hotfix entry in the same shape; `kind` names the
+    /// decision ("handoff" / "graduation") in the message.
+    fn refuse_hotfix_decision(package: &str, kind: &str) -> QueueError {
+        QueueError(format!(
+            "cannot record {kind} decision for {package}: Hotfix entries take no handoff decision; the fix work re-routes on new content"
+        ))
+    }
+
+    /// The fingerprint-mismatch refusal for a decision: the
+    /// decision names one unknown, the stored record names
+    /// another. One constructor, so the three decide arms refuse a
+    /// mismatch in the same shape; `kind` names the decision
+    /// ("handoff" / "graduation"), `expected_kind` names the
+    /// stored unknown ("the testing review" / "the escalated
+    /// unknown" / "the graduation fingerprint").
+    fn fingerprint_mismatch_error(
+        kind: &str,
+        got: &str,
+        expected: &str,
+        expected_kind: &str,
+        package: &str,
+    ) -> QueueError {
+        QueueError(format!(
+            "{kind} decision fingerprint {got:?} does not match {expected_kind} {expected:?} for {package}"
+        ))
     }
 
     /// Record a human decision answering the entry's handoff
@@ -3651,24 +3722,18 @@ impl Queue {
         // run before the dry-run gate, so a dry-run decision for a
         // missing, Hotfix, or mismatched entry errors like the live
         // path instead of reporting a would-do.
-        let Some(at) = self.entries.iter().position(|e| e.package == package) else {
-            // No entry: the decision may answer a held forward on
-            // a review record (R-H2) — a forward has no queue
-            // entry to decide on.
+        // No entry: the decision may answer a held forward on a
+        // review record (R-H2) — a forward has no queue entry to
+        // decide on — so the forward lookup runs before the entry
+        // prelude errors.
+        if !self.entries.iter().any(|e| e.package == package) {
             if let Some(changed) =
                 self.try_record_forward_testing_decision(package, &decision, dry_run)?
             {
                 return Ok(changed);
             }
-            return Err(QueueError(format!(
-                "no queue entry for package {package:?}"
-            )));
-        };
-        if self.entries[at].kind == UpdateKind::Hotfix {
-            return Err(QueueError(format!(
-                "cannot record handoff decision for {package}: Hotfix entries take no handoff decision; the fix work re-routes on new content"
-            )));
         }
+        let at = self.decidable_entry(package, "handoff")?;
         // Testing-review path: a pending testing-held entry answers
         // a `testing-review` decision for its held filing's tree.
         // The fingerprint must match exactly — a decision for
@@ -3691,10 +3756,13 @@ impl Queue {
                 {
                     return Ok(changed);
                 }
-                return Err(QueueError(format!(
-                    "handoff decision fingerprint {:?} does not match the testing review {:?} for {package}",
-                    decision.fingerprint, expected
-                )));
+                return Err(Self::fingerprint_mismatch_error(
+                    "handoff",
+                    &decision.fingerprint,
+                    &expected,
+                    "the testing review",
+                    package,
+                ));
             }
             // The graduation streak (testing-operation leaf 5):
             // a decline breaks the consecutive run, so the streak
@@ -3722,7 +3790,14 @@ impl Queue {
             // replaying an approve N times would graduate a package
             // after a single run.
             let already_approved = self.entries[at].has_recorded_approve_for(&decision.fingerprint);
-            if !Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run) {
+            if !Self::record_decision_tail(
+                &mut self.entries[at],
+                "record handoff decision",
+                package,
+                decision,
+                dry_run,
+                |entry, decision| entry.handoff_decision = Some(decision),
+            ) {
                 return Ok(false);
             }
             let entry = &mut self.entries[at];
@@ -3755,13 +3830,23 @@ impl Queue {
                     {
                         return Ok(changed);
                     }
-                    return Err(QueueError(format!(
-                    "handoff decision fingerprint {:?} does not match the escalated unknown {:?}",
-                    decision.fingerprint, stored
-                )));
+                    return Err(Self::fingerprint_mismatch_error(
+                        "handoff",
+                        &decision.fingerprint,
+                        &stored,
+                        "the escalated unknown",
+                        package,
+                    ));
                 }
             }
-            if !Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run) {
+            if !Self::record_decision_tail(
+                &mut self.entries[at],
+                "record handoff decision",
+                package,
+                decision,
+                dry_run,
+                |entry, decision| entry.handoff_decision = Some(decision),
+            ) {
                 return Ok(true);
             }
             let entry = &mut self.entries[at];
@@ -3790,7 +3875,14 @@ impl Queue {
                 && handoff.step == OCR_REVIEW_STEP
                 && truncate_handoff_text(&handoff.fingerprint) == decision.fingerprint
             {
-                Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run);
+                Self::record_decision_tail(
+                    &mut self.entries[at],
+                    "record handoff decision",
+                    package,
+                    decision,
+                    dry_run,
+                    |entry, decision| entry.handoff_decision = Some(decision),
+                );
                 return Ok(false);
             }
         }
@@ -3822,9 +3914,10 @@ impl Queue {
     /// fingerprint, so the caller errors as if there were nothing
     /// to decide on. The lookup runs before the dry-run gate, so a
     /// dry-run decision for a missing forward errors like the live
-    /// path. The tail mirrors `record_handoff_tail` (allow-check,
-    /// assignment, stamp) for the record type: one tail per target
-    /// type, the same three steps.
+    /// path. The tail is the shared `record_decision_tail`
+    /// (allow-check, assignment, stamp), parameterized by the
+    /// record's testing-review slot — one tail for both record
+    /// types, not one mirror per type.
     fn try_record_forward_testing_decision(
         &mut self,
         package: &str,
@@ -3839,14 +3932,17 @@ impl Queue {
         }) else {
             return Ok(None);
         };
-        if !dry_run.allow(&format!(
-            "record handoff decision for {}: {}",
-            self.reviews[i].reference, decision.decision
-        )) {
+        let reference = self.reviews[i].reference.clone();
+        if !Self::record_decision_tail(
+            &mut self.reviews[i],
+            "record handoff decision",
+            &reference,
+            decision.clone(),
+            dry_run,
+            |record, decision| record.testing_review_decision = Some(decision),
+        ) {
             return Ok(Some(false));
         }
-        self.reviews[i].testing_review_decision = Some(decision.clone());
-        self.reviews[i].updated_at = now_iso();
         Ok(Some(false))
     }
 
@@ -3878,22 +3974,16 @@ impl Queue {
         threshold: Option<u32>,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
-        let at = self
-            .entries
-            .iter()
-            .position(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
-        if self.entries[at].kind == UpdateKind::Hotfix {
-            return Err(QueueError(format!(
-                "cannot record graduation decision for {package}: Hotfix entries take no handoff decision; the fix work re-routes on new content"
-            )));
-        }
+        let at = self.decidable_entry(package, "graduation")?;
         let expected = self.entries[at].testing_graduation_fingerprint();
         if decision.fingerprint != expected {
-            return Err(QueueError(format!(
-                "graduation decision fingerprint {:?} does not match the graduation fingerprint {:?} for {package}",
-                decision.fingerprint, expected
-            )));
+            return Err(Self::fingerprint_mismatch_error(
+                "graduation",
+                &decision.fingerprint,
+                &expected,
+                "the graduation fingerprint",
+                package,
+            ));
         }
         let is_approve = decision.decision.eq_ignore_ascii_case("approve");
         if self.entries[at].testing_graduated {
@@ -3906,18 +3996,22 @@ impl Queue {
                 self.entries[at].testing_graduation_streak
             )));
         }
-        if !dry_run.allow(&format!(
-            "record graduation decision for {package}: {}",
-            decision.decision
-        )) {
+        if !Self::record_decision_tail(
+            &mut self.entries[at],
+            "record graduation decision",
+            package,
+            decision,
+            dry_run,
+            |entry, decision| {
+                let is_approve = decision.decision.eq_ignore_ascii_case("approve");
+                entry.graduation_decision = Some(decision);
+                if is_approve {
+                    entry.testing_graduated = true;
+                }
+            },
+        ) {
             return Ok(false);
         }
-        let entry = &mut self.entries[at];
-        entry.graduation_decision = Some(decision);
-        if is_approve {
-            entry.testing_graduated = true;
-        }
-        entry.updated_at = now_iso();
         Ok(is_approve)
     }
 
@@ -9622,6 +9716,111 @@ mod tests {
             )
             .is_err());
         drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hotfix_entries_take_no_decision_on_either_path() {
+        // R2-M7: the entry-existence + Hotfix prelude is shared —
+        // both decide functions refuse a Hotfix entry in the same
+        // shape, naming the decision kind.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Hotfix,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let handoff_err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("testing-review:x", "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(
+            handoff_err.0.contains(
+                "cannot record handoff decision for foo: Hotfix entries take no handoff decision"
+            ),
+            "{handoff_err:?}"
+        );
+        let graduation_err = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new("testing-graduation:foo", "approve", "tom", None, None),
+                None,
+                &live(),
+            )
+            .unwrap_err();
+        assert!(
+            graduation_err.0.contains(
+                "cannot record graduation decision for foo: Hotfix entries take no handoff decision"
+            ),
+            "{graduation_err:?}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalated_mismatch_names_the_package() {
+        // R2-M7: the fingerprint-mismatch constructor is shared —
+        // the escalated arm refuses in the same shape as the
+        // testing and graduation arms, naming the package.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.escalate_with_handoff(
+            "foo",
+            "build failure needs judgment",
+            Some(handoff_record()),
+            &live(),
+        )
+        .unwrap();
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("validate:other?", "go", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(
+            err.0.contains("does not match the escalated unknown"),
+            "{err:?}"
+        );
+        assert!(err.0.contains("for foo"), "{err:?}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn graduation_decision_dry_run_changes_nothing() {
+        // R2-M2: the graduation path records through the shared
+        // tail, so the dry-run gate refuses there exactly as on
+        // the handoff arms — a valid decision logs the would-do
+        // and changes nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+        let graduated = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "approve", "tom", None, None),
+                None,
+                &dry(),
+            )
+            .unwrap();
+        assert!(!graduated);
+        let entry = q.find("foo").unwrap();
+        assert!(entry.graduation_decision.is_none());
+        assert!(!entry.testing_graduated);
         let _ = fs::remove_file(&path);
     }
 
