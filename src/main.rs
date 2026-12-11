@@ -1116,7 +1116,7 @@ fn main() -> ExitCode {
             // on a stale exit. A scoped pass takes no final save,
             // so its failure still fails the run.
             let final_save_succeeded = if packages.is_none() {
-                queue.record_last_cycle_dispatch(now_unix().to_string(), report.dispatch_by_forge);
+                queue.record_last_cycle_dispatch(now_unix(), report.dispatch_by_forge);
                 match queue.save(&dry_run) {
                     Ok(()) => true,
                     Err(e) => {

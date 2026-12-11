@@ -3241,7 +3241,7 @@ mod tests {
     fn store_with_last_cycle_dispatch(path: &str) {
         let mut queue = Queue::open(path).unwrap();
         queue.record_last_cycle_dispatch(
-            "0".to_string(),
+            0,
             std::collections::BTreeMap::from([
                 (
                     "obs/default".to_string(),

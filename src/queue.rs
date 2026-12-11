@@ -1784,9 +1784,8 @@ struct QueueStoreFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastCycleDispatch {
     /// When the counts-changing pass ran, as epoch seconds:
-    /// the daemon passes `now_iso()`, the one-shot path
-    /// `now_unix()` — both epoch seconds as a string (see
-    /// `Queue::record_last_cycle_dispatch`).
+    /// `Queue::record_last_cycle_dispatch` takes the instant and
+    /// formats it — one spelling, in the record method.
     pub at: String,
     /// Per-forge dispatched/skipped counts, keyed
     /// `"{forge}/{instance}"` (see
@@ -2641,16 +2640,19 @@ impl Queue {
     }
 
     /// Record one pipeline pass's per-forge dispatch counts with
-    /// the time it ran (gap 10, leaf 3). Returns true when the
-    /// record changed, so the cycle-end save persists a new record
-    /// even when nothing else in the cycle mutated the store. The
-    /// change is in the counts, never the timestamp alone: a pass
-    /// with the same counts as the stored one reports unchanged,
-    /// so identical passes do not rewrite the store every cycle —
-    /// the stored time is the last pass that changed the counts.
+    /// the time it ran, as epoch seconds (gap 10, leaf 3). The
+    /// method takes the instant and formats it — one spelling, so
+    /// callers never choose between `now_iso()` and `now_unix()`.
+    /// Returns true when the record changed, so the cycle-end save
+    /// persists a new record even when nothing else in the cycle
+    /// mutated the store. The change is in the counts, never the
+    /// timestamp alone: a pass with the same counts as the stored
+    /// one reports unchanged, so identical passes do not rewrite
+    /// the store every cycle — the stored time is the last pass
+    /// that changed the counts.
     pub fn record_last_cycle_dispatch(
         &mut self,
-        at: String,
+        at: u64,
         by_forge: std::collections::BTreeMap<String, crate::dispatcher::ForgeDispatchCounts>,
     ) -> bool {
         if self
@@ -2661,7 +2663,10 @@ impl Queue {
         {
             return false;
         }
-        self.last_cycle_dispatch = Some(LastCycleDispatch { at, by_forge });
+        self.last_cycle_dispatch = Some(LastCycleDispatch {
+            at: at.to_string(),
+            by_forge,
+        });
         true
     }
 
@@ -5211,7 +5216,7 @@ mod tests {
                 skipped: 1,
             },
         )]);
-        assert!(q.record_last_cycle_dispatch("1700000000".to_string(), by_forge.clone()));
+        assert!(q.record_last_cycle_dispatch(1_700_000_000, by_forge.clone()));
         q.save(&live()).unwrap();
         drop(q);
         let mut q2 = Queue::open(&path).unwrap();
@@ -5221,11 +5226,11 @@ mod tests {
         assert_eq!(record.at, "1700000000");
         assert_eq!(record.by_forge, by_forge);
         // Re-recording the identical pass changes nothing.
-        assert!(!q2.record_last_cycle_dispatch("1700000000".to_string(), by_forge.clone()));
+        assert!(!q2.record_last_cycle_dispatch(1_700_000_000, by_forge.clone()));
         // A pass with the same counts but a newer timestamp changes
         // nothing either: the timestamp alone never forces a save,
         // so identical passes do not rewrite the store every cycle.
-        assert!(!q2.record_last_cycle_dispatch("1700000001".to_string(), by_forge));
+        assert!(!q2.record_last_cycle_dispatch(1_700_000_001, by_forge));
         assert_eq!(
             q2.last_cycle_dispatch().expect("last-cycle record kept").at,
             "1700000000"

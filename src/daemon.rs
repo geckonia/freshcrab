@@ -1713,7 +1713,7 @@ fn cycle(
             // unchanged and skips the cycle-end save (see
             // `record_last_cycle_dispatch`).
             last_cycle_changed =
-                queue.record_last_cycle_dispatch(crate::queue::now_iso(), report.dispatch_by_forge);
+                queue.record_last_cycle_dispatch(now_unix(), report.dispatch_by_forge);
             (false, report.save_failed)
         }
         Err(e) => {
@@ -1936,7 +1936,7 @@ mod tests {
         (notifier, client)
     }
 
-    use crate::queue::{now_iso, DecisionRecord, DedupChecks, QueueEntry, UpdateKind};
+    use crate::queue::{now_iso, now_unix, DecisionRecord, DedupChecks, QueueEntry, UpdateKind};
     use crate::review_queue::ReviewBinding;
     use crate::sources::{
         bugzilla_handle, gitea_handle, github_handle, gitlab_handle, obs_handle, ItemKind,
@@ -5851,7 +5851,7 @@ mod tests {
         let mut queue = tmp_queue(dir.path());
         queue.save(&live()).unwrap();
         let changed = queue.record_last_cycle_dispatch(
-            now_iso(),
+            now_unix(),
             std::collections::BTreeMap::from([(
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
