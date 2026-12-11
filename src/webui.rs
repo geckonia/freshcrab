@@ -277,6 +277,14 @@ pub(crate) fn spawn_ui_server(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let addr = SocketAddr::new(ip, port);
     let listener = TcpListener::bind(addr)?;
+    // The dashboard has no authentication: a bind that is not
+    // loopback exposes the queue to whoever can reach it, so it
+    // logs a warning at startup rather than failing silently.
+    if !ip.is_loopback() {
+        eprintln!(
+            "freshcrab-ui: WARNING: listening on {addr}, which is not loopback — the dashboard has no authentication, so anyone who can reach it can read the queue"
+        );
+    }
     eprintln!("freshcrab-ui: listening on {addr}");
     let handle = thread::Builder::new()
         .name("freshcrab-ui".to_string())
@@ -2911,6 +2919,53 @@ mod tests {
         );
         assert!(
             response.contains("Store-read snapshot as of"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+    }
+
+    #[test]
+    fn server_starts_on_a_non_loopback_bind() {
+        // A `ui_bind` of `0.0.0.0` still starts the server — the
+        // off-loopback bind logs a warning, it does not refuse
+        // to listen. Reached over loopback, the dashboard answers
+        // as usual.
+        let path = std::env::temp_dir().join(format!(
+            "freshcrab-webui-smoke-v4-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let state = Arc::new(UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+        });
+        let port = {
+            let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let _server =
+            spawn_ui_server(Arc::clone(&state), "0.0.0.0", port, Config::default()).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        assert!(
+            response.contains("freshcrab queue"),
             "got: {}",
             sanitize_for_log(&response)
         );
