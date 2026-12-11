@@ -1029,6 +1029,8 @@ fn filtered_sorted_rows(
                 .map(|record| record_row(record, config, now)),
         )
         .collect();
+    // Lowercase the search needle once, not once per row.
+    let needle = query.text.as_ref().map(|text| text.to_lowercase());
     rows.retain(|row| {
         if let Some(queue) = &query.queue {
             if row.queue != queue.as_str() {
@@ -1050,10 +1052,9 @@ fn filtered_sorted_rows(
                 return false;
             }
         }
-        if let Some(text) = &query.text {
-            let needle = text.to_lowercase();
+        if let Some(needle) = &needle {
             let haystack = format!("{} {} {}", row.handle, row.title, row.author).to_lowercase();
-            if !haystack.contains(&needle) {
+            if !haystack.contains(needle.as_str()) {
                 return false;
             }
         }
