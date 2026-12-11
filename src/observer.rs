@@ -381,6 +381,20 @@ impl PinnedToday {
         Self { prev, today }
     }
 
+    /// Pin the clock for this test unless a pin is already
+    /// active on this thread, in which case keep the caller's
+    /// instant: re-capturing it would let a midnight boundary
+    /// fall between the two pins, and the reads would disagree
+    /// about today. Test helpers that stamp the day use this
+    /// so the pin is their own contract, not the caller's.
+    /// Returns `None` when a pin was already active.
+    pub(crate) fn pin_unless_pinned() -> Option<Self> {
+        if PINNED_NOW.with(|pinned| pinned.get()).is_some() {
+            return None;
+        }
+        Some(Self::pin())
+    }
+
     pub(crate) fn today(&self) -> (u32, u32, u32) {
         self.today
     }
@@ -1729,6 +1743,24 @@ mod tests {
             .unwrap();
         assert_eq!(observer.spent_today_at((2026, 2, 15)).0, 10);
         assert!(observer.ledger.days.contains_key(&day_key(2026, 2, 15)));
+    }
+
+    #[test]
+    fn pin_unless_pinned_keeps_the_active_pin() {
+        // A helper that pins only when no pin is active keeps
+        // the caller's instant: with a fixed date pinned, it
+        // takes no new pin and the readers still see that date;
+        // with no pin active, it pins the live instant instead.
+        let outer = PinnedToday::pin_at((2026, 2, 15));
+        let before = pinned_now();
+        assert!(PinnedToday::pin_unless_pinned().is_none());
+        assert_eq!(pinned_now(), before);
+        assert_eq!(today_utc(), (2026, 2, 15));
+        drop(outer);
+        assert!(pinned_now().is_none());
+        let inner = PinnedToday::pin_unless_pinned();
+        assert!(inner.is_some());
+        assert!(pinned_now().is_some());
     }
 
     #[test]

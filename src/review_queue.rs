@@ -32827,6 +32827,10 @@ mod tests {
     /// actioned, and the stage would skip it for that reason
     /// instead of the cap.
     fn spend_day_cap(path: &str, reference: &str, kind: &str, count: usize) {
+        // Pin the test clock here, not in the caller: the
+        // stamps below read it, and a future caller that
+        // forgets to pin would let them straddle midnight.
+        let _clock = crate::observer::PinnedToday::pin_unless_pinned();
         let live_run = live();
         let now = crate::queue::now_unix();
         let mut store = Queue::open(path).unwrap();
