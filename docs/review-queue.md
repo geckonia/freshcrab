@@ -196,15 +196,19 @@ incomplete instead of reporting nothing pending.
   team re-verification exists there. The legs share the row cap and
   the detail budget with the OBS/Gitea legs, and a leg with no
   identity, a failed listing, or a truncated poll reads UNKNOWN or
-  Truncated, never a complete list. The GitHub and GitLab legs run
-  one source each: the first configured entry for the forge, on
-  its host, over the shared `github_repos` list (GitHub) or the
-  instance-wide open merge request list (GitLab). Each leg has one
-  outcome and one bucket on the discovery instance (`github_leg` /
-  `gitlab_leg`, `bucket_github` / `bucket_gitlab`); rows classify
-  against that source's repos and identity. The row cap and detail
-  budget are shared across the legs: one deployment's budget, not
-  one per leg.
+  Truncated, never a complete list. The GitHub and GitLab legs run one source per configured host, not
+  the first entry only: each host polls with its own token, GitHub
+  over that host's repo list (`github_repos` for the default host,
+  `github_repos_<HOST>` for any other; a host with no list polls
+  nothing, and a repo listed for one host never polls on another)
+  and GitLab over the instance-wide open merge request list. Each
+  host's rows classify against that host's repos and identity, and
+  each host has its own leg and bucket on the discovery instance;
+  the single `github_leg` / `gitlab_leg` and `bucket_github` /
+  `bucket_gitlab` fields stay the primary host's legs — the default
+  host when one is configured, else the first configured host. The
+  row cap and detail budget are shared across the legs: one
+  deployment's budget, not one per leg.
 - Discovery runs across ALL configured instances: every OBS instance
   and every Gitea instance in the config, not just the default. If
   more instances are defined, they are all scanned. A submission on
