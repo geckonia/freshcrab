@@ -8944,28 +8944,34 @@ impl ActionBudget {
     }
 
     /// True when the kind's canary is outstanding and some arm
-    /// holding a canary record has not verified it yet this run:
-    /// the kind spends nothing further until every holding arm's
-    /// verification re-read marks its own records verified. An
-    /// arm with no canary record of the kind neither verifies
-    /// nor unblocks: only a holding arm's pass sets its key, so
-    /// a vacuous pass can never mark the kind verified. The
-    /// A count above the canary stays pending until the first
-    /// actions verify: the arms never record an adoption while
-    /// the kind's canary is pending, so the only way past it is
-    /// a verified spend.
+    /// holding one of the first `canary_size` actions has not
+    /// verified it yet this run: the kind spends nothing further
+    /// until every holding arm's verification re-read marks its
+    /// own records verified. An arm holding only actions past
+    /// the canary window neither verifies nor unblocks: only a
+    /// holding arm's pass sets its key, so a vacuous pass can
+    /// never mark the kind verified. A count above the canary
+    /// stays pending until the first actions verify: the arms
+    /// never record an adoption while the kind's canary is
+    /// pending, so the only way past it is a verified spend.
     pub(crate) fn canary_pending(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
         // One history read, not two: the candidates are the
-        // canary exactly when `canary_size` of them landed
+        // canary once at least `canary_size` of them landed
         // today, so the outstanding check and the action list
         // come from the same read.
         if self.canary_size == 0 {
             return false;
         }
-        let candidates = self.canary_candidates(kind, queue);
-        if candidates.len() != self.canary_size {
+        let mut candidates = self.canary_candidates(kind, queue);
+        if candidates.len() < self.canary_size {
             return false;
         }
+        // The verified check reads the canary window only: an
+        // arm holding only actions past the first `canary_size`
+        // never marks — `verify_canary` reads the same window —
+        // so it must not block either, or the kind stays pending
+        // forever once the window verifies.
+        candidates.truncate(self.canary_size);
         let verified = self.canary_verified_arms.borrow();
         let live = self.live_arms.borrow();
         candidates.iter().any(|(_, _, _, a)| {
@@ -33285,6 +33291,82 @@ mod tests {
         budget.set_canary_verified(ReviewActionKind::Comment, "default", "obs", true);
         assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
         assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_cross_arm_shrink_clears_pending_after_window_verifies() {
+        // The shrink case through verify_canary, cross-arm
+        // (issue #285): three comments today under a canary of
+        // two — the first two on one arm, the third on another.
+        // The third sits past the canary window, so the arm
+        // holding it never marks, and must not block: once the
+        // first arm's pass verifies the window, the kind spends
+        // again. The above-window arm's own pass is a no-op.
+        let path = tmp_path("canary-verify-cross-arm-shrink");
+        let live_run = live();
+        comment_queue_two_arms(&path);
+        let config = Config {
+            review_canary_size: 2,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "comment", "200", "fp0"));
+        assert!(queue.record_action("default", "obs:123", "comment", "201", "fp1"));
+        assert!(queue.record_action("other", "obs:124", "comment", "202", "fp2"));
+        queue.save(&live_run).unwrap();
+        assert!(budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::Comment, &queue));
+        let comment = |id: u64| ReviewComment {
+            id,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![comment(200), comment(201)]);
+        let acting = Some("freshcrab".to_string());
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        // The above-window arm never marks: its own pass finds
+        // no canary action of its own and returns unmarked.
+        let other = Instance {
+            alias: "other".to_string(),
+            ..test_instance()
+        };
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &other,
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_arm_verified(ReviewActionKind::Comment, "other", "obs"));
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
