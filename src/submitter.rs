@@ -1766,6 +1766,24 @@ fn stranded_or_landed(
     Ok(None)
 }
 
+/// Whether the testing hold releases this forward on the
+/// package's graduation (R2-M3): the forward half of the direct
+/// leg's graduation exemption — a graduated package files live
+/// in a testing run — with the same declined-tree carve-out: a
+/// decline recorded for this forward holds it even for a
+/// graduated package. The entry is found through the record's
+/// forward package; a package with no queue entry has no
+/// graduation to consult, so the hold applies.
+fn forward_released_by_graduation(queue: &Queue, record: &ReviewRecord) -> bool {
+    let Some(package) = record.forward_package() else {
+        return false;
+    };
+    let Some(entry) = queue.find(package) else {
+        return false;
+    };
+    entry.testing_graduated && !record.testing_review_declined()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_forward_evaluations(
     queue: &mut Queue,
@@ -1792,7 +1810,7 @@ fn run_forward_evaluations(
     // so the iteration cannot borrow it — and the testing hold
     // below counts them without evaluating any.
     let now = now_unix();
-    let candidates = forward_candidates(queue, instance, now);
+    let mut candidates = forward_candidates(queue, instance, now);
     // Testing mode holds the forwards too: a testing run files
     // nothing, and a forward is a filing. The hold is recorded
     // on the record (R-H2) — sticky across runs, so a later live
@@ -1802,6 +1820,24 @@ fn run_forward_evaluations(
     // return. Dry-run plans, never holds: in dry-run nothing
     // files, so the hold has nothing to withhold.
     if dry_run.live() && testing {
+        // Graduation releases the hold (R2-M3), like the direct
+        // leg: a graduated package files live in a testing run,
+        // unless this forward was declined for its own tree. The
+        // release is decided from the pre-hold state, before any
+        // hold is recorded below.
+        let released: Vec<bool> = candidates
+            .iter()
+            .map(|candidate| {
+                queue
+                    .reviews()
+                    .iter()
+                    .find(|record| {
+                        record.instance == candidate.instance
+                            && record.reference == candidate.reference
+                    })
+                    .is_some_and(|record| forward_released_by_graduation(queue, record))
+            })
+            .collect();
         // A refused hold is not a held forward: `record_testing_held`
         // refuses a record with no forward fingerprint — the hold
         // would be unreleasable, no decision could approve it — so
@@ -1814,15 +1850,22 @@ fn run_forward_evaluations(
             let mut reviews = ReviewQueue::new(queue);
             let held: Vec<bool> = candidates
                 .iter()
-                .map(|candidate| {
+                .zip(&released)
+                .map(|(candidate, released)| {
+                    if *released {
+                        return false;
+                    }
                     reviews.record_testing_held(&candidate.instance, &candidate.reference, dry_run)
                 })
                 .collect();
             save_reviews(&mut reviews, dry_run)?;
             held
         };
-        for (candidate, held) in candidates.iter().zip(held) {
-            if held {
+        for (candidate, (held, released)) in candidates.iter().zip(held.iter().zip(&released)) {
+            if *released {
+                continue;
+            }
+            if *held {
                 report.forwards_held += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
@@ -1850,7 +1893,21 @@ fn run_forward_evaluations(
             "submitter: {} forward evaluation(s) held in testing mode",
             report.forwards_held
         );
-        return Ok(());
+        // Only the graduation-released candidates are evaluated in
+        // this testing run: the held ones were reported above, and
+        // a refused hold was escalated — neither may be evaluated
+        // here, or the testing run would file what the hold was
+        // meant to withhold.
+        let mut kept = Vec::new();
+        for (candidate, released) in candidates.into_iter().zip(released) {
+            if released {
+                kept.push(candidate);
+            }
+        }
+        candidates = kept;
+        if candidates.is_empty() {
+            return Ok(());
+        }
     }
     for candidate in candidates {
         // A testing-held forward stays held on a later live run
@@ -1858,13 +1915,20 @@ fn run_forward_evaluations(
         // hold is sticky, and a live run must not file it
         // unreviewed. An approved hold releases for this run;
         // filing clears the mark (see `record_self_filed`).
+        // Graduation releases the hold too (R2-M3), like the
+        // direct leg: a graduated package files live, unless this
+        // forward was declined for its own tree.
         let held = queue
             .reviews()
             .iter()
             .find(|record| {
                 record.instance == candidate.instance && record.reference == candidate.reference
             })
-            .is_some_and(|record| record.testing_held && !record.testing_review_approved());
+            .is_some_and(|record| {
+                record.testing_held
+                    && !record.testing_review_approved()
+                    && !forward_released_by_graduation(queue, record)
+            });
         if held {
             report.forwards_held += 1;
             report.outcomes.push(SubmitterEntryOutcome {
@@ -5233,6 +5297,163 @@ mod tests {
     }
 
     #[test]
+    fn testing_graduated_forward_files_in_testing_mode() {
+        // R2-M3: the graduation exemption releases the forward
+        // hold like the direct hold — a graduated package's
+        // forward is evaluated, not held, in a testing run.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = true;
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("add entry");
+        assert!(queue.find("foo").unwrap().testing_graduated);
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        queue.reviews_mut().push(record);
+        let gateway = forward_filing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            true,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_held, 0);
+        assert_eq!(report.forwards_filed, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "filed");
+        assert!(report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn testing_graduated_forward_with_declined_forward_stays_held() {
+        // R2-M3: graduation never overrides an explicit NO on the
+        // current forward — a declined forward stays held even
+        // for a graduated package, the same carve-out as the
+        // direct leg.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = true;
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("add entry");
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        record.signal_snapshot = Some(serde_json::json!({}));
+        record.testing_held = true;
+        let fingerprint = record
+            .testing_review_fingerprint()
+            .expect("held forward has a fingerprint");
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "rework the forward",
+            "tom",
+            None,
+            None,
+        ));
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_gateway();
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            true,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_held, 1);
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "held");
+    }
+
+    #[test]
+    fn testing_graduated_forward_with_capitalized_approve_is_not_declined() {
+        // R2-M3: the forward declined mirror folds case like the
+        // direct leg — a capitalized "Approve" is an approval
+        // attempt, not a refusal, so graduation releases the
+        // forward instead of holding it over a decline.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = true;
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("add entry");
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        record.signal_snapshot = Some(serde_json::json!({}));
+        record.testing_held = true;
+        let fingerprint = record
+            .testing_review_fingerprint()
+            .expect("held forward has a fingerprint");
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "Approve",
+            "tom",
+            None,
+            None,
+        ));
+        queue.reviews_mut().push(record);
+        let gateway = forward_filing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            true,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_held, 0);
+        assert_eq!(report.forwards_filed, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "filed");
+    }
+
+    #[test]
+    fn testing_graduated_held_forward_files_in_a_live_run() {
+        // R2-M3: a forward held in an earlier testing run is
+        // released by graduation on a later live run — the sticky
+        // skip consults the package entry, like the direct hold.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = true;
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("add entry");
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        record.signal_snapshot = Some(serde_json::json!({}));
+        record.testing_held = true;
+        queue.reviews_mut().push(record);
+        let gateway = forward_filing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_held, 0);
+        assert_eq!(report.forwards_filed, 1);
+    }
+
+    #[test]
     fn marked_entry_stays_held_in_a_live_run() {
         let dry = live();
         let mut queue = test_queue();
@@ -6185,6 +6406,40 @@ mod tests {
         }]);
         gateway.show_request = Ok(parse_request(accepted_request_xml()).expect("parse request"));
         gateway.source_files = Ok(gate_files());
+        gateway
+    }
+
+    /// A gateway whose forward reads judge DUE with an older
+    /// Factory and file the forward: the spec reads the live
+    /// evaluation needs, plus a successful file.
+    fn forward_filing_gateway() -> FakeObsGateway {
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway
     }
 
