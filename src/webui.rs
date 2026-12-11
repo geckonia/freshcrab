@@ -1127,7 +1127,7 @@ fn item_href_reviewer(record: &ReviewRecord) -> String {
 /// entry link assumes the default OBS instance.
 fn forge_link_entry(entry: &QueueEntry) -> Option<String> {
     let sr_id = entry.sr_id.as_deref()?;
-    submission_url(&format!("obs:{sr_id}"), "")
+    submission_url(&format!("obs:{sr_id}"), "", "")
 }
 
 /// The dashboard page (§2.3 + §2.4): the filter form, the list,
@@ -1647,7 +1647,9 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 );
             }
             out.push_str("</dl>\n");
-            if let Some(link) = submission_url(&record.reference, &record.instance_url) {
+            if let Some(link) =
+                submission_url(&record.reference, &record.instance, &record.instance_url)
+            {
                 out.push_str(&format!(
                     "<p>Forge: <a href=\"{}\">{}</a></p>\n",
                     escape_html(&link),
