@@ -49,7 +49,8 @@ use crate::hygiene::is_branch_of;
 use crate::ident::split_repository;
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
-    now_iso, now_unix, DecisionRecord, PendingFiling, Queue, QueueEntry, VerdictProof,
+    now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, PendingFiling, Queue,
+    QueueEntry, VerdictProof, OCR_REVIEW_STEP,
 };
 use crate::review_queue::{ReviewQueue, ReviewRecord};
 use crate::sources::ForgeKind;
@@ -68,6 +69,13 @@ use std::collections::BTreeMap;
 /// transiently: an hour, so a transient outage does not spin the
 /// filing every cycle while the cycle still moves on.
 const RETRY_DELAY_SECS: u64 = 3600;
+
+/// The re-spawn cap for the OCR fix loop (R-M2, testing-design
+/// Q7): two re-spawns per verdict fingerprint, then a human owns
+/// it. The loop's own cap, not the dispatcher's
+/// `handoff_max_respawns` (whose default is 1): a GO-with-nits
+/// verdict needs its two fix attempts before it escalates.
+const OCR_REVIEW_MAX_RESPAWNS: u32 = 2;
 
 /// The lock owner the submitter files under: the filing lock it
 /// takes before recording the filing intent (gap 8 leaf 6).
@@ -149,6 +157,10 @@ pub struct SubmitterReport {
     /// without these the stdout JSON would keep reporting filed
     /// entries as pending with no SR id.
     pub outcomes: Vec<SubmitterEntryOutcome>,
+    /// Direct filings waiting on the OCR fix loop (GO with
+    /// nits): parked with a handoff record for re-spawn with
+    /// context. Folds into the dispatch report's `stuck`.
+    pub direct_waiting_nits: usize,
     /// Entries and forward records the submitter escalated to a
     /// human (a dropped duplicate or unbuildable filing, an Ask
     /// verdict). Folds into the dispatch report's `escalated`.
@@ -280,6 +292,12 @@ enum FileOutcome {
     /// The server refused transiently: keep the filing, retry after
     /// an hour.
     Retryable { reason: String },
+    /// The recorded verdict is GO with nits: the filing waits for
+    /// the OCR fix loop (R-M2) — the submitter routes a handoff to
+    /// re-spawn the worker with the nit findings, bounded by
+    /// `OCR_REVIEW_MAX_RESPAWNS`, instead of deferring it an hour
+    /// like a transient failure.
+    WaitNits { reason: String },
     /// The entry is held by another executor: skip without touching
     /// the filing, the lock, or any backoff — the owner rebuilds
     /// the filing when its worker hands one over.
@@ -578,6 +596,86 @@ fn run_direct_filings(
                     forward: false,
                 });
             }
+            FileOutcome::WaitNits { reason } => {
+                // A GO with nits waits for the fix loop, bounded
+                // by budget (R-M2): route an ocr-review handoff
+                // with the nit findings as context. The handoff
+                // builds from the entry as it stands now — the
+                // proof run unlocked and unspent it — so the
+                // attempt counts from the stored record. While
+                // attempts remain and the budget is unspent the
+                // entry parks for re-spawn; past the cap a human
+                // owns it. No hour backoff: a nit is not a
+                // transient failure, and the backoff would stall
+                // the fix loop for an hour per nit round.
+                let entry = queue
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.matches_identity(&package, &instance))
+                    .cloned()
+                    .unwrap_or(entry);
+                let evidence = entry
+                    .ocr_verdict
+                    .as_ref()
+                    .map(ocr_findings_list)
+                    .unwrap_or_default();
+                let handoff = HandoffRecord::from_entry(
+                    &entry,
+                    HandoffKind::Llm,
+                    OCR_REVIEW_STEP,
+                    vec![],
+                    &filing.tree,
+                    &evidence,
+                    Some(&filing.source_project),
+                );
+                let respawn = handoff.attempt <= OCR_REVIEW_MAX_RESPAWNS
+                    && handoff.time_remaining_secs != Some(0)
+                    && handoff.tokens_remaining != Some(0)
+                    && handoff.micros_remaining != Some(0);
+                if respawn {
+                    queue
+                        .record_stuck_handoff_for(&package, &instance, handoff, dry_run)
+                        .map_err(|err| {
+                            store_error(&format!(
+                                "cannot park the OCR fix-loop handoff for {package}: {err}"
+                            ))
+                        })?;
+                    report.direct_waiting_nits += 1;
+                    report.outcomes.push(SubmitterEntryOutcome {
+                        package: package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: instance.clone(),
+                        outcome: "stuck".to_string(),
+                        reason: reason.clone(),
+                        sr_id: None,
+                        forward: false,
+                    });
+                } else {
+                    queue
+                        .escalate_with_handoff_for(
+                            &package,
+                            &instance,
+                            &reason,
+                            Some(handoff),
+                            dry_run,
+                        )
+                        .map_err(|err| {
+                            store_error(&format!(
+                                "cannot escalate the OCR fix-loop handoff for {package}: {err}"
+                            ))
+                        })?;
+                    report.escalated += 1;
+                    report.outcomes.push(SubmitterEntryOutcome {
+                        package: package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: instance.clone(),
+                        outcome: "escalated".to_string(),
+                        reason,
+                        sr_id: None,
+                        forward: false,
+                    });
+                }
+            }
             FileOutcome::AuthFailed { forge } => {
                 // Auth stops the whole run with an error: every
                 // further filing would fail the same way, and the
@@ -812,7 +910,7 @@ fn file_pending_filing(
             if lock_fresh {
                 let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
             }
-            return FileOutcome::Retryable { reason };
+            return FileOutcome::WaitNits { reason };
         }
         Ok(StampProof::NoGo(reason)) => {
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
@@ -1014,6 +1112,12 @@ fn stamp_proves_tree(
     Ok(match entry.ocr_verdict_proof(filing) {
         VerdictProof::CleanGo => StampProof::Proved,
         VerdictProof::GoWithNits => {
+            // A waived GO-with-nits proves the tree (R-M2): a
+            // human approved the exact nits on this tree, so the
+            // filing files instead of waiting for the fix loop.
+            if entry.ocr_nits_waived(filing) {
+                return Ok(StampProof::Proved);
+            }
             let nits = entry
                 .ocr_verdict
                 .as_ref()
@@ -1058,16 +1162,28 @@ fn unproved() -> StampProof {
     StampProof::Unproved("the gate stamp no longer proves its tree".to_string())
 }
 
+/// The verdict's findings, graded, as one `file:line (grade)`
+/// list: the shared rendering for the NO-GO refusal reason and
+/// the WaitNits handoff evidence, so both name the same findings
+/// in the same shape.
+fn ocr_findings_list(verdict: &OcrVerdict) -> String {
+    verdict
+        .findings()
+        .iter()
+        .map(|finding| format!("{}:{} ({:?})", finding.file, finding.line, finding.grade))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// The refusal reason for a NO-GO verdict: the findings, graded,
 /// so the human (and the escalation record) sees what blocks
 /// filing without re-reading the queue file.
 fn ocr_nogo_reason(entry: &QueueEntry, verdict: &OcrVerdict) -> String {
-    let findings: Vec<String> = verdict
-        .findings()
-        .iter()
-        .map(|finding| format!("{}:{} ({:?})", finding.file, finding.line, finding.grade))
-        .collect();
-    format!("OCR NO-GO for {}: {}", entry.package, findings.join("; "))
+    format!(
+        "OCR NO-GO for {}: {}",
+        entry.package,
+        ocr_findings_list(verdict)
+    )
 }
 
 fn file_submit(
@@ -3233,53 +3349,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_go_with_nits_waits_with_backoff() {
-        // A GO with nits never files: the filing waits with a
-        // retry backoff for the fix loop.
-        let dry = live();
-        let mut queue = test_queue();
-        let tree = add_unjudged_entry(&mut queue);
-        let verdict = OcrVerdict::go_with_nits(
-            tree.clone(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-            vec![OcrFinding {
-                file: "foo.changes".to_string(),
-                line: 3,
-                evidence: "trailing whitespace".to_string(),
-                grade: OcrGrade::Nit,
-            }],
-        )
-        .expect("nits-only GO builds");
-        record_verdict(&mut queue, "foo", verdict, &tree, &dry);
-        queue
-            .record_pending_filing("foo", submit_filing(tree), &dry)
-            .expect("record filing");
-        let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
-        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
-            .expect("submitter run");
-        assert_eq!(report.direct_filed, 0);
-        assert_eq!(report.direct_skipped, 1);
-        assert_eq!(report.outcomes[0].outcome, "skipped");
-        assert!(
-            report.outcomes[0].reason.contains("1 nit for foo"),
-            "the skip names the nits: {}",
-            report.outcomes[0].reason
-        );
-        let entry = queue
-            .entries()
-            .iter()
-            .find(|entry| entry.package == "foo")
-            .expect("entry");
-        let filing = entry.pending_filing.as_ref().expect("filing kept");
-        assert!(filing.retry_after.is_some());
-        assert_eq!(entry.status, "pending");
-    }
-
-    #[test]
     fn direct_stamp_proves_tree_go_with_nits_returns_wait_nits() {
         // The verdict leg pins directly: a GO with nits returns
         // WaitNits out of stamp_proves_tree, with the nit count in
@@ -4198,15 +4267,178 @@ mod tests {
         );
     }
 
+    fn go_with_nits_queue(dry: &DryRun) -> (Queue, String) {
+        // A pending filing whose recorded verdict is GO with one
+        // nit: the WaitNits trigger, shared by the fix-loop tests.
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let verdict = OcrVerdict::go_with_nits(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.changes".to_string(),
+                line: 3,
+                evidence: "trailing whitespace".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .expect("nits-only GO builds");
+        record_verdict(&mut queue, "foo", verdict, &tree, dry);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), dry)
+            .expect("record filing");
+        (queue, tree)
+    }
+
+    #[test]
+    fn direct_wait_nits_parks_a_fix_loop_handoff() {
+        // R-M2: a GO-with-nits filing parks with an ocr-review
+        // handoff for re-spawn — attempt 1, the nit findings as
+        // evidence — instead of deferring an hour like a transient
+        // failure. No backoff is recorded: the filing is dropped
+        // by the park, and the re-spawn rebuilds it.
+        let dry = live();
+        let (mut queue, tree) = go_with_nits_queue(&dry);
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_waiting_nits, 1);
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert_eq!(report.outcomes[0].reason, "OCR GO carries 1 nit for foo");
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_none());
+        let handoff = entry.handoff.as_ref().expect("handoff parked");
+        assert_eq!(handoff.step, "ocr-review");
+        assert_eq!(handoff.attempt, 1);
+        assert_eq!(handoff.fingerprint, format!("ocr-review:{tree}"));
+        assert!(
+            handoff.evidence.contains("foo.changes:3 (Nit)"),
+            "the handoff carries the nit findings: {}",
+            handoff.evidence
+        );
+        assert_eq!(entry.handoff_decision, None);
+    }
+
+    #[test]
+    fn direct_wait_nits_escalates_past_the_respawn_cap() {
+        // R-M2: two fix rounds already ran for this tree, so the
+        // next WaitNits escalates with the handoff instead of
+        // parking a third re-spawn.
+        let dry = live();
+        let (mut queue, tree) = go_with_nits_queue(&dry);
+        for _ in 0..2 {
+            let entry = queue.find("foo").unwrap().clone();
+            let handoff = HandoffRecord::from_entry(
+                &entry,
+                HandoffKind::Llm,
+                OCR_REVIEW_STEP,
+                vec![],
+                &tree,
+                "foo.changes:3 (Nit)",
+                Some("devel:languages:python"),
+            );
+            queue
+                .record_stuck_handoff_for("foo", "", handoff, &dry)
+                .unwrap();
+        }
+        let stored = queue.find("foo").unwrap().handoff.clone().unwrap();
+        assert_eq!(stored.attempt, 2);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_waiting_nits, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.handoff.as_ref().unwrap().attempt, 3);
+    }
+
+    #[test]
+    fn direct_stamp_proves_tree_waived_nits_prove_the_tree() {
+        // R-M2: a human approval for the exact ocr-review
+        // fingerprint waives the GO-with-nits verdict — the filing
+        // proves its tree. Any other decision value waives
+        // nothing.
+        let dry = live();
+        let (mut queue, tree) = go_with_nits_queue(&dry);
+        let entry = queue.find("foo").unwrap().clone();
+        let handoff = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            OCR_REVIEW_STEP,
+            vec![],
+            &tree,
+            "foo.changes:3 (Nit)",
+            Some("devel:languages:python"),
+        );
+        let fingerprint = handoff.fingerprint.clone();
+        queue
+            .record_stuck_handoff_for("foo", "", handoff, &dry)
+            .unwrap();
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &dry,
+            )
+            .unwrap();
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        let filing = submit_filing(tree.clone());
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        assert!(matches!(
+            stamp_proves_tree(&gateway, entry, &filing).expect("proof"),
+            StampProof::Proved
+        ));
+        // A decline waives nothing: the same tree waits again.
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "decline", "tom", None, None),
+                &dry,
+            )
+            .unwrap();
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(matches!(
+            stamp_proves_tree(&gateway, entry, &filing).expect("proof"),
+            StampProof::WaitNits(_)
+        ));
+    }
+
     #[test]
     fn submitter_skips_wait_nits_filing_when_lock_held() {
         // The re-checks run after the lock take now: a filing
         // whose stamp is WaitNits, on an entry held by another
         // executor, skips without recording anything — the
-        // WaitNits Retryable never reaches the backoff arm, so
-        // the owner's lock stays and its fresh filing inherits
-        // no hour-long wait. WaitNits is the routine trigger:
-        // it is the normal state during every nit fix loop.
+        // WaitNits outcome is never produced, so the owner's lock
+        // stays and its fresh filing inherits no hour-long wait
+        // (and no fix-loop handoff either). WaitNits is the
+        // routine trigger: it is the normal state during every
+        // nit fix loop.
         let dry = live();
         let mut queue = test_queue();
         let tree = add_unjudged_entry(&mut queue);
