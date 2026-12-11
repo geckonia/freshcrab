@@ -254,7 +254,7 @@
 //! failed re-check leaves the record as it is.
 
 use crate::config::{Config, Priority};
-use crate::discovery::expand_maintainer_logins;
+use crate::discovery::GroupDirectory;
 use crate::dry_run::DryRun;
 use crate::forward::ForwardDecision;
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
@@ -283,7 +283,7 @@ use geectl::pull_request::{
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use tempfile::TempDir;
 
@@ -11590,16 +11590,32 @@ fn act_accept_trivial_with_scan(
 /// never counts as a login, so a package-only person sharing a
 /// project group's id stays package-tier, and a package
 /// maintainer reached only through a project group still counts
-/// as a project maintainer. The package read is a union of the
-/// package and project entries, so a non-empty package list
-/// alone never proves a package maintainer — the project read
-/// decides that. The days live in one place — the record's
-/// grace periods — never in stage constants. The error names
-/// why the tier could not be resolved: a target that does not
-/// split into project/package, or a failed maintainer or group
-/// read. Both fail closed in the caller.
+/// as a project maintainer. An entry the flattened lists cannot
+/// prove is a person — a name in the group directory carrying
+/// neither whois email nor realname — is ambiguous: the owner
+/// search enriches persons through whois, but a whois that 404s
+/// (the person is gone since the search returned them) or returns
+/// blank fields reads as no email and no realname, so a live
+/// person can arrive unenriched (geectl's `owners`). The tier is
+/// resolved under both readings — the name as group-only, and the
+/// name as a person alongside the group — and the longest grace
+/// wins: dropping a package-only person would shorten the grace
+/// (fail-open), while granting the longer grace never shortens a
+/// deadline the strict reading would give. The package read is a
+/// union of the package and project entries, so a non-empty
+/// package list alone never proves a package maintainer — the
+/// project read decides that. The days live in one place — the
+/// record's grace periods — never in stage constants. The error
+/// names why the tier could not be resolved: a target that does
+/// not split into project/package, or a failed maintainer or
+/// group read; an expansion failure names its side ("package"
+/// or "project"). Both fail closed in the caller. The directory
+/// is the arm's shared group directory: the group list and each
+/// group's members read once per arm, not once per record per
+/// list.
 fn resolve_grace_tier(
     source: &dyn PullRequestSource,
+    directory: &mut GroupDirectory<'_>,
     snapshot: &SignalSnapshot,
     grace_periods: &GracePeriods,
 ) -> Result<(&'static str, u64), String> {
@@ -11624,33 +11640,49 @@ fn resolve_grace_tier(
     if maintainers.is_empty() && project_maintainers.is_empty() {
         return Ok(("factory", grace_periods.factory_maintainer_days));
     }
-    // Both lists flatten persons and groups into one name
-    // list, so the comparison runs over expanded member logins:
-    // a group id never matches a person login.
-    let groups: BTreeSet<String> = match source.group_list() {
-        Ok(groups) => groups.into_iter().collect(),
-        Err(e) => return Err(format!("group list read failed: {e}")),
-    };
-    let package_logins =
-        match expand_maintainer_logins(maintainers, &groups, |group| source.group_members(group)) {
-            Ok(logins) => logins,
-            Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
-        };
-    let project_logins = match expand_maintainer_logins(project_maintainers, &groups, |group| {
-        source.group_members(group)
-    }) {
-        Ok(logins) => logins,
-        Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
-    };
+    // Both lists flatten persons and groups into one name list,
+    // so the comparison runs over expanded member logins: a group
+    // id never matches a person login. Each list expands twice —
+    // the strict reading and the generous reading — and the
+    // longest grace wins (see the doc above); both readings share
+    // the arm's directory, so the group reads happen once.
+    let package_strict =
+        directory.expand_maintainer_logins(maintainers.clone(), "package", false)?;
+    let project_strict =
+        directory.expand_maintainer_logins(project_maintainers.clone(), "project", false)?;
+    let package_generous = directory.expand_maintainer_logins(maintainers, "package", true)?;
+    let project_generous =
+        directory.expand_maintainer_logins(project_maintainers, "project", true)?;
+    let strict = grace_tier_from_logins(&package_strict, &project_strict, grace_periods);
+    let generous = grace_tier_from_logins(&package_generous, &project_generous, grace_periods);
+    Ok(if generous.1 >= strict.1 {
+        generous
+    } else {
+        strict
+    })
+}
+
+/// The tier from two expanded login lists: the package tier when
+/// the package list holds a login the project list does not (a
+/// package-only maintainer); the project tier when every package
+/// login is also a project login and the expanded project list is
+/// non-empty; the factory tier when both lists are empty (a
+/// project held only by groups expanding to no members is
+/// factory, not project).
+fn grace_tier_from_logins(
+    package_logins: &[String],
+    project_logins: &[String],
+    grace_periods: &GracePeriods,
+) -> (&'static str, u64) {
     let package_only = package_logins
         .iter()
         .any(|login| !project_logins.contains(login));
     if package_only {
-        Ok(("package", grace_periods.package_maintainer_days))
+        ("package", grace_periods.package_maintainer_days)
     } else if !project_logins.is_empty() {
-        Ok(("project", grace_periods.project_maintainer_days))
+        ("project", grace_periods.project_maintainer_days)
     } else {
-        Ok(("factory", grace_periods.factory_maintainer_days))
+        ("factory", grace_periods.factory_maintainer_days)
     }
 }
 
@@ -11939,6 +11971,12 @@ pub fn accept_trivial_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
+    // The grace-tier group directory is read once per arm, not
+    // once per record: every record's tier resolution expands
+    // through the same directory, so the group list and each
+    // group's members are read once for the whole arm (issue
+    // #372) instead of once per record per list.
+    let mut directory = GroupDirectory::new(source);
     for (i, record) in targets.iter().enumerate() {
         // A record still in its self-filed cooldown is never
         // acted on: the cooldown is a timer before the reviewer
@@ -12108,7 +12146,12 @@ pub fn accept_trivial_on(
             report.escalated += 1;
             continue;
         }
-        let (tier, days) = match resolve_grace_tier(source, &snapshot, &record.grace_periods) {
+        let (tier, days) = match resolve_grace_tier(
+            source,
+            &mut directory,
+            &snapshot,
+            &record.grace_periods,
+        ) {
             Ok(tier) => tier,
             Err(reason) => {
                 eprintln!(
@@ -13912,6 +13955,14 @@ mod tests {
         /// the tier resolution must survive when the tier resolves
         /// without it.
         group_list_error: Option<GeectlError>,
+        /// How many times `group_list` was read: the record that
+        /// proves the arm's grace-tier directory reads once per
+        /// arm, not once per record per list.
+        group_list_calls: std::cell::Cell<usize>,
+        /// How many times `group_members` was read, across all
+        /// groups: the record that proves each group's members
+        /// read once per arm.
+        group_members_calls: std::cell::Cell<usize>,
         /// When true, `show` does not append the reviews
         /// recorded by `request_changes`: the post-read then
         /// does not see the review that was just posted, which
@@ -13955,6 +14006,8 @@ mod tests {
                 group_members_answers: Vec::new(),
                 group_list_answer: Vec::new(),
                 group_list_error: None,
+                group_list_calls: std::cell::Cell::new(0),
+                group_members_calls: std::cell::Cell::new(0),
                 suppress_posted_reviews: false,
                 posted_comments: std::cell::RefCell::new(Vec::new()),
                 next_comment_id: std::cell::Cell::new(0),
@@ -14112,6 +14165,16 @@ mod tests {
         /// in posting order.
         fn posted(&self) -> Vec<(String, ReviewComment)> {
             self.posted_comments.borrow().clone()
+        }
+
+        /// How many times `group_list` was read.
+        fn group_list_calls(&self) -> usize {
+            self.group_list_calls.get()
+        }
+
+        /// How many times `group_members` was read, across all groups.
+        fn group_members_calls(&self) -> usize {
+            self.group_members_calls.get()
         }
 
         /// The request-changes calls this fake served, as (ref,
@@ -14440,6 +14503,8 @@ mod tests {
         }
 
         fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+            self.group_members_calls
+                .set(self.group_members_calls.get() + 1);
             for (stored, answer) in &self.group_members_answers {
                 if *stored == group {
                     return match answer {
@@ -14455,6 +14520,7 @@ mod tests {
         }
 
         fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+            self.group_list_calls.set(self.group_list_calls.get() + 1);
             if let Some(error) = &self.group_list_error {
                 return Err(GeectlError::new(error.kind(), error.to_string()));
             }
@@ -28576,6 +28642,147 @@ mod tests {
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_starts_package_grace_when_the_package_name_is_ambiguous() {
+        // The package-only person `alice` shares her login with
+        // a group, but carries neither whois email nor realname:
+        // the strict reading drops her as group-only and would
+        // flip the tier to project — the longest grace wins, so
+        // the tier stays package (issue #372).
+        let path = tmp_path("accept-package-ambiguous");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("carol")]))
+            .with_group_list(vec!["alice".to_string()])
+            .with_group_members("alice", Ok(vec!["carol".to_string()]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert!(source.posted()[0]
+            .1
+            .body
+            .contains("grace: the owner has 7 days (package maintainer)"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_tier.as_deref(), Some("package"));
+        assert_eq!(record.grace_until.as_deref(), Some("605800"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_reads_the_grace_group_directory_once_per_arm() {
+        // One record, one group named by both lists under two
+        // readings: the group list and the group's members each
+        // read once for the whole arm (issue #372).
+        let path = tmp_path("accept-grace-directory-once");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_person("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]))
+            .with_group_list(vec!["alice".to_string()])
+            .with_group_members("alice", Ok(vec!["carol".to_string()]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(source.group_list_calls(), 1);
+        assert_eq!(source.group_members_calls(), 1);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn resolve_grace_tier_grants_project_grace_for_an_ambiguous_project_name() {
+        // The project list holds only the ambiguous name `alice`
+        // and her group expands to nobody: the strict reading
+        // resolves factory, the generous reading resolves
+        // project — the longest grace wins (issue #372).
+        let snapshot = trivial_snapshot();
+        let periods = GracePeriods::default();
+        let source = FakeSource::new(vec![])
+            .with_maintainers("devel:foo", "foo", Ok(vec![]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]))
+            .with_group_list(vec!["alice".to_string()])
+            .with_group_members("alice", Ok(vec![]));
+        let mut directory = GroupDirectory::new(&source);
+        let (tier, days) =
+            resolve_grace_tier(&source, &mut directory, &snapshot, &periods).unwrap();
+        assert_eq!((tier, days), ("project", 3));
+    }
+
+    #[test]
+    fn resolve_grace_tier_names_the_package_side_on_expansion_failure() {
+        let snapshot = trivial_snapshot();
+        let periods = GracePeriods::default();
+        let source = FakeSource::new(vec![])
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("team")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members(
+                "team",
+                Err(GeectlError::new(ErrorKind::ServerError, "boom")),
+            );
+        let mut directory = GroupDirectory::new(&source);
+        let err = resolve_grace_tier(&source, &mut directory, &snapshot, &periods).unwrap_err();
+        assert!(
+            err.contains("package maintainer group expansion failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_grace_tier_names_the_project_side_on_expansion_failure() {
+        let snapshot = trivial_snapshot();
+        let periods = GracePeriods::default();
+        let source = FakeSource::new(vec![])
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("carol")]))
+            .with_project_maintainers("devel:foo", Ok(vec![named_role("team")]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members(
+                "team",
+                Err(GeectlError::new(ErrorKind::ServerError, "boom")),
+            );
+        let mut directory = GroupDirectory::new(&source);
+        let err = resolve_grace_tier(&source, &mut directory, &snapshot, &periods).unwrap_err();
+        assert!(
+            err.contains("project maintainer group expansion failed"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

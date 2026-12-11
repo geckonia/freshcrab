@@ -395,20 +395,26 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// enriches persons with their whois email and realname while
 /// groups carry neither, so an entry carrying either keeps its own
 /// grant alongside the group expansion (issue #274). A name with
-/// neither stays group-only: the flattened list cannot prove a
-/// person grant there, so the read fails closed on it. A failed
-/// member read is an error: the caller fails closed, never "not a
-/// maintainer".
+/// neither is ambiguous: the whois lookup can 404 (the person is
+/// gone since the search returned them) or return blank fields, so
+/// a live person can arrive unenriched — and `ambiguous_as_person`
+/// decides it: false keeps the strict reading (group-only, the
+/// historical behavior), true keeps the name as a login alongside
+/// the group expansion. The grace tier resolves under both readings
+/// and takes the longest grace (issue #372); every other caller
+/// uses the strict reading. A failed member read is an error: the
+/// caller fails closed, never "not a maintainer".
 pub(crate) fn expand_maintainer_logins(
     roles: Vec<NamedRole>,
     groups: &BTreeSet<String>,
-    members: impl Fn(&str) -> Result<Vec<String>, GeectlError>,
+    mut members: impl FnMut(&str) -> Result<Vec<String>, GeectlError>,
+    ambiguous_as_person: bool,
 ) -> Result<Vec<String>, GeectlError> {
     let mut logins = BTreeSet::new();
     let mut expanded: BTreeSet<String> = BTreeSet::new();
     for role in roles {
         if groups.contains(&role.name) {
-            if role.email.is_some() || role.realname.is_some() {
+            if role.email.is_some() || role.realname.is_some() || ambiguous_as_person {
                 logins.insert(role.name.clone());
             }
             if expanded.insert(role.name.clone()) {
@@ -869,37 +875,103 @@ pub(crate) fn last_segment_package(repository: &str) -> &str {
         .unwrap_or("")
 }
 
-/// The OBS group directory for one discovery run, read once on
-/// first need and shared by every package-maintainer check in the
-/// run (issue #274): the per-call read behind
-/// `user_maintains_package` cost one `GET /group` per package ask.
-/// The first check that needs it reads it; later checks reuse the
-/// outcome, including a failure — a failed directory read still
-/// reads UNKNOWN per item, never a run failure, and items that
-/// never need the directory (a proven direct Yes answers first)
-/// never pay for it.
-struct GroupDirectory<'a> {
+/// The OBS group directory for one run, read once on first need
+/// and shared by every package-maintainer check in the run (issue
+/// #274): the per-call read behind `user_maintains_package` cost
+/// one `GET /group` per package ask. The first check that needs it
+/// reads it; later checks reuse the outcome, including a failure —
+/// a failed directory read still reads UNKNOWN per item, never a
+/// run failure, and items that never need the directory (a proven
+/// direct Yes answers first) never pay for it. The grace tier
+/// shares one directory across a whole arm (issue #372): the group
+/// list and each group's members read once per arm, not once per
+/// record per list.
+pub(crate) struct GroupDirectory<'a> {
     source: &'a dyn PullRequestSource,
     cached: Option<Result<BTreeSet<String>, String>>,
+    /// Members per group, read once per directory and shared by
+    /// every expansion: the error is the raw read error, without a
+    /// side — the expanding side names it (see
+    /// `expand_maintainer_logins`).
+    members: BTreeMap<String, Result<Vec<String>, String>>,
 }
 
 impl<'a> GroupDirectory<'a> {
-    fn new(source: &'a dyn PullRequestSource) -> Self {
+    pub(crate) fn new(source: &'a dyn PullRequestSource) -> Self {
         GroupDirectory {
             source,
             cached: None,
+            members: BTreeMap::new(),
         }
     }
 
     /// The directory, reading it on first need. The error text is
     /// the per-item UNKNOWN reason, formatted once here.
-    fn get(&mut self) -> &Result<BTreeSet<String>, String> {
+    pub(crate) fn get(&mut self) -> &Result<BTreeSet<String>, String> {
         self.cached.get_or_insert_with(|| {
             self.source
                 .group_list()
                 .map(|names| names.into_iter().collect())
                 .map_err(|error| format!("group list read failed: {error}"))
         })
+    }
+
+    /// The members of `group`, read once per directory and shared
+    /// by every expansion through it: a group named by many lists
+    /// reads once, and a failed read reuses the cached outcome
+    /// instead of retrying per record.
+    fn members(&mut self, group: &str) -> Result<Vec<String>, String> {
+        if let Some(cached) = self.members.get(group) {
+            return cached.clone();
+        }
+        let read = self
+            .source
+            .group_members(group)
+            .map_err(|error| error.to_string());
+        self.members.insert(group.to_string(), read.clone());
+        read
+    }
+
+    /// Expand a flattened maintainer list through this directory,
+    /// naming `side` in any expansion failure ("package" or
+    /// "project", issue #372): the two sides share the directory
+    /// read but expand separately, so an identical failure string
+    /// hid which side failed triage. `ambiguous_as_person` passes
+    /// through to `expand_maintainer_logins`.
+    pub(crate) fn expand_maintainer_logins(
+        &mut self,
+        roles: Vec<NamedRole>,
+        side: &str,
+        ambiguous_as_person: bool,
+    ) -> Result<Vec<String>, String> {
+        let groups = match self.get() {
+            Ok(groups) => groups.clone(),
+            Err(reason) => return Err(reason.clone()),
+        };
+        // Pre-fetch every group this list names, so the expansion
+        // below performs no I/O: a failed member read errors here,
+        // naming the side, instead of surfacing as a bare
+        // expansion error from inside the pure function.
+        let mut fetched: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for role in &roles {
+            if groups.contains(&role.name) && !fetched.contains_key(&role.name) {
+                match self.members(&role.name) {
+                    Ok(members) => {
+                        fetched.insert(role.name.clone(), members);
+                    }
+                    Err(raw) => {
+                        return Err(format!("{side} maintainer group expansion failed: {raw}"));
+                    }
+                }
+            }
+        }
+        expand_maintainer_logins(
+            roles,
+            &groups,
+            |group| Ok(fetched[group].clone()),
+            ambiguous_as_person,
+        )
+        .map_err(|error| format!("{side} maintainer group expansion failed: {error}"))
     }
 }
 
@@ -952,9 +1024,13 @@ fn user_maintains_package(
             {
                 return Ok(true);
             }
-            let logins =
-                expand_maintainer_logins(maintainers, groups, |group| source.group_members(group))
-                    .map_err(|error| format!("maintainer read failed: {error}"))?;
+            let logins = expand_maintainer_logins(
+                maintainers,
+                groups,
+                |group| source.group_members(group),
+                false,
+            )
+            .map_err(|error| format!("maintainer read failed: {error}"))?;
             Ok(logins.iter().any(|name| name == user))
         }
         Err(error) => Err(format!("maintainer read failed: {error}")),
@@ -2736,6 +2812,10 @@ mod tests {
         /// per package ask.
         group_list_calls: std::cell::Cell<usize>,
         group_members: BTreeMap<String, Vec<String>>,
+        /// How many times `group_members` was read: the record
+        /// that proves each group's members read once per
+        /// directory, not once per record per list.
+        group_members_calls: std::cell::Cell<usize>,
         reviewers: BTreeMap<(String, String), Vec<String>>,
         team_members: BTreeMap<i64, Vec<String>>,
         obs_error: Option<String>,
@@ -2756,6 +2836,7 @@ mod tests {
                 group_list: Vec::new(),
                 group_list_calls: std::cell::Cell::new(0),
                 group_members: BTreeMap::new(),
+                group_members_calls: std::cell::Cell::new(0),
                 reviewers: BTreeMap::new(),
                 team_members: BTreeMap::new(),
                 obs_error: None,
@@ -2885,6 +2966,8 @@ mod tests {
         }
 
         fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+            self.group_members_calls
+                .set(self.group_members_calls.get() + 1);
             self.group_members.get(group).cloned().ok_or_else(|| {
                 geectl_error(&format!(
                     "fake source has no group members answer for {group}"
@@ -3155,10 +3238,15 @@ mod tests {
             },
         ];
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
-        let logins = expand_maintainer_logins(roles, &groups, |group| {
-            assert_eq!(group, "team");
-            Ok(vec!["carol".to_string(), "dave".to_string()])
-        })
+        let logins = expand_maintainer_logins(
+            roles,
+            &groups,
+            |group| {
+                assert_eq!(group, "team");
+                Ok(vec!["carol".to_string(), "dave".to_string()])
+            },
+            false,
+        )
         .unwrap();
         assert_eq!(
             logins,
@@ -3175,7 +3263,7 @@ mod tests {
             realname: None,
         }];
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
-        let logins = expand_maintainer_logins(roles, &groups, |_| Ok(Vec::new())).unwrap();
+        let logins = expand_maintainer_logins(roles, &groups, |_| Ok(Vec::new()), false).unwrap();
         assert!(logins.is_empty());
     }
 
@@ -3188,7 +3276,9 @@ mod tests {
             realname: None,
         }];
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
-        assert!(expand_maintainer_logins(roles, &groups, |_| Err(geectl_error("boom"))).is_err());
+        assert!(
+            expand_maintainer_logins(roles, &groups, |_| Err(geectl_error("boom")), false).is_err()
+        );
     }
 
     #[test]
@@ -3209,10 +3299,15 @@ mod tests {
         ];
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
         let calls = std::cell::Cell::new(0);
-        let logins = expand_maintainer_logins(roles, &groups, |_| {
-            calls.set(calls.get() + 1);
-            Ok(vec!["carol".to_string()])
-        })
+        let logins = expand_maintainer_logins(
+            roles,
+            &groups,
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(vec!["carol".to_string()])
+            },
+            false,
+        )
         .unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(logins, vec!["carol".to_string()]);
@@ -3239,10 +3334,15 @@ mod tests {
             },
         ];
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
-        let logins = expand_maintainer_logins(roles, &groups, |group| {
-            assert_eq!(group, "team");
-            Ok(vec!["carol".to_string()])
-        })
+        let logins = expand_maintainer_logins(
+            roles,
+            &groups,
+            |group| {
+                assert_eq!(group, "team");
+                Ok(vec!["carol".to_string()])
+            },
+            false,
+        )
         .unwrap();
         assert_eq!(logins, vec!["carol".to_string(), "team".to_string()]);
     }
@@ -3260,8 +3360,66 @@ mod tests {
         }];
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
         let logins =
-            expand_maintainer_logins(roles, &groups, |_| Ok(vec!["carol".to_string()])).unwrap();
+            expand_maintainer_logins(roles, &groups, |_| Ok(vec!["carol".to_string()]), false)
+                .unwrap();
         assert_eq!(logins, vec!["carol".to_string()]);
+    }
+
+    #[test]
+    fn expand_maintainer_logins_ambiguous_as_person_keeps_the_name() {
+        // A name in the group directory carrying neither whois
+        // email nor realname is ambiguous: the strict reading
+        // treats it as group-only, while the generous reading
+        // keeps the name as a login alongside the group
+        // expansion (issue #372).
+        let roles = vec![NamedRole {
+            name: "team".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+        let strict = expand_maintainer_logins(
+            roles.clone(),
+            &groups,
+            |_| Ok(vec!["carol".to_string()]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(strict, vec!["carol".to_string()]);
+        let generous =
+            expand_maintainer_logins(roles, &groups, |_| Ok(vec!["carol".to_string()]), true)
+                .unwrap();
+        assert_eq!(generous, vec!["carol".to_string(), "team".to_string()]);
+    }
+
+    #[test]
+    fn group_directory_reads_the_list_and_each_member_once() {
+        // Two expansions through one directory — two lists under
+        // two readings, as the grace tier does — read the group
+        // list once and each group's members once (issue #372).
+        let mut source = FakeSource::new();
+        source.group_list = vec!["team".to_string()];
+        source
+            .group_members
+            .insert("team".to_string(), vec!["carol".to_string()]);
+        let mut directory = GroupDirectory::new(&source);
+        let roles = vec![NamedRole {
+            name: "team".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        let first = directory
+            .expand_maintainer_logins(roles.clone(), "package", false)
+            .unwrap();
+        let second = directory
+            .expand_maintainer_logins(roles, "project", true)
+            .unwrap();
+        assert_eq!(first, vec!["carol".to_string()]);
+        assert_eq!(second, vec!["carol".to_string(), "team".to_string()]);
+        assert_eq!(source.group_list_calls.get(), 1);
+        assert_eq!(source.group_members_calls.get(), 1);
     }
 
     // -- Reviewer discovery ------------------------------------------
