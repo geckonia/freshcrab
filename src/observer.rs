@@ -450,6 +450,14 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Days remaining in the month, today included: the divisor the
+/// daily allowance and the budget pacing line share. A day past
+/// the end of the month reads 1 (the whole remainder); an invalid
+/// month reads 1 the same way, so the allowance is the remainder.
+fn days_remaining_in_month(year: u32, month: u32, day: u32) -> u32 {
+    days_in_month(year, month).saturating_sub(day) + 1
+}
+
 /// One day's share of the month's remaining budget: the unspent
 /// remainder of the cap (`cap - spent`) divided by the days
 /// remaining in the month (today included), with the division's
@@ -468,9 +476,7 @@ fn daily_allowance(cap: u64, spent: u64, year: u32, month: u32, day: u32) -> u64
     if days == 0 {
         return remaining;
     }
-    // Days remaining, today included; a day past the end of the
-    // month reads the whole remainder.
-    let days_remaining = u64::from(days.saturating_sub(day)) + 1;
+    let days_remaining = u64::from(days_remaining_in_month(year, month, day));
     let base = remaining / days_remaining;
     if remaining.is_multiple_of(days_remaining) {
         base
@@ -529,6 +535,15 @@ pub struct BudgetSnapshot {
     /// so this reads none unless the observer granted some — the
     /// value is what the observer holds, never invented.
     pub reserved: (u64, u64),
+    /// Pacing inputs for the web-UI budget panel and the status
+    /// view: the month budget remaining after this month's spend
+    /// (today included), per cap — `None` when the corresponding
+    /// cap is unset — and the days remaining in the month, today
+    /// included. The allowance math (remaining over days
+    /// remaining, remainder to today) reads from these, never
+    /// recomputed in the UI layer; the computed allowances are
+    /// already in `daily_allowances`.
+    pub pacing: (Option<u64>, Option<u64>, u32),
 }
 
 /// The central observer: the budget settings, the persisted ledger,
@@ -866,9 +881,10 @@ impl Observer {
     /// so the month, the spend, and the allowances it reports
     /// cannot straddle a midnight boundary.
     fn snapshot_at(&self, today: (u32, u32, u32)) -> BudgetSnapshot {
+        let spent_month = self.spent_in_current_month_at(today);
         BudgetSnapshot {
             month: month_key(today.0, today.1),
-            spent_month: self.spent_in_current_month_at(today),
+            spent_month,
             month_caps: (self.settings.token_cap, self.settings.money_cap_micros),
             spent_today: self.spent_today_at(today),
             daily_allowances: (
@@ -876,6 +892,15 @@ impl Observer {
                 self.daily_allowance_micros_at(today),
             ),
             reserved: self.reserved(),
+            pacing: (
+                self.settings
+                    .token_cap
+                    .map(|cap| cap.saturating_sub(spent_month.0)),
+                self.settings
+                    .money_cap_micros
+                    .map(|cap| cap.saturating_sub(spent_month.1)),
+                days_remaining_in_month(today.0, today.1, today.2),
+            ),
         }
     }
 
@@ -3434,6 +3459,18 @@ mod tests {
         // The reservation still held: 100_000 in + 50_000 out
         // tokens, 200_000 micros.
         assert_eq!(snapshot.reserved, (150_000, 200_000));
+        // The pacing inputs are the remainder rule's inputs, not a
+        // second computation: month budget remaining after this
+        // month's spend, and the days remaining in the month.
+        let days_left = days_in_month(year, month) - today.2 + 1;
+        assert_eq!(
+            snapshot.pacing,
+            (
+                Some(10_000_000 - 1_200_000),
+                Some(50_000_000 - 1_600_000),
+                days_left
+            )
+        );
     }
 
     #[test]
