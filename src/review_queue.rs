@@ -9419,9 +9419,9 @@ fn verify_canary(
     }
     let mut failed: Option<(&CanaryAction, String)> = None;
     for action in &actions {
-        if let Some(cause) =
-            verify_canary_action(source, kind, queue, action, acting, ruleset, freshness)
-        {
+        if let Some(cause) = verify_canary_action(
+            source, backend, kind, queue, action, acting, ruleset, freshness,
+        ) {
             failed = Some((action, cause));
             break;
         }
@@ -9444,8 +9444,9 @@ fn verify_canary(
 /// the pull request still reads with the recorded binding, and
 /// the server shows the action with the identity the acting arm
 /// recorded. An unresolvable acting identity never verifies a
-/// comment: the id alone is not proof the comment is ours. A
-/// failed read fails closed. A merged request verifies on the
+/// comment or a review: the id, or the recorded reviewer name
+/// alone, is not proof the action is ours. A failed read fails
+/// closed. A merged request verifies on the
 /// presence legs: the write landed and the item completed, so a
 /// merge never pauses those kinds — even when a post-landing
 /// push moved the binding or the head past what the action
@@ -9466,8 +9467,10 @@ fn verify_canary(
 /// reached terminal verifies only through the same re-read:
 /// terminal covers a submission gone from the server, whose id
 /// no longer exists, as well as a merged one.
+#[allow(clippy::too_many_arguments)]
 fn verify_canary_action(
     source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
     kind: ReviewActionKind,
     queue: &ReviewQueue,
     action: &CanaryAction,
@@ -9543,6 +9546,19 @@ fn verify_canary_action(
                 .map_or((action.id.as_str(), None), |(reviewer, head)| {
                     (reviewer, Some(head))
                 });
+            // The review must be by the acting identity: the
+            // recorded reviewer names the identity that posted
+            // it, and an unresolvable acting identity never
+            // verifies — the recorded name alone is not proof
+            // the review is ours, any more than a comment id
+            // alone proves a comment. The same fail-closed rule
+            // the adoption path applies.
+            let Some(login) = acting.as_deref() else {
+                return Some("acting identity unresolvable".to_string());
+            };
+            if !reviewer_names(reviewer, &asked_reviewer_for(backend, login)) {
+                return Some("review not by acting identity".to_string());
+            }
             // A request that left Open keeps no pinned head:
             // the merge (or close) froze the reviewed content,
             // so a post-landing push moving the source commit
@@ -25773,6 +25789,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &CanaryAction {
@@ -25830,6 +25847,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &CanaryAction {
@@ -25877,6 +25895,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &CanaryAction {
@@ -25925,6 +25944,7 @@ mod tests {
             );
         let cause = verify_canary_action(
             &source,
+            PullRequestBackend::Obs,
             ReviewActionKind::FollowUp,
             &queue,
             &CanaryAction {
@@ -25982,6 +26002,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &action,
@@ -26003,6 +26024,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &action,
@@ -26257,6 +26279,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &action("obs:999", &follow_up_fingerprint()),
@@ -26272,6 +26295,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &action("obs:123", &follow_up_fingerprint()),
@@ -26284,6 +26308,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &action("obs:123", "not-recorded"),
@@ -26305,6 +26330,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &action("obs:123", &follow_up_fingerprint()),
@@ -26333,6 +26359,7 @@ mod tests {
         assert_eq!(
             verify_canary_action(
                 &source,
+                PullRequestBackend::Obs,
                 ReviewActionKind::FollowUp,
                 &queue,
                 &action("obs:123", &follow_up_fingerprint()),
@@ -26375,6 +26402,7 @@ mod tests {
         );
         let cause = verify_canary_action(
             &source,
+            PullRequestBackend::Obs,
             ReviewActionKind::FollowUp,
             &queue,
             &CanaryAction {
@@ -26415,6 +26443,7 @@ mod tests {
             );
         let cause = verify_canary_action(
             &source,
+            PullRequestBackend::Obs,
             ReviewActionKind::Comment,
             &queue,
             &CanaryAction {
@@ -26715,6 +26744,212 @@ mod tests {
         verify_canary(
             &source,
             PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::RequestChanges,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_request_changes_stays_paused_when_acting_unresolvable() {
+        // The request-changes canary (issue #354): the server
+        // shows the review by the recorded reviewer, but the
+        // acting identity is unresolvable this run, so the
+        // recorded name alone must not verify it — a name-only
+        // match would let the kind act on without ever proving
+        // the review is ours. The kind stays paused; with the
+        // identity resolved, the same review verifies.
+        let path = tmp_path("canary-verify-request-changes-unresolved-acting");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "request-changes",
+            "user freshcrab@srcmd5",
+            "fp0"
+        ));
+        queue.save(&live_run).unwrap();
+        let pr = obs_pr_with_reviews(vec![review_opinion(
+            "user freshcrab",
+            OpinionState::ChangesRequested,
+        )]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::RequestChanges,
+            &None,
+            &ruleset,
+            None,
+        );
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        // The same review verifies once the acting identity
+        // resolves to the recorded reviewer.
+        let acting = Some("freshcrab".to_string());
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::RequestChanges,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        assert!(budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_request_changes_stays_paused_when_review_by_another_reviewer() {
+        // The request-changes canary (issue #354): the server
+        // shows a review by the recorded reviewer, but the
+        // recorded reviewer is not the acting identity — the
+        // credentials changed since the review was recorded, or
+        // the record is foreign — so the review is not provably
+        // ours and the kind stays paused.
+        let path = tmp_path("canary-verify-request-changes-other-reviewer");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        request_queue(&path);
+        let ruleset = test_reject_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "request-changes",
+            "user mallory@srcmd5",
+            "fp0"
+        ));
+        queue.save(&live_run).unwrap();
+        let pr = obs_pr_with_reviews(vec![review_opinion(
+            "user mallory",
+            OpinionState::ChangesRequested,
+        )]);
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let acting = Some("freshcrab".to_string());
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::RequestChanges,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::RequestChanges, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_request_changes_verifies_on_gitea_when_review_by_acting_identity() {
+        // The request-changes canary (issue #354) on Gitea: the
+        // recorded reviewer is the bare login there, and the
+        // review by that login verifies once the acting identity
+        // resolves to it.
+        let path = tmp_path("canary-verify-request-changes-gitea-acting");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let reference = PullRequestRef::Gitea {
+            owner: "someone".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        };
+        // A real Gitea head is a 40-hex SHA, like the
+        // request-changes pin test uses.
+        let head = "a".repeat(40);
+        let mut binding = fake_pr_binding();
+        binding.source_commit = Some(head.clone());
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                &reference.to_string(),
+                "default",
+                "gitea",
+                "bump foo",
+                "someone",
+                Some(binding),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                &reference.to_string(),
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            assert!(queue.set_classification(
+                "default",
+                &reference.to_string(),
+                "auto",
+                "request-changes",
+                Some("test-reject"),
+                "9"
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = test_reject_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            &reference.to_string(),
+            "request-changes",
+            &format!("freshcrab@{head}"),
+            "fp0"
+        ));
+        queue.save(&live_run).unwrap();
+        let mut pr = fake_pr(
+            reference.clone(),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        pr.reviews = vec![review_opinion("freshcrab", OpinionState::ChangesRequested)];
+        pr.source.commit = Some(head.clone());
+        let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
+        let acting = Some("freshcrab".to_string());
+        assert!(budget.canary_pending(ReviewActionKind::RequestChanges, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Gitea,
             &test_instance(),
             &queue,
             &budget,

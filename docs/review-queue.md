@@ -774,14 +774,16 @@ and not escalated, a reference that parses, the request
 readable — a failed read fails
 closed — a status of Open, Merged, Withdrawn or Superseded,
 the recorded binding, and the kind's own proof: the comment id
-on the server, by the acting identity when it resolves; the
-review by the recorded reviewer, still in ChangesRequested
-state, on the recorded head when one
-was pinned; or the follow-up proof: a recorded snapshot
+on the server, by the acting identity; the review by the
+recorded reviewer, who must be the acting identity, still in
+ChangesRequested state, on the recorded head when one was
+pinned; or the follow-up proof: a recorded snapshot
 that parses, matching freshness when a token is given,
 a recorded fingerprint and the action in the history,
 plus the diff proof on Open or Merged; on Withdrawn or
-Superseded those checks verify with no diff read. A
+Superseded those checks verify with no diff read. An
+unresolvable acting identity never verifies: the recorded id
+or reviewer name alone is not proof the action is ours. A
 declined or closed request does not verify, because the
 decline or close is new review state since the action
 landed, and a deleted request does not, because its id no
