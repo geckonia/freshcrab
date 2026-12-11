@@ -240,7 +240,8 @@ impl<'a> BugwardenSource<'a> {
     /// that is the same absence the sweep retires on. Any other
     /// failure is an error, never a silent absence: a failed read
     /// leaves the record as it is. A 200 naming no single bug is
-    /// malformed, never an empty answer.
+    /// malformed, never an empty answer — and the single bug it
+    /// names must carry the id that was asked for.
     /// The key, when configured, travels in the request URL, so with
     /// a key the request failure is a fixed string — the error text
     /// may echo the URL, and the key with it. Without a key there is
@@ -274,7 +275,14 @@ impl<'a> BugwardenSource<'a> {
         })?;
         let mut bugs = response.bugs;
         if bugs.len() == 1 {
-            Ok(Some(bugs.remove(0)))
+            let bug = bugs.remove(0);
+            if bug.id == id {
+                Ok(Some(bug))
+            } else {
+                Err(SourceError::WrongResponse(
+                    "bugzilla bug response names a different bug".to_string(),
+                ))
+            }
         } else {
             Err(SourceError::WrongResponse(
                 "bugzilla bug response names no single bug".to_string(),
@@ -548,6 +556,20 @@ mod tests {
         // A 200 naming no bug answers nothing: the re-check must
         // never retire a record on an answer that names no bug.
         let http = FakeHttpClient::new().with(&bug_url(1285892), r#"{"bugs": []}"#);
+        let source = BugwardenSource::new(&http, "foo", &assignees(), None);
+        let err = source.fetch_bug(1285892).unwrap_err();
+        assert!(matches!(err, SourceError::WrongResponse(_)));
+    }
+
+    #[test]
+    fn fetch_bug_maps_a_wrong_id_answer_to_wrong_response() {
+        // A 200 naming a single bug with another id answers the
+        // wrong bug: retiring on it would mark the wrong record
+        // terminal, so the re-check must never accept it.
+        let http = FakeHttpClient::new().with(
+            &bug_url(1285892),
+            r#"{"bugs": [{"id": 9999999, "summary": "another bug", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"}]}"#,
+        );
         let source = BugwardenSource::new(&http, "foo", &assignees(), None);
         let err = source.fetch_bug(1285892).unwrap_err();
         assert!(matches!(err, SourceError::WrongResponse(_)));
