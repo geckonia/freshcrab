@@ -149,7 +149,8 @@ pub struct IngestReport {
 /// alias and the reference (`obs:<id>`,
 /// `gitea:<owner>/<repo>#<number>`,
 /// `github:<owner>/<repo>#<number>`,
-/// `gitlab:<project-path>!<iid>`, or `bugzilla:<id>`), plus the
+/// `gitlab:<project-path>!<iid>`, `bugzilla:<id>`, or
+/// `jira:<key>`), plus the
 /// handle label the item arrived under: the label resolves to the
 /// instance host on the item's forge (`label_to_host`), which is
 /// what the configured-alias check keys on. The handle
@@ -217,7 +218,12 @@ fn ingest_key(
             let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
             Some((alias.clone(), format!("bugzilla:{id}"), label.to_string()))
         }
-        _ => None,
+        ForgeKind::Jira => {
+            let rest = item.handle.strip_prefix("jira:")?;
+            let (label, key) = rest.rsplit_once(':')?;
+            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
+            Some((alias.clone(), format!("jira:{key}"), label.to_string()))
+        }
     }
 }
 
@@ -577,20 +583,25 @@ pub struct PollSummary {
 
 /// The poll scope for this cycle, from the config's watch list:
 /// the qualified `packages` entries (`project/package` on OBS,
-/// `owner/repo` on Gitea) are the repositories in scope. Bare
-/// package names are updater entries, not repositories, so they do
-/// not narrow the poll — an empty list is the broad default (every
-/// repository), and the ingest filter still applies the exact
-/// predicate, exclusions included, which the scope's exact match
-/// cannot express.
+/// `owner/repo` on Gitea) are the repositories in scope, plus the
+/// configured Jira project keys. A Jira project key has no `/`, so
+/// the slash filter below would drop it before the scope is built
+/// — the keys are wired explicitly, never through the filter.
+/// Bare package names are updater entries, not repositories, so
+/// they do not narrow the poll — an empty list is the broad
+/// default (every repository), and the ingest filter still applies
+/// the exact predicate, exclusions included, which the scope's
+/// exact match cannot express.
 fn watch_scope(config: &Config) -> PollScope {
+    let mut repositories: Vec<String> = config
+        .packages
+        .iter()
+        .filter(|p| p.contains('/'))
+        .cloned()
+        .collect();
+    repositories.extend(config.jira_projects.iter().cloned());
     PollScope {
-        repositories: config
-            .packages
-            .iter()
-            .filter(|p| p.contains('/'))
-            .cloned()
-            .collect(),
+        repositories,
         limit: None,
     }
 }
@@ -1978,7 +1989,8 @@ mod tests {
     use crate::queue::{now_iso, now_unix, DecisionRecord, DedupChecks, QueueEntry, UpdateKind};
     use crate::review_queue::ReviewBinding;
     use crate::sources::{
-        bugzilla_handle, gitea_handle, github_handle, gitlab_handle, obs_handle, ItemKind,
+        bugzilla_handle, gitea_handle, github_handle, gitlab_handle, jira_handle, obs_handle,
+        ItemKind,
     };
     use crate::target::Target;
     use std::collections::BTreeMap;
@@ -2011,6 +2023,7 @@ mod tests {
                 (ForgeKind::Bugwarden, "bugzilla.opensuse.org".to_string()),
                 "bugzilla.opensuse.org".to_string(),
             ),
+            ((ForgeKind::Jira, "jira".to_string()), "jira".to_string()),
         ])
     }
 
@@ -2059,6 +2072,7 @@ mod tests {
                 (ForgeKind::Bugwarden, "bugzilla.opensuse.org".to_string()),
                 "bugzilla.opensuse.org".to_string(),
             ),
+            ((ForgeKind::Jira, "jira".to_string()), "jira".to_string()),
         ])
     }
 
@@ -2088,6 +2102,22 @@ mod tests {
             kind: ItemKind::Bug,
             status: "CONFIRMED".to_string(),
             target: "openSUSE Tumbleweed/foo".to_string(),
+            assignees: Vec::new(),
+            asked_reviewers: Vec::new(),
+            asked_teams: Vec::new(),
+        }
+    }
+
+    fn jira_bug(handle: String) -> SourceItem {
+        SourceItem {
+            handle,
+            forge: ForgeKind::Jira,
+            instance: "jira".to_string(),
+            title: "a jira issue".to_string(),
+            author: "reporter".to_string(),
+            kind: ItemKind::Bug,
+            status: "Open".to_string(),
+            target: "FACTORY".to_string(),
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
@@ -3892,6 +3922,23 @@ mod tests {
     }
 
     #[test]
+    fn ingest_key_maps_jira_handles() {
+        let labels = labels();
+        let item = jira_bug(jira_handle("jira", "FACTORY-1"));
+        assert_eq!(
+            ingest_key(&item, &labels),
+            Some((
+                "jira".to_string(),
+                "jira:FACTORY-1".to_string(),
+                "jira".to_string()
+            ))
+        );
+        // An unknown label maps to no key.
+        let unknown = jira_bug(jira_handle("unknown.example", "FACTORY-1"));
+        assert_eq!(ingest_key(&unknown, &labels), None);
+    }
+
+    #[test]
     fn reclaim_at_startup_requeues_stale_locks() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("queue.json");
@@ -4122,6 +4169,34 @@ mod tests {
         // The broad default names no repositories.
         let scope = watch_scope(&Config::default());
         assert!(scope.repositories.is_empty());
+    }
+
+    #[test]
+    fn watch_scope_admits_configured_jira_projects() {
+        // A Jira project key has no `/`, so the qualified-entries
+        // filter would drop it before the scope is built: the keys
+        // are wired explicitly.
+        let config = load_config_text(
+            "packages:\n  - devel:foo/foo\njira_projects:\n  - FACTORY\n  - OBS42\n",
+        )
+        .unwrap();
+        let scope = watch_scope(&config);
+        assert_eq!(
+            scope.repositories,
+            vec![
+                "devel:foo/foo".to_string(),
+                "FACTORY".to_string(),
+                "OBS42".to_string()
+            ]
+        );
+        assert!(scope.admits("FACTORY"));
+        assert!(scope.admits("OBS42"));
+        assert!(!scope.admits("OTHER"));
+        assert!(scope.admits("devel:foo/foo"));
+        // The broad default names no repositories and admits all.
+        let scope = watch_scope(&Config::default());
+        assert!(scope.repositories.is_empty());
+        assert!(scope.admits("FACTORY"));
     }
 
     /// Temp queue path for the poll tests, unique per thread.
