@@ -245,30 +245,19 @@ fn fold_submitter_report(
     report.cap_remaining = cap_remaining;
 }
 
-/// Apply a sweep's per-source states to the store, for entries the
-/// sweep is still working on only. `Queue::add` above refreshes
-/// entries in place and resets their states, so the states land
-/// here, after the add — not on the watcher entries. A package with
-/// no entry (up to date, or skipped by dedup) carries no state: the
-/// coverage verdict still names it when no source determined it.
-///
-/// A `done` entry is never re-dated: `set_source_state` bumps
-/// `updated_at` unconditionally, and `srs_filed_today` counts a
-/// `done` entry with an `sr_id` whose `updated_at` is today — so
-/// recording states for `done` entries re-dates every historical
-/// filing on every sweep, and once the total ever filed reaches the
-/// daily SR cap the dispatcher dispatches nothing, forever (the
-/// cap counts ever-filed `done` entries, never just today's).
-/// `pending` and `in_progress` entries are the sweep's live work;
-/// anything else (`done`, `escalated`, `blocked`) keeps its states
-/// from when it was live. Failures to record one package's states
-/// warn and move on, never fail the run.
+/// Apply a sweep's per-source states to the store. `Queue::add`
+/// above refreshes entries in place and resets their states, so the
+/// states land here, after the add — not on the watcher entries. A
+/// package with no entry (up to date, or skipped by dedup) carries
+/// no state: the coverage verdict still names it when no source
+/// determined it. The states land on every entry the sweep covers,
+/// whatever its status: the filing date lives in `filed_at`, which
+/// no store write touches, so recording states for a `done` entry
+/// cannot re-date its filing (H1). Failures to record one
+/// package's states warn and move on, never fail the run.
 fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: &DryRun) {
     for package_coverage in &coverage.packages {
-        let Some(entry) = queue.find_for(&package_coverage.package, "") else {
-            continue;
-        };
-        if !matches!(entry.status.as_str(), "pending" | "in_progress") {
+        if queue.find_for(&package_coverage.package, "").is_none() {
             continue;
         }
         for (source, state) in &package_coverage.sources {
@@ -6418,15 +6407,14 @@ mod discovery_tests {
     }
 
     #[test]
-    fn coverage_states_skip_done_entries() {
+    fn coverage_states_record_for_every_covered_entry() {
         let _clock = crate::observer::PinnedToday::pin();
-        // The SR-cap livelock: recording a sweep's states for a
-        // `done` entry re-dates its filing (`set_source_state`
-        // bumps `updated_at`, and `srs_filed_today` counts a `done`
-        // entry with an `sr_id` whose `updated_at` is today), so
-        // once the total ever filed reaches the daily cap the
-        // dispatcher dispatches nothing, forever. Only `pending`
-        // and `in_progress` entries are the sweep's live work.
+        // H1: the filing date lives in `filed_at`, which no store
+        // write touches, so the sweep records states for every
+        // entry it covers — including a `done` one — without
+        // re-dating its filing. The caller-side status guard that
+        // used to skip `done` entries (the SR-cap livelock guard)
+        // is deleted with the fix.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
@@ -6464,11 +6452,13 @@ mod discovery_tests {
         queue.save(&dry_run).unwrap();
         drop(queue);
         let yesterday = (now_unix() - 86400).to_string();
+        let yesterday_day = yesterday.parse::<u64>().unwrap() / 86_400;
         let text = std::fs::read_to_string(&path).unwrap();
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
         for entry in value["entries"].as_array_mut().expect("entries array") {
             if entry["package"] == "foo" {
                 entry["updated_at"] = serde_json::Value::String(yesterday.clone());
+                entry["filed_at"] = serde_json::Value::String(yesterday.clone());
             }
         }
         std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
@@ -6477,6 +6467,7 @@ mod discovery_tests {
         assert_eq!(queue.find("bar").unwrap().status, "pending");
         // Yesterday's filing counts for yesterday, not today.
         assert_eq!(queue.srs_filed_today(), 0);
+        assert_eq!(queue.srs_filed_on_day(yesterday_day), 1);
         let coverage = WatchCoverage {
             checked: 2,
             packages: vec![
@@ -6496,10 +6487,15 @@ mod discovery_tests {
             verdict: CoverageVerdict::Complete,
         };
         record_coverage_states(&mut queue, &coverage, &dry_run);
-        // The done entry keeps no states from this sweep and its
-        // filing stays filed yesterday: the sweep never re-dated it.
-        assert!(queue.find("foo").unwrap().source_states.is_empty());
+        // The done entry records the sweep's states like any other
+        // covered entry, and its filing stays filed yesterday: the
+        // state write bumps `updated_at` but never `filed_at`.
+        assert_eq!(
+            queue.find("foo").unwrap().source_states.get("repology"),
+            Some(&SourceState::Ok)
+        );
         assert_eq!(queue.srs_filed_today(), 0);
+        assert_eq!(queue.srs_filed_on_day(yesterday_day), 1);
         // The pending entry records the sweep's states.
         assert_eq!(
             queue.find("bar").unwrap().source_states.get("repology"),

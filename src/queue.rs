@@ -905,6 +905,18 @@ pub struct QueueEntry {
     /// today for the daily cap. Queue files without an `sr_id` field load with `None`.
     #[serde(default)]
     pub sr_id: Option<String>,
+    /// When the SR was filed (epoch seconds, like `updated_at`).
+    /// Set by `mark_filed_for` alongside `sr_id`; read by
+    /// `srs_filed_on_day` for the daily cap. No store write touches
+    /// it, so a later write to a filed entry cannot re-date its
+    /// filing the way `updated_at` could. Cleared with `sr_id`
+    /// when the entry is refreshed. Queue files without a
+    /// `filed_at` field load with `None`: a filing recorded before
+    /// this field existed counts through the `filed` decision the
+    /// submitter records alongside every filing, never through
+    /// this field.
+    #[serde(default)]
+    pub filed_at: Option<String>,
     /// CVE ids this entry fixes (security entries). Empty for routine
     /// bumps. Stored as strings; the worker parses them with
     /// `CveId::parse`. Queue files without a `cves` field load with an empty list.
@@ -1164,6 +1176,7 @@ impl QueueEntry {
             source_states: BTreeMap::new(),
             wait: None,
             sr_id: None,
+            filed_at: None,
             cves: Vec::new(),
             escalation_reason: None,
             escalated_at: None,
@@ -2408,6 +2421,7 @@ impl Queue {
             // cap and feed a stale changelog), and the CVEs are the new
             // entry's. The old escalation was for the old version too.
             existing.sr_id = None;
+            existing.filed_at = None;
             existing.pending_filing = None;
             existing.testing = false;
             existing.cves = entry.cves.clone();
@@ -2729,6 +2743,7 @@ impl Queue {
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.sr_id = Some(sr_id.to_string());
+        entry.filed_at = Some(now_iso());
         entry.status = "done".to_string();
         entry.lock = None;
         entry.pending_filing = None;
@@ -3918,17 +3933,24 @@ impl Queue {
 
     /// Count distinct OBS submit requests filed on the given UTC day
     /// (the day number from [`day_of_epoch`]). Direct filings count
-    /// through the entry's `sr_id`; forward filings count through
-    /// the `filed` decision the submitter records for them (a
-    /// forward has no queue entry to mark). A direct filing leaves
-    /// both, so the ids are deduplicated. A `gitea:` pull-request
-    /// handle is not an SR and never counts.
+    /// through the entry's `sr_id` and its `filed_at`; forward
+    /// filings count through the `filed` decision the submitter
+    /// records for them (a forward has no queue entry to mark). A
+    /// direct filing leaves both, so the ids are deduplicated. An
+    /// entry with an `sr_id` but no `filed_at` — a filing recorded
+    /// before `filed_at` existed — counts through the `filed`
+    /// decision, never through `updated_at`: any store write bumps
+    /// `updated_at`, so reading the filing date from it re-dates
+    /// the filing. A `gitea:` pull-request handle is not an SR and
+    /// never counts.
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
         let mut ids = std::collections::BTreeSet::new();
         for entry in &self.entries {
             if let Some(id) = &entry.sr_id {
-                if is_obs_sr_id(id) && filed_on_day(&entry.updated_at, day) {
-                    ids.insert(id.clone());
+                if let Some(filed_at) = &entry.filed_at {
+                    if is_obs_sr_id(id) && filed_on_day(filed_at, day) {
+                        ids.insert(id.clone());
+                    }
                 }
             }
         }
@@ -3963,8 +3985,8 @@ fn is_obs_sr_id(id: &str) -> bool {
 /// here, so an unparsable value means a hand-edited or corrupt row
 /// — and a row carrying a filed id most plausibly is a filing, so
 /// assuming it was filed on the queried day is the safe direction
-/// for a limit. A refreshed entry has its sr_id cleared, so a stale
-/// id cannot be miscounted.
+/// for a limit. A refreshed entry has its sr_id cleared (and its
+/// `filed_at` with it), so a stale id cannot be miscounted.
 /// True when an epoch-seconds wait still holds: set and either
 /// unparsable or in the future. An unreadable timestamp waits
 /// (fail-closed): a corrupt value must not read as due, the way
@@ -6377,14 +6399,20 @@ mod tests {
         )
         .unwrap();
         // File foo today, and pretend bar was filed yesterday by moving
-        // its updated_at back a day after marking it filed.
+        // its filed_at back a day after marking it filed.
         q.mark_filed("foo", "1400001", &live()).unwrap();
         q.mark_filed("bar", "1400002", &live()).unwrap();
         let today = today_day();
         for e in q.entries.iter_mut() {
             if e.package == "bar" {
-                let yesterday = e.updated_at.parse::<u64>().unwrap().saturating_sub(86_400);
-                e.updated_at = yesterday.to_string();
+                let yesterday = e
+                    .filed_at
+                    .as_ref()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    .saturating_sub(86_400);
+                e.filed_at = Some(yesterday.to_string());
             }
         }
         assert_eq!(q.srs_filed_on_day(today), 1);
@@ -6395,13 +6423,65 @@ mod tests {
     }
 
     #[test]
-    fn srs_filed_on_day_counts_unparsable_updated_at() {
+    fn store_write_after_filing_does_not_redate_the_filing() {
+        // H1: a store write to a filed entry must not move its
+        // filing to today. File yesterday (move `filed_at` back a
+        // day), then write through `set_source_state_for` — the
+        // write bumps `updated_at` to now, but the filing still
+        // counts for yesterday, not today.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        let today = today_day();
+        for e in q.entries.iter_mut() {
+            if e.package == "foo" {
+                let yesterday = e
+                    .filed_at
+                    .as_ref()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    .saturating_sub(86_400);
+                e.filed_at = Some(yesterday.to_string());
+            }
+        }
+        assert_eq!(q.srs_filed_on_day(today), 0);
+        assert_eq!(q.srs_filed_on_day(today - 1), 1);
+        q.set_source_state_for("foo", "", "repology", SourceState::Ok, &live())
+            .unwrap();
+        assert_eq!(q.srs_filed_on_day(today), 0);
+        assert_eq!(q.srs_filed_on_day(today - 1), 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn srs_filed_on_day_counts_unparsable_filed_at() {
         // Fail-closed for the cap: an entry carrying an sr_id whose
-        // updated_at is unparsable (hand-edited or corrupt row) still
+        // filed_at is unparsable (hand-edited or corrupt row) still
         // counts — a row with an sr_id most plausibly is a filing, and
         // the safe direction for a rate limit is to assume it was
         // filed today rather than to let a corrupt timestamp bypass
-        // the cap. An entry without an sr_id never counts.
+        // the cap. An entry with an sr_id but no filed_at never
+        // counts through the entry: it is a filing recorded before
+        // filed_at existed, and it counts through the `filed`
+        // decision the submitter records alongside every filing,
+        // never through `updated_at` — a later store write re-dating
+        // it would otherwise count it again. An entry without an
+        // sr_id never counts.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         q.add(
@@ -6431,13 +6511,21 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
+        q.mark_filed("bar", "1400002", &live()).unwrap();
         for e in q.entries.iter_mut() {
             if e.package == "foo" {
+                e.filed_at = Some("not-a-timestamp".to_string());
+            }
+            if e.package == "bar" {
+                // A legacy row: an sr_id with no filed_at, and an
+                // updated_at no store write has re-dated yet — it
+                // still must not count through the entry.
+                e.filed_at = None;
                 e.updated_at = "not-a-timestamp".to_string();
             }
         }
         // An entry without an sr_id never counts, even when its
-        // updated_at is equally unparsable: the fail-closed direction
+        // filed_at is equally unparsable: the fail-closed direction
         // applies only to rows that plausibly are filings.
         q.add(
             QueueEntry::new(
@@ -6454,7 +6542,7 @@ mod tests {
         .unwrap();
         for e in q.entries.iter_mut() {
             if e.package == "baz" {
-                e.updated_at = "not-a-timestamp".to_string();
+                e.filed_at = Some("not-a-timestamp".to_string());
             }
         }
         assert_eq!(q.srs_filed_today(), 1);
