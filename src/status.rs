@@ -53,8 +53,8 @@ use crate::notify::strip_newlines;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
-    enumerate_instances, instance_clients, parked_follow_up_intent, today_action_usage, CredentialRef, Instance,
-    InstanceScan, ReviewActionKind, ReviewRecord,
+    enumerate_instances, instance_clients, parked_follow_up_intent, today_action_usage,
+    CredentialRef, Instance, InstanceScan, ReviewActionKind, ReviewRecord,
 };
 use crate::sources::ForgeKind;
 use geectl::error::{ErrorKind, GeectlError};
