@@ -919,9 +919,9 @@ fn escalation_reason_suffix(reason: Option<&str>) -> String {
 /// One escalated entry, one line: package and the escalation
 /// reason. Store-controlled fields render stripped, like the
 /// held-filings rows: a newline in a reason would forge rows in
-/// the operator view. An entry without a reason renders the
-/// package alone (a store file from before escalation_reason
-/// existed carries none, so this is defensive).
+/// the operator view. An entry without a reason renders
+/// `<package> escalated` (a store file from before
+/// escalation_reason existed carries none, so this is defensive).
 fn escalated_row(entry: &QueueEntry) -> String {
     let reason = escalation_reason_suffix(entry.escalation_reason.as_deref());
     format!("{} escalated{}", strip_newlines(&entry.package), reason)
@@ -931,7 +931,7 @@ fn escalated_row(entry: &QueueEntry) -> String {
 /// reference and the escalation reason. Store-controlled
 /// fields render stripped, like the entry rows: a newline in
 /// a reason would forge rows in the operator view. A record
-/// without a reason renders the instance and reference alone
+/// without a reason renders `<instance> <reference> escalated`
 /// (a store file from before escalation_reason existed carries
 /// none, so this is defensive).
 fn escalated_record_row(record: &ReviewRecord) -> String {
