@@ -1844,11 +1844,14 @@ impl<'a> Dispatcher<'a> {
                             // should always succeed here — but a
                             // pre-check/entry drift must abort the
                             // batch loudly with cleanup instead of
-                            // crashing it: the failure path releases
-                            // the observer reservation and unlocks
-                            // the entry (no cap slot was reserved),
-                            // and the error propagates instead of a
-                            // panic.
+                            // crashing it: the shared cleanup below
+                            // releases the observer budget
+                            // reservation — held since before the
+                            // worker ran — and unlocks the entry.
+                            // No cap slot is released on this path:
+                            // the failed reservation took none, so
+                            // `sr_slot_reserved` stays false. The
+                            // error propagates instead of a panic.
                             if !queue.reserve_sr_slot(self.config.daily_sr_cap, &entry) {
                                 return Err(QueueError(format!(
                                     "cap reservation failed for pre-check-passed entry {}",
