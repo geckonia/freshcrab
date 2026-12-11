@@ -2702,6 +2702,23 @@ impl Queue {
         &self.reviews
     }
 
+    /// The packages the cleanup sweep is currently watching under
+    /// its hygiene grace (issue #39, leaf 1: the dashboard's
+    /// cleanup-queue filter). The first-seen keys are
+    /// `pkg:<project>/<package>` (see `cleanup::stale_package_key`),
+    /// so the package is the part after the last `/`; keys without
+    /// one name no package and are skipped.
+    pub(crate) fn hygiene_watched_packages(&self) -> std::collections::HashSet<String> {
+        self.cleanup_hygiene_first_seen
+            .keys()
+            .filter_map(|key| key.strip_prefix("pkg:"))
+            .filter_map(|rest| {
+                rest.rsplit_once('/')
+                    .map(|(_, package)| package.to_string())
+            })
+            .collect()
+    }
+
     /// The review records, mutably. The review queue
     /// (`crate::review_queue::ReviewQueue`) edits the records
     /// through this view; the store file stays the one file.

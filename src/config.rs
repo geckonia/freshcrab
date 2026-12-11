@@ -88,6 +88,8 @@ const KNOWN_KEYS: &[&str] = &[
     "cleanup_usage_items_threshold",
     "cleanup_usage_bytes_threshold",
     "priority_overrides",
+    "ui_bind",
+    "ui_port",
 ];
 
 /// Micro-dollars per 1,000,000 tokens: the unit observer prices
@@ -231,6 +233,14 @@ pub const DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_DAY: u32 = 40;
 pub const DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_RUN: u32 = 5;
 pub const DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_DAY: u32 = 20;
 pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
+
+/// The web UI bind address and port (issue #39, leaf 1): the
+/// dashboard listens on loopback by default; the lab maps the port
+/// at the podman level. One home for the numbers: the
+/// `Config::default` values and the `require_int` absent-key
+/// defaults below both read these.
+pub const DEFAULT_UI_BIND: &str = "127.0.0.1";
+pub const DEFAULT_UI_PORT: u16 = 8080;
 
 /// Validated configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -425,6 +435,16 @@ pub struct Config {
     /// list): one entry per overridden item, in file order. Empty
     /// (the default) means no item is overridden.
     pub priority_overrides: Vec<PriorityOverride>,
+    /// The web UI bind address (issue #39, leaf 1): the dashboard
+    /// listens on this address. Default `127.0.0.1` (loopback); the
+    /// lab maps the port at the podman level. Read at startup —
+    /// changing it needs a restart, since the listener is bound
+    /// once. An IP literal only: a hostname is a config error.
+    pub ui_bind: String,
+    /// The web UI port (issue #39, leaf 1). Default `8080`. Read at
+    /// startup — changing it needs a restart, since the listener is
+    /// bound once.
+    pub ui_port: u16,
 }
 
 impl Default for Config {
@@ -472,6 +492,8 @@ impl Default for Config {
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
             priority_overrides: Vec::new(),
+            ui_bind: DEFAULT_UI_BIND.to_string(),
+            ui_port: DEFAULT_UI_PORT,
         }
     }
 }
@@ -1047,6 +1069,7 @@ fn require_int(
             "handoff_max_respawns" => 1,
             "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
             "cleanup_interval_hours" => 168,
+            "ui_port" => DEFAULT_UI_PORT as i64,
             _ => 0,
         }),
         Some(serde_yaml::Value::Number(n)) => {
@@ -1207,7 +1230,24 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
             i64::MAX,
         )? as u64,
         priority_overrides: validate_priority_overrides(require_list(map, "priority_overrides")?)?,
+        ui_bind: validate_ui_bind(require_string(map, "ui_bind")?)?,
+        ui_port: require_int(map, "ui_port", 1, 65535)? as u16,
     })
+}
+
+/// Validate the `ui_bind` value at config load: empty means the
+/// default loopback bind; otherwise an IP literal (v4 or v6).
+/// A hostname is a config error — the bind is resolved once at
+/// startup, and a name that failed to resolve must not silently
+/// bind somewhere else.
+fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
+    if value.is_empty() {
+        return Ok(DEFAULT_UI_BIND.to_string());
+    }
+    value
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| ConfigError(format!("ui_bind: expected an IP address, got {value:?}")))?;
+    Ok(value)
 }
 
 /// Validate the `priority_overrides` value at config load: every
@@ -2366,6 +2406,34 @@ mod tests {
     #[test]
     fn kill_switch_must_be_bool() {
         assert!(load_config_text("kill_switch: yes\n").is_err());
+    }
+
+    #[test]
+    fn ui_bind_and_port_default_to_loopback() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.ui_bind, "127.0.0.1");
+        assert_eq!(cfg.ui_port, 8080);
+        let cfg = Config::default();
+        assert_eq!(cfg.ui_bind, "127.0.0.1");
+        assert_eq!(cfg.ui_port, 8080);
+    }
+
+    #[test]
+    fn ui_bind_and_port_parse() {
+        let cfg = load_config_text("ui_bind: 0.0.0.0\nui_port: 9000\n").unwrap();
+        assert_eq!(cfg.ui_bind, "0.0.0.0");
+        assert_eq!(cfg.ui_port, 9000);
+        let cfg = load_config_text("ui_bind: ::1\n").unwrap();
+        assert_eq!(cfg.ui_bind, "::1");
+    }
+
+    #[test]
+    fn ui_bind_rejects_hostnames_and_port_bounds() {
+        assert!(load_config_text("ui_bind: localhost\n").is_err());
+        assert!(load_config_text("ui_bind: 999.1.1.1\n").is_err());
+        assert!(load_config_text("ui_port: 0\n").is_err());
+        assert!(load_config_text("ui_port: 65536\n").is_err());
+        assert!(load_config_text("ui_port: notaport\n").is_err());
     }
 
     #[test]

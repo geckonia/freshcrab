@@ -513,6 +513,92 @@ fn held_target_package(filing: &PendingFiling) -> Option<&str> {
 /// A store that cannot be read warns in the view (and on stderr)
 /// and the live view still renders: a broken store must not take
 /// the live view down with it.
+///
+/// The store-read section predicates, shared by the status view
+/// and the web UI dashboard (issue #39, leaf 1): both render the
+/// same sections from the same data, so the filtering lives once,
+/// here. Each helper is a pure read over the queue store; the
+/// sections below (and the dashboard) only render what these
+/// return. `--packages` narrowing stays in the status sections:
+/// it filters entries only, because review records carry no
+/// package. The predicates take slices, not the store: the
+/// dashboard runs them over its snapshot, status over the live
+/// queue.
+pub(crate) fn held_filings(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &PendingFiling)> {
+    entries
+        .iter()
+        .filter(|entry| entry.testing)
+        .filter_map(|entry| entry.pending_filing.as_ref().map(|filing| (entry, filing)))
+        .collect()
+}
+
+/// The entries the daemon parked for human triage.
+pub(crate) fn escalated_entries(entries: &[QueueEntry]) -> Vec<&QueueEntry> {
+    entries
+        .iter()
+        .filter(|entry| entry.status == "escalated")
+        .collect()
+}
+
+/// The review records the daemon parked for human triage.
+pub(crate) fn escalated_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
+    reviews
+        .iter()
+        .filter(|record| record.status == "escalated")
+        .collect()
+}
+
+/// The entries holding a live assignment lock, with the lock.
+pub(crate) fn in_progress_entries(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &ItemLock)> {
+    entries
+        .iter()
+        .filter_map(|entry| entry.lock.as_ref().map(|lock| (entry, lock)))
+        .collect()
+}
+
+/// The review records holding a live assignment lock, with the lock.
+pub(crate) fn in_progress_records(reviews: &[ReviewRecord]) -> Vec<(&ReviewRecord, &ItemLock)> {
+    reviews
+        .iter()
+        .filter_map(|record| record.lock.as_ref().map(|lock| (record, lock)))
+        .collect()
+}
+
+/// The parked review records: the escalated records with their
+/// reconciliation state. Parked is the same set as
+/// `escalated_records` — the two sections render the same records
+/// under different headings — so this delegates rather than
+/// repeating the predicate.
+pub(crate) fn parked_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
+    escalated_records(reviews)
+}
+
+/// The non-terminal review records whose instance left the config,
+/// grouped by the missing instance (BTreeMap order, so the
+/// sections render deterministically). `present` is the set of
+/// instance names still configured (see
+/// `present_instance_names`).
+pub(crate) fn orphaned_records<'a>(
+    reviews: &'a [ReviewRecord],
+    present: &'a std::collections::HashSet<String>,
+) -> std::collections::BTreeMap<&'a str, Vec<&'a ReviewRecord>> {
+    let mut orphaned: std::collections::BTreeMap<&str, Vec<&ReviewRecord>> =
+        std::collections::BTreeMap::new();
+    for record in reviews {
+        if record.status == "terminal" {
+            continue;
+        }
+        if present.contains(&record.instance) {
+            continue;
+        }
+        orphaned
+            .entry(record.instance.as_str())
+            .or_default()
+            .push(record);
+    }
+    orphaned
+}
+
 fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String {
     let mut out = String::new();
     let queue = match Queue::open_read(queue_path) {
@@ -527,11 +613,8 @@ fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String
             return out;
         }
     };
-    let held: Vec<(&QueueEntry, &PendingFiling)> = queue
-        .entries()
-        .iter()
-        .filter(|entry| entry.testing)
-        .filter_map(|entry| entry.pending_filing.as_ref().map(|filing| (entry, filing)))
+    let held: Vec<(&QueueEntry, &PendingFiling)> = held_filings(queue.entries())
+        .into_iter()
         .filter(|(_, filing)| {
             packages.is_none_or(|packages| {
                 held_target_package(filing)
@@ -878,10 +961,8 @@ fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
             return out;
         }
     };
-    let escalated: Vec<&QueueEntry> = queue
-        .entries()
-        .iter()
-        .filter(|entry| entry.status == "escalated")
+    let escalated: Vec<&QueueEntry> = escalated_entries(queue.entries())
+        .into_iter()
         .filter(|entry| {
             packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package))
         })
@@ -892,11 +973,7 @@ fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
     // review record has the same status surface as a parked
     // entry. Records carry no package, so the package filter
     // narrows entries only.
-    let escalated_records: Vec<&ReviewRecord> = queue
-        .reviews()
-        .iter()
-        .filter(|record| record.status == "escalated")
-        .collect();
+    let escalated_records: Vec<&ReviewRecord> = escalated_records(queue.reviews());
     if escalated.is_empty() && escalated_records.is_empty() {
         out.push_str(&format!(
             "== escalated (store-read from {}): none escalated\n",
@@ -1038,17 +1115,13 @@ fn in_progress_section(queue_path: &str, packages: Option<&[String]>) -> String 
         }
     };
     let mut rows: Vec<String> = Vec::new();
-    for entry in queue.entries() {
-        if let Some(lock) = &entry.lock {
-            if packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package)) {
-                rows.push(in_progress_entry_row(entry, lock));
-            }
+    for (entry, lock) in in_progress_entries(queue.entries()) {
+        if packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package)) {
+            rows.push(in_progress_entry_row(entry, lock));
         }
     }
-    for record in queue.reviews() {
-        if let Some(lock) = &record.lock {
-            rows.push(in_progress_record_row(record, lock));
-        }
+    for (record, lock) in in_progress_records(queue.reviews()) {
+        rows.push(in_progress_record_row(record, lock));
     }
     if rows.is_empty() {
         out.push_str(&format!(
@@ -1127,11 +1200,7 @@ fn parked_section(queue_path: &str) -> String {
             return out;
         }
     };
-    let parked: Vec<&ReviewRecord> = queue
-        .reviews()
-        .iter()
-        .filter(|record| record.status == "escalated")
-        .collect();
+    let parked: Vec<&ReviewRecord> = parked_records(queue.reviews());
     if parked.is_empty() {
         out.push_str(&format!(
             "== parked (store-read from {}): none parked\n",
@@ -1169,7 +1238,7 @@ fn credential_ref_source(credential_ref: &str) -> Option<(&str, &str)> {
 /// `backend source` pairs sorted by backend then source, so the
 /// same records always render the same line. A record with no
 /// source (empty or malformed reference) names nothing.
-fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
+pub(crate) fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
     let mut sources: Vec<(String, String)> = records
         .iter()
         .filter_map(|record| {
@@ -1195,7 +1264,7 @@ fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
 /// set is orphaned: its instance left the configuration. The
 /// scan alone would orphan every GitHub, GitLab, and bug record,
 /// whose instances are hosts, never geectl aliases.
-fn present_instance_names(
+pub(crate) fn present_instance_names(
     scan: &InstanceScan,
     config: &Config,
 ) -> std::collections::HashSet<String> {
@@ -1297,20 +1366,7 @@ fn orphaned_section(scan: &InstanceScan, queue_path: &str, config_path: &str) ->
     let present = present_instance_names(scan, &config);
     // Grouped by missing instance, aliases sorted: the operator
     // reads which instance is gone first, then what it held.
-    let mut orphaned: std::collections::BTreeMap<&str, Vec<&ReviewRecord>> =
-        std::collections::BTreeMap::new();
-    for record in queue.reviews() {
-        if record.status == "terminal" {
-            continue;
-        }
-        if present.contains(&record.instance) {
-            continue;
-        }
-        orphaned
-            .entry(record.instance.as_str())
-            .or_default()
-            .push(record);
-    }
+    let orphaned = orphaned_records(queue.reviews(), &present);
     let total: usize = orphaned.values().map(Vec::len).sum();
     if total == 0 {
         out.push_str(&format!(
@@ -1338,7 +1394,7 @@ fn orphaned_section(scan: &InstanceScan, queue_path: &str, config_path: &str) ->
 /// view prints it: RFC 3339 in UTC, or the raw value when it does
 /// not parse (a store written by hand, or a clock that went
 /// backwards).
-fn format_cycle_time(at: &str) -> String {
+pub(crate) fn format_cycle_time(at: &str) -> String {
     let Ok(secs) = at.parse::<i64>() else {
         return at.to_string();
     };

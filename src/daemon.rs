@@ -31,6 +31,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cleanup::{
@@ -53,6 +54,7 @@ use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
 use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollScope, SourceItem};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
+use crate::webui::{lock_queue, spawn_ui_server, UiState};
 use geectl::auth::Credentials;
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
@@ -1851,6 +1853,28 @@ pub fn run_daemon(
         }
     }
     let mut current = config;
+    // The queue is shared with the dashboard server thread
+    // (issue #39, leaf 1): the thread serves snapshots of the
+    // in-memory queue, never the file, and takes them under a
+    // try_lock, so a cycle never blocks on a dashboard request
+    // (and a request never blocks on a cycle). The handle is
+    // intentionally dropped: the thread is detached and serves
+    // until the process exits.
+    let shared_queue = Arc::new(Mutex::new(queue));
+    let _ui_server = match spawn_ui_server(
+        Arc::new(UiState {
+            queue: Arc::clone(&shared_queue),
+            config_path: config_path.to_string(),
+        }),
+        &current.ui_bind,
+        current.ui_port,
+    ) {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!("cannot start the web UI ({e})");
+            return ExitCode::from(1);
+        }
+    };
     // Freshly opened, the in-memory queue matches the file.
     let mut queue_clean = true;
     loop {
@@ -1895,23 +1919,26 @@ pub fn run_daemon(
             // warn, like at startup.
             testing.warn_if_dry_run(dry_run);
         }
-        maybe_reload_queue(&mut queue, queue_clean, dry_run);
-        let (outcome, clean) = cycle(
-            geectl_http,
-            http,
-            credentials,
-            obs,
-            factory,
-            watcher,
-            &current,
-            &mut queue,
-            &mut observer,
-            queue_path,
-            review_ruleset_path,
-            dry_run,
-            testing,
-            queue_clean,
-        );
+        let (outcome, clean) = {
+            let mut queue = lock_queue(&shared_queue);
+            maybe_reload_queue(&mut queue, queue_clean, dry_run);
+            cycle(
+                geectl_http,
+                http,
+                credentials,
+                obs,
+                factory,
+                watcher,
+                &current,
+                &mut queue,
+                &mut observer,
+                queue_path,
+                review_ruleset_path,
+                dry_run,
+                testing,
+                queue_clean,
+            )
+        };
         queue_clean = clean;
         match outcome {
             CycleOutcome::Continue | CycleOutcome::Paused => {}
