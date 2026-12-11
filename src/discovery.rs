@@ -526,6 +526,7 @@ pub fn reviewer_discovery_split(
         },
         "obs",
         "OBS",
+        None,
         obs_user,
         row_limit,
         packages,
@@ -557,6 +558,7 @@ pub fn reviewer_discovery_split(
         },
         "gitea",
         "Gitea",
+        None,
         gitea_user,
         row_limit,
         packages,
@@ -649,6 +651,12 @@ pub(crate) fn in_scope_nested(repository: &str, packages: Option<&BTreeSet<Strin
 /// (`in_scope`); GitHub/GitLab targets are nested paths, so the
 /// last segment (`in_scope_nested`).
 ///
+/// `host` names the host the leg polls, when the leg is a per-host
+/// arm (GitHub/GitLab): the truncation warning names it, so a
+/// warning on a multi-host deployment says which leg truncated.
+/// The OBS/Gitea legs pass `None` — they run per alias group, not
+/// per host.
+///
 /// The classifier takes the acting identity as its first argument:
 /// the driver unwraps it, so the closure is never called without
 /// one. `classify_obs` needs the project metadata, `classify_gitea`
@@ -660,6 +668,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     list: impl FnOnce() -> Result<Vec<R>, String>,
     leg: &str,
     name: &str,
+    host: Option<&str>,
     user: Option<&str>,
     row_limit: usize,
     packages: Option<&BTreeSet<String>>,
@@ -699,7 +708,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // last on a stale summary target still classifies on
     // its fresh detail target when the cap covers it.
     rows.sort_by_key(|row| !scope(row.target_repository(), packages));
-    let (kept, truncated) = cap_leg(rows, row_limit, leg, packages, scope, discovery);
+    let (kept, truncated) = cap_leg(rows, row_limit, leg, host, packages, scope, discovery);
     let shown = kept.len();
     for row in kept {
         classify(user, &row, discovery);
@@ -724,7 +733,8 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
 /// truncated when any row was dropped: a dropped tail row is
 /// unproven, its summary target may predate a retarget into scope,
 /// so only a fresh detail read could drop it, and the cap drops it
-/// without one. The warning names the cap loudly. A leg returning
+/// without one. The warning names the cap loudly, and the host
+/// when the leg is a per-host arm (see `discover_leg`). A leg returning
 /// exactly the cap is complete — nothing was dropped, so no
 /// truncation is reported. The detail budget still bounds the
 /// reads: an in-scope row past it reads UNKNOWN in `detail`,
@@ -733,6 +743,7 @@ fn cap_leg<R: DiscoveryRow>(
     rows: Vec<R>,
     row_limit: usize,
     leg: &str,
+    host: Option<&str>,
     packages: Option<&BTreeSet<String>>,
     scope: fn(&str, Option<&BTreeSet<String>>) -> bool,
     discovery: &mut ReviewerDiscovery,
@@ -790,10 +801,16 @@ fn cap_leg<R: DiscoveryRow>(
     // count, because every row is in scope there.
     let truncated = kept.len() < total;
     if truncated {
-        discovery.warnings.push(format!(
-            "WARNING: {leg} reviewer-discovery leg truncated: {} of {total} rows shown (cap {row_limit}): more items may exist",
-            kept.len()
-        ));
+        let shown = kept.len();
+        match host {
+            Some(host) => discovery.warnings.push(format!(
+                "WARNING: {leg} reviewer-discovery leg truncated on {}: {shown} of {total} rows shown (cap {row_limit}): more items may exist",
+                crate::notify::strip_newlines(host)
+            )),
+            None => discovery.warnings.push(format!(
+                "WARNING: {leg} reviewer-discovery leg truncated: {shown} of {total} rows shown (cap {row_limit}): more items may exist"
+            )),
+        }
     }
     (kept, truncated)
 }
@@ -5145,6 +5162,7 @@ mod tests {
             || Ok::<Vec<ReviewRow>, String>(rows),
             "github",
             "GitHub",
+            None,
             Some("octocat"),
             1,
             None,
@@ -5166,12 +5184,44 @@ mod tests {
     }
 
     #[test]
+    fn discover_leg_truncation_warning_names_the_host() {
+        // The per-host arms pass the host: a leg truncated at
+        // its cap warns with the host it came from, so a
+        // multi-host deployment says which leg truncated.
+        let mut discovery = ReviewerDiscovery::default();
+        let rows = vec![
+            github_row("alice", &["octocat"], &[], &[]),
+            github_row("bob", &["octocat"], &[], &[]),
+        ];
+        let outcome = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(rows),
+            "github",
+            "GitHub",
+            Some("ghe.example.com"),
+            Some("octocat"),
+            1,
+            None,
+            in_scope_nested,
+            &mut discovery,
+            &mut |_user, row: &ReviewRow, leg_discovery| {
+                leg_discovery.bucket_github.push(row.clone());
+            },
+        );
+        assert_eq!(outcome, LegOutcome::Truncated { shown: 1 });
+        assert!(discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("truncated") && warning.contains("ghe.example.com")));
+    }
+
+    #[test]
     fn discover_leg_listing_failure_is_unknown() {
         let mut discovery = ReviewerDiscovery::default();
         discovery.gitlab_leg = discover_leg(
             || Err::<Vec<ReviewRow>, String>("poll failed".to_string()),
             "gitlab",
             "GitLab",
+            None,
             Some("octocat"),
             0,
             None,
@@ -5198,6 +5248,7 @@ mod tests {
             "github",
             "GitHub",
             None,
+            None,
             0,
             None,
             in_scope_nested,
@@ -5218,6 +5269,7 @@ mod tests {
             || Err::<Vec<ReviewRow>, String>("poll failed".to_string()),
             "github",
             "GitHub",
+            None,
             None,
             0,
             None,
