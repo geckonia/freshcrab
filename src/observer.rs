@@ -732,7 +732,13 @@ impl Observer {
     /// The handoff record carries this remainder, so the dispatcher
     /// can refuse a re-spawn that cannot fit it.
     pub fn remaining_daily_tokens(&self) -> Option<u64> {
-        let today = today_utc();
+        self.remaining_daily_tokens_at(today_utc())
+    }
+
+    /// The tokens left in today's allowance for one captured
+    /// date: the single-date-read seam, as for
+    /// `daily_allowance_tokens_at`.
+    fn remaining_daily_tokens_at(&self, today: (u32, u32, u32)) -> Option<u64> {
         let allowance = self.daily_allowance_tokens_at(today)?;
         let (spent, _) = self.spent_today_at(today);
         let (reserved, _) = self.reserved();
@@ -747,7 +753,14 @@ impl Observer {
     /// The status snapshot: the money control for the current
     /// month (see `BudgetSnapshot`).
     pub fn snapshot(&self) -> BudgetSnapshot {
-        let today = today_utc();
+        self.snapshot_at(today_utc())
+    }
+
+    /// The status snapshot for one captured date: the
+    /// single-date-read seam — the caller captures today once,
+    /// so the month, the spend, and the allowances it reports
+    /// cannot straddle a midnight boundary.
+    fn snapshot_at(&self, today: (u32, u32, u32)) -> BudgetSnapshot {
         BudgetSnapshot {
             month: month_key(today.0, today.1),
             spent_month: self.spent_in_current_month_at(today),
@@ -1169,8 +1182,13 @@ impl Observer {
         model: &str,
         tokens: TokenUsage,
     ) -> Result<u64, BudgetError> {
-        self.maybe_rollover()?;
-        let (year, month, day) = today_utc();
+        // Today, captured once: the rollover and the day key
+        // see the same date, so a record cannot straddle a
+        // midnight boundary and land under a new-month day key
+        // in a stale-month ledger.
+        let today = today_utc();
+        self.maybe_rollover_at(today)?;
+        let (year, month, day) = today;
         let key = day_key(year, month, day);
         // The ledger-level carried remainder joins this record's
         // cost: sub-micro spends accumulate across records — and
@@ -1346,13 +1364,17 @@ mod tests {
         s.action_unit_estimate_input_tokens = 20;
         s.action_unit_estimate_output_tokens = 10;
         let mut observer = observer_in(dir.path(), s);
-        let allowance = observer.daily_allowance_tokens().unwrap();
-        assert_eq!(observer.remaining_daily_tokens(), Some(allowance));
+        let today = today_utc();
+        let allowance = observer.daily_allowance_tokens_at(today).unwrap();
+        assert_eq!(observer.remaining_daily_tokens_at(today), Some(allowance));
         // A live reservation counts against the remainder.
         let BudgetDecision::Proceed(reservation) = observer.check_action_unit().unwrap() else {
             panic!("expected a reservation");
         };
-        assert_eq!(observer.remaining_daily_tokens(), Some(allowance - 30));
+        assert_eq!(
+            observer.remaining_daily_tokens_at(today),
+            Some(allowance - 30)
+        );
         // Committing converts the hold into spend. Today's spend
         // does not shrink today's allowance, so the remainder is
         // the (unchanged) allowance minus spend today.
@@ -1367,10 +1389,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observer.reserved(), (0, 0));
-        assert_eq!(observer.spent_today().0, 30);
+        assert_eq!(observer.spent_today_at(today).0, 30);
         assert_eq!(
-            observer.remaining_daily_tokens(),
-            Some(observer.daily_allowance_tokens().unwrap() - 30)
+            observer.remaining_daily_tokens_at(today),
+            Some(observer.daily_allowance_tokens_at(today).unwrap() - 30)
         );
         // Uncapped: no allowance, no remainder.
         let mut uncapped = settings(31_000, u64::MAX);
@@ -1447,11 +1469,12 @@ mod tests {
         // remainder, once in the gate — so the allowance
         // throttled early and could never be spent in full.)
         let dir = tmpdir();
-        let (year, month, day) = today_utc();
+        let today = today_utc();
+        let (year, month, day) = today;
         let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
-        let allowance = observer.daily_allowance_tokens().unwrap();
+        let allowance = observer.daily_allowance_tokens_at(today).unwrap();
         assert_eq!(allowance, daily_allowance(300_000, 0, year, month, day));
-        let money_allowance = observer.daily_allowance_micros().unwrap();
+        let money_allowance = observer.daily_allowance_micros_at(today).unwrap();
         assert_eq!(
             money_allowance,
             daily_allowance(3_000_000_000, 0, year, month, day)
@@ -1468,9 +1491,15 @@ mod tests {
                 &dry,
             )
             .unwrap();
-        assert_eq!(observer.daily_allowance_tokens(), Some(allowance));
-        assert_eq!(observer.daily_allowance_micros(), Some(money_allowance));
-        assert_eq!(observer.remaining_daily_tokens(), Some(allowance - 5_000));
+        assert_eq!(observer.daily_allowance_tokens_at(today), Some(allowance));
+        assert_eq!(
+            observer.daily_allowance_micros_at(today),
+            Some(money_allowance)
+        );
+        assert_eq!(
+            observer.remaining_daily_tokens_at(today),
+            Some(allowance - 5_000)
+        );
         // The gate spends the full allowance: exactly the
         // remainder proceeds, one token over throttles.
         let decision = observer
@@ -1511,7 +1540,8 @@ mod tests {
         // path records spend without rolling over first), not last
         // month's spend.
         let dir = tmpdir();
-        let (year, month, day) = today_utc();
+        let today = today_utc();
+        let (year, month, day) = today;
         let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
         let dry = DryRun::new(false);
         observer
@@ -1535,11 +1565,11 @@ mod tests {
         };
         observer.ledger.month = month_key(past_year, past_month);
         assert_eq!(
-            observer.daily_allowance_tokens(),
+            observer.daily_allowance_tokens_at(today),
             Some(daily_allowance(300_000, 0, year, month, day))
         );
         assert_eq!(
-            observer.daily_allowance_micros(),
+            observer.daily_allowance_micros_at(today),
             Some(daily_allowance(3_000_000_000, 0, year, month, day))
         );
     }
@@ -1551,11 +1581,13 @@ mod tests {
         // computation, so date and spend cannot straddle a
         // midnight boundary mid-path. The `_at` variants are the
         // seam: a path that reads through them cannot re-read
-        // the clock.
+        // the clock — and the test reads through the same seam,
+        // so its own capture and the snapshot cannot straddle
+        // midnight either.
         let dir = tmpdir();
         let observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
         let today = today_utc();
-        let snapshot = observer.snapshot();
+        let snapshot = observer.snapshot_at(today);
         assert_eq!(snapshot.month, month_key(today.0, today.1));
         assert_eq!(
             snapshot.spent_month,
@@ -1570,7 +1602,7 @@ mod tests {
             )
         );
         assert_eq!(
-            observer.remaining_daily_tokens(),
+            observer.remaining_daily_tokens_at(today),
             Some(
                 observer
                     .daily_allowance_tokens_at(today)
@@ -3116,8 +3148,9 @@ mod tests {
                 &dry,
             )
             .unwrap();
-        let snapshot = observer.snapshot();
-        let (year, month, _) = today_utc();
+        let today = today_utc();
+        let snapshot = observer.snapshot_at(today);
+        let (year, month, _) = today;
         assert_eq!(snapshot.month, month_key(year, month));
         // Recorded: 800_000 in (800_000 micros) + 400_000 out
         // (800_000 micros).
@@ -3130,8 +3163,8 @@ mod tests {
         assert_eq!(
             snapshot.daily_allowances,
             (
-                observer.daily_allowance_tokens(),
-                observer.daily_allowance_micros()
+                observer.daily_allowance_tokens_at(today),
+                observer.daily_allowance_micros_at(today)
             )
         );
         // The reservation still held: 100_000 in + 50_000 out
