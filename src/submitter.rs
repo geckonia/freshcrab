@@ -709,10 +709,10 @@ fn file_pending_filing(
     // with no intent, which reclaim returns to pending.
     // The take bumps `attempts` only on a fresh take; a
     // re-acquired submitter lock (heartbeat) takes no attempt.
-    // Remember which it was: a re-check failure must not spend
-    // an attempt this call did not take (see the Retryable arms
-    // below), or the schedule prioritises the entry as if it had
-    // been attempted.
+    // Remember which it was: a pre-failure Retryable must not
+    // spend an attempt this call did not take (see the Retryable
+    // arms below and in the `file_*` functions), or the schedule
+    // prioritises the entry as if it had been attempted.
     let lock_fresh = !matches!(&entry.lock, Some(lock) if lock.locked_by == SUBMITTER_LOCK_OWNER);
     if let Err(err) = queue.lock_entry_for(
         &entry.package,
@@ -840,11 +840,17 @@ fn file_pending_filing(
     // The dispatch: each `file_*` validates first, then records
     // the filing intent and persists it immediately before its
     // POST (see `record_filing_intent`) — a validation failure
-    // never leaves a durable intent behind.
+    // never leaves a durable intent behind. A pre-POST Retryable
+    // inside a `file_*` restores the attempt the lock take spent;
+    // a POST-failure Retryable keeps it — the POST may have landed.
     let outcome = match filing.kind.as_str() {
-        "submit" => file_submit(queue, gateway, entry, filing, dry_run),
-        "maintenance-obs" => file_maintenance_obs(queue, gateway, entry, filing, dry_run),
-        "maintenance-gitea" => file_maintenance_gitea(queue, gateway, entry, filing, dry_run),
+        "submit" => file_submit(queue, gateway, entry, filing, lock_fresh, dry_run),
+        "maintenance-obs" => {
+            file_maintenance_obs(queue, gateway, entry, filing, lock_fresh, dry_run)
+        }
+        "maintenance-gitea" => {
+            file_maintenance_gitea(queue, gateway, entry, filing, lock_fresh, dry_run)
+        }
         other => FileOutcome::Fatal {
             reason: format!(
                 "unknown pending filing kind {other:?} for {}",
@@ -1023,6 +1029,7 @@ fn file_submit(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
+    lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
     // The pre-check: never file a submit when an open SR for the
@@ -1046,6 +1053,12 @@ fn file_submit(
             if is_auth_error(&err) {
                 return FileOutcome::AuthFailed { forge: "OBS" };
             }
+            // The check runs before the POST: nothing was
+            // attempted, so give back the attempt the lock take
+            // spent (see `file_pending_filing`).
+            if lock_fresh {
+                let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
+            }
             return FileOutcome::Retryable {
                 reason: format!("cannot check for an open SR for {}: {err}", entry.package),
             };
@@ -1056,6 +1069,11 @@ fn file_submit(
         Err(reason) => return FileOutcome::Fatal { reason },
     };
     if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
+        // The record runs before the POST: nothing was attempted,
+        // so give back the attempt the lock take spent.
+        if lock_fresh {
+            let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
+        }
         return FileOutcome::Retryable { reason };
     }
     match gateway.file_submit(&payload, dry_run) {
@@ -1112,6 +1130,7 @@ fn file_maintenance_obs(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
+    lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
     let payload = match build_maintenance_payload(filing) {
@@ -1119,6 +1138,11 @@ fn file_maintenance_obs(
         Err(reason) => return FileOutcome::Fatal { reason },
     };
     if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
+        // The record runs before the POST: nothing was attempted,
+        // so give back the attempt the lock take spent.
+        if lock_fresh {
+            let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
+        }
         return FileOutcome::Retryable { reason };
     }
     match gateway.file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run) {
@@ -1176,6 +1200,7 @@ fn file_maintenance_gitea(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
+    lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
     let Some(owner) = &filing.gitea_owner else {
@@ -1273,6 +1298,11 @@ fn file_maintenance_gitea(
         options,
     };
     if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
+        // The record runs before the POST: nothing was attempted,
+        // so give back the attempt the lock take spent.
+        if lock_fresh {
+            let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
+        }
         return FileOutcome::Retryable { reason };
     }
     match gateway.file_maintenance_update(&target, dry_run) {
@@ -3289,7 +3319,9 @@ mod tests {
         );
         assert!(
             matches!(
-                file_submit(&mut queue, &gateway, &entry, &filing, &dry),
+                // No lock was taken for this direct call, so no
+                // attempt is owed back on a pre-failure Retryable.
+                file_submit(&mut queue, &gateway, &entry, &filing, false, &dry),
                 FileOutcome::Duplicate { .. }
             ),
             "expected Duplicate"
@@ -3759,6 +3791,209 @@ mod tests {
         let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_skipped, 1);
+        assert_eq!(queue.find("foo").unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn submitter_open_sr_check_failure_does_not_spend_an_attempt() {
+        // The open-SR check runs before the POST: a failed check
+        // must give back the attempt the lock take spent, like a
+        // re-check failure — nothing was attempted, so the
+        // schedule must not prioritise the entry as if it had been.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "cannot reach OBS",
+        ));
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let posted = Rc::new(Cell::new(false));
+        let posted_hook = posted.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(Rc::new(move || {
+            posted_hook.set(true);
+        }) as Rc<dyn Fn()>);
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("cannot check for an open SR"),
+            "the skip names the failed check: {}",
+            report.outcomes[0].reason
+        );
+        assert!(!posted.get(), "the POST never ran");
+        assert_eq!(queue.find("foo").unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn submitter_open_sr_check_failure_keeps_an_attempt_from_a_reacquired_lock() {
+        // A re-acquired submitter lock (heartbeat) takes no
+        // attempt, so a failed open-SR check must not give one
+        // back: restoring here would spend an attempt from an
+        // earlier run.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue
+            .lock_entry_for("foo", "", SUBMITTER_LOCK_OWNER, now_unix(), &dry)
+            .expect("lock entry");
+        assert_eq!(queue.find("foo").unwrap().attempts, 1);
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "cannot reach OBS",
+        ));
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(queue.find("foo").unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn submitter_intent_record_failure_does_not_spend_an_attempt() {
+        // The filing intent is recorded before the POST: a failed
+        // persist must give back the attempt the lock take spent —
+        // the filing never went out. The queue directory is removed
+        // after the baseline save, so every save from here on fails.
+        let dry = live();
+        let (dir, path) = temp_queue_dir("intent-unspend-submit");
+        let mut queue = Queue::open(&path).expect("open queue in temp dir");
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.save(&dry).expect("save baseline");
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(false);
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let posted = Rc::new(Cell::new(false));
+        let posted_hook = posted.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(Rc::new(move || {
+            posted_hook.set(true);
+        }) as Rc<dyn Fn()>);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
+        let FileOutcome::Retryable { reason } = outcome else {
+            panic!("expected Retryable for a failed intent persist");
+        };
+        assert!(
+            reason.contains("cannot persist the filing intent"),
+            "the Retryable names the failed intent persist: {reason}"
+        );
+        assert!(!posted.get(), "the POST never ran");
+        assert_eq!(queue.find("foo").unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn submitter_intent_record_failure_does_not_spend_an_attempt_for_maintenance_obs() {
+        // The maintenance-obs arm records the same pre-POST intent:
+        // a failed persist must give back the attempt too.
+        let dry = live();
+        let (dir, path) = temp_queue_dir("intent-unspend-maintenance-obs");
+        let mut queue = Queue::open(&path).expect("open queue in temp dir");
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .expect("record filing");
+        queue.save(&dry).expect("save baseline");
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_maintenance_update = Ok(None);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
+        let FileOutcome::Retryable { reason } = outcome else {
+            panic!("expected Retryable for a failed intent persist");
+        };
+        assert!(
+            reason.contains("cannot persist the filing intent"),
+            "the Retryable names the failed intent persist: {reason}"
+        );
+        assert!(
+            gateway.file_maintenance_update_calls.borrow().is_empty(),
+            "the POST never ran"
+        );
+        assert_eq!(queue.find("foo").unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn submitter_intent_record_failure_does_not_spend_an_attempt_for_maintenance_gitea() {
+        // The maintenance-gitea arm records the same pre-POST
+        // intent: a failed persist must give back the attempt too.
+        let dry = live();
+        let (dir, path) = temp_queue_dir("intent-unspend-maintenance-gitea");
+        let mut queue = Queue::open(&path).expect("open queue in temp dir");
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
+            .expect("record filing");
+        queue.save(&dry).expect("save baseline");
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.gitea_branch_files = Ok(gate_files());
+        gateway.file_maintenance_update = Ok(None);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
+        let FileOutcome::Retryable { reason } = outcome else {
+            panic!("expected Retryable for a failed intent persist");
+        };
+        assert!(
+            reason.contains("cannot persist the filing intent"),
+            "the Retryable names the failed intent persist: {reason}"
+        );
+        assert!(
+            gateway.file_maintenance_update_calls.borrow().is_empty(),
+            "the POST never ran"
+        );
+        assert_eq!(queue.find("foo").unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn submitter_post_failure_keeps_the_attempt() {
+        // The other side of the rule: a POST failure keeps the
+        // attempt the lock take spent — the POST may have landed,
+        // so the schedule must keep prioritising the entry as if
+        // it had been attempted.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(false);
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "connection reset",
+        ));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
         assert_eq!(queue.find("foo").unwrap().attempts, 1);
     }
 
