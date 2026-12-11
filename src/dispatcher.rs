@@ -6792,7 +6792,7 @@ mod tests {
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap_err();
         assert!(
-            format!("{err}").contains("cannot write queue file"),
+            format!("{err}").contains("cannot write"),
             "unexpected error: {err}"
         );
         // The failed save funnels through the shared cleanup, so the

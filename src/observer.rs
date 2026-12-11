@@ -64,8 +64,7 @@ use crate::queue::now_unix;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The ledger file name, used when no `budget_file` is configured.
@@ -1330,9 +1329,9 @@ impl Observer {
         Ok(cost)
     }
 
-    /// Persist the ledger atomically (tmp file, fsync, rename,
-    /// fsync the parent directory — the same shape as the queue
-    /// store). In dry-run the guard records the would-do and
+    /// Persist the ledger atomically (see
+    /// `crate::atomic::atomic_write`). In dry-run the guard records
+    /// the would-do and
     /// nothing is written. A failed save degrades the observer:
     /// later checks fail closed until the process restarts with a
     /// readable ledger.
@@ -1345,91 +1344,13 @@ impl Observer {
         }
         let text = serde_json::to_string_pretty(&self.ledger)
             .map_err(|e| BudgetError(format!("cannot serialize budget ledger: {e}")))?;
-        if let Err(error) = persist_text(&self.ledger_path, &text) {
-            let error = BudgetError(format!(
-                "cannot write budget ledger {}: {error}",
-                self.ledger_path.display()
-            ));
+        if let Err(error) = crate::atomic::atomic_write(&self.ledger_path, &format!("{text}\n")) {
+            let error = BudgetError(error);
             self.degraded = Some(error.clone());
             return Err(error);
         }
         Ok(())
     }
-}
-
-/// Write `text` to `path` atomically: a unique tmp file, fsync,
-/// rename over the target, fsync the parent directory. Any failure
-/// removes the tmp file instead of leaving an orphan behind.
-fn persist_text(path: &Path, text: &str) -> Result<(), String> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let mut tmp = String::new();
-    let mut file = None;
-    for attempt in 0..10 {
-        tmp = format!(
-            "{path}.{pid}.{nanos}.{attempt}.tmp",
-            path = path.display(),
-            pid = pid,
-            nanos = nanos,
-            attempt = attempt
-        );
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(f) => {
-                file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!("cannot write budget ledger tmp file {tmp}: {e}"));
-            }
-        }
-    }
-    let mut file = match file {
-        Some(f) => f,
-        None => {
-            return Err(format!(
-                "cannot allocate a unique tmp budget ledger file for {}",
-                path.display()
-            ));
-        }
-    };
-    // Write, fsync, rename, then fsync the parent directory so the
-    // rename itself is durable. Any failure removes the tmp file
-    // instead of leaving an orphan behind.
-    if let Err(e) = file.write_all(format!("{text}\n").as_bytes()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot write budget ledger tmp file {tmp}: {e}"));
-    }
-    if let Err(e) = file.sync_all() {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot fsync budget ledger tmp file {tmp}: {e}"));
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "cannot replace budget ledger {}: {e}",
-            path.display()
-        ));
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // The rename already landed: a directory-fsync failure leaves
-    // the ledger in place, so it is non-fatal — noted, not an error,
-    // and never a reason to degrade the observer.
-    if let Err(e) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-        eprintln!(
-            "budget ledger: cannot fsync directory {} after replacing {}: {e} (ledger written, durability of the rename not confirmed)",
-            parent.display(),
-            path.display()
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
