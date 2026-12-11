@@ -207,8 +207,9 @@ incomplete instead of reporting nothing pending.
   the single `github_leg` / `gitlab_leg` and `bucket_github` /
   `bucket_gitlab` fields stay the primary host's legs — the default
   host when one is configured, else the first configured host. The
-  row cap and detail budget are shared across the legs: one
-  deployment's budget, not one per leg.
+  detail budget is shared across the legs: one
+  deployment's budget, not one per leg; each leg keeps up to
+  the row cap on its own.
 - Discovery runs across ALL configured instances: every OBS instance
   and every Gitea instance in the config, not just the default. If
   more instances are defined, they are all scanned. A submission on
@@ -773,7 +774,8 @@ record from the server. The re-read requires the record present
 and not escalated, a reference that parses, the request
 readable — a failed read fails
 closed — a status of Open, Merged, Withdrawn or Superseded,
-the recorded binding, and the kind's own proof: the comment id
+the recorded binding while the request is still Open, and
+the kind's own proof: the comment id
 on the server, by the acting identity; the review by the
 recorded reviewer, who must be the acting identity, still in
 ChangesRequested state, on the recorded head when one was pinned and the
@@ -792,10 +794,8 @@ longer exists. The gate is global
 per kind: a failure on one arm pauses the kind on every arm
 until that arm verifies. A canary that never verifies stays
 paused for the day, and the pause is reported as a warning
-naming the arm and the cause; a human decides. Once the kind
-acts past the canary the gate stays open for the rest of the
-day, and a canary record's later lifecycle never re-pauses it.
-A canary action on an arm that left the config is noted once
+naming the arm and the cause; a human decides. A canary action
+on an arm that left the config is noted once
 per run and no longer pauses the kind. A canary size of 0
 disables the canary: the kind never pauses on it. The canary
 is not a cap: a pending canary skips the record as
