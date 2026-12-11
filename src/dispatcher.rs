@@ -1084,8 +1084,9 @@ impl<'a> Dispatcher<'a> {
                 // An unstamped entry names no instance: the matched
                 // down entry is the forge's own label or a placeholder
                 // alias, so the reason names the forge only. A stamped
-                // entry keeps its instance (the exact match makes it
-                // the matched one).
+                // entry's reason names its own instance only on a
+                // direct match; a fallback match names the alias the
+                // match ran under (filing or maintenance Gitea).
                 let reason = if entry.instance.is_empty() {
                     format!("skipped (forge down): {} is down", forge.as_str())
                 } else {
@@ -2795,7 +2796,9 @@ mod tests {
     #[test]
     fn dispatch_down_set_other_instance_does_not_skip_stamped_entry() {
         // ...and dispatches when only another instance is down:
-        // the wildcard applies to unstamped entries only.
+        // with no filing alias here, a down entry under another
+        // label matches nothing — the entry's own instance is
+        // the only lookup that can skip it.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
