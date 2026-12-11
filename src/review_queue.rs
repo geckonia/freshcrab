@@ -290,6 +290,13 @@ use tempfile::TempDir;
 /// machine-read first, so an epoch timestamp is enough for ordering
 /// (same convention as `crate::queue`).
 fn now_iso() -> String {
+    // Under a pinned test clock the stamp is the pinned
+    // instant, so it lands in the same day the day-window
+    // reads see (see `observer`).
+    #[cfg(test)]
+    if let Some(now) = crate::observer::pinned_now() {
+        return format!("{now}");
+    }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -31839,16 +31846,14 @@ mod tests {
 
     #[test]
     fn action_budget_per_day_cap_counts_today_only() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The per-day cap counts this UTC day's actions from
         // the queue's history: 100 spent today blocks the next
         // one, 99 leaves room, and yesterday's actions do not
         // count.
         let path = tmp_path("budget-day");
         let live_run = live();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let day_start = now - (now % 86_400);
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
@@ -31900,15 +31905,13 @@ mod tests {
 
     #[test]
     fn action_budget_counts_unparsable_timestamps_as_today() {
+        let _clock = crate::observer::PinnedToday::pin();
         // An action whose timestamp cannot be parsed counts
         // toward today's cap: the cap fails closed, like the
         // retention rule keeps unparsable `updated_at`.
         let path = tmp_path("budget-unparsable");
         let live_run = live();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
         for i in 0..40 {
@@ -31956,16 +31959,14 @@ mod tests {
 
     #[test]
     fn action_budget_per_kind_day_cap_reads_history() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The per-kind day cap counts this UTC day's actions of
         // that kind from the queue's history: 60 comments today
         // block comments, while request-changes and follow-up
         // room remains and the total (60 of 100) does not bind.
         let path = tmp_path("budget-kind-day");
         let live_run = live();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
         for i in 0..60 {
@@ -32032,6 +32033,7 @@ mod tests {
 
     #[test]
     fn action_budget_from_config_uses_configured_caps() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The budget reads its caps from config (gap 9 leaf 2):
         // a configured comment run cap of 1 binds after one
         // spend while request-changes room remains, a configured
@@ -32047,10 +32049,7 @@ mod tests {
         assert_eq!(budget.canary_size(), 2);
         let path = tmp_path("budget-from-config-day");
         let live_run = live();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
         record.action_history.push(ReviewAction {
@@ -32085,6 +32084,7 @@ mod tests {
 
     #[test]
     fn action_budget_canary_pauses_until_verified() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The canary (gap 9 leaf 3): with K = 2, two comments
         // today pause the kind until the run verifies them; the
         // other kinds keep their room, and the kind resumes once
@@ -32117,6 +32117,7 @@ mod tests {
 
     #[test]
     fn action_budget_canary_zero_size_never_pauses() {
+        let _clock = crate::observer::PinnedToday::pin();
         // A canary size of zero means no canary: the kind never
         // pauses on it, however many actions of the kind landed
         // today.
@@ -32148,6 +32149,7 @@ mod tests {
 
     #[test]
     fn action_budget_canary_actions_are_the_first_of_the_kind_today() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The canary is the first K actions of the kind this UTC
         // day, earliest first: yesterday's actions and later
         // kinds never join it, and an unparsable timestamp sorts
@@ -32160,10 +32162,7 @@ mod tests {
         let budget = ActionBudget::from_config(&config);
         let path = tmp_path("budget-canary-first");
         let live_run = live();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let day_start = now - (now % 86_400);
         let mut record = review_record("obs:123");
         record.action_history.push(ReviewAction {
@@ -32218,10 +32217,7 @@ mod tests {
     /// instead of the cap.
     fn spend_day_cap(path: &str, reference: &str, kind: &str, count: usize) {
         let live_run = live();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let mut store = Queue::open(path).unwrap();
         for record in store.reviews_mut().iter_mut() {
             if record.reference != reference {
@@ -32241,13 +32237,11 @@ mod tests {
 
     #[test]
     fn today_action_usage_counts_today_per_kind() {
+        let _clock = crate::observer::PinnedToday::pin();
         // Today only, per kind: yesterday's actions do not
         // count, an unparsable timestamp counts as today's, an
         // action of an unknown kind counts in the total only.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let day_start = now - (now % 86_400);
         let mut record = review_record("obs:123");
         for i in 0..3 {
@@ -32300,6 +32294,7 @@ mod tests {
 
     #[test]
     fn action_budget_cap_hit_reason_names_the_kind_caps() {
+        let _clock = crate::observer::PinnedToday::pin();
         // Each kind bound names itself, and `can_spend` agrees
         // with the reason in every case: a reason exactly when
         // the budget has no room.
@@ -32329,10 +32324,7 @@ mod tests {
         );
         // The kind's per-day cap: 60 comments landed today.
         let budget = ActionBudget::for_tests();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let mut record = review_record("obs:123");
         for i in 0..60 {
             record.action_history.push(ReviewAction {
@@ -32356,6 +32348,7 @@ mod tests {
 
     #[test]
     fn action_budget_cap_hit_reason_names_the_total_caps() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The totals bind only when no kind cap binds first:
         // 25 spent across kinds, none of them at its own
         // per-run cap, and 100 landed today, none of them at
@@ -32383,10 +32376,7 @@ mod tests {
             Some("review action budget exhausted (per run)")
         );
         assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let mut record = review_record("obs:123");
         for (kind, count) in [("comment", 59), ("request-changes", 39), ("follow-up", 2)] {
             for i in 0..count {
@@ -32412,6 +32402,7 @@ mod tests {
 
     #[test]
     fn action_budget_cap_hit_reason_checks_the_total_run_cap_before_the_day_scan() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The total per-run cap is a cheap in-run counter,
         // checked before the day-window history read: when it
         // and the kind day cap bind together, the run reason
@@ -32431,10 +32422,7 @@ mod tests {
         for _ in 0..2 {
             budget.spend(ReviewActionKind::FollowUp);
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::queue::now_unix();
         let mut record = review_record("obs:123");
         for i in 0..60 {
             record.action_history.push(ReviewAction {
@@ -32457,6 +32445,7 @@ mod tests {
 
     #[test]
     fn comment_on_counts_a_cap_hit_apart_from_skipped() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The comment day cap is spent before the stage runs:
         // the record skips with the cap reason, counted as
         // cap-stopped — never posted, never folded into skipped.
@@ -32491,6 +32480,7 @@ mod tests {
 
     #[test]
     fn request_changes_on_counts_a_cap_hit_apart_from_skipped() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The request-changes day cap is spent before the stage
         // runs: the record skips with the cap reason, counted as
         // cap-stopped — never requested, never folded into skipped.
@@ -32531,6 +32521,7 @@ mod tests {
 
     #[test]
     fn accept_trivial_on_counts_a_cap_hit_apart_from_skipped() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The comment day cap is spent before the accept stage
         // runs: the record skips with the cap reason, counted as
         // cap-stopped — no comment posted, no grace started, never
@@ -32570,6 +32561,7 @@ mod tests {
 
     #[test]
     fn follow_up_trivial_on_counts_a_cap_hit_apart_from_skipped() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The follow-up day cap is spent before the stage runs:
         // the record skips with the cap reason, counted as
         // cap-stopped — never written, never folded into skipped.
@@ -32615,6 +32607,7 @@ mod tests {
 
     #[test]
     fn comment_on_counts_a_canary_skip_apart_from_cap_stopped() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The kind's canary is outstanding before the stage runs
         // (3 comments landed today, the default canary size, none
         // verified): the record skips at the verification gate,
@@ -32652,6 +32645,7 @@ mod tests {
 
     #[test]
     fn request_changes_on_counts_a_canary_skip_apart_from_cap_stopped() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The request-changes canary is outstanding before the
         // stage runs: the record skips at the verification gate,
         // counted as canary-stopped — never requested, never
@@ -32694,6 +32688,7 @@ mod tests {
 
     #[test]
     fn accept_trivial_on_counts_a_canary_skip_apart_from_cap_stopped() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The comment canary is outstanding before the accept
         // stage runs: the record skips at the verification gate,
         // counted as canary-stopped — no comment posted, no grace
@@ -32734,6 +32729,7 @@ mod tests {
 
     #[test]
     fn follow_up_trivial_on_counts_a_canary_skip_apart_from_cap_stopped() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The follow-up canary is outstanding before the stage
         // runs: the record skips at the verification gate,
         // counted as canary-stopped — never written, never folded

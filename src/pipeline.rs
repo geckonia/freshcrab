@@ -5517,6 +5517,7 @@ mod discovery_tests {
 
     #[test]
     fn coverage_states_skip_done_entries() {
+        let _clock = crate::observer::PinnedToday::pin();
         // The SR-cap livelock: recording a sweep's states for a
         // `done` entry re-dates its filing (`set_source_state`
         // bumps `updated_at`, and `srs_filed_today` counts a `done`

@@ -1420,6 +1420,13 @@ pub(crate) fn now_iso() -> String {
 /// Epoch seconds now, for lock/cooldown arithmetic (timestamps in
 /// the store are epoch seconds as strings; see `now_iso`).
 fn now_epoch() -> u64 {
+    // Under a pinned test clock the epoch readers return the
+    // pinned instant, so a test's stamps and the day-window
+    // reads agree even across midnight (see `observer`).
+    #[cfg(test)]
+    if let Some(now) = crate::observer::pinned_now() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -3962,10 +3969,9 @@ pub fn day_of_epoch(secs: u64) -> u64 {
 
 /// The current UTC day number.
 fn today_day() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 86_400)
-        .unwrap_or(0)
+    // From `now_epoch`, so a pinned test clock pins the day
+    // too instead of reading the clock a second time.
+    now_epoch() / 86_400
 }
 
 /// Unique temp path for tests, built from pid + thread id + a
@@ -6162,6 +6168,7 @@ mod tests {
 
     #[test]
     fn mark_filed_records_sr_and_counts_today() {
+        let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         q.add(
@@ -6189,6 +6196,7 @@ mod tests {
 
     #[test]
     fn srs_filed_today_counts_forward_decisions_once_and_ignores_gitea() {
+        let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         q.add(
@@ -6283,6 +6291,7 @@ mod tests {
 
     #[test]
     fn srs_filed_on_day_counts_only_that_day() {
+        let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         q.add(

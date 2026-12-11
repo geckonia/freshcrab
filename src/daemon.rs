@@ -5076,6 +5076,7 @@ mod tests {
 
     #[test]
     fn finish_cycle_saves_when_the_poll_or_pipeline_failed() {
+        let _clock = crate::observer::PinnedToday::pin();
         // A filed forward whose inline save failed leaves the
         // filed decision in memory only: the cycle-end flush must
         // not report clean without persisting it, or the next
