@@ -50,6 +50,42 @@ system overview is in `docs/architecture.md`.
   visible in the queue but not actionable: they carry
   no binding, and the acting stages refuse binding-less records.
 
+### Scope retirement
+
+Whether an out-of-scope record stays open or goes terminal depends on
+which leg sees it:
+
+- Ingest skips an out-of-scope item: it is never upserted or
+  refreshed. The skip is ingest-only — the item still counts as
+  delivered, so the sweep leaves its record open.
+- Sweep retires only on absence from a complete poll. A
+  listed-but-excluded item never retires its record: the poll still
+  lists it, so exclusion alone is no evidence it left the server.
+- Re-check (Bugzilla only, `discover_bugwarden`) retires on fresh
+  by-id server state: closed, reassigned away from every watched
+  assignee, targeting an excluded component, or gone from the
+  server (a 404 — deleted, or no longer visible under the poll's
+  key). It never retires on
+  a failed read, a human-decided record, or out-of-quicksearch
+  alone — that case stays with the sweep on complete polls.
+
+So "excluded" means open at ingest and sweep time, and terminal
+once the Bugzilla re-check proves the target is out of scope. A
+terminal excluded record is never re-opened: the ingest skips it,
+so no later poll upserts it back. (The OBS/Gitea re-check leaves
+a still-open out-of-scope ref untouched — it retires only once
+the ref is no longer open — so for those forges an excluded
+record stays open while the poll still lists it.)
+
+The re-check issues one by-id read per open Bugzilla record, with
+no cap. A cap would starve the records past it, and would disable
+the leg exactly when polls truncate — when it is the only
+retirement leg. The read count is the open-record count: records
+only enter through polls and leave the open set on close,
+reassignment, exclusion, absence from a complete poll, or a human
+decision, so the set tracks the live open bugs rather than
+accumulating with history.
+
 ## Authority
 
 - Act (comment, decline, accept, commit) only where the acting

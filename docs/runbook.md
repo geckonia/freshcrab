@@ -229,7 +229,9 @@ ingest, after the poll counted the item. The record carries the
 Bugzilla status (`bugzilla_status`), refreshed on re-poll. A bug
 record absent from a complete bugwarden poll is swept terminal; a
 truncated, down, or unconfigured poll never sweeps, and
-human-decided records are never swept. No severity, priority, or
+human-decided records are never swept. The re-check retires an
+excluded-component bug on fresh by-id state; the full split is in
+`docs/review-queue.md` (Scope retirement). No severity, priority, or
 keyword selection: the queue does not triage by them.
 
 ## GitHub and GitLab discovery

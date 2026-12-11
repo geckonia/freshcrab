@@ -341,7 +341,10 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// package list never names a `product/component` target.
 /// The skip is ingest-only: the item still counts as delivered,
 /// so the sweep leaves its record open, like the OBS/Gitea arm
-/// leaves an open-but-out-of-scope ref untouched.
+/// leaves an open-but-out-of-scope ref untouched. The
+/// scope-retirement split -- which leg leaves an excluded record
+/// open and which retires it -- is stated once in
+/// `docs/review-queue.md` (Scope retirement).
 /// The ingest saves the queue, so the records survive a pipeline
 /// that fails before its own save.
 // The label maps and the configured-alias set push this one past
@@ -492,7 +495,9 @@ fn ingest_poll_items_with_vars(
     // including ones the ingest-side filters skipped, so a GitLab
     // rename retires the old-path record while the new-path one
     // upserts above, and a listed-but-excluded item never retires
-    // its record. A GitLab row with no derivable project path has
+    // its record. The split across the three legs is stated once
+    // in `docs/review-queue.md` (Scope retirement). A GitLab row with
+    // no derivable project path has
     // no key; its poll reports truncated, so the forge is absent
     // from `complete_polls` and the sweep skips it.
     let missing: Vec<(String, String)> = review
