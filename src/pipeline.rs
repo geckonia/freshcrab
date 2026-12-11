@@ -2088,9 +2088,10 @@ fn run_reviewer_discovery_with(
     };
     // The single leg fields stay the primary host's legs: the
     // default host when one is configured, else the first
-    // configured host. A deployment whose first entry was the
-    // default host keeps the legs it had before per-host
-    // discovery.
+    // configured host. The legs stay put when the primary is
+    // the host the first-entry-only source read — the default
+    // host listed first for its forge, or the first entry for
+    // the forge when no default host is configured.
     let github_primary = github
         .iter()
         .find(|source| source.host() == crate::sources::github::DEFAULT_HOST)

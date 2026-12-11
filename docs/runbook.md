@@ -105,9 +105,10 @@ forge and run no timed or threshold cleanup.
 # and discovery reads every configured host, one arm per host.
 # The single leg fields carry the primary host's leg: the default
 # host when one is configured, else the first configured host.
-# That primary is deliberate: a deployment whose first entry was
-# the default host keeps the legs it had before per-host
-# discovery. A label
+# That primary is deliberate: the legs stay put when the primary
+# is the host the first-entry-only source read — the default host
+# when listed first for its forge, or the first entry for the
+# forge when no default host is configured. A label
 # never contains a colon, so an
 # instance whose URL carries a port is addressed by its geectl
 # alias, or by a bare entry. Empty (the default) polls no forge; a
