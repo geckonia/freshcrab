@@ -767,25 +767,26 @@ bump.
 Canary: the first `review_canary_size` actions of a kind per
 UTC day (3 by default) are the canary. The kind pauses until
 every arm holding a canary record verifies it, and only then
-continues to its cap. Verification is a re-read of each canary
-action's record: the record is not escalated, the pull request
-still reads with the recorded binding, and the server shows the
-action with the identity the acting arm recorded. A merged,
-withdrawn, or superseded request verifies — the write landed;
-a declined request does not, because the decline is new review
-state since the action landed, and a closed request does not
-either — a close without merging pauses the kind like a
-decline. A deleted request does not, because its id no longer
-exists. A failed read fails
-closed. The gate is global per kind: a failure on one arm pauses
-the kind on every arm until that arm verifies. A canary that
-never verifies stays paused for the day, and the pause is
-reported as a warning naming the arm and the cause; a human
-decides. Verification is once per day: once the kind acts past
-the canary the gate stays open for the rest of the day, and a
-canary record's later lifecycle (merge, close) never re-pauses
-it. A canary action on an arm that left the config is noted
-once per run and no longer pauses the kind. A canary size of 0
+continues to its cap. Verification re-runs every run while the
+canary is outstanding: each run re-reads each canary action's
+record from the server. The re-read requires the record present
+and not escalated, the request readable — a failed read fails
+closed — a status of Open, Merged, Withdrawn or Superseded,
+the recorded binding, and the kind's own proof: the comment id
+on the server, by the acting identity when it resolves; the
+review by the recorded reviewer, on the recorded head when one
+was pinned; or the follow-up diff proof. A declined or closed
+request does not verify, because the decline or close is new
+review state since the action landed, and a deleted request
+does not, because its id no longer exists. The gate is global
+per kind: a failure on one arm pauses the kind on every arm
+until that arm verifies. A canary that never verifies stays
+paused for the day, and the pause is reported as a warning
+naming the arm and the cause; a human decides. Once the kind
+acts past the canary the gate stays open for the rest of the
+day, and a canary record's later lifecycle never re-pauses it.
+A canary action on an arm that left the config is noted once
+per run and no longer pauses the kind. A canary size of 0
 disables the canary: the kind never pauses on it. The canary
 is not a cap: a pending canary skips the record as
 skipped_other, not a cap-hit. The 3-consecutive-failures arm
