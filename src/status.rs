@@ -2392,7 +2392,7 @@ mod tests {
 
     /// A canned store holding one locked updater entry for
     /// `foo` (step build, branch + tree refs, filing pending) and
-    /// one locked review record (step review, tree ref), saved to
+    /// one locked review record (step comment, tree ref), saved to
     /// `path`.
     fn store_with_in_progress(path: &str) {
         let mut queue = Queue::open(path).unwrap();
