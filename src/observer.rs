@@ -865,9 +865,22 @@ impl Observer {
         Some(allowance.saturating_sub(spent.saturating_add(reserved)))
     }
 
-    /// Spend in the ledger's month: (raw tokens, micro-dollars).
-    pub fn spent_this_month(&self) -> (u64, u64) {
+    /// Spend in the ledger's month: (raw tokens, micro-dollars),
+    /// regardless of whether the ledger month is current. Private:
+    /// production callers read the guarded
+    /// `spent_in_current_month`, so a stale ledger month never
+    /// reports last month's spend as this month's — only the
+    /// date-gated read in `spent_in_current_month_at` calls this.
+    fn spent_this_month(&self) -> (u64, u64) {
         self.ledger.spent_in_month()
+    }
+
+    /// Spend in the current month: (raw tokens, micro-dollars).
+    /// The public month-spend read — the guarded one: a stale
+    /// ledger month reads zero, never last month's spend (see
+    /// `spent_in_current_month_at`).
+    pub fn spent_in_current_month(&self) -> (u64, u64) {
+        self.spent_in_current_month_at(today_utc())
     }
 
     /// The status snapshot: the money control for the current
@@ -1009,7 +1022,7 @@ impl Observer {
         self.maybe_rollover_at(today)?;
         self.prune_expired_reservations(now_unix());
         let estimate_micros = self.cost_of(model, estimate)?;
-        let (spent_tokens, spent_micros) = self.spent_this_month();
+        let (spent_tokens, spent_micros) = self.spent_in_current_month();
         let (reserved_tokens, reserved_micros) = self.reserved();
         let month_tokens = spent_tokens
             .saturating_add(reserved_tokens)
@@ -1247,7 +1260,7 @@ impl Observer {
                 reservation.estimate_micros
             ));
         }
-        let (month_tokens, month_micros) = self.spent_this_month();
+        let (month_tokens, month_micros) = self.spent_in_current_month();
         if let Some(cap) = self.settings.token_cap {
             if month_tokens > cap {
                 parts.push(format!(
@@ -1623,7 +1636,7 @@ mod tests {
                 &dry,
             )
             .unwrap();
-        assert_eq!(observer.spent_this_month().0, 150_000);
+        assert_eq!(observer.spent_in_current_month().0, 150_000);
         // Backdate the ledger month: last month's spend is not
         // this month's.
         let (past_year, past_month) = if month == 1 {
@@ -2194,13 +2207,13 @@ mod tests {
         .unwrap();
         let loaded = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
         assert_eq!(loaded.month(), month_key(year, month));
-        assert_eq!(loaded.spent_this_month(), (0, 0));
+        assert_eq!(loaded.spent_in_current_month(), (0, 0));
         drop(loaded);
         // A crash before the next save must not resurrect the stale
         // month: the rollover was persisted by the load itself.
         let reloaded = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
         assert_eq!(reloaded.month(), month_key(year, month));
-        assert_eq!(reloaded.spent_this_month(), (0, 0));
+        assert_eq!(reloaded.spent_in_current_month(), (0, 0));
     }
 
     #[test]
@@ -2223,7 +2236,7 @@ mod tests {
                 &dry,
             )
             .unwrap();
-        assert_eq!(observer.spent_this_month(), (100, 100));
+        assert_eq!(observer.spent_in_current_month(), (100, 100));
         let (year, month, _) = clock.today();
         let (prev_year, prev_month) = if month == 1 {
             (year - 1, 12)
@@ -2243,7 +2256,7 @@ mod tests {
             .unwrap();
         assert!(matches!(decision, BudgetDecision::Proceed(_)));
         assert_eq!(observer.month(), month_key(year, month));
-        assert_eq!(observer.spent_this_month(), (0, 0));
+        assert_eq!(observer.spent_in_current_month(), (0, 0));
         // The next save persists the rolled-over ledger: a reload
         // reads the new month, not the stale one.
         observer.save(&dry).unwrap();
@@ -2255,7 +2268,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reloaded.month(), month_key(year, month));
-        assert_eq!(reloaded.spent_this_month(), (0, 0));
+        assert_eq!(reloaded.spent_in_current_month(), (0, 0));
     }
 
     #[test]
@@ -2355,7 +2368,7 @@ mod tests {
             .unwrap();
         assert_eq!(cost, 5);
         assert_eq!(observer.reserved(), (0, 0));
-        assert_eq!(observer.spent_this_month(), (5, 5));
+        assert_eq!(observer.spent_in_current_month(), (5, 5));
     }
 
     #[test]
@@ -2429,6 +2442,9 @@ mod tests {
             )
             .is_err());
         assert_eq!(observer.month(), stale);
+        // The raw sum, not the guarded read: the ledger month is
+        // deliberately stale here, so the guarded read is (0, 0) —
+        // this pins the failed commit left the stale days intact.
         assert_eq!(observer.spent_this_month(), (100, 100));
         assert_eq!(observer.reserved(), (10, 10));
         assert!(observer.reservations.iter().any(|r| r.id == 999));
@@ -2448,7 +2464,7 @@ mod tests {
         assert_eq!(cost, 5);
         assert_eq!(observer.reserved(), (0, 0));
         assert_eq!(observer.month(), month_key(year, month));
-        assert_eq!(observer.spent_this_month(), (5, 5));
+        assert_eq!(observer.spent_in_current_month(), (5, 5));
     }
 
     #[test]
@@ -2553,7 +2569,7 @@ mod tests {
             .unwrap();
         assert_eq!(cost, 10);
         assert_eq!(observer.reserved(), (0, 0));
-        assert_eq!(observer.spent_this_month(), (10, 10));
+        assert_eq!(observer.spent_in_current_month(), (10, 10));
         assert!(observer.reservations.is_empty());
     }
 
@@ -2627,7 +2643,7 @@ mod tests {
             .unwrap();
         assert_eq!(cost, 10);
         assert_eq!(observer.reserved(), (0, 0));
-        assert_eq!(observer.spent_this_month(), (10, 10));
+        assert_eq!(observer.spent_in_current_month(), (10, 10));
         assert!(observer.reservations.is_empty());
     }
 
@@ -2647,7 +2663,7 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.to_string(), "budget error: no such reservation: 999");
-        assert_eq!(observer.spent_this_month(), (0, 0));
+        assert_eq!(observer.spent_in_current_month(), (0, 0));
     }
 
     #[test]
@@ -2710,7 +2726,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cost, 20);
-        assert_eq!(observer.spent_this_month(), (20, 20));
+        assert_eq!(observer.spent_in_current_month(), (20, 20));
     }
 
     #[test]
@@ -2780,7 +2796,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cost, 20);
-        assert_eq!(observer.spent_this_month(), (20, 20));
+        assert_eq!(observer.spent_in_current_month(), (20, 20));
     }
 
     #[test]
@@ -2837,7 +2853,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cost, 20);
-        assert_eq!(observer.spent_this_month(), (20, 20));
+        assert_eq!(observer.spent_in_current_month(), (20, 20));
     }
 
     #[test]
@@ -2891,7 +2907,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cost, 10);
-        assert_eq!(observer.spent_this_month(), (10, 10));
+        assert_eq!(observer.spent_in_current_month(), (10, 10));
     }
 
     #[test]
@@ -3073,7 +3089,7 @@ mod tests {
         // Tighten below spent + held: the next check refuses, the
         // ledger and the held reservation survive the reload.
         observer.update_settings(settings(120, 1_000_000_000));
-        assert_eq!(observer.spent_this_month(), (100, 100));
+        assert_eq!(observer.spent_in_current_month(), (100, 100));
         assert_eq!(observer.reserved(), (50, 50));
         let decision = observer
             .check(
@@ -3110,7 +3126,7 @@ mod tests {
                 &dry,
             )
             .is_ok());
-        assert_eq!(observer.spent_this_month(), (150, 150));
+        assert_eq!(observer.spent_in_current_month(), (150, 150));
     }
 
     #[test]
@@ -3474,6 +3490,41 @@ mod tests {
     }
 
     #[test]
+    fn spent_in_current_month_reads_zero_for_a_stale_ledger_month() {
+        // The public month-spend read is the guarded one: a ledger
+        // whose month is stale reads zero, never last month's
+        // spend. The raw sum still holds the stale spend (private)
+        // — the guard is what zeroes it.
+        let dir = tmpdir();
+        let clock = PinnedToday::pin();
+        let dry = DryRun::new(false);
+        let mut settings = settings(10_000_000, 50_000_000);
+        settings.action_unit_model = "test-model".to_string();
+        let mut observer = observer_in(dir.path(), settings);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(observer.spent_in_current_month(), (100, 100));
+        let today = clock.today();
+        let (past_year, past_month) = if today.1 == 1 {
+            (today.0 - 1, 12)
+        } else {
+            (today.0, today.1 - 1)
+        };
+        observer.ledger.month = month_key(past_year, past_month);
+        assert_eq!(observer.spent_in_current_month(), (0, 0));
+        assert_eq!(observer.spent_this_month(), (100, 100));
+    }
+
+    #[test]
     fn load_readonly_never_writes_the_ledger() {
         // A status read must not persist a rollover: the file on
         // disk keeps the stale month after a read-only load, and
@@ -3499,7 +3550,7 @@ mod tests {
         let observer = Observer::load_readonly(&settings, queue.to_str().unwrap()).unwrap();
         // The in-memory rollover happened: current month, zero spend.
         assert_eq!(observer.month(), month_key(year, month));
-        assert_eq!(observer.spent_this_month(), (0, 0));
+        assert_eq!(observer.spent_in_current_month(), (0, 0));
         // ... but the file on disk is untouched.
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
