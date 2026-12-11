@@ -573,6 +573,14 @@ pub struct ReclaimSummary {
 pub const HANDOFF_TRIED_CAP: usize = 8;
 pub const HANDOFF_TEXT_CAP: usize = 2000;
 
+/// The step name a testing-review decision answers (testing-operation
+/// leaf 4): the fingerprint for a held filing's review is
+/// `testing-review:<filing tree>`, so the decision answers "this
+/// tree, as reviewed" — never another tree, never a filing with no
+/// tree. The approval value is the literal `approve` (see
+/// [`QueueEntry::testing_review_approved`]).
+pub const TESTING_REVIEW_STEP: &str = "testing-review";
+
 /// Truncate `text` to at most `HANDOFF_TEXT_CAP` characters.
 fn truncate_handoff_text(text: &str) -> String {
     if text.chars().count() <= HANDOFF_TEXT_CAP {
@@ -1335,6 +1343,42 @@ impl QueueEntry {
             Some(verdict) if verdict.kind() == OcrVerdictKind::Go => VerdictProof::GoWithNits,
             Some(_) => VerdictProof::NoGo,
         }
+    }
+
+    /// The fingerprint a testing-review decision must carry to answer
+    /// this entry's held filing (testing-operation leaf 4): the
+    /// `testing-review` step with the pending filing's tree. None
+    /// when the entry carries no pending filing — there is nothing
+    /// to review. The fingerprint is short by construction (a step
+    /// plus a 64-hex tree), far under `HANDOFF_TEXT_CAP`, so both
+    /// sides compare untruncated.
+    pub fn testing_review_fingerprint(&self) -> Option<String> {
+        self.pending_filing
+            .as_ref()
+            .map(|filing| HandoffRecord::fingerprint_for(TESTING_REVIEW_STEP, &filing.tree))
+    }
+
+    /// Whether the entry carries an approved testing review for its
+    /// held filing: a recorded decision whose value is exactly
+    /// `approve` and whose fingerprint is the testing-review
+    /// fingerprint for the filing's tree. The single definition of
+    /// the approval rule — the submitter's hold release and the
+    /// dispatcher's no-re-run skip both read it, so an approval
+    /// files in one place and waits in the other, never one without
+    /// the other. Any other decision value is feedback for the
+    /// worker, never an approval; a fingerprint for another tree
+    /// approves nothing.
+    pub fn testing_review_approved(&self) -> bool {
+        let Some(decision) = self.handoff_decision.as_ref() else {
+            return false;
+        };
+        if decision.decision != "approve" {
+            return false;
+        }
+        let Some(fingerprint) = self.testing_review_fingerprint() else {
+            return false;
+        };
+        decision.fingerprint == fingerprint
     }
 
     /// Record a GREEN run's tree (gate.sh `stamp()`): the files the
@@ -3318,38 +3362,79 @@ impl Queue {
     /// only when the entry is refreshed with a new update (see
     /// `add`). Hotfix entries take no decision: no worker applies
     /// the answer, so recording one would silently discard it — the
-    /// fix work re-routes when new content arrives. Errors when
-    /// there is no entry, when the entry is not escalated, when the
-    /// entry is a Hotfix entry, or when the fingerprint does not
-    /// match. Those
-    /// checks run before the dry-run gate, so a dry-run decision
-    /// errors the same way; a valid decision in dry-run logs the
-    /// would-do and changes nothing.
+    /// fix work re-routes when new content arrives.
+    ///
+    /// A testing review answers a different unknown: a pending
+    /// testing-held entry's held filing, fingerprinted as
+    /// `testing-review:<filing tree>` (testing-operation leaf 4).
+    /// The decision records on the already-pending entry — no
+    /// unpark, no status change, the filing stays — and the
+    /// submitter files an approved filing next cycle while a
+    /// decline returns the entry to the worker with the decision
+    /// text as feedback. Returns true when the entry was unparked
+    /// from escalated, false when a testing-review decision was
+    /// recorded on an already-pending entry.
+    ///
+    /// Errors when there is no entry, when the entry is a Hotfix
+    /// entry, when a testing-held entry's fingerprint does not match
+    /// its testing review, when a non-testing entry is not
+    /// escalated, or when the fingerprint does not match the stored
+    /// handoff. Those checks run before the dry-run gate, so a
+    /// dry-run decision errors the same way; a valid decision in
+    /// dry-run logs the would-do and changes nothing.
     pub fn record_handoff_decision(
         &mut self,
         package: &str,
         decision: HandoffDecision,
         dry_run: &DryRun,
-    ) -> Result<(), QueueError> {
-        // The entry existence, escalated status, Hotfix kind,
-        // and fingerprint checks run before the dry-run gate, so
-        // a dry-run decision for a missing, non-escalated,
-        // Hotfix, or mismatched entry errors like the live path
-        // instead of reporting a would-do.
+    ) -> Result<bool, QueueError> {
+        // The entry existence, Hotfix kind, and fingerprint checks
+        // run before the dry-run gate, so a dry-run decision for a
+        // missing, Hotfix, or mismatched entry errors like the live
+        // path instead of reporting a would-do.
         let at = self
             .entries
             .iter()
             .position(|e| e.package == package)
             .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        if self.entries[at].kind == UpdateKind::Hotfix {
+            return Err(QueueError(format!(
+                "cannot record handoff decision for {package}: Hotfix entries take no handoff decision; the fix work re-routes on new content"
+            )));
+        }
+        // Testing-review path: a pending testing-held entry answers
+        // a `testing-review` decision for its held filing's tree.
+        // The fingerprint must match exactly — a decision for
+        // another tree never lands here; it errors instead of
+        // recording against the wrong review.
+        if self.entries[at].status == "pending"
+            && self.entries[at].testing
+            && self.entries[at].pending_filing.is_some()
+        {
+            let expected = self.entries[at]
+                .testing_review_fingerprint()
+                .expect("pending filing present");
+            if decision.fingerprint != expected {
+                return Err(QueueError(format!(
+                    "handoff decision fingerprint {:?} does not match the testing review {:?} for {package}",
+                    decision.fingerprint, expected
+                )));
+            }
+            if !dry_run.allow(&format!(
+                "record handoff decision for {package}: {}",
+                decision.decision
+            )) {
+                return Ok(false);
+            }
+            let entry = &mut self.entries[at];
+            entry.handoff_decision = Some(decision);
+            entry.updated_at = now_iso();
+            return Ok(false);
+        }
         if self.entries[at].status != "escalated" {
             return Err(QueueError(format!(
                 "cannot record handoff decision for {package}: entry is {}, not escalated",
                 self.entries[at].status
-            )));
-        }
-        if self.entries[at].kind == UpdateKind::Hotfix {
-            return Err(QueueError(format!(
-                "cannot record handoff decision for {package}: Hotfix entries take no handoff decision; the fix work re-routes on new content"
             )));
         }
         if let Some(handoff) = &self.entries[at].handoff {
@@ -3370,7 +3455,7 @@ impl Queue {
             "record handoff decision for {package}: {}",
             decision.decision
         )) {
-            return Ok(());
+            return Ok(true);
         }
         let entry = &mut self.entries[at];
         entry.handoff_decision = Some(decision);
@@ -3379,7 +3464,7 @@ impl Queue {
         entry.escalated_at = None;
         entry.lock = None;
         entry.updated_at = now_iso();
-        Ok(())
+        Ok(true)
     }
 
     /// Crash recovery: reset entries stranded in `in_progress` back to
@@ -7094,6 +7179,187 @@ mod tests {
                 .decision,
             "mechanical: retry the build"
         );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Build a testing-held entry for `foo`: pending, testing-marked,
+    /// carrying a pending filing. Returns the testing-review
+    /// fingerprint for the filing's tree.
+    fn add_testing_held(q: &mut Queue) -> String {
+        add_pending_entry(q, "foo");
+        q.mark_testing_for("foo", "", &live()).unwrap();
+        q.find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present")
+    }
+
+    #[test]
+    fn record_handoff_decision_testing_approve_records_without_unparking() {
+        // An approve for a held filing records on the already-pending
+        // entry: no status change, the filing stays, and the call
+        // reports false (nothing was unparked).
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        let unparked = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+        assert!(!unparked);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.testing);
+        assert!(entry.testing_review_approved());
+        let decision = entry.handoff_decision.as_ref().unwrap();
+        assert_eq!(decision.decision, "approve");
+        assert_eq!(decision.decided_by, "tom");
+        // The approval survives a save + reload.
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        assert!(q.find("foo").unwrap().testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_testing_decline_records_feedback() {
+        // A decline is feedback, never an approval: the decision text
+        // stays on the entry for the resumed worker, and the filing
+        // stays held.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        let unparked = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(
+                    &fingerprint,
+                    "rework the bump: version is wrong",
+                    "tom",
+                    None,
+                    None,
+                ),
+                &live(),
+            )
+            .unwrap();
+        assert!(!unparked);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(!entry.testing_review_approved());
+        assert_eq!(
+            entry.handoff_decision.as_ref().unwrap().decision,
+            "rework the bump: version is wrong"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_testing_wrong_fingerprint_errors() {
+        // A decision for another tree never lands on a held filing:
+        // the error names the mismatch and nothing changes.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let _fingerprint = add_testing_held(&mut q);
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("testing-review:deadbeef", "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("does not match the testing review"));
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff_decision.is_none());
+        assert!(entry.pending_filing.is_some());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_testing_requires_a_held_filing() {
+        // A pending entry that is not testing-held takes no testing
+        // decision: without the testing mark and filing it falls
+        // through to the escalated path and errors there.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("testing-review:deadbeef", "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("not escalated"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_testing_dry_run_changes_nothing() {
+        // A valid testing decision in dry-run logs the would-do and
+        // changes nothing, like the escalated path.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        let dry = DryRun::new(true);
+        let unparked = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &dry,
+            )
+            .unwrap();
+        assert!(!unparked);
+        assert!(q.find("foo").unwrap().handoff_decision.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_review_approved_needs_approve_and_matching_fingerprint() {
+        // The approval rule, pinned directly: only the literal
+        // `approve` value with the filing's own fingerprint approves.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        assert!(!q.find("foo").unwrap().testing_review_approved());
+        // A decline with the right fingerprint is feedback, not approval.
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "decline", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert!(!q.find("foo").unwrap().testing_review_approved());
+        // An approve with the wrong fingerprint never records.
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("testing-review:deadbeef", "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("does not match the testing review"));
+        assert!(!q.find("foo").unwrap().testing_review_approved());
+        // An approve with the filing's own fingerprint approves.
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().testing_review_approved());
         drop(q);
         let _ = fs::remove_file(&path);
     }
