@@ -1856,6 +1856,20 @@ fn run_forward_evaluations(
                     reviews.record_testing_held(&candidate.instance, &candidate.reference, dry_run)
                 })
                 .collect();
+            // A refused hold is durable, not just a report row
+            // (R3-M1): the candidate was escalated for a missing
+            // fingerprint, so the refusal is recorded on the record
+            // — the next live run withholds it instead of filing
+            // it unreviewed on gate ELIGIBLE alone.
+            for (candidate, (held, released)) in candidates.iter().zip(held.iter().zip(&released)) {
+                if !released && !held {
+                    reviews.record_testing_hold_refused(
+                        &candidate.instance,
+                        &candidate.reference,
+                        dry_run,
+                    );
+                }
+            }
             save_reviews(&mut reviews, dry_run)?;
             held
         };
@@ -1908,9 +1922,10 @@ fn run_forward_evaluations(
         }
     }
     for candidate in candidates {
-        // A testing-held forward stays held on a later live run
-        // until a human approves the exact forward (R-H2): the
-        // hold is sticky, and a live run must not file it
+        // A testing-held forward — or one whose hold was refused
+        // for a missing fingerprint (R3-M1) — stays held on a later
+        // live run until a human approves the exact forward (R-H2):
+        // the hold is sticky, and a live run must not file it
         // unreviewed. An approved hold releases for this run;
         // filing clears the mark (see `record_self_filed`).
         // Graduation releases the hold too (R2-M3), like the
@@ -1924,7 +1939,7 @@ fn run_forward_evaluations(
             })
             .is_some_and(|record| {
                 testing_hold_withholds(
-                    record.testing_held,
+                    record.testing_held || record.testing_hold_refused,
                     record.testing_review_approved(),
                     forward_released_by_graduation(queue, record),
                 )
@@ -5293,7 +5308,61 @@ mod tests {
             .find(|record| record.reference == "obs:1001")
             .expect("record");
         assert!(!record.testing_held);
+        // R3-M1: the refusal is recorded on the record, so the
+        // next live run withholds the forward — see the test below.
+        assert!(record.testing_hold_refused);
         assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+    }
+
+    #[test]
+    fn escalated_fingerprintless_forward_stays_held_on_the_next_live_run() {
+        // R3-M1: the escalation is durable — the testing run
+        // records the refusal on the record, so the next live run
+        // withholds the fingerprint-less forward instead of filing
+        // it unreviewed on gate ELIGIBLE alone.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_gateway();
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            true,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert!(record.testing_hold_refused);
+        // The next live run: the same forward, a gateway that would
+        // file it — the refusal withholds it instead.
+        let gateway = forward_filing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(10),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.forwards_held, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "held");
+        assert!(report.outcomes[0].forward);
     }
 
     #[test]
