@@ -161,6 +161,11 @@ pub struct ForgeDispatchCounts {
     /// counts — a skipped row, a gated row, a waiting row, or a
     /// down-forge skip.
     pub skipped: usize,
+    /// Entries stopped by the daily SR cap: the same events the
+    /// `cap_stopped` total counts, counted apart from `skipped`
+    /// so cap exhaustion is visible per leg, not folded into
+    /// skips.
+    pub cap_stopped: usize,
 }
 
 /// The map key for one (forge, instance) pair's dispatch counts.
@@ -182,10 +187,11 @@ pub fn format_dispatch_by_forge(
         .iter()
         .map(|(key, counts)| {
             format!(
-                "{} dispatched {} skipped {}",
+                "{} dispatched {} skipped {} cap-stopped {}",
                 crate::notify::strip_newlines(key),
                 counts.dispatched,
-                counts.skipped
+                counts.skipped,
+                counts.cap_stopped
             )
         })
         .collect::<Vec<_>>()
@@ -279,6 +285,21 @@ impl DispatchReport {
             .entry(forge_dispatch_key(forge, instance))
             .or_default()
             .skipped += 1;
+    }
+
+    /// Count one entry stopped by the daily SR cap, for the
+    /// (forge, instance) pair: the `cap_stopped` total and its
+    /// per-forge count move together, so the map sums always equal
+    /// the total. The one cap-stop accounting: the dispatcher's
+    /// pre-check calls it directly, and the pipeline fold carries
+    /// the submitter's cap stops into it (see
+    /// `fold_submitter_report`).
+    fn count_cap_stopped(&mut self, forge: &str, instance: &str) {
+        self.cap_stopped += 1;
+        self.dispatch_by_forge
+            .entry(forge_dispatch_key(forge, instance))
+            .or_default()
+            .cap_stopped += 1;
     }
 }
 
@@ -1038,12 +1059,12 @@ impl<'a> Dispatcher<'a> {
             // so it spends no cap — skipping it would count the
             // package skipped while the submitter counts it held.
             if remaining_cap == 0 && sr_bound && !self.testing && !entry.testing {
-                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
+                report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
                     forge: ForgeKind::Obs.as_str().to_string(),
                     instance: entry.instance.clone(),
-                    outcome: "skipped".to_string(),
+                    outcome: "cap-stopped".to_string(),
                     reason: "daily SR cap reached".to_string(),
                     sr_id: None,
                     forward: false,
@@ -1949,11 +1970,12 @@ mod tests {
             ForgeDispatchCounts {
                 dispatched: 1,
                 skipped: 2,
+                cap_stopped: 0,
             },
         )]);
         assert_eq!(
             format_dispatch_by_forge(&by_forge),
-            "obs/badinstance dispatched 1 skipped 2"
+            "obs/badinstance dispatched 1 skipped 2 cap-stopped 0"
         );
     }
 
@@ -4426,7 +4448,8 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 1);
-        assert_eq!(report.skipped, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.cap_stopped, 1);
         assert_eq!(report.planned, 1);
         assert_eq!(report.outcomes.len(), 2);
         let foo = report
@@ -4434,7 +4457,7 @@ mod tests {
             .iter()
             .find(|outcome| outcome.package == "foo")
             .expect("foo outcome");
-        assert_eq!(foo.outcome, "skipped");
+        assert_eq!(foo.outcome, "cap-stopped");
         assert!(
             foo.reason.contains("daily SR cap"),
             "foo skip names the cap: {}",
@@ -6294,10 +6317,12 @@ mod tests {
         assert_eq!(report.filed, 0);
         // The cap skip records an outcome now: the entry was
         // evaluated (and refused) at the loop top, not left
-        // unevaluated by a break.
-        assert_eq!(report.skipped, 1);
+        // unevaluated by a break. The stop counts apart from
+        // skips, in `cap_stopped`.
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.cap_stopped, 1);
         assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(report.outcomes[0].outcome, "cap-stopped");
         assert!(
             report.outcomes[0].reason.contains("daily SR cap"),
             "skip names the cap: {}",
@@ -6346,10 +6371,12 @@ mod tests {
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         // The cap skip records an outcome now (see
-        // `dispatch_cap_zero_dispatches_nothing`).
-        assert_eq!(report.skipped, 1);
+        // `dispatch_cap_zero_dispatches_nothing`): counted apart
+        // from skips, in `cap_stopped`.
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.cap_stopped, 1);
         assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(report.outcomes[0].outcome, "cap-stopped");
         assert!(
             report.outcomes[0].reason.contains("daily SR cap"),
             "skip names the cap: {}",
@@ -7216,8 +7243,10 @@ mod tests {
         report.count_dispatched("obs", "default");
         report.count_skipped("obs", "default");
         report.count_skipped("obs", "other");
+        report.count_cap_stopped("obs", "default");
         assert_eq!(report.dispatched, 3);
         assert_eq!(report.skipped, 2);
+        assert_eq!(report.cap_stopped, 1);
         assert_eq!(
             report
                 .dispatch_by_forge
@@ -7235,6 +7264,15 @@ mod tests {
                 .sum::<usize>(),
             report.skipped,
             "per-forge skipped sum must equal the skipped total"
+        );
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .values()
+                .map(|counts| counts.cap_stopped)
+                .sum::<usize>(),
+            report.cap_stopped,
+            "per-forge cap-stopped sum must equal the cap-stopped total"
         );
         assert_eq!(
             report.dispatch_by_forge.len(),
@@ -7604,9 +7642,10 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.cap_remaining, 0);
-        assert_eq!(report.skipped, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.cap_stopped, 1);
         assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(report.outcomes[0].outcome, "cap-stopped");
         assert_eq!(report.outcomes[0].reason, "daily SR cap reached");
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_none());
