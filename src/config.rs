@@ -60,6 +60,8 @@ const KNOWN_KEYS: &[&str] = &[
     "max_request_changes_actions_per_day",
     "max_follow_up_actions_per_run",
     "max_follow_up_actions_per_day",
+    "max_accept_actions_per_run",
+    "max_accept_actions_per_day",
     "review_canary_size",
     "handoff_max_respawns",
     "llm_outage_packages",
@@ -232,6 +234,8 @@ pub const DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_RUN: u32 = 10;
 pub const DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_DAY: u32 = 40;
 pub const DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_RUN: u32 = 5;
 pub const DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_DAY: u32 = 20;
+pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_RUN: u32 = 15;
+pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_DAY: u32 = 60;
 pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
 
 /// The web UI bind address and port (issue #39, leaf 1): the
@@ -278,6 +282,11 @@ pub struct Config {
     /// The most trivial-fix follow-ups one day may post, across
     /// all runs. Default: 20.
     pub max_follow_up_actions_per_day: u32,
+    /// The most accept-trivial accepts one run may post. Default: 15.
+    pub max_accept_actions_per_run: u32,
+    /// The most accept-trivial accepts one day may post, across
+    /// all runs. Default: 60.
+    pub max_accept_actions_per_day: u32,
     /// The canary size (gap 9): the first that many actions of a
     /// kind per UTC day are the canary, verified before the kind
     /// continues to its cap. Default: 3.
@@ -463,6 +472,8 @@ impl Default for Config {
             max_request_changes_actions_per_day: DEFAULT_MAX_REQUEST_CHANGES_ACTIONS_PER_DAY,
             max_follow_up_actions_per_run: DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_RUN,
             max_follow_up_actions_per_day: DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_DAY,
+            max_accept_actions_per_run: DEFAULT_MAX_ACCEPT_ACTIONS_PER_RUN,
+            max_accept_actions_per_day: DEFAULT_MAX_ACCEPT_ACTIONS_PER_DAY,
             review_canary_size: DEFAULT_REVIEW_CANARY_SIZE,
             handoff_max_respawns: 1,
             llm_outage_packages: crate::dispatcher::LLM_OUTAGE_PACKAGES,
@@ -1065,6 +1076,8 @@ fn require_int(
             }
             "max_follow_up_actions_per_run" => DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_RUN as i64,
             "max_follow_up_actions_per_day" => DEFAULT_MAX_FOLLOW_UP_ACTIONS_PER_DAY as i64,
+            "max_accept_actions_per_run" => DEFAULT_MAX_ACCEPT_ACTIONS_PER_RUN as i64,
+            "max_accept_actions_per_day" => DEFAULT_MAX_ACCEPT_ACTIONS_PER_DAY as i64,
             "review_canary_size" => DEFAULT_REVIEW_CANARY_SIZE as i64,
             "handoff_max_respawns" => 1,
             "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
@@ -1184,6 +1197,18 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         max_follow_up_actions_per_day: require_int(
             map,
             "max_follow_up_actions_per_day",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_accept_actions_per_run: require_int(
+            map,
+            "max_accept_actions_per_run",
+            0,
+            u32::MAX as i64,
+        )? as u32,
+        max_accept_actions_per_day: require_int(
+            map,
+            "max_accept_actions_per_day",
             0,
             u32::MAX as i64,
         )? as u32,
@@ -2293,13 +2318,15 @@ mod tests {
         assert_eq!(cfg.max_request_changes_actions_per_day, 40);
         assert_eq!(cfg.max_follow_up_actions_per_run, 5);
         assert_eq!(cfg.max_follow_up_actions_per_day, 20);
+        assert_eq!(cfg.max_accept_actions_per_run, 15);
+        assert_eq!(cfg.max_accept_actions_per_day, 60);
         assert_eq!(cfg.review_canary_size, 3);
     }
 
     #[test]
     fn review_action_caps_parse() {
         let cfg = load_config_text(
-            "max_review_actions_per_run: 1\nmax_review_actions_per_day: 2\nmax_comment_actions_per_run: 3\nmax_comment_actions_per_day: 4\nmax_request_changes_actions_per_run: 5\nmax_request_changes_actions_per_day: 6\nmax_follow_up_actions_per_run: 7\nmax_follow_up_actions_per_day: 8\nreview_canary_size: 9\n",
+            "max_review_actions_per_run: 1\nmax_review_actions_per_day: 2\nmax_comment_actions_per_run: 3\nmax_comment_actions_per_day: 4\nmax_request_changes_actions_per_run: 5\nmax_request_changes_actions_per_day: 6\nmax_follow_up_actions_per_run: 7\nmax_follow_up_actions_per_day: 8\nmax_accept_actions_per_run: 9\nmax_accept_actions_per_day: 10\nreview_canary_size: 11\n",
         )
         .unwrap();
         assert_eq!(cfg.max_review_actions_per_run, 1);
@@ -2310,7 +2337,9 @@ mod tests {
         assert_eq!(cfg.max_request_changes_actions_per_day, 6);
         assert_eq!(cfg.max_follow_up_actions_per_run, 7);
         assert_eq!(cfg.max_follow_up_actions_per_day, 8);
-        assert_eq!(cfg.review_canary_size, 9);
+        assert_eq!(cfg.max_accept_actions_per_run, 9);
+        assert_eq!(cfg.max_accept_actions_per_day, 10);
+        assert_eq!(cfg.review_canary_size, 11);
     }
 
     #[test]

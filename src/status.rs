@@ -707,6 +707,11 @@ fn review_action_caps_section(queue_path: &str, config_path: &str) -> String {
             "follow-up",
             config.max_follow_up_actions_per_day as usize,
         ),
+        (
+            ReviewActionKind::Accept,
+            "accept",
+            config.max_accept_actions_per_day as usize,
+        ),
     ] {
         let used = usage.count(kind);
         if !kinds.is_empty() {
@@ -3806,7 +3811,7 @@ mod tests {
         config_path
     }
 
-    const CAPS_CONFIG: &str = "max_review_actions_per_day: 100\nmax_comment_actions_per_day: 60\nmax_request_changes_actions_per_day: 40\nmax_follow_up_actions_per_day: 20\n";
+    const CAPS_CONFIG: &str = "max_review_actions_per_day: 100\nmax_comment_actions_per_day: 60\nmax_request_changes_actions_per_day: 40\nmax_follow_up_actions_per_day: 20\nmax_accept_actions_per_day: 60\n";
 
     #[test]
     fn review_action_caps_section_shows_today_usage_against_the_day_cap() {
@@ -3829,7 +3834,7 @@ mod tests {
         .unwrap();
         assert!(
             view.contains(&format!(
-                "== review action caps today (store-read from {queue_path}): comment 2/60, request-changes 1/40, follow-up 0/20, total 3/100"
+                "== review action caps today (store-read from {queue_path}): comment 2/60, request-changes 1/40, follow-up 0/20, accept 0/60, total 3/100"
             )),
             "view was: {view}"
         );
@@ -3933,7 +3938,7 @@ mod tests {
         .unwrap();
         assert!(
             view.contains(&format!(
-                "== review action caps today (store-read from {queue_path}): comment 0/60, request-changes 0/40, follow-up 0/20, total 0/100"
+                "== review action caps today (store-read from {queue_path}): comment 0/60, request-changes 0/40, follow-up 0/20, accept 0/60, total 0/100"
             )),
             "view was: {view}"
         );

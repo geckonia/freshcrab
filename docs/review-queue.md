@@ -756,6 +756,8 @@ max_request_changes_actions_per_run: 10
 max_request_changes_actions_per_day: 40
 max_follow_up_actions_per_run: 5
 max_follow_up_actions_per_day: 20
+max_accept_actions_per_run: 15
+max_accept_actions_per_day: 60
 review_canary_size: 3
 ```
 

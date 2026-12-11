@@ -538,8 +538,9 @@ fn status_ignores_missing_config() {
 
 /// Caps that differ from the defaults (100/60/40/20) in every
 /// slot, so the caps line proves which config the view read.
-const STATUS_CAPS_CONFIG: &str = "max_review_actions_per_day: 11\nmax_comment_actions_per_day: 7\nmax_request_changes_actions_per_day: 5\nmax_follow_up_actions_per_day: 3\n";
-const STATUS_CAPS_LINE: &str = "comment 0/7, request-changes 0/5, follow-up 0/3, total 0/11";
+const STATUS_CAPS_CONFIG: &str = "max_review_actions_per_day: 11\nmax_comment_actions_per_day: 7\nmax_request_changes_actions_per_day: 5\nmax_follow_up_actions_per_day: 3\nmax_accept_actions_per_day: 2\n";
+const STATUS_CAPS_LINE: &str =
+    "comment 0/7, request-changes 0/5, follow-up 0/3, accept 0/2, total 0/11";
 
 /// A status run pointed at a config and a missing queue store: the
 /// store reads as empty, so the caps line shows 0 usage against
