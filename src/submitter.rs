@@ -39,6 +39,7 @@ use crate::config::Config;
 use crate::discovery::split_repository;
 use crate::dispatcher::forge_dispatch_key;
 use crate::dry_run::DryRun;
+use crate::error::store_error;
 use crate::factory::{parse_spec_version, FACTORY_PROJECT};
 use crate::forward::{
     autoforward_gate, evaluate_forward, gate_input_from_authority, DevelRelation, ForwardDecision,
@@ -83,15 +84,6 @@ fn save_reviews(reviews: &mut ReviewQueue, dry_run: &DryRun) -> Result<(), Geect
     reviews
         .save(dry_run)
         .map_err(|e| store_error(&format!("cannot save the review queue: {e}")))
-}
-
-/// A queue-store write failure as a loud submitter error: a lost
-/// save loses a filed decision, an escalation, or a retry, so the
-/// run fails instead of exiting 0 with the mutation in memory
-/// only. The store is local state, so the kind is InternalError,
-/// never a forge error.
-fn store_error(context: &str) -> GeectlError {
-    GeectlError::new(ErrorKind::InternalError, format!("submitter: {context}"))
 }
 
 /// An authentication failure as a loud submitter error: the run

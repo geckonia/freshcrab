@@ -22,11 +22,12 @@
 //! across a rename; the target is the project full path, empty
 //! when underivable.
 
+use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    gitlab_handle, map_keyed_error, parse_failure_description, parse_list_rows,
-    reject_schemed_host, ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope,
-    SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+    gitlab_handle, parse_failure_description, parse_list_rows, reject_schemed_host,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
+    SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 use std::cell::RefCell;

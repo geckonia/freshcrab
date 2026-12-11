@@ -52,10 +52,10 @@
 
 use crate::cve::{changelog_names_cve, CveId};
 use crate::dry_run::DryRun;
+use crate::error::map_obs_credentials_error;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
-use crate::http::map_obs_credentials_error;
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue, QueueEntry,
