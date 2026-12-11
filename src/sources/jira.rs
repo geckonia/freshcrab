@@ -446,14 +446,6 @@ impl ForgeSource for JiraSource<'_> {
                 if fields.status.status_category.key == DONE_CATEGORY_KEY {
                     continue;
                 }
-                // Project backstop (gap 4): only issues in a
-                // configured project enter the queue. The JQL
-                // already asks the server for `project IN`, but a
-                // server that ignored it must not admit an issue
-                // from a project the operator never listed.
-                if !self.projects.contains(&fields.project.key) {
-                    continue;
-                }
                 items.push(SourceItem {
                     handle: jira_handle(&self.instance, &key),
                     forge: ForgeKind::Jira,
@@ -903,10 +895,14 @@ mod tests {
     }
 
     #[test]
-    fn poll_drops_issues_outside_the_configured_projects() {
-        // The broad default admits every target, so the project
-        // backstop is what keeps an unlisted project out — the
-        // server-side `project IN` is not trusted on its own.
+    fn poll_admits_only_the_projects_the_scope_names() {
+        // The poll scope is the single client-side project check:
+        // with the Jira scope naming FACTORY, an issue from an
+        // unlisted project drops at the scope — and with the broad
+        // default it enters, because no second project list is
+        // kept on the source. The daemon always passes the Jira
+        // scope (`scope_for_forge`), the JQL is the server-side
+        // selection, and the ingest gate is authoritative.
         let body = page(
             vec![
                 issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
@@ -917,9 +913,17 @@ mod tests {
         );
         let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
         let source = configured_source(&http);
-        let page = source.poll(&PollScope::default()).unwrap();
+        let scope = PollScope {
+            repositories: vec!["FACTORY".to_string()],
+            ..PollScope::default()
+        };
+        let page = source.poll(&scope).unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
     }
 
     #[test]
