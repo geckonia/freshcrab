@@ -8376,6 +8376,33 @@ mod tests {
     }
 
     #[test]
+    fn record_handoff_decision_answers_a_refused_forward_with_a_fingerprint() {
+        // R3b-L2: a decision for a refusal-only forward records
+        // on the review record once the record carries a
+        // fingerprint — a forward has no queue entry to decide
+        // on, and the refusal alone must not make it undecidable.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut refused = held_forward_record();
+        refused.testing_held = false;
+        refused.testing_hold_refused = true;
+        q.reviews_mut().push(refused);
+        let fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("refused with a snapshot");
+        assert!(!q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap());
+        assert!(q.reviews()[0].testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn record_handoff_decision_testing_requires_a_held_filing() {
         // A pending entry that is not testing-held takes no testing
         // decision: without the testing mark and filing it falls
