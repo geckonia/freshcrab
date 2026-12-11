@@ -411,8 +411,14 @@ fn canonical_url(url: &str) -> String {
 pub enum NotifyEvent {
     /// A record landed in the human review queue (classification
     /// landed it in the `mid`/`human` tier — see
-    /// `ReviewQueue::set_classification`).
-    ReviewQueueItem(NotifyItem),
+    /// `ReviewQueue::set_classification`). `fingerprint` is the
+    /// landing time, so a re-landing after the record left the
+    /// human tier notifies again while a repeat of the same
+    /// landing does not.
+    ReviewQueueItem {
+        item: NotifyItem,
+        fingerprint: String,
+    },
     /// A self-owned submission's cooldown expired. `fingerprint`
     /// is the cooldown deadline, so a second period's expiry
     /// notifies again while a repeat of the same period does
@@ -461,7 +467,16 @@ impl NotifyEvent {
     /// The review-queue-item event for a record: emitted when
     /// classification lands it in the `mid`/`human` tier.
     pub fn review_queue_item(record: &ReviewRecord) -> Self {
-        NotifyEvent::ReviewQueueItem(NotifyItem::from_record(record))
+        // The fingerprint is the landing time: `set_classification`
+        // sets `updated_at` to now before building the event, so
+        // each landing keys differently. A re-landing in the same
+        // second keys the same (classification landings are
+        // per-run, unlike verdict arrivals, which loop within a
+        // second and carry the arrival count for that reason).
+        NotifyEvent::ReviewQueueItem {
+            item: NotifyItem::from_record(record),
+            fingerprint: record.updated_at.clone(),
+        }
     }
 
     /// The cooldown-expired event for a record. Called by
@@ -617,7 +632,7 @@ impl NotifyEvent {
     /// The event kind, as the dedup key spells it.
     fn kind(&self) -> &'static str {
         match self {
-            NotifyEvent::ReviewQueueItem(_) => "review-queue-item",
+            NotifyEvent::ReviewQueueItem { .. } => "review-queue-item",
             NotifyEvent::CooldownExpired { .. } => "cooldown-expired",
             NotifyEvent::HotfixArrived { .. } => "hotfix-arrived",
             NotifyEvent::BlockedEscalated { .. } => "blocked-escalated",
@@ -628,7 +643,7 @@ impl NotifyEvent {
     /// The notified item.
     fn item(&self) -> &NotifyItem {
         match self {
-            NotifyEvent::ReviewQueueItem(item)
+            NotifyEvent::ReviewQueueItem { item, .. }
             | NotifyEvent::CooldownExpired { item, .. }
             | NotifyEvent::HotfixArrived { item, .. }
             | NotifyEvent::HygieneCandidate { item, .. } => item,
@@ -640,9 +655,11 @@ impl NotifyEvent {
     /// reason, fingerprint, link). A re-escalation on a changed
     /// snapshot carries a new fingerprint, so it notifies again; a
     /// repeat of the same escalation does not. The cooldown-expired
-    /// fingerprint is the cooldown deadline and the hotfix-arrived
-    /// fingerprint is the verdict recording time, so a new period
-    /// or a re-arrival notifies again while a repeat does not. The
+    /// fingerprint is the cooldown deadline, the hotfix-arrived
+    /// fingerprint is the verdict recording time, and the
+    /// review-queue-item fingerprint is the landing time, so a new
+    /// period, a re-arrival, or a re-landing notifies again while
+    /// a repeat does not. The
     /// link is part of the key so an instance-alias rebound — same
     /// ref, new link — notifies again instead of leaving the human
     /// with the stale link; the instance URL is part of the key so
@@ -661,7 +678,8 @@ impl NotifyEvent {
                 fingerprint,
                 ..
             } => (reason.clone(), fingerprint.clone().unwrap_or_default()),
-            NotifyEvent::CooldownExpired { fingerprint, .. }
+            NotifyEvent::ReviewQueueItem { fingerprint, .. }
+            | NotifyEvent::CooldownExpired { fingerprint, .. }
             | NotifyEvent::HotfixArrived { fingerprint, .. } => {
                 (String::new(), fingerprint.clone())
             }
@@ -675,7 +693,6 @@ impl NotifyEvent {
                 // on the old telling.
                 (self.item().title.clone(), fingerprint.clone())
             }
-            _ => (String::new(), String::new()),
         };
         let item = self.item();
         NotifyKey {
@@ -768,7 +785,7 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     let title = esc(&item.title);
     let author = esc(&item.author);
     let mut head = match event {
-        NotifyEvent::ReviewQueueItem(_) => {
+        NotifyEvent::ReviewQueueItem { .. } => {
             format!("freshcrab: {reference} needs human review")
         }
         NotifyEvent::CooldownExpired { .. } => {
@@ -1167,6 +1184,15 @@ mod tests {
         }
     }
 
+    fn review_queue_item(item: NotifyItem) -> NotifyEvent {
+        // Test shorthand: a fixed landing time, so the tests that
+        // only need one landing share one fingerprint.
+        NotifyEvent::ReviewQueueItem {
+            item,
+            fingerprint: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
     fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
         // Canned 200s, so the posts succeed and the event is marked
         // sent (without them the fake fails the post and the next
@@ -1457,7 +1483,7 @@ mod tests {
 
     #[test]
     fn format_message_review_queue_item() {
-        let message = format_message(&NotifyEvent::ReviewQueueItem(test_item()));
+        let message = format_message(&review_queue_item(test_item()));
         assert_eq!(
             message,
             "freshcrab: obs:123 needs human review — Update foo by alice\nhttps://build.opensuse.org/request/show/123"
@@ -1475,7 +1501,7 @@ mod tests {
             url: None,
         };
         assert_eq!(
-            format_message(&NotifyEvent::ReviewQueueItem(item)),
+            format_message(&review_queue_item(item)),
             "freshcrab: obs:123 needs human review"
         );
     }
@@ -1546,7 +1572,7 @@ mod tests {
     fn format_message_truncates_overlong_messages() {
         let mut item = test_item();
         item.title = "x".repeat(2500);
-        let message = format_message(&NotifyEvent::ReviewQueueItem(item));
+        let message = format_message(&review_queue_item(item));
         assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
         // The head is cut, the link line survives.
         assert!(message.contains("..."));
@@ -1558,7 +1584,7 @@ mod tests {
         let mut item = test_item();
         item.url = None;
         item.title = "x".repeat(2500);
-        let message = format_message(&NotifyEvent::ReviewQueueItem(item));
+        let message = format_message(&review_queue_item(item));
         assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
         assert!(message.ends_with("..."));
     }
@@ -1566,7 +1592,7 @@ mod tests {
     #[test]
     fn notify_posts_to_both_channels() {
         let (notifier, client) = test_notifier();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
@@ -1586,7 +1612,7 @@ mod tests {
         let mut item = test_item();
         item.title = "@everyone look <!here> & <a href=\"x\">y</a>".to_string();
         item.author = "mallory <x>".to_string();
-        let event = NotifyEvent::ReviewQueueItem(item);
+        let event = review_queue_item(item);
         let slack = format_message_slack(&event);
         assert!(slack.contains("&lt;!here&gt;"));
         assert!(slack.contains("&amp;"));
@@ -1604,7 +1630,7 @@ mod tests {
     #[test]
     fn notify_discord_body_disables_mentions() {
         let (notifier, client) = test_notifier();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
@@ -1624,7 +1650,7 @@ mod tests {
         item.title = "[legit](https://evil.example) look here".to_string();
         item.author = "mallory [x]".to_string();
         item.instance = "ops [team]".to_string();
-        let event = NotifyEvent::ReviewQueueItem(item);
+        let event = review_queue_item(item);
         let message = format_message(&event);
         assert!(message.contains("\\[legit\\](https://evil.example)"));
         assert!(!message.contains("[legit](https://evil.example)"));
@@ -1646,7 +1672,7 @@ mod tests {
         let (notifier, client) = test_notifier();
         let mut item = test_item();
         item.title = "@everyone look <!here> & done".to_string();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(item));
+        notifier.notify(&review_queue_item(item));
         notifier.flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
@@ -1661,7 +1687,7 @@ mod tests {
         // nothing — callers that set a one-shot marker only do so
         // when the sink actually recorded it.
         let (notifier, client) = test_notifier();
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         assert!(notifier.notify(&event));
         assert!(!notifier.notify(&event));
         notifier.flush(&live());
@@ -1674,7 +1700,7 @@ mod tests {
         // same event still notifies on the live run instead of
         // dedup-dropping.
         let (notifier, client) = test_notifier();
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         assert!(notifier.notify(&event));
         notifier.flush(&dry());
         assert!(client.posted().is_empty());
@@ -1699,7 +1725,7 @@ mod tests {
     #[test]
     fn notify_dedups_by_event_and_item() {
         let (notifier, client) = test_notifier();
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         notifier.notify(&event);
         notifier.notify(&event);
         notifier.flush(&live());
@@ -1709,7 +1735,7 @@ mod tests {
     #[test]
     fn notify_same_item_different_event_posts_again() {
         let (notifier, client) = test_notifier();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.notify(&NotifyEvent::CooldownExpired {
             item: test_item(),
             fingerprint: "87400".to_string(),
@@ -1771,6 +1797,25 @@ mod tests {
     }
 
     #[test]
+    fn notify_review_item_relanding_posts_again() {
+        // The fingerprint is the landing time: a repeat of the
+        // same landing dedups, a re-landing after the record left
+        // the human tier is a new occurrence and posts again.
+        let (notifier, client) = test_notifier();
+        let record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        let mut first = record.clone();
+        first.updated_at = "1700000000".to_string();
+        let repeat = first.clone();
+        let mut second = record.clone();
+        second.updated_at = "1700000001".to_string();
+        notifier.notify(&NotifyEvent::review_queue_item(&first));
+        notifier.notify(&NotifyEvent::review_queue_item(&repeat));
+        notifier.notify(&NotifyEvent::review_queue_item(&second));
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 4);
+    }
+
+    #[test]
     fn notify_failed_send_is_not_marked_sent() {
         // No canned response: the fake's post fails, so the event
         // is re-queued and the next flush retries it — no second
@@ -1781,7 +1826,7 @@ mod tests {
             Some("https://slack.example/hook".to_string()),
             client.clone(),
         );
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         notifier.notify(&event);
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 2);
@@ -1801,7 +1846,7 @@ mod tests {
             Some("https://slack.example/hook".to_string()),
             client.clone(),
         );
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         notifier.notify(&event);
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 2);
@@ -1826,7 +1871,7 @@ mod tests {
             client.clone(),
         );
         let dry_run = dry();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.flush(&dry_run);
         assert!(client.posted().is_empty());
         assert!(dry_run.plan().iter().any(|l| l.contains("would notify")));
@@ -1869,7 +1914,7 @@ mod tests {
             None,
             client.clone(),
         );
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 1);
@@ -1881,7 +1926,7 @@ mod tests {
         // Recording is not sending: nothing posts until the caller
         // flushes after the save.
         let (notifier, client) = test_notifier();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         assert!(client.posted().is_empty());
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 2);
@@ -1892,7 +1937,7 @@ mod tests {
         // A failed save drops the recorded events: the next
         // flush sends nothing for state that never landed.
         let (notifier, client) = test_notifier();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.discard_pending();
         notifier.flush(&live());
         assert!(client.posted().is_empty());
@@ -1904,7 +1949,7 @@ mod tests {
         // a second notify + flush does not note it again.
         let (notifier, client) = test_notifier();
         let dry_run = dry();
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         notifier.notify(&event);
         notifier.flush(&dry_run);
         assert!(client.posted().is_empty());
@@ -1928,7 +1973,7 @@ mod tests {
             Some("https://slack.example/hook".to_string()),
             client.clone(),
         );
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         notifier.notify(&event);
         notifier.flush(&live());
         // Both sends failed: nothing posted, the event is queued
@@ -1938,7 +1983,7 @@ mod tests {
         // dry-run flush — but the retry is not.
         let mut other = test_item();
         other.reference = "obs:124".to_string();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(other));
+        notifier.notify(&review_queue_item(other));
         let dry_run = dry();
         notifier.flush(&dry_run);
         assert!(client.posted().is_empty());
@@ -1963,12 +2008,8 @@ mod tests {
         first.instance_url = "https://api.opensuse.org".to_string();
         let mut second = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
         second.instance_url = "https://api.example.org".to_string();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(NotifyItem::from_record(
-            &first,
-        )));
-        notifier.notify(&NotifyEvent::ReviewQueueItem(NotifyItem::from_record(
-            &second,
-        )));
+        notifier.notify(&review_queue_item(NotifyItem::from_record(&first)));
+        notifier.notify(&review_queue_item(NotifyItem::from_record(&second)));
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 4);
     }
@@ -1996,7 +2037,7 @@ mod tests {
             panic!("poison the notifier lock");
         })
         .join();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 2);
     }
@@ -2005,7 +2046,7 @@ mod tests {
     fn notify_disabled_sends_nothing() {
         let client = Arc::new(FakeHttpClient::new());
         let notifier = Notifier::with_urls(None, None, client.clone());
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.flush(&live());
         assert!(client.posted().is_empty());
     }
@@ -2119,7 +2160,7 @@ mod tests {
         // the bracket must not smuggle the masked link through.
         let mut item = test_item();
         item.title = "\\[legit](https://evil.example) look here".to_string();
-        let event = NotifyEvent::ReviewQueueItem(item.clone());
+        let event = review_queue_item(item.clone());
         let message = format_message(&event);
         assert!(!message.contains("[legit](https://evil.example)"));
         assert!(message.contains("\\\\\\[legit\\](https://evil.example)"));
@@ -2128,7 +2169,7 @@ mod tests {
         // asserting on `format_message` alone leaves the flush
         // path (JSON encoding, the `content` field) unpinned.
         let (notifier, client) = test_notifier();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(item));
+        notifier.notify(&review_queue_item(item));
         notifier.flush(&live());
         let json = client.posted_json();
         assert_eq!(json.len(), 2);
@@ -2159,7 +2200,7 @@ mod tests {
         let mut item = test_item();
         item.title = "first line\ninjected second line".to_string();
         item.author = "mallory\r\ninjected author line".to_string();
-        let event = NotifyEvent::ReviewQueueItem(item);
+        let event = review_queue_item(item);
         let message = format_message(&event);
         assert_eq!(message.lines().count(), 2);
         assert!(message
@@ -2180,7 +2221,7 @@ mod tests {
         // the characters themselves.)
         let mut item = test_item();
         item.title = "first\u{2028}second\u{2029}third\u{85}fourth".to_string();
-        let message = format_message(&NotifyEvent::ReviewQueueItem(item));
+        let message = format_message(&review_queue_item(item));
         assert!(!message.contains('\u{2028}'));
         assert!(!message.contains('\u{2029}'));
         assert!(!message.contains('\u{85}'));
@@ -2276,15 +2317,15 @@ mod tests {
         second.instance_url = "https://API.example.org".to_string();
         second.url = Some("https://api.example.org/owner/repo/pulls/1".to_string());
         assert_eq!(
-            NotifyEvent::ReviewQueueItem(first).dedup_key(),
-            NotifyEvent::ReviewQueueItem(second.clone()).dedup_key()
+            review_queue_item(first).dedup_key(),
+            review_queue_item(second.clone()).dedup_key()
         );
         // Distinct instances still key apart.
         let mut third = test_item();
         third.instance_url = "https://api.other.org".to_string();
         assert_ne!(
-            NotifyEvent::ReviewQueueItem(second).dedup_key(),
-            NotifyEvent::ReviewQueueItem(third).dedup_key()
+            review_queue_item(second).dedup_key(),
+            review_queue_item(third).dedup_key()
         );
     }
 
@@ -2297,12 +2338,8 @@ mod tests {
         first.instance_url = "https://api.example.org:443".to_string();
         let mut second = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
         second.instance_url = "https://api.example.org".to_string();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(NotifyItem::from_record(
-            &first,
-        )));
-        notifier.notify(&NotifyEvent::ReviewQueueItem(NotifyItem::from_record(
-            &second,
-        )));
+        notifier.notify(&review_queue_item(NotifyItem::from_record(&first)));
+        notifier.notify(&review_queue_item(NotifyItem::from_record(&second)));
         notifier.flush(&live());
         assert_eq!(client.posted().len(), 2);
     }
@@ -2366,7 +2403,7 @@ mod tests {
             Some("https://slack.example/hook".to_string()),
             client.clone(),
         );
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         notifier.notify(&event);
         notifier.flush(&live());
         // Both sends failed: nothing posted, the event is queued
@@ -2376,7 +2413,7 @@ mod tests {
         // only the retry posts on the next flush.
         let mut other = test_item();
         other.reference = "obs:124".to_string();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(other));
+        notifier.notify(&review_queue_item(other));
         // A later stage's save fails: the recorded events drop —
         // but the retry survives the drop.
         notifier.discard_pending();
@@ -2399,7 +2436,7 @@ mod tests {
             Some("https://slack.example/hook".to_string()),
             client.clone(),
         );
-        let event = NotifyEvent::ReviewQueueItem(test_item());
+        let event = review_queue_item(test_item());
         notifier.notify(&event);
         notifier.flush(&live());
         assert!(client.posted().is_empty());
@@ -2418,7 +2455,7 @@ mod tests {
         // observable proxy — a regression to `post` leaves
         // `posted_json` empty.
         let (notifier, client) = test_notifier();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(test_item()));
+        notifier.notify(&review_queue_item(test_item()));
         notifier.flush(&live());
         let json = client.posted_json();
         assert_eq!(json.len(), 2);
@@ -2447,7 +2484,7 @@ mod tests {
         let dry_run = dry();
         let mut item = test_item();
         item.title = "[x] & y".to_string();
-        notifier.notify(&NotifyEvent::ReviewQueueItem(item));
+        notifier.notify(&review_queue_item(item));
         notifier.flush(&dry_run);
         let plan = dry_run.plan();
         assert_eq!(plan.len(), 2);
@@ -2473,7 +2510,7 @@ mod tests {
         let dry_run = dry();
         let mut item = test_item();
         item.title = "[x] & y".to_string();
-        slack_only.notify(&NotifyEvent::ReviewQueueItem(item.clone()));
+        slack_only.notify(&review_queue_item(item.clone()));
         slack_only.flush(&dry_run);
         let plan = dry_run.plan();
         assert_eq!(plan.len(), 1);
@@ -2485,7 +2522,7 @@ mod tests {
             client,
         );
         let dry_run = dry();
-        discord_only.notify(&NotifyEvent::ReviewQueueItem(item));
+        discord_only.notify(&review_queue_item(item));
         discord_only.flush(&dry_run);
         let plan = dry_run.plan();
         assert_eq!(plan.len(), 1);
