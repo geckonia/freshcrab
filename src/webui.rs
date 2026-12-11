@@ -943,15 +943,20 @@ impl Response {
             .expect("error value holds only a string, so serialization cannot fail")
     }
 
+    /// One pretty-JSON dump: the value pretty-serialized, or `{}`
+    /// when serialization fails. The item page full-record dumps and
+    /// `Response::json` both read it, so the serialize-or-`{}` tail
+    /// lives in one place.
+    fn pretty_json(value: &impl Serialize) -> String {
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
+    }
+
     /// One JSON success response: the value pretty-serialized, or
     /// `{}` when serialization fails. Every `/api/*` success arm
     /// answers through here, so the serialize-or-`{}` tail lives
     /// in one place.
     fn json(value: &impl Serialize) -> Self {
-        Self::ok(
-            "application/json",
-            serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()),
-        )
+        Self::ok("application/json", Self::pretty_json(value))
     }
 
     /// One error constructor. The error shape follows the path,
@@ -2710,7 +2715,7 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                     escape_html(&link)
                 ));
             }
-            let json = serde_json::to_string_pretty(entry).unwrap_or_else(|_| "{}".to_string());
+            let json = Response::pretty_json(entry);
             out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
             out.push_str(&escape_html(&json));
             out.push_str("</pre>\n");
@@ -2797,7 +2802,7 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                     escape_html(&link)
                 ));
             }
-            let json = serde_json::to_string_pretty(record).unwrap_or_else(|_| "{}".to_string());
+            let json = Response::pretty_json(record);
             out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
             out.push_str(&escape_html(&json));
             out.push_str("</pre>\n");
