@@ -733,6 +733,20 @@ pub struct ReviewRecord {
     /// `grace_started_at`). None until a grace period starts.
     #[serde(default)]
     pub grace_started: Option<String>,
+    /// The content fingerprints every grace period on this record
+    /// was started for, in seed order: the structured proof a
+    /// grace was seeded, read by the Accept canary (see
+    /// `verify_canary_action`). The live grace carries only the
+    /// running fingerprint — a re-seed overwrites it and the
+    /// lifecycle end clears it — but a seed stays here, so a
+    /// superseded accept still verifies. A fingerprint is
+    /// recorded once: a re-seed of the same content adds no
+    /// duplicate. Empty for records written before the field
+    /// existed. Never cleared by `clear_grace` or by a binding
+    /// change: the seeds are the durable proof, like the audit
+    /// trail — only an alias rebind resets the record.
+    #[serde(default)]
+    pub grace_seeds: Vec<String>,
     /// True when this record is a hotfix (an agent-found small fix,
     /// quick commit and forward): it is processed first, ahead of
     /// the normal queue and behind security, and it bypasses the
@@ -1121,6 +1135,7 @@ impl ReviewRecord {
             grace_tier: None,
             grace_fingerprint: None,
             grace_started: None,
+            grace_seeds: Vec::new(),
             hotfix: false,
             hotfix_arrivals: 0,
             hotfix_arrival_notified: false,
@@ -2662,10 +2677,11 @@ impl<'a> ReviewQueue<'a> {
     /// `started` is the seed time (epoch seconds, the Accept run
     /// that seeded the grace), stored alongside the deadline so
     /// the approval-freshness gate reads the seed the grace was
-    /// seeded with (see `grace_started_at`). The seed is
-    /// also written to the audit trail, so a later re-seed or
-    /// a lifecycle end cannot erase the proof it landed (see
-    /// `verify_canary_action`).
+    /// seeded with (see `grace_started_at`). The fingerprint is
+    /// also recorded in `grace_seeds`, so a later re-seed or a
+    /// lifecycle end cannot erase the proof it landed (see
+    /// `verify_canary_action`); the audit line is the
+    /// human-readable trail of the same seed.
     /// Returns false when no such record exists.
     pub fn set_grace(
         &mut self,
@@ -2684,13 +2700,17 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_tier = Some(tier.to_string());
                 existing.grace_fingerprint = Some(fingerprint.to_string());
                 existing.grace_started = Some(started.to_string());
-                // The seed line is the durable proof the grace
+                // The structured seed is the durable proof the grace
                 // landed for this content: the live grace is
                 // overwritten by a re-seed for newer content and
                 // cleared when the lifecycle ends, but the seed
-                // line stays — the Accept canary reads it when the
-                // live grace no longer carries the fingerprint
-                // (see `verify_canary_action`).
+                // stays — the Accept canary reads it when the live
+                // grace no longer carries the fingerprint (see
+                // `verify_canary_action`). The audit line is the
+                // human-readable trail of the same seed.
+                if !existing.grace_seeds.iter().any(|seed| seed == fingerprint) {
+                    existing.grace_seeds.push(fingerprint.to_string());
+                }
                 existing.audit_log.push(format!(
                     "{now}: grace started ({fingerprint}, until {grace_until}, {tier})"
                 ));
@@ -9897,15 +9917,16 @@ fn verify_canary_action(
             // pauses instead of reading the accept as complete.
             //
             // The seed is proven two ways: the live grace still
-            // carries the fingerprint, or the audit trail records
-            // the seed (`set_grace` writes a seed line). A
-            // re-seed for newer content overwrites the live grace
-            // but leaves the seed line behind, so a superseded
-            // accept still verifies — and once the request leaves
-            // Open the grace is cleared (`mark_terminal`, load
-            // normalization), so a merged request verifies on the
-            // comment alone, as the preamble promises. Only an
-            // Open request must still prove the seed.
+            // carries the fingerprint, or the record's seed list
+            // carries it (`set_grace` records every seed in
+            // `grace_seeds`). A re-seed for newer content
+            // overwrites the live grace but leaves the seed
+            // behind, so a superseded accept still verifies —
+            // and once the request leaves Open the grace is
+            // cleared (`mark_terminal`, load normalization), so
+            // a merged request verifies on the comment alone, as
+            // the preamble promises. Only an Open request must
+            // still prove the seed.
             let Some((comment_id, grace_fingerprint)) = action.id.split_once('@') else {
                 return Some("accept id unparsable".to_string());
             };
@@ -9921,9 +9942,9 @@ fn verify_canary_action(
             }
             let live_grace = record.grace_fingerprint.as_deref() == Some(grace_fingerprint);
             let seeded = record
-                .audit_log
+                .grace_seeds
                 .iter()
-                .any(|line| line.contains(&format!("grace started ({grace_fingerprint},")));
+                .any(|seed| seed == grace_fingerprint);
             if fresh.status == PullRequestStatus::Open && !live_grace && !seeded {
                 return Some("grace not seeded".to_string());
             }
@@ -15017,6 +15038,7 @@ mod tests {
         assert_eq!(record.grace_periods.package_maintainer_days, 7);
         assert_eq!(record.grace_periods.project_maintainer_days, 3);
         assert_eq!(record.grace_periods.factory_maintainer_days, 1);
+        assert!(record.grace_seeds.is_empty());
         assert!(record.binding.is_none());
         assert!(record.action_history.is_empty());
         // The stamp fields (issue #41) default too.
@@ -27620,6 +27642,37 @@ mod tests {
             .audit_log
             .iter()
             .any(|line| line.contains(&format!("grace started ({fingerprint},"))));
+        assert_eq!(record.grace_seeds, vec![fingerprint.clone()]);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn clear_grace_keeps_the_structured_seed() {
+        // The seed outlives the live grace: clearing the grace
+        // drops the deadline, tier, fingerprint, and start, but
+        // the seeded fingerprint stays in `grace_seeds`, so a
+        // superseded accept still verifies after the lifecycle
+        // ends — the same durability the audit line has.
+        let path = tmp_path("clear-grace-keeps-seed");
+        let live_run = live();
+        accept_queue(&path);
+        let fingerprint = follow_up_fingerprint();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.set_grace(
+            "default",
+            "obs:123",
+            FOLLOW_UP_GRACE_FUTURE,
+            "package",
+            &fingerprint,
+            FOLLOW_UP_GRACE_STARTED
+        ));
+        assert!(queue.clear_grace("default", "obs:123"));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.grace_fingerprint.is_none());
+        assert_eq!(record.grace_seeds, vec![fingerprint]);
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
