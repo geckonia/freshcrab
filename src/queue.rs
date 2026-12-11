@@ -35,7 +35,7 @@ use crate::notify::{Notifier, NotifyEvent};
 use crate::review_queue::{
     compact_review_records, repair_review_records, ReviewRecord, TERMINAL_RETENTION_DAYS,
 };
-use crate::target::Target;
+use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
 use crate::waits::WaitState;
 use crate::worker::{OcrVerdict, OcrVerdictKind};
@@ -1926,6 +1926,12 @@ pub struct Queue {
     /// leaf 3), or None before the first pass has recorded.
     /// Persisted with the store (see `QueueStoreFile`).
     last_cycle_dispatch: Option<LastCycleDispatch>,
+    /// Daily-SR-cap slots the dispatcher has reserved for handoffs
+    /// this run. In-memory only, never persisted (see
+    /// `QueueStoreFile`): a restart starts with none reserved, and
+    /// the submitter releases each reservation as it decides the
+    /// filing — a run's reservations never outlive the run.
+    reserved_sr_slots: u32,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
@@ -1972,6 +1978,11 @@ pub struct ClearWaitsOutcome {
 /// errors out after the bounded wait instead of hanging.
 const LOCK_RETRY_ATTEMPTS: u32 = 50;
 const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The reason recorded when the daily SR cap stops a filing, shared
+/// by the dispatcher's skip and the submitter's refusal so both
+/// stages record the same reason for one entry.
+pub const DAILY_SR_CAP_REASON: &str = "daily SR cap reached";
 
 impl Queue {
     /// Open the queue at `path`. A missing file is an empty queue.
@@ -2058,6 +2069,7 @@ impl Queue {
             llm_backend_outage: None,
             llm_outage_packages: std::collections::HashSet::new(),
             last_cycle_dispatch: None,
+            reserved_sr_slots: 0,
             lock_file,
             notifier: Notifier::disabled(),
         }
@@ -4123,6 +4135,57 @@ impl Queue {
     /// qualifying, or it was enforced and is gone.
     pub fn remove_hygiene_first_seen(&mut self, key: &str) {
         self.cleanup_hygiene_first_seen.remove(key);
+    }
+
+    /// Whether this entry's filing spends the daily SR cap: a
+    /// Factory submit or an OBS maintenance incident does; a Gitea
+    /// pull request does not (the cap counts OBS submit requests
+    /// only). Target-derived — the worker builds the filing kind
+    /// from this same target, so the kind string and this predicate
+    /// cannot drift apart.
+    pub fn sr_bound(entry: &QueueEntry) -> bool {
+        !entry.target.is_leap()
+            || matches!(
+                entry.target.maintenance_route(),
+                MaintenanceRoute::Obs { .. }
+            )
+    }
+
+    /// Reserve one daily-SR-cap slot for this entry's filing: a
+    /// non-SR-bound entry takes nothing and always succeeds; an
+    /// SR-bound entry reserves when a slot is free. Returns false
+    /// when the cap is already spent.
+    pub fn reserve_sr_slot(&mut self, cap: u32, entry: &QueueEntry) -> bool {
+        if !Self::sr_bound(entry) {
+            return true;
+        }
+        if self.srs_filed_today() + self.reserved_sr_slots as usize >= cap as usize {
+            return false;
+        }
+        self.reserved_sr_slots += 1;
+        true
+    }
+
+    /// Free one reserved slot (saturating): the submitter returns
+    /// the reservation before it decides a filing, so a filing
+    /// that already holds a slot never counts against itself — and
+    /// a stale or duplicate filing never spends the dispatcher's
+    /// cap. A non-SR-bound entry frees nothing: it never reserved.
+    /// A release for a filing the dispatcher never reserved (a
+    /// stale pending from an earlier run) can free another
+    /// entry's slot; the filed count still bounds the cap, so the
+    /// gate only ever gets less conservative, never over-cap.
+    pub fn release_sr_slot(&mut self, entry: &QueueEntry) {
+        if !Self::sr_bound(entry) {
+            return;
+        }
+        self.reserved_sr_slots = self.reserved_sr_slots.saturating_sub(1);
+    }
+
+    /// SR slots still free this run: the cap minus what was filed
+    /// today and what the dispatcher has reserved for handoffs.
+    pub fn sr_slots_remaining(&self, cap: u32) -> u32 {
+        cap.saturating_sub((self.srs_filed_today() + self.reserved_sr_slots as usize) as u32)
     }
 
     /// Count distinct OBS submit requests filed on the given UTC day
@@ -6687,6 +6750,73 @@ mod tests {
             .unwrap();
         assert_eq!(q.srs_filed_on_day(today), 0);
         assert_eq!(q.srs_filed_on_day(today - 1), 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sr_gate_reserve_release_and_remaining() {
+        let _clock = crate::observer::PinnedToday::pin();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let factory = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let gitea = QueueEntry::new(
+            "bar",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "16.0".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let obs_leap = QueueEntry::new(
+            "baz",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        // The cap bound is target-derived: a Factory submit and an
+        // OBS-routed Leap incident file SRs; a Gitea-routed Leap
+        // entry files a pull request the cap does not count.
+        assert!(Queue::sr_bound(&factory));
+        assert!(Queue::sr_bound(&obs_leap));
+        assert!(!Queue::sr_bound(&gitea));
+        // One slot: reserving it exhausts the gate, releasing it
+        // frees it, and a second reservation while it is held fails.
+        assert_eq!(q.sr_slots_remaining(1), 1);
+        assert!(q.reserve_sr_slot(1, &factory));
+        assert_eq!(q.sr_slots_remaining(1), 0);
+        assert!(!q.reserve_sr_slot(1, &factory));
+        q.release_sr_slot(&factory);
+        assert_eq!(q.sr_slots_remaining(1), 1);
+        // A Gitea filing reserves nothing and its release frees
+        // nothing.
+        assert!(q.reserve_sr_slot(1, &gitea));
+        assert_eq!(q.sr_slots_remaining(1), 1);
+        q.release_sr_slot(&gitea);
+        assert_eq!(q.sr_slots_remaining(1), 1);
+        // A release with nothing reserved stays put, never underflows.
+        q.release_sr_slot(&factory);
+        assert_eq!(q.sr_slots_remaining(1), 1);
+        // Reservations are run-local: a save and reload drops them,
+        // so a restart never inherits a spent slot.
+        assert!(q.reserve_sr_slot(1, &factory));
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.sr_slots_remaining(1), 1);
         drop(q);
         let _ = fs::remove_file(&path);
     }

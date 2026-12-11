@@ -2876,8 +2876,10 @@ mod tests {
                     ForgeDispatchCounts {
                         dispatched: 2,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 )]),
+                cap_stopped: 0,
             }),
             hygiene_watched: HashSet::from(["zeta".to_string()]),
             snapshot_at: 1_700_000_000,
