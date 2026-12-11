@@ -2620,7 +2620,10 @@ impl<'a> ReviewQueue<'a> {
     /// `started` is the seed time (epoch seconds, the Accept run
     /// that seeded the grace), stored alongside the deadline so
     /// the approval-freshness gate reads the seed the grace was
-    /// seeded with (see `grace_started_at`).
+    /// seeded with (see `grace_started_at`). The seed is
+    /// also written to the audit trail, so a later re-seed or
+    /// a lifecycle end cannot erase the proof it landed (see
+    /// `verify_canary_action`).
     /// Returns false when no such record exists.
     pub fn set_grace(
         &mut self,
@@ -2639,6 +2642,16 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_tier = Some(tier.to_string());
                 existing.grace_fingerprint = Some(fingerprint.to_string());
                 existing.grace_started = Some(started.to_string());
+                // The seed line is the durable proof the grace
+                // landed for this content: the live grace is
+                // overwritten by a re-seed for newer content and
+                // cleared when the lifecycle ends, but the seed
+                // line stays — the Accept canary reads it when the
+                // live grace no longer carries the fingerprint
+                // (see `verify_canary_action`).
+                existing.audit_log.push(format!(
+                    "{now}: grace started ({fingerprint}, until {grace_until}, {tier})"
+                ));
                 // A fresh grace starts a fresh cycle: an approval
                 // recorded for the old content must not survive
                 // onto the new grace for the follow-up stage to
@@ -9728,6 +9741,17 @@ fn verify_canary_action(
             // seeding the grace leaves the comment present but
             // the grace absent, so the canary fails and the kind
             // pauses instead of reading the accept as complete.
+            //
+            // The seed is proven two ways: the live grace still
+            // carries the fingerprint, or the audit trail records
+            // the seed (`set_grace` writes a seed line). A
+            // re-seed for newer content overwrites the live grace
+            // but leaves the seed line behind, so a superseded
+            // accept still verifies — and once the request leaves
+            // Open the grace is cleared (`mark_terminal`, load
+            // normalization), so a merged request verifies on the
+            // comment alone, as the preamble promises. Only an
+            // Open request must still prove the seed.
             let Some((comment_id, grace_fingerprint)) = action.id.split_once('@') else {
                 return Some("accept id unparsable".to_string());
             };
@@ -9742,13 +9766,19 @@ fn verify_canary_action(
                 }
                 Err(e) => return Some(format!("comment read failed: {e}")),
             }
-            if record.grace_fingerprint.as_deref() != Some(grace_fingerprint) {
+            let live_grace = record.grace_fingerprint.as_deref() == Some(grace_fingerprint);
+            let seeded = record
+                .audit_log
+                .iter()
+                .any(|line| line.contains(&format!("grace started ({grace_fingerprint},")));
+            if fresh.status == PullRequestStatus::Open && !live_grace && !seeded {
                 return Some("grace not seeded".to_string());
             }
-            if record
-                .grace_until
-                .as_deref()
-                .is_some_and(|until| until.parse::<u64>().is_err())
+            if live_grace
+                && record
+                    .grace_until
+                    .as_deref()
+                    .is_some_and(|until| until.parse::<u64>().is_err())
             {
                 return Some("grace deadline unparsable".to_string());
             }
@@ -12349,11 +12379,11 @@ pub fn accept_trivial_on(
                 .grace_until
                 .as_deref()
                 .is_some_and(|until| until.parse::<u64>().is_ok());
-        let comment_done =
+        let accept_done =
             queue.action_recorded(instance_alias, &record.reference, "accept", &fingerprint);
         // A grace already running for this content needs
         // nothing: the comment is up and the deadline runs.
-        if comment_done && grace_running {
+        if accept_done && grace_running {
             report.skipped_unchanged += 1;
             continue;
         }
@@ -12465,7 +12495,7 @@ pub fn accept_trivial_on(
         // tier is not adopted — a fresh comment posts with the
         // current duration instead.
         let mut adopted = false;
-        if !comment_done {
+        if !accept_done {
             let server_comments = match source.comments(&reference) {
                 Ok(comments) => comments,
                 Err(e) => {
@@ -12513,8 +12543,8 @@ pub fn accept_trivial_on(
         // what the server already shows.
         let mut locked = false;
         let mut stop_arm = false;
-        let mut posted_ok = comment_done || adopted;
-        if !comment_done && !adopted {
+        let mut posted_ok = accept_done || adopted;
+        if !accept_done && !adopted {
             match queue.lock_record(
                 instance_alias,
                 &record.reference,
@@ -27102,6 +27132,106 @@ mod tests {
     }
 
     #[test]
+    fn verify_canary_action_accept_verifies_superseded_grace() {
+        // A re-seed for newer content overwrites the live grace
+        // but leaves the seed line behind (OCR on #400): the
+        // superseded accept still verifies from the audit trail
+        // instead of stalling the kind for the rest of the day.
+        // A crash that never seeded still fails — the seed line
+        // is written by `set_grace`, never by the record.
+        let path = tmp_path("accept-canary-superseded-grace");
+        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let fingerprint = follow_up_fingerprint();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "accept",
+            &format!("200@{fingerprint}"),
+            "fp0"
+        ));
+        // The owner pushed new content while still
+        // accept-trivial: the arm re-seeded the grace for it.
+        assert!(queue.set_grace(
+            "default",
+            "obs:123",
+            FOLLOW_UP_GRACE_FUTURE,
+            "package",
+            "0123456789abcdef",
+            FOLLOW_UP_GRACE_STARTED
+        ));
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: format!("200@{fingerprint}"),
+            fingerprint: "fp0".to_string(),
+        };
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                PullRequestBackend::Obs,
+                ReviewActionKind::Accept,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            ),
+            None
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn set_grace_records_seed_line_in_audit_log() {
+        // The seed line is the durable proof the Accept canary
+        // reads when the live grace moved on: `set_grace` writes
+        // it, `clear_grace` already writes the matching spend
+        // line, and neither `mark_terminal` nor load
+        // normalization touches the audit trail.
+        let path = tmp_path("set-grace-seed-line");
+        let live_run = live();
+        accept_queue(&path);
+        let fingerprint = follow_up_fingerprint();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.set_grace(
+            "default",
+            "obs:123",
+            FOLLOW_UP_GRACE_FUTURE,
+            "package",
+            &fingerprint,
+            FOLLOW_UP_GRACE_STARTED
+        ));
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|line| line.contains(&format!("grace started ({fingerprint},"))));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn verify_canary_action_accept_fails_when_comment_missing() {
         // The grace alone is not the accept: the comment must be
         // on the server too, by the acting identity.
@@ -27566,6 +27696,76 @@ mod tests {
         );
         assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
         assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_accept_verifies_merged_after_grace_cleared() {
+        // The Accept equivalent of the merged-comment invariant
+        // (OCR on #400): a merged request verifies on the comment
+        // alone — the merge clears the grace (`mark_terminal`,
+        // load normalization), so the grace leg must not stall
+        // the kind for the rest of the day.
+        let path = tmp_path("canary-verify-accept-merged");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        let ruleset = shipped_ruleset();
+        let fingerprint = follow_up_fingerprint();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "accept",
+            &format!("200@{fingerprint}"),
+            "fp0"
+        ));
+        queue.save(&live_run).unwrap();
+        // The merge clears the grace, as refresh does.
+        assert!(queue.mark_terminal("default", "obs:123"));
+        assert!(queue
+            .find("default", "obs:123")
+            .unwrap()
+            .grace_fingerprint
+            .is_none());
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let mut pr = obs_pr_with_reviews(vec![]);
+        pr.status = PullRequestStatus::Merged;
+        pr.merged = true;
+        pr.source.commit = Some("post-landing".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(pr))
+            .with_comments("obs:123", vec![server_comment]);
+        let acting = Some("freshcrab".to_string());
+        assert!(budget.canary_pending(ReviewActionKind::Accept, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::Accept,
+            &acting,
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::Accept, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Accept, &queue));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
