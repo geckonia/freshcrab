@@ -29,7 +29,9 @@
 
 use crate::collectors::valid_obs_name;
 use crate::ident::last_segment_package;
+use crate::sources::ForgeKind;
 use crate::target::Target;
+use crate::url::{validate_https_base, HttpsBaseError};
 use crate::validate::{
     is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
 };
@@ -544,7 +546,7 @@ impl Config {
     /// still reads `github_repos` instead of silently returning an
     /// empty list.
     pub fn github_repos_for_host(&self, host: &str) -> &[String] {
-        let host = crate::sources::github::normalize_host(host);
+        let host = ForgeKind::GitHub.normalize_host(host);
         if host == crate::sources::github::DEFAULT_HOST {
             return &self.github_repos;
         }
@@ -2096,33 +2098,30 @@ pub(crate) fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String
 /// explicitly with its own message, like the `forges` check — the
 /// loader never upgrades it to https. A trailing slash is stripped.
 fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") {
-        return Err(ConfigError(format!(
-            "invalid jira_base_url {raw:?}: expected an https:// URL (http:// is not accepted)"
-        )));
-    }
-    if !lower.starts_with("https://") {
-        return Err(ConfigError(format!(
-            "invalid jira_base_url {raw:?}: expected an https:// URL (or empty to leave the Jira instance unnamed)"
-        )));
-    }
-    let host = trimmed["https://".len()..].trim_end_matches('/');
-    if host.is_empty()
-        || host.contains(char::is_whitespace)
-        || host
-            .chars()
-            .any(|c| matches!(c, '/' | '?' | '#' | '@' | ':' | '\\' | '%'))
-    {
+    let base = validate_https_base(&raw).map_err(|error| {
+        let detail = match error {
+            HttpsBaseError::HttpRejected => "expected an https:// URL (http:// is not accepted)",
+            HttpsBaseError::NotHttps => {
+                "expected an https:// URL (or empty to leave the Jira instance unnamed)"
+            }
+            HttpsBaseError::NotBareHost => {
+                "expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
+            }
+        };
+        ConfigError(format!("invalid jira_base_url {raw:?}: {detail}"))
+    })?;
+    // The Jira base is stricter than a generic https base: a bare
+    // host only — no userinfo, port, backslash, or %-encoding — so
+    // the stored value stays join-ready for the search path. The
+    // shared helper allows those (a forge host may carry a port),
+    // so they are rejected here, with the same message.
+    let host = base.strip_prefix("https://").unwrap_or(&base);
+    if host.chars().any(|c| matches!(c, '@' | ':' | '\\' | '%')) {
         return Err(ConfigError(format!(
             "invalid jira_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
         )));
     }
-    Ok(format!("https://{host}"))
+    Ok(base)
 }
 
 /// Check the built Jira JQL against `MAX_JIRA_BUILT_JQL_BYTES`
@@ -2191,7 +2190,7 @@ fn validate_github_repos_by_host(
         if entry.forge != "github" {
             continue;
         }
-        let host = crate::sources::github::normalize_host(&entry.instance);
+        let host = ForgeKind::GitHub.normalize_host(&entry.instance);
         if host == crate::sources::github::DEFAULT_HOST {
             continue;
         }

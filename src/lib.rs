@@ -43,6 +43,7 @@ pub mod submitter;
 pub mod target;
 pub mod test_support;
 pub mod testing;
+pub mod url;
 pub mod validate;
 pub mod version;
 pub mod waits;

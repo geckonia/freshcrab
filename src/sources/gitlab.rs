@@ -97,34 +97,6 @@ fn project_path(mr: &GitLabMergeRequest) -> String {
 /// The default host: the cloud host, served by the plain `GITLAB_TOKEN`.
 pub(crate) const DEFAULT_HOST: &str = "gitlab.com";
 
-/// The host for a forges-entry instance label: a bare host, the
-/// `gitlab.com` default, or a full base URL
-/// (`https://<host>/api/v4`), reduced to the host so the instance
-/// key stays one spelling. The host is lowercased before stripping:
-/// host names are case-insensitive, so `GitLab.COM` is the cloud
-/// host, not a differently-cased instance key. Mirrors the GitHub
-/// spelling (which additionally maps the cloud API host). Only
-/// `https://` is stripped: an `http://` label keeps its scheme, so
-/// the poll guard can reject it explicitly instead of silently
-/// upgrading it to https.
-pub(crate) fn normalize_host(host: &str) -> String {
-    let host = host.trim();
-    // Lowercase before the scheme strip and the suffix strip, so
-    // a case-variant `Https://` label strips the same way as
-    // `https://`: it reaches the cloud host instead of surviving
-    // with its scheme and being rejected as an `http://` label by
-    // the poll guard.
-    let host = host.to_lowercase();
-    let host = host.strip_prefix("https://").unwrap_or(host.as_str());
-    let host = host.trim_end_matches('/');
-    let host = host.strip_suffix("/api/v4").unwrap_or(host);
-    let host = host.trim_end_matches('/');
-    match host {
-        "" | "gitlab" | "gitlab.com" => "gitlab.com".to_string(),
-        other => other.to_string(),
-    }
-}
-
 /// The GitLab source: polls GitLab for open merge requests into
 /// the queue.
 pub struct GitLabSource<'a> {
@@ -146,7 +118,7 @@ impl<'a> GitLabSource<'a> {
     pub fn new(http: &'a dyn HttpClient, host: &str, token: Option<String>) -> Self {
         GitLabSource {
             http,
-            host: normalize_host(host),
+            host: ForgeKind::GitLab.normalize_host(host),
             token: token
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty()),
@@ -285,7 +257,7 @@ impl ForgeSource for GitLabSource<'_> {
         // to https: the normalizer strips `https://` only, so a
         // schemed host reaching here is an http label, and a bearer
         // token must never go out over plain http.
-        reject_schemed_host(&self.host, "gitlab")?;
+        reject_schemed_host(&self.host, ForgeKind::GitLab)?;
         // The identity read is best-effort, never a precondition
         // of the poll: a transient user-read failure cannot fail
         // an ingest-only poll — the poll lists without an identity
@@ -1012,55 +984,76 @@ mod tests {
 
     #[test]
     fn normalize_host_trims_and_strips_scheme_and_slash() {
-        assert_eq!(normalize_host(""), "gitlab.com");
-        assert_eq!(normalize_host("gitlab"), "gitlab.com");
-        assert_eq!(normalize_host("gitlab.com"), "gitlab.com");
-        assert_eq!(normalize_host("gitlab.com/"), "gitlab.com");
-        assert_eq!(normalize_host("gitlab.com/api/v4"), "gitlab.com");
-        assert_eq!(normalize_host("gitlab.com//api/v4"), "gitlab.com");
+        assert_eq!(ForgeKind::GitLab.normalize_host(""), "gitlab.com");
+        assert_eq!(ForgeKind::GitLab.normalize_host("gitlab"), "gitlab.com");
+        assert_eq!(ForgeKind::GitLab.normalize_host("gitlab.com"), "gitlab.com");
         assert_eq!(
-            normalize_host("https://gitlab.example.com"),
+            ForgeKind::GitLab.normalize_host("gitlab.com/"),
+            "gitlab.com"
+        );
+        assert_eq!(
+            ForgeKind::GitLab.normalize_host("gitlab.com/api/v4"),
+            "gitlab.com"
+        );
+        assert_eq!(
+            ForgeKind::GitLab.normalize_host("gitlab.com//api/v4"),
+            "gitlab.com"
+        );
+        assert_eq!(
+            ForgeKind::GitLab.normalize_host("https://gitlab.example.com"),
             "gitlab.example.com"
         );
         assert_eq!(
-            normalize_host("https://gitlab.example.com/api/v4"),
+            ForgeKind::GitLab.normalize_host("https://gitlab.example.com/api/v4"),
             "gitlab.example.com"
         );
         assert_eq!(
-            normalize_host("https://gitlab.example.com/api/v4/"),
+            ForgeKind::GitLab.normalize_host("https://gitlab.example.com/api/v4/"),
             "gitlab.example.com"
         );
         assert_eq!(
-            normalize_host("https://gitlab.example.com//api/v4"),
+            ForgeKind::GitLab.normalize_host("https://gitlab.example.com//api/v4"),
             "gitlab.example.com"
         );
         assert_eq!(
-            normalize_host("gitlab.example.com//api/v4//"),
+            ForgeKind::GitLab.normalize_host("gitlab.example.com//api/v4//"),
             "gitlab.example.com"
         );
         assert_eq!(
-            normalize_host("  gitlab.example.com  "),
+            ForgeKind::GitLab.normalize_host("  gitlab.example.com  "),
             "gitlab.example.com"
         );
         // Host names are case-insensitive: a differently-cased
         // cloud label is the cloud host, not a second instance.
-        assert_eq!(normalize_host("GitLab.COM"), "gitlab.com");
-        assert_eq!(normalize_host("GITLAB.EXAMPLE.COM"), "gitlab.example.com");
+        assert_eq!(ForgeKind::GitLab.normalize_host("GitLab.COM"), "gitlab.com");
+        assert_eq!(
+            ForgeKind::GitLab.normalize_host("GITLAB.EXAMPLE.COM"),
+            "gitlab.example.com"
+        );
         // A case-variant scheme strips the same way: the label
         // reaches the cloud host instead of surviving with its
         // scheme and being rejected as an `http://` label.
-        assert_eq!(normalize_host("Https://gitlab.com"), "gitlab.com");
-        assert_eq!(normalize_host("HTTPS://GITLAB.COM"), "gitlab.com");
-        assert_eq!(normalize_host("Http://gitlab.com"), "http://gitlab.com");
+        assert_eq!(
+            ForgeKind::GitLab.normalize_host("Https://gitlab.com"),
+            "gitlab.com"
+        );
+        assert_eq!(
+            ForgeKind::GitLab.normalize_host("HTTPS://GITLAB.COM"),
+            "gitlab.com"
+        );
+        assert_eq!(
+            ForgeKind::GitLab.normalize_host("Http://gitlab.com"),
+            "http://gitlab.com"
+        );
         // An `http://` label is never silently upgraded: it keeps
         // its scheme, and the poll guard rejects it explicitly.
         assert_eq!(
-            normalize_host("http://gitlab.example.com"),
+            ForgeKind::GitLab.normalize_host("http://gitlab.example.com"),
             "http://gitlab.example.com"
         );
         // A host that is not the default never silently resolves
         // to it: it stays verbatim and fails loudly downstream.
-        assert_eq!(normalize_host("not-a-host"), "not-a-host");
+        assert_eq!(ForgeKind::GitLab.normalize_host("not-a-host"), "not-a-host");
     }
 
     #[test]
