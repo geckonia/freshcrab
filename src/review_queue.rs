@@ -10881,6 +10881,61 @@ where
     run_arms(http, scan, config, own_filings, queue, dry_run, arm)
 }
 
+/// Run one public review stage: the stage-entry prelude lives here
+/// and nowhere else — the readiness check, the ruleset load, the
+/// queue wrap, and the instance enumeration — so the four public
+/// stage functions are one-line delegations to their `*_with_scan`
+/// driver. A stage that is not ready returns its report's default
+/// without touching the server or the store.
+#[allow(clippy::too_many_arguments)]
+fn run_stage_entry<S>(
+    config: &Config,
+    own_filings: &[OwnFiling],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut Queue,
+    ruleset_path: &str,
+    dry_run: &DryRun,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+    now: u64,
+    stage: ReviewStage,
+    with_scan: fn(
+        &Config,
+        &[OwnFiling],
+        &dyn geectl::http::HttpClient,
+        &mut ReviewQueue,
+        &DryRun,
+        InstanceScan,
+        &Ruleset,
+        &ActionBudget,
+        Option<&str>,
+        u64,
+    ) -> Result<S, ReviewQueueError>,
+) -> Result<S, ReviewQueueError>
+where
+    S: Default,
+{
+    if !review_stage_ready(config, stage)? {
+        return Ok(S::default());
+    }
+    let ruleset = Ruleset::load(ruleset_path)?;
+    let mut queue = ReviewQueue::new(queue);
+    let scan = enumerate_instances()
+        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    with_scan(
+        config,
+        own_filings,
+        http,
+        &mut queue,
+        dry_run,
+        scan,
+        &ruleset,
+        budget,
+        freshness,
+        now,
+    )
+}
+
 /// Post triage comments (step 5, comment-only stage): records
 /// whose decided action is `comment`, on every scannable
 /// instance arm, through geectl's `PullRequestClient::comment`.
@@ -10907,24 +10962,18 @@ pub fn post_comments(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<CommentReport, ReviewQueueError> {
-    if !review_stage_ready(config, ReviewStage::Comment)? {
-        return Ok(CommentReport::default());
-    }
-    let ruleset = Ruleset::load(ruleset_path)?;
-    let mut queue = ReviewQueue::new(queue);
-    let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    post_comments_with_scan(
+    run_stage_entry(
         config,
         own_filings,
         http,
-        &mut queue,
+        queue,
+        ruleset_path,
         dry_run,
-        scan,
-        &ruleset,
         budget,
         freshness,
         now,
+        ReviewStage::Comment,
+        post_comments_with_scan,
     )
 }
 
@@ -11490,24 +11539,18 @@ pub fn request_changes(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<RequestChangesReport, ReviewQueueError> {
-    if !review_stage_ready(config, ReviewStage::RequestChanges)? {
-        return Ok(RequestChangesReport::default());
-    }
-    let ruleset = Ruleset::load(ruleset_path)?;
-    let mut queue = ReviewQueue::new(queue);
-    let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    request_changes_with_scan(
+    run_stage_entry(
         config,
         own_filings,
         http,
-        &mut queue,
+        queue,
+        ruleset_path,
         dry_run,
-        scan,
-        &ruleset,
         budget,
         freshness,
         now,
+        ReviewStage::RequestChanges,
+        request_changes_with_scan,
     )
 }
 
@@ -12009,24 +12052,18 @@ pub fn act_accept_trivial(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<AcceptReport, ReviewQueueError> {
-    if !review_stage_ready(config, ReviewStage::Accept)? {
-        return Ok(AcceptReport::default());
-    }
-    let ruleset = Ruleset::load(ruleset_path)?;
-    let mut queue = ReviewQueue::new(queue);
-    let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    act_accept_trivial_with_scan(
+    run_stage_entry(
         config,
         own_filings,
         http,
-        &mut queue,
+        queue,
+        ruleset_path,
         dry_run,
-        scan,
-        &ruleset,
         budget,
         freshness,
         now,
+        ReviewStage::Accept,
+        act_accept_trivial_with_scan,
     )
 }
 
@@ -12943,24 +12980,18 @@ pub fn act_follow_up(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<FollowUpReport, ReviewQueueError> {
-    if !review_stage_ready(config, ReviewStage::FollowUp)? {
-        return Ok(FollowUpReport::default());
-    }
-    let ruleset = Ruleset::load(ruleset_path)?;
-    let mut queue = ReviewQueue::new(queue);
-    let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    act_follow_up_with_scan(
+    run_stage_entry(
         config,
         own_filings,
         http,
-        &mut queue,
+        queue,
+        ruleset_path,
         dry_run,
-        scan,
-        &ruleset,
         budget,
         freshness,
         now,
+        ReviewStage::FollowUp,
+        act_follow_up_with_scan,
     )
 }
 
