@@ -148,7 +148,7 @@ pub enum Execution {
     /// in Completed (#279): an executor that ran no grader reports no
     /// Completed, it errors instead — so a filing built from a Completed
     /// always carries a verdict. A verdict-less filing persisted before
-    /// #279 still reaches the submitter and drops as Stale for want of
+    /// #379 still reaches the submitter and drops as Stale for want of
     /// a verdict. The gate
     /// stamps a check Pass only for an attested step, and reads every
     /// other executor-bound check Unknown — a bare Completed with no
