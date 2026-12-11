@@ -187,16 +187,28 @@ pub fn format_dispatch_by_forge(
     by_forge
         .iter()
         .map(|(key, counts)| {
-            format!(
-                "{} dispatched {} skipped {} cap-stopped {}",
-                crate::notify::strip_newlines(key),
-                counts.dispatched,
-                counts.skipped,
-                counts.cap_stopped
-            )
+            let legs = dispatch_legs(counts)
+                .iter()
+                .map(|(label, n)| format!("{label} {n}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{} {legs}", crate::notify::strip_newlines(key))
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The three dispatch legs for one forge, in the shared order:
+/// dispatched, skipped, cap-stopped. The labels and the order
+/// live here once: the status view (via `format_dispatch_by_forge`)
+/// and the budget panel both render these legs, so a new leg or
+/// a reorder lands here and reaches both surfaces.
+pub fn dispatch_legs(counts: &ForgeDispatchCounts) -> [(&'static str, usize); 3] {
+    [
+        ("dispatched", counts.dispatched),
+        ("skipped", counts.skipped),
+        ("cap-stopped", counts.cap_stopped),
+    ]
 }
 
 /// One entry's outcome in a dispatch run, for the report.
@@ -2027,6 +2039,21 @@ mod tests {
 
     fn entry(package: &str, kind: UpdateKind) -> QueueEntry {
         QueueEntry::new(package, "1.9", "2.0", "repology", &Target::Factory, kind)
+    }
+
+    #[test]
+    fn dispatch_legs_names_the_three_legs_in_order() {
+        // The shared legs, pinned once: the status view and the
+        // budget panel both render these labels in this order.
+        let legs = dispatch_legs(&ForgeDispatchCounts {
+            dispatched: 2,
+            skipped: 1,
+            cap_stopped: 3,
+        });
+        assert_eq!(
+            legs,
+            [("dispatched", 2), ("skipped", 1), ("cap-stopped", 3)]
+        );
     }
 
     #[test]

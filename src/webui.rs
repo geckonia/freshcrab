@@ -2592,13 +2592,12 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
                 escape_html(&format_cycle_time(&dispatch.at))
             ));
             for (key, counts) in &dispatch.by_forge {
-                out.push_str(&format!(
-                    "<li>{}: {} dispatched, {} skipped, {} cap-stopped</li>\n",
-                    escape_html(key),
-                    counts.dispatched,
-                    counts.skipped,
-                    counts.cap_stopped,
-                ));
+                let legs = crate::dispatcher::dispatch_legs(counts)
+                    .iter()
+                    .map(|(label, n)| format!("{n} {label}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!("<li>{}: {legs}</li>\n", escape_html(key)));
             }
             out.push_str("</ul>\n");
         }
