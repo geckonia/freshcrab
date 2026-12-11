@@ -9579,10 +9579,10 @@ fn verify_canary_action(
     match kind {
         ReviewActionKind::Comment => match source.comments(&reference) {
             Ok(comments) => {
-                if comments.iter().any(|c| {
-                    c.id.to_string() == action.id
-                        && acting.as_deref().is_some_and(|login| c.author == login)
-                }) {
+                if comments
+                    .iter()
+                    .any(|c| comment_is_ours(c, acting.as_deref(), Some(&action.id), None))
+                {
                     None
                 } else {
                     Some("comment not on server".to_string())
@@ -9595,16 +9595,10 @@ fn verify_canary_action(
             // plus the head it was pinned to (`review_action_id`):
             // no server review id is carried on a review. The
             // review must be by that reviewer on the recorded
-            // head. The body is not re-checked: the arm's own
-            // post-read verified it against the snapshot at
-            // record time, and the landing itself flips the
-            // snapshot's review state — the daemon's own review
-            // maps into it on the next refresh — so a body
-            // recomputed a run later systematically mismatches
-            // the landed one. A head without a `@` separator
+            // head. The body is not re-checked: see
+            // `review_is_ours`. A head without a `@` separator
             // means the review was recorded without a pinned
-            // head, and the head check is vacuous, like the
-            // arm's own `head_ok`.
+            // head, so the head check is vacuous.
             let (reviewer, head) = action
                 .id
                 .split_once('@')
@@ -9637,7 +9631,14 @@ fn verify_canary_action(
                 }
             }
             if fresh.reviews.iter().any(|r| {
-                r.state == OpinionState::ChangesRequested && reviewer_names(&r.reviewer, reviewer)
+                review_is_ours(
+                    r,
+                    reviewer,
+                    head,
+                    fresh.source.commit.as_deref(),
+                    fresh.status == PullRequestStatus::Open,
+                    None,
+                )
             }) {
                 None
             } else {
@@ -9743,10 +9744,10 @@ fn verify_canary_action(
             };
             match source.comments(&reference) {
                 Ok(comments) => {
-                    if !comments.iter().any(|c| {
-                        c.id.to_string() == comment_id
-                            && acting.as_deref().is_some_and(|login| c.author == login)
-                    }) {
+                    if !comments
+                        .iter()
+                        .any(|c| comment_is_ours(c, acting.as_deref(), Some(comment_id), None))
+                    {
                         return Some("comment not on server".to_string());
                     }
                 }
@@ -10267,6 +10268,56 @@ fn asked_reviewer_for(backend: PullRequestBackend, login: &str) -> String {
 /// the acting identity or the posted opinion.
 fn reviewer_names(reviewer: &str, asked: &str) -> bool {
     reviewer.split(", ").any(|part| part == asked)
+}
+
+/// True when a server comment is ours: posted by the acting
+/// identity, and matching the recorded action id or the body it
+/// would post. Either evidence suffices: the canary knows the
+/// recorded id, the arm knows the body. The id is server-unique,
+/// so id plus author is the whole proof there. The body evidence
+/// also needs the `freshcrab triage:` marker and a top-level
+/// position — a predictable body alone is not an identity, or a
+/// participant posting the deterministic body first would
+/// suppress ours — and matches by prefix: a human may append to
+/// the comment afterwards, and the full deterministic body as a
+/// prefix is still our comment. The accept arm already matched
+/// this way; the comment arm now agrees instead of re-posting a
+/// duplicate after an edit.
+fn comment_is_ours(
+    comment: &ReviewComment,
+    acting: Option<&str>,
+    id: Option<&str>,
+    body: Option<&str>,
+) -> bool {
+    acting.is_some_and(|login| comment.author == login)
+        && (id.is_some_and(|id| comment.id.to_string() == id)
+            || (comment.body.starts_with("freshcrab triage: ")
+                && comment.parent_id.is_none()
+                && comment.diff_target.is_none()
+                && body.is_some_and(|body| comment.body.starts_with(body))))
+}
+
+/// True when a server review is ours: by the reviewer the action
+/// names, in ChangesRequested state, on the pinned head when the
+/// request is still Open, and with the posted body when the caller
+/// knows it. The canary passes no body: the arm's own post-read
+/// verified it against the snapshot at record time, and the
+/// landing itself flips the snapshot's review state — the daemon's
+/// own review maps into it on the next refresh — so a body
+/// recomputed a run later systematically mismatches the landed
+/// one.
+fn review_is_ours(
+    review: &ReviewOpinion,
+    reviewer: &str,
+    expected_head: Option<&str>,
+    fresh_head: Option<&str>,
+    open: bool,
+    body: Option<&str>,
+) -> bool {
+    review.state == OpinionState::ChangesRequested
+        && reviewer_names(&review.reviewer, reviewer)
+        && (!open || expected_head.is_none_or(|head| fresh_head == Some(head)))
+        && body.is_none_or(|b| review.comment == b)
 }
 
 /// Whether the acting identity holds an outstanding asked review
@@ -10922,13 +10973,10 @@ pub fn comment_on(
         // is deferred to the next run; the record below is
         // skipped by the budget check instead.
         if !budget.canary_pending(ReviewActionKind::Comment, queue) {
-            if let Some(existing) = server_comments.iter().find(|c| {
-                c.body == body
-                    && c.body.starts_with("freshcrab triage: ")
-                    && c.parent_id.is_none()
-                    && c.diff_target.is_none()
-                    && acting.as_deref().is_some_and(|login| c.author == login)
-            }) {
+            if let Some(existing) = server_comments
+                .iter()
+                .find(|c| comment_is_ours(c, acting.as_deref(), None, Some(&body)))
+            {
                 queue.record_action(
                     instance_alias,
                     &record.reference,
@@ -11499,22 +11547,23 @@ pub fn request_changes_on(
             // construction — on Gitea the expected head IS the
             // fresh head, on OBS the binding-equality check
             // above already implies it — because no commit is carried
-            // on a review: adoption matches
-            // on (reviewer, state, body) only, and the durable
-            // id records the head the review was read at.
+            // on a review: adoption matches on (reviewer,
+            // state, body, head) through `review_is_ours`, and
+            // the durable id records the head the review was
+            // read at.
             let adopted = match &acting {
                 Some(login) => {
                     let reviewer = asked_reviewer_for(backend, login);
-                    let head_ok = match expected_head {
-                        Some(head) => fresh.source.commit.as_deref() == Some(head),
-                        None => true,
-                    };
-                    head_ok
-                        && fresh.reviews.iter().any(|r| {
-                            r.state == OpinionState::ChangesRequested
-                                && reviewer_names(&r.reviewer, &reviewer)
-                                && r.comment == body
-                        })
+                    fresh.reviews.iter().any(|r| {
+                        review_is_ours(
+                            r,
+                            &reviewer,
+                            expected_head,
+                            fresh.source.commit.as_deref(),
+                            fresh.status == PullRequestStatus::Open,
+                            Some(&body),
+                        )
+                    })
                 }
                 None => false,
             };
@@ -11669,13 +11718,17 @@ pub fn request_changes_on(
                 // mismatch escalates the record for a human.
                 match source.show(&reference) {
                     Ok(post) => {
-                        let head_ok = post.source.commit.as_deref() == expected_head;
                         let review_visible = post.reviews.iter().any(|r| {
-                            r.state == OpinionState::ChangesRequested
-                                && reviewer_names(&r.reviewer, &opinion.reviewer)
-                                && r.comment == body
+                            review_is_ours(
+                                r,
+                                &opinion.reviewer,
+                                expected_head,
+                                post.source.commit.as_deref(),
+                                post.status == PullRequestStatus::Open,
+                                Some(&body),
+                            )
                         });
-                        if post.status == PullRequestStatus::Open && head_ok && review_visible {
+                        if post.status == PullRequestStatus::Open && review_visible {
                             queue.record_action(
                                 instance_alias,
                                 &record.reference,
@@ -12462,13 +12515,10 @@ pub fn accept_trivial_on(
             // run; the record below is skipped by the budget
             // check instead.
             if !budget.canary_pending(ReviewActionKind::Accept, queue) {
-                if let Some(existing) = server_comments.iter().find(|c| {
-                    c.body.starts_with(&body)
-                        && c.body.starts_with("freshcrab triage: ")
-                        && c.parent_id.is_none()
-                        && c.diff_target.is_none()
-                        && acting.as_deref().is_some_and(|login| c.author == login)
-                }) {
+                if let Some(existing) = server_comments
+                    .iter()
+                    .find(|c| comment_is_ours(c, acting.as_deref(), None, Some(&body)))
+                {
                     queue.record_action(
                         instance_alias,
                         &record.reference,
@@ -28498,6 +28548,57 @@ mod tests {
             author: "freshcrab".to_string(),
             created: "0".to_string(),
             body,
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.skipped_adopted, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].id, "99");
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_adopts_server_comment_with_appended_text() {
+        // The comment arm agrees with the accept arm on a prefix
+        // body match: a human appending to our triage comment
+        // does not make it someone else's, so the arm adopts it
+        // instead of posting a duplicate.
+        let path = tmp_path("comment-adopt-appended");
+        let live_run = live();
+        comment_queue(&path);
+        let ruleset = shipped_ruleset();
+        let snapshot = base_snapshot();
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        let server_comment = ReviewComment {
+            id: 99,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: format!("{body}\nack, will fix"),
             parent_id: None,
             diff_target: None,
             diff_file: None,
