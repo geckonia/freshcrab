@@ -1305,7 +1305,7 @@ fn validate_priority_overrides(
                 )));
             }
         };
-        if handle.is_empty() || handle.contains(char::is_whitespace) {
+        if !valid_override_handle(handle) {
             return Err(ConfigError(format!(
                 "invalid priority_overrides entry {entry:?}: the handle must be non-empty with no whitespace"
             )));
@@ -1324,6 +1324,16 @@ fn validate_priority_overrides(
         }
     }
     Ok(entries)
+}
+
+/// The one handle rule for priority overrides: non-empty with no
+/// whitespace. The validator (`validate_priority_overrides`), the
+/// upsert matcher (`override_line_handle`), and
+/// `set_priority_override` all read it here, so a handle the matcher
+/// would accept but the validator rejects (or the reverse) cannot
+/// arise.
+pub fn valid_override_handle(handle: &str) -> bool {
+    !handle.is_empty() && !handle.contains(char::is_whitespace)
 }
 
 /// Upsert one priority override into config file text, preserving
@@ -1345,12 +1355,13 @@ fn validate_priority_overrides(
 /// stripped, split on the last colon, the trailing word a
 /// priority. Anything else — another handle (including one that
 /// has this handle as a colon-prefix), a malformed line — names
-/// no handle.
+/// no handle. The handle rule is the shared one (see
+/// `valid_override_handle`): a whitespace handle names nothing.
 fn override_line_handle(line: &str) -> Option<&str> {
     let item = strip_comment(line).trim_start().strip_prefix("- ")?;
     let item = unquote(item.trim());
     let (handle, word) = item.rsplit_once(':')?;
-    if handle.is_empty() || Priority::parse(word).is_none() {
+    if !valid_override_handle(handle) || Priority::parse(word).is_none() {
         return None;
     }
     Some(handle)
@@ -1446,6 +1457,38 @@ pub fn upsert_priority_override(text: &str, handle: &str, priority: Priority) ->
     }
     lines.insert(end, entry);
     join_config_lines(&lines)
+}
+
+/// Store one priority override in the config file at `path`: read,
+/// upsert, validate, read back, atomic write — the one sequence the
+/// CLI (`freshcrab prioritize`) and the future web handler share, so
+/// a `POST /api/priority` stores exactly what the CLI stores. The
+/// handle rule is the shared one (see `valid_override_handle`); the
+/// write is refused when the result would not validate or would not
+/// read back at the stored priority. Returns the stored priority.
+pub fn set_priority_override(
+    path: &std::path::Path,
+    handle: &str,
+    priority: Priority,
+) -> Result<Priority, ConfigError> {
+    if !valid_override_handle(handle) {
+        return Err(ConfigError(format!(
+            "invalid handle {handle:?}: must be non-empty with no whitespace"
+        )));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
+    let updated = upsert_priority_override(&text, handle, priority);
+    let config = load_config_text(&updated)
+        .map_err(|e| ConfigError(format!("prioritize would leave the config invalid: {e}")))?;
+    if config.priority_override(handle) != Some(priority) {
+        return Err(ConfigError(format!(
+            "prioritize would leave {handle} at another priority: refusing to write"
+        )));
+    }
+    crate::atomic::atomic_write(path, &updated)
+        .map_err(|e| ConfigError(format!("cannot write config file {path:?}: {e}")))?;
+    Ok(priority)
 }
 
 /// Join config lines back into file text. The output always
@@ -3497,6 +3540,60 @@ mod tests {
         assert!(load_config_text("priority_overrides:\n  - my pkg:security\n").is_err());
         // Empty list is the default.
         assert!(load_config_text("").unwrap().priority_overrides.is_empty());
+    }
+
+    #[test]
+    fn set_priority_override_stores_and_reads_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "").unwrap();
+        let stored = set_priority_override(&path, "vim", Priority::Security).unwrap();
+        assert_eq!(stored, Priority::Security);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("priority_overrides:"), "config was: {text}");
+        assert!(text.contains("vim:security"), "config was: {text}");
+        assert_eq!(
+            load_config_text(&text).unwrap().priority_override("vim"),
+            Some(Priority::Security)
+        );
+    }
+
+    #[test]
+    fn set_priority_override_refuses_a_whitespace_handle_without_touching_the_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "concurrency: 3\n").unwrap();
+        assert!(set_priority_override(&path, "my pkg", Priority::Security).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "concurrency: 3\n");
+    }
+
+    #[test]
+    fn set_priority_override_refuses_an_invalid_result_without_touching_the_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "priority_overrides:\n  - vim:urgent\n").unwrap();
+        assert!(set_priority_override(&path, "kernel", Priority::Hotfix).is_err());
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("vim:urgent"));
+    }
+
+    #[test]
+    fn set_priority_override_refuses_a_missing_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("missing.yaml");
+        assert!(set_priority_override(&path, "vim", Priority::Security).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn override_line_handle_names_nothing_for_a_whitespace_handle() {
+        // The matcher and the validator agree: a line naming a
+        // whitespace handle is not an override entry, so the upsert
+        // never replaces it in place.
+        assert_eq!(override_line_handle("  - \"foo bar:routine\""), None);
+        assert_eq!(override_line_handle("  - foo:routine"), Some("foo"));
+        assert_eq!(override_line_handle("  - obs:123:hotfix"), Some("obs:123"));
     }
 
     #[test]

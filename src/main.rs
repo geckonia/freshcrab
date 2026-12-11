@@ -1298,79 +1298,6 @@ fn print_prioritize_usage(to_stdout: bool) {
     }
 }
 
-/// Write `text` to `path` atomically: a unique tmp file in the same
-/// directory (pid + nanoseconds, created with O_EXCL), fsync, rename
-/// over the target, fsync the parent directory — the same shape as
-/// the queue and budget saves. A plain write can leave the daemon's
-/// per-cycle reload reading half a config, or lose a concurrent
-/// prioritize update; the rename makes the replacement one atomic
-/// step. Any failure removes the tmp file instead of leaving an
-/// orphan behind.
-fn write_file_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    // The tmp path is built from the target as a PathBuf, never
-    // through `display()`: a non-UTF8 target keeps its exact bytes
-    // in the tmp name instead of a lossy replacement. The base is
-    // cloned per attempt — pushing onto one buffer would grow the
-    // suffix on every retry.
-    let mut tmp = std::path::PathBuf::new();
-    let mut file = None;
-    for attempt in 0..10 {
-        tmp = path.to_path_buf();
-        tmp.as_mut_os_string()
-            .push(format!(".{pid}.{nanos}.{attempt}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(f) => {
-                file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("cannot write config file {tmp:?}: {e}")),
-        }
-    }
-    let mut file = match file {
-        Some(f) => f,
-        None => {
-            return Err(format!(
-                "cannot allocate a unique tmp config file for {path:?}"
-            ));
-        }
-    };
-    if let Err(e) = file.write_all(text.as_bytes()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write config file {tmp:?}: {e}"));
-    }
-    if let Err(e) = file.sync_all() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot fsync config file {tmp:?}: {e}"));
-    }
-    drop(file);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot replace config file {path:?}: {e}"));
-    }
-    // The rename already landed: a directory-fsync failure leaves
-    // the config written but the rename's durability unconfirmed.
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    std::fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|e| {
-            format!(
-                "cannot fsync config directory {parent:?} after replacing {path:?}: {e} (config written, durability of the rename not confirmed)"
-            )
-        })?;
-    Ok(())
-}
-
 /// The `freshcrab prioritize` subcommand: store a priority override
 /// in the config file (see `upsert_priority_override`) and validate
 /// the result, so a malformed edit fails here instead of at the
@@ -1433,37 +1360,25 @@ fn run_prioritize_cli(args: &[std::ffi::OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if handle.is_empty() || handle.contains(char::is_whitespace) {
+    if !freshcrab::config::valid_override_handle(&handle) {
         eprintln!("invalid handle {handle:?}: must be non-empty with no whitespace");
         print_prioritize_usage(false);
         return ExitCode::from(2);
     }
-    let text = match std::fs::read_to_string(&config_path) {
-        Ok(text) => text,
-        Err(e) => {
-            eprintln!("cannot read config file {config_path:?}: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let updated = freshcrab::config::upsert_priority_override(&text, &handle, priority);
-    match freshcrab::config::load_config_text(&updated) {
-        Ok(config) => {
-            if config.priority_override(&handle) != Some(priority) {
-                eprintln!("prioritize would leave {handle} at another priority: refusing to write");
-                return ExitCode::from(1);
-            }
+    // The mutation is the shared library seam
+    // (`config::set_priority_override`): read, upsert, validate,
+    // read back, atomic write — the web handler calls the same
+    // function, so the CLI cannot drift from it.
+    match freshcrab::config::set_priority_override(&config_path, &handle, priority) {
+        Ok(stored) => {
+            println!("{handle}: {}", stored.as_str());
+            ExitCode::from(0)
         }
         Err(e) => {
-            eprintln!("prioritize would leave the config invalid: {e}");
-            return ExitCode::from(1);
+            eprintln!("{e}");
+            ExitCode::from(1)
         }
     }
-    if let Err(e) = write_file_atomic(&config_path, &updated) {
-        eprintln!("cannot write config file {config_path:?}: {e}");
-        return ExitCode::from(1);
-    }
-    println!("{handle}: {}", priority.as_str());
-    ExitCode::from(0)
 }
 /// Print an enforcement report as JSON on stdout. A
 /// serialization failure is loud, never a silent empty report.
@@ -1778,70 +1693,6 @@ fn obs_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
 mod tests {
     use super::*;
 
-    fn tmp_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
-            .collect()
-    }
-
-    #[test]
-    fn write_file_atomic_roundtrip_and_replace() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("config.yaml");
-        let path = path.to_str().unwrap();
-        write_file_atomic(std::path::Path::new(path), "kill_switch: true\n").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            "kill_switch: true\n"
-        );
-        write_file_atomic(std::path::Path::new(path), "kill_switch: false\n").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            "kill_switch: false\n"
-        );
-        // No orphan tmp files left behind.
-        assert!(tmp_files(dir.path()).is_empty());
-    }
-
-    // Non-UTF8 filenames cannot exist on macOS: APFS rejects
-    // them with EILSEQ, so the roundtrip only runs where such
-    // names exist (Linux CI).
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn write_file_atomic_roundtrip_with_non_utf8_path() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir
-            .path()
-            .join(std::ffi::OsStr::from_bytes(b"config-\xff.yaml"));
-        write_file_atomic(&path, "kill_switch: true\n").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "kill_switch: true\n"
-        );
-        // No orphan tmp files left behind.
-        assert!(tmp_files(dir.path()).is_empty());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn write_file_atomic_error_names_non_utf8_path_exactly() {
-        // The tmp path is built from the target's exact bytes, so a
-        // failure names the path exactly (debug-escaped), never a
-        // lossy replacement-character rendering of it.
-        use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir
-            .path()
-            .join("nope")
-            .join(std::ffi::OsStr::from_bytes(b"config-\xff.yaml"));
-        let err = write_file_atomic(&path, "kill_switch: true\n").unwrap_err();
-        assert!(err.contains(r#"config-\xFF.yaml"#), "error was: {err}");
-    }
-
     #[test]
     #[cfg(unix)]
     fn split_prioritize_args_keeps_non_utf8_config_value() {
@@ -1860,18 +1711,6 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[0].to_str(), Some("foo"));
         assert_eq!(rest[1].to_str(), Some("security"));
-    }
-
-    #[test]
-    fn write_file_atomic_failure_leaves_no_tmp() {
-        let dir = tempfile::TempDir::new().unwrap();
-        // The target is a directory: the rename fails, and the tmp
-        // file is removed instead of orphaned.
-        let subdir = dir.path().join("subdir");
-        std::fs::create_dir(&subdir).unwrap();
-        let path = subdir.to_str().unwrap();
-        assert!(write_file_atomic(std::path::Path::new(path), "kill_switch: true\n").is_err());
-        assert!(tmp_files(dir.path()).is_empty());
     }
 
     #[test]
