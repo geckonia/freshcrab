@@ -657,7 +657,10 @@ fn fold_poll_outcomes(outcomes: &[ForgePoll]) -> OutcomeCounts {
 /// `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` serve a non-default host
 /// (host uppercased, dots and dashes to underscores). A host with
 /// no token reads unconfigured: the poll report names the gap and
-/// nothing is polled for it.
+/// nothing is polled for it. The Jira credential comes from
+/// `JIRA_USER` + `JIRA_TOKEN`, read once per cycle and passed
+/// through like the others; a half-configured pair reads as no
+/// credential.
 pub fn poll_and_ingest(
     geectl_http: &UreqClient,
     http: &dyn crate::http::HttpClient,
@@ -683,7 +686,19 @@ pub fn poll_and_ingest(
             &hosts_for(config, "gitlab"),
             &env_token,
         ),
+        jira_credentials(),
     )
+}
+
+/// The Jira Basic-auth credential (`JIRA_USER` + `JIRA_TOKEN`),
+/// when both are configured; a half-configured pair reads as no
+/// credential, so the Jira source reports NotConfigured instead
+/// of polling with a missing half.
+fn jira_credentials() -> Option<(String, String)> {
+    match (env_token("JIRA_USER"), env_token("JIRA_TOKEN")) {
+        (Some(user), Some(token)) => Some((user, token)),
+        _ => None,
+    }
 }
 
 /// The distinct normalized hosts for one forge in the config's
@@ -711,6 +726,10 @@ fn hosts_for(config: &Config, forge: &str) -> Vec<String> {
 /// `poll_and_ingest` reads them from the environment; tests call
 /// this form directly, so the covered path never depends on ambient
 /// environment.
+// The tokens are passed flat, one per forge, like the registry
+// below; the eighth parameter (the Jira credential) tips it over
+// clippy's seven-argument limit.
+#[allow(clippy::too_many_arguments)]
 fn poll_and_ingest_with_tokens(
     geectl_http: &UreqClient,
     http: &dyn crate::http::HttpClient,
@@ -719,6 +738,7 @@ fn poll_and_ingest_with_tokens(
     dry_run: &DryRun,
     github_tokens: &HostTokens,
     gitlab_tokens: &HostTokens,
+    jira_credentials: Option<(String, String)>,
 ) -> Result<PollSummary, String> {
     let scan =
         enumerate_instances().map_err(|e| format!("cannot enumerate geectl instances: {e}"))?;
@@ -784,8 +804,8 @@ fn poll_and_ingest_with_tokens(
                 .or_insert_with(|| instance.alias.clone());
         }
     }
-    // GitHub, GitLab, and Bugzilla carry no geectl instance: the
-    // label is the host the registry polls, and the alias is the
+    // GitHub, GitLab, Bugzilla, and Jira carry no geectl instance:
+    // the label is the host the registry polls, and the alias is the
     // label itself. The mapping lives once in the registry
     // (`forge_instance_label`), shared with the status view's
     // orphan check.
@@ -823,6 +843,7 @@ fn poll_and_ingest_with_tokens(
         bugzilla_api_key,
         github_tokens,
         gitlab_tokens,
+        jira_credentials,
     );
     // Bugzilla's scope is the quicksearch, not the OBS package
     // list: the list names `project/package` repositories, a
@@ -4111,6 +4132,7 @@ mod tests {
             &dry_run,
             &token_map("github.com", "tok-github"),
             &token_map("gitlab.com", "tok-gitlab"),
+            None,
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
@@ -4142,6 +4164,7 @@ mod tests {
             &dry_run,
             &token_map("github.com", "tok-github"),
             &token_map("gitlab.com", "tok-gitlab"),
+            None,
         )
         .unwrap();
         assert_eq!(summary.upserted, 2);
@@ -4170,6 +4193,7 @@ mod tests {
             &dry_run,
             &token_map("github.com", "tok-github"),
             &token_map("gitlab.com", "tok-gitlab"),
+            None,
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
@@ -4223,6 +4247,7 @@ mod tests {
             &dry_run,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 1);
@@ -4275,6 +4300,7 @@ mod tests {
             &dry_run,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         )
         .unwrap();
         assert_eq!(summary.upserted, 1);
@@ -4289,6 +4315,7 @@ mod tests {
             &dry_run,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         )
         .unwrap();
         assert_eq!(summary.marked_terminal, 1);
@@ -4321,12 +4348,105 @@ mod tests {
             &dry_run,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 0);
         assert_eq!(summary.skipped_not_configured, 2);
         assert_eq!(summary.items, 0);
         assert_eq!(summary.upserted, 0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// The Jira search URL the configured source requests, from the
+    /// one shared JQL definition: a wiring that rebuilt the shape
+    /// would request a different URL and fail here.
+    fn jira_search_url() -> String {
+        "https://example.atlassian.net/rest/api/3/search/jql?jql=%28issuetype%20%3D%20Bug%29%20AND%20project%20IN%20%28FACTORY%29%20AND%20statusCategory%20%21%3D%20Done%20AND%20assignee%20IN%20%28%22557058%3Af14b7e17-b5c0-4a14-bbae-37296b8c50a0%22%29&fields=key,summary,status,assignee,reporter,project,issuetype&maxResults=100"
+            .to_string()
+    }
+
+    /// One Jira issue in the search answer, in the shape the poll
+    /// maps: the key, an open status, the configured assignee and
+    /// project.
+    fn jira_search_body() -> String {
+        r#"{"issues": [{"key": "FACTORY-1", "fields": {"summary": "summary of FACTORY-1", "status": {"name": "Open", "statusCategory": {"key": "new"}}, "assignee": {"accountId": "557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0", "displayName": "Ann Assignee"}, "reporter": {"accountId": "reporter-id", "displayName": "Rex Porter"}, "project": {"key": "FACTORY"}, "issuetype": {"name": "Bug"}}}], "isLast": true}"#.to_string()
+    }
+
+    /// The configured Jira selection, as a config text: the base
+    /// fragment, the assignee accountIds, the project keys, and the
+    /// instance base URL.
+    fn jira_config_text() -> &'static str {
+        "forges:\n  - jira\njira_search: issuetype = Bug\njira_assignees:\n  - 557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\njira_projects:\n  - FACTORY\njira_base_url: https://example.atlassian.net\n"
+    }
+
+    /// The (`JIRA_USER`, `JIRA_TOKEN`) pair the wiring passes
+    /// through to the source.
+    fn jira_test_credentials() -> Option<(String, String)> {
+        Some(("jira@example.com".to_string(), "api-token".to_string()))
+    }
+
+    #[test]
+    fn poll_and_ingest_with_tokens_polls_jira_when_configured() {
+        // The credentials pass through to the source: the poll
+        // reads through Basic auth (never a plain GET) off the
+        // fake, and the Jira arm polls live. The item itself is
+        // skipped out of scope at ingest — its target is the
+        // project key, which names no package — until leaf 4
+        // wires the Jira scope.
+        let config = load_config_text(jira_config_text()).unwrap();
+        let http = FakeHttpClient::new().with(&jira_search_url(), &jira_search_body());
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = tmp_poll_path("jira-live");
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = live();
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            &HostTokens::new(),
+            &HostTokens::new(),
+            jira_test_credentials(),
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 1);
+        assert_eq!(summary.items, 1);
+        assert_eq!(summary.skipped_out_of_scope, 1);
+        assert_eq!(summary.upserted, 0);
+        assert!(http.gets().is_empty());
+        assert_eq!(http.authed_gets(), vec![jira_search_url()]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn poll_and_ingest_with_tokens_jira_without_credentials_is_inert() {
+        // Without the credential the Jira arm registers inert:
+        // nothing is polled, and the poll report names the gap.
+        let config = load_config_text(jira_config_text()).unwrap();
+        let http = FakeHttpClient::new();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let path = tmp_poll_path("jira-inert");
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = live();
+        let summary = poll_and_ingest_with_tokens(
+            &geectl_http,
+            &http,
+            &config,
+            &mut queue,
+            &dry_run,
+            &HostTokens::new(),
+            &HostTokens::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.polled_forges, 0);
+        assert_eq!(summary.skipped_not_configured, 1);
+        assert_eq!(summary.items, 0);
+        assert!(http.authed_gets().is_empty());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
@@ -4362,6 +4482,7 @@ mod tests {
             &dry_run,
             &token_map("github.com", "tok-rotated"),
             &HostTokens::new(),
+            None,
         )
         .unwrap_err();
         assert!(err.contains("github"), "{err}");
@@ -4397,6 +4518,7 @@ mod tests {
             &dry_run,
             &github_tokens,
             &HostTokens::new(),
+            None,
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
@@ -4444,6 +4566,7 @@ mod tests {
             &dry_run,
             &github_tokens,
             &HostTokens::new(),
+            None,
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 1);
@@ -4474,6 +4597,7 @@ mod tests {
             &dry_run,
             &github_tokens,
             &HostTokens::new(),
+            None,
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 1);

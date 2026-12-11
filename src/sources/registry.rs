@@ -51,10 +51,10 @@ use std::collections::HashSet;
 /// The (forge kind, instance label) for one `forges:` entry: the
 /// label is the host the registry polls, and the alias is the label
 /// itself for forges with no geectl instance (GitHub, GitLab,
-/// Bugzilla). `None` for a forge name this mapping does not know —
-/// the caller skips it. One mapping: the daemon's poll and the
-/// status view's orphan check both read through it, so the next
-/// forge (Jira) is added once, not in both.
+/// Bugzilla, Jira). `None` for a forge name this mapping does not
+/// know — the caller skips it. One mapping: the daemon's poll and
+/// the status view's orphan check both read through it, so a forge
+/// is added once, not in both.
 pub fn forge_instance_label(entry: &ForgeEntry) -> Option<(ForgeKind, String)> {
     match entry.forge.as_str() {
         "github" => Some((
@@ -69,6 +69,7 @@ pub fn forge_instance_label(entry: &ForgeEntry) -> Option<(ForgeKind, String)> {
             ForgeKind::Bugwarden,
             crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
         )),
+        "jira" => Some((ForgeKind::Jira, entry.instance.clone())),
         _ => None,
     }
 }
@@ -509,6 +510,12 @@ impl<'a> SourceRegistry<'a> {
 /// poll the default instance once, while two genuinely distinct
 /// instances still poll separately; the GitHub/GitLab arms dedupe
 /// the same way on (forge kind, resolved host).
+/// The Jira arm builds the live source when the selection and the
+/// credential are configured, else the inert stand-in with the
+/// reason — the same direct-source shape as GitHub and GitLab.
+// The registry takes its inputs flat, one per forge credential;
+// a bundle struct would hide which credential each arm needs.
+#[allow(clippy::too_many_arguments)]
 pub fn build_registry<'a>(
     config: &Config,
     obs: &[(&str, &'a PullRequestClient<'a>)],
@@ -517,6 +524,7 @@ pub fn build_registry<'a>(
     bugzilla_api_key: Option<String>,
     github_tokens: &HostTokens,
     gitlab_tokens: &HostTokens,
+    jira_credentials: Option<(String, String)>,
 ) -> SourceRegistry<'a> {
     let mut sources: Vec<Box<dyn ForgeSource + 'a>> = Vec::new();
     // The clients already resolved: (forge kind, client identity).
@@ -595,9 +603,19 @@ pub fn build_registry<'a>(
                     )),
                 )
             }
-            ForgeKind::Jira => {
-                sources.push(Box::new(JiraSource::with_instance(http, &entry.instance)))
-            }
+            ForgeKind::Jira => register_direct_source(
+                &mut sources,
+                &mut seen_hosts,
+                Box::new(JiraSource::new(
+                    http,
+                    &entry.instance,
+                    &config.jira_base_url,
+                    &config.jira_search,
+                    &config.jira_projects,
+                    &config.jira_assignees,
+                    jira_credentials.clone(),
+                )),
+            ),
         }
     }
     SourceRegistry { sources }
@@ -681,7 +699,8 @@ mod tests {
         assert!(labels.contains("github.example.com"));
         assert!(labels.contains("gitlab.example.com"));
         assert!(labels.contains("bugzilla.opensuse.org"));
-        assert_eq!(labels.len(), 3);
+        assert!(labels.contains("jira.example.com"));
+        assert_eq!(labels.len(), 4);
     }
 
     /// One host's token as a per-host map, for the single-host fixtures.
@@ -707,6 +726,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         assert_eq!(
             registry.forges(),
@@ -736,6 +756,112 @@ mod tests {
         }
     }
 
+    /// The Jira search URL the configured source requests, from the
+    /// one shared JQL definition: a wiring that rebuilt the shape
+    /// would request a different URL and fail here.
+    fn jira_search_url() -> String {
+        "https://example.atlassian.net/rest/api/3/search/jql?jql=%28issuetype%20%3D%20Bug%29%20AND%20project%20IN%20%28FACTORY%29%20AND%20statusCategory%20%21%3D%20Done%20AND%20assignee%20IN%20%28%22557058%3Af14b7e17-b5c0-4a14-bbae-37296b8c50a0%22%29&fields=key,summary,status,assignee,reporter,project,issuetype&maxResults=100"
+            .to_string()
+    }
+
+    /// One Jira issue in the search answer, in the shape the poll
+    /// maps: the key, an open status, the configured assignee and
+    /// project.
+    fn jira_search_body() -> String {
+        r#"{"issues": [{"key": "FACTORY-1", "fields": {"summary": "summary of FACTORY-1", "status": {"name": "Open", "statusCategory": {"key": "new"}}, "assignee": {"accountId": "557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0", "displayName": "Ann Assignee"}, "reporter": {"accountId": "reporter-id", "displayName": "Rex Porter"}, "project": {"key": "FACTORY"}, "issuetype": {"name": "Bug"}}}], "isLast": true}"#.to_string()
+    }
+
+    /// The configured Jira selection, as a config text: the base
+    /// fragment, the assignee accountIds, the project keys, and the
+    /// instance base URL.
+    fn jira_config_text() -> &'static str {
+        "forges:\n  - jira\njira_search: issuetype = Bug\njira_assignees:\n  - 557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\njira_projects:\n  - FACTORY\njira_base_url: https://example.atlassian.net\n"
+    }
+
+    /// The (`JIRA_USER`, `JIRA_TOKEN`) pair the wiring passes
+    /// through to the source.
+    fn jira_credentials() -> Option<(String, String)> {
+        Some(("jira@example.com".to_string(), "api-token".to_string()))
+    }
+
+    #[test]
+    fn registry_builds_live_jira_source_when_configured() {
+        let config = load_config_text(jira_config_text()).unwrap();
+        let http = FakeHttpClient::new().with(&jira_search_url(), &jira_search_body());
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            &HostTokens::new(),
+            &HostTokens::new(),
+            jira_credentials(),
+        );
+        assert_eq!(registry.forges(), vec![ForgeKind::Jira]);
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].handle, "jira:jira:FACTORY-1");
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::Polled {
+                count: 1,
+                truncated: false
+            }
+        ));
+    }
+
+    #[test]
+    fn registry_registers_jira_inert_when_credentials_missing() {
+        let config = load_config_text(jira_config_text()).unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            &HostTokens::new(),
+            &HostTokens::new(),
+            None,
+        );
+        assert_eq!(registry.forges(), vec![ForgeKind::Jira]);
+        let report = registry.poll_all(&PollScope::default());
+        assert!(report.items.is_empty());
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::SkippedNotConfigured { ref reason }
+            if reason == "no Jira credentials configured (JIRA_USER + JIRA_TOKEN)"
+        ));
+    }
+
+    #[test]
+    fn registry_registers_jira_inert_when_selection_missing() {
+        let config = load_config_text(
+            "forges:\n  - jira\njira_assignees:\n  - 557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\njira_projects:\n  - FACTORY\njira_base_url: https://example.atlassian.net\n",
+        )
+        .unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            &HostTokens::new(),
+            &HostTokens::new(),
+            jira_credentials(),
+        );
+        assert_eq!(registry.forges(), vec![ForgeKind::Jira]);
+        let report = registry.poll_all(&PollScope::default());
+        assert!(report.items.is_empty());
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::SkippedNotConfigured { ref reason }
+            if reason == "no jira_search configured"
+        ));
+    }
+
     #[test]
     fn registry_without_clients_registers_obs_and_gitea_inert() {
         let config = load_config_text("forges:\n  - obs\n  - gitea\n").unwrap();
@@ -748,6 +874,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
@@ -777,6 +904,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
@@ -998,6 +1126,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
@@ -1027,6 +1156,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
@@ -1104,6 +1234,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert_eq!(report.outcomes.len(), 1);
@@ -1130,6 +1261,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Obs]);
         let report = registry.poll_all(&PollScope::default());
@@ -1158,6 +1290,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Obs, ForgeKind::Obs]);
         let report = registry.poll_all(&PollScope::default());
@@ -1185,6 +1318,7 @@ mod tests {
             None,
             &token_map("github.com", "tok-secret"),
             &HostTokens::new(),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
         let report = registry.poll_all(&PollScope::default());
@@ -1218,6 +1352,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
         let report = registry.poll_all(&PollScope::default());
@@ -1247,6 +1382,7 @@ mod tests {
             None,
             &token_map("github.com", "   "),
             &HostTokens::new(),
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
@@ -1269,6 +1405,7 @@ mod tests {
             None,
             &token_map("github.com", "tok-secret"),
             &HostTokens::new(),
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
@@ -1296,6 +1433,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &token_map("gitlab.com", "tok-secret"),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitLab]);
         let report = registry.poll_all(&PollScope::default());
@@ -1324,6 +1462,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitLab]);
         let report = registry.poll_all(&PollScope::default());
@@ -1360,6 +1499,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &token_map("gitlab.example.com", "tok-secret"),
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert_eq!(report.outcomes.len(), 1);
@@ -1395,6 +1535,7 @@ mod tests {
             None,
             &token_map("github.com", "tok-secret"),
             &HostTokens::new(),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
         let report = registry.poll_all(&PollScope::default());
@@ -1446,6 +1587,7 @@ mod tests {
             None,
             &github_tokens,
             &HostTokens::new(),
+            None,
         );
         assert_eq!(
             registry.forges(),
@@ -1514,6 +1656,7 @@ mod tests {
             None,
             &github_tokens,
             &HostTokens::new(),
+            None,
         );
         assert_eq!(
             registry.forges(),
@@ -1554,6 +1697,7 @@ mod tests {
             None,
             &github_tokens,
             &HostTokens::new(),
+            None,
         );
         assert_eq!(
             registry.forges(),
@@ -1621,6 +1765,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &gitlab_tokens,
+            None,
         );
         assert_eq!(
             registry.forges(),
@@ -1668,6 +1813,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &gitlab_tokens,
+            None,
         );
         assert_eq!(
             registry.forges(),
