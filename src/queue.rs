@@ -3520,6 +3520,28 @@ impl Queue {
         Ok(())
     }
 
+    /// The shared record tail of `record_handoff_decision`'s arms:
+    /// the dry-run gate, the decision assignment, and the
+    /// `updated_at` stamp. Returns false when the dry-run gate
+    /// refuses (nothing recorded); the arms supply only their
+    /// status transition and return value.
+    fn record_handoff_tail(
+        entry: &mut QueueEntry,
+        package: &str,
+        decision: HandoffDecision,
+        dry_run: &DryRun,
+    ) -> bool {
+        if !dry_run.allow(&format!(
+            "record handoff decision for {package}: {}",
+            decision.decision
+        )) {
+            return false;
+        }
+        entry.handoff_decision = Some(decision);
+        entry.updated_at = now_iso();
+        true
+    }
+
     /// Record a human decision answering the entry's handoff
     /// unknown and unpark the entry: `escalated` → `pending`, so
     /// the next dispatch re-drives it with the brief, the handoff
@@ -3594,18 +3616,18 @@ impl Queue {
                     decision.fingerprint, expected
                 )));
             }
-            if !dry_run.allow(&format!(
-                "record handoff decision for {package}: {}",
-                decision.decision
-            )) {
-                return Ok(false);
-            }
             // The graduation streak (testing-operation leaf 5):
             // a decline breaks the consecutive run, so the streak
             // resets to zero; an approve counts only on a clean GO
             // for the held filing's tree (Q4: a GO with nits does
             // not count, it waits for the fix loop) — an approve
             // without a clean GO leaves the streak unchanged.
+            // The streak inputs are read before the tail records the
+            // decision: the replay guard compares against the previous
+            // decision, so it must see the pre-record state. The
+            // streak itself updates only after the tail allows the
+            // record — a refused decision (dry-run gate) moves
+            // nothing.
             let is_approve = decision.decision == "approve";
             let clean_go = self.entries[at]
                 .pending_filing
@@ -3623,14 +3645,15 @@ impl Queue {
                 .handoff_decision
                 .as_ref()
                 .is_some_and(|d| d.decision == "approve" && d.fingerprint == decision.fingerprint);
+            if !Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run) {
+                return Ok(false);
+            }
             let entry = &mut self.entries[at];
             if !is_approve {
                 entry.testing_graduation_streak = 0;
             } else if clean_go && !already_approved {
                 entry.testing_graduation_streak = entry.testing_graduation_streak.saturating_add(1);
             }
-            entry.handoff_decision = Some(decision);
-            entry.updated_at = now_iso();
             return Ok(false);
         }
         if self.entries[at].status != "escalated" {
@@ -3653,19 +3676,14 @@ impl Queue {
                 )));
             }
         }
-        if !dry_run.allow(&format!(
-            "record handoff decision for {package}: {}",
-            decision.decision
-        )) {
+        if !Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run) {
             return Ok(true);
         }
         let entry = &mut self.entries[at];
-        entry.handoff_decision = Some(decision);
         entry.status = "pending".to_string();
         entry.escalation_reason = None;
         entry.escalated_at = None;
         entry.lock = None;
-        entry.updated_at = now_iso();
         Ok(true)
     }
 
