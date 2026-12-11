@@ -1426,7 +1426,7 @@ fn updated_at_secs(updated_at: &str) -> u64 {
 /// unparsable timestamp matches no day filter, not even the
 /// epoch day.
 fn updated_day(updated_at: &str) -> Option<u64> {
-    updated_at.parse::<u64>().ok().map(day_start)
+    ts_secs(Some(updated_at)).map(day_start)
 }
 
 /// Whether an updater entry passes the list day/activity
