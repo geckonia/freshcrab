@@ -1483,7 +1483,7 @@ impl QueueEntry {
         let Some(decision) = self.handoff_decision.as_ref() else {
             return false;
         };
-        if decision.decision == "approve" {
+        if decision.decision.eq_ignore_ascii_case("approve") {
             return false;
         }
         let Some(fingerprint) = self.testing_review_fingerprint() else {
@@ -3220,7 +3220,8 @@ impl Queue {
             // stays — it never interacts with the replay guard.
             let fingerprint = entry.testing_review_fingerprint();
             let stale_approve = entry.handoff_decision.as_ref().is_some_and(|d| {
-                d.decision == "approve" && fingerprint.as_deref() == Some(d.fingerprint.as_str())
+                d.decision.eq_ignore_ascii_case("approve")
+                    && fingerprint.as_deref() == Some(d.fingerprint.as_str())
             });
             if stale_approve {
                 entry.handoff_decision = None;
@@ -3680,7 +3681,7 @@ impl Queue {
             // streak itself updates only after the tail allows the
             // record — a refused decision (dry-run gate) moves
             // nothing.
-            let is_approve = decision.decision == "approve";
+            let is_approve = decision.decision.eq_ignore_ascii_case("approve");
             let clean_go = self.entries[at]
                 .pending_filing
                 .as_ref()
@@ -3693,10 +3694,9 @@ impl Queue {
             // the operator re-runs the same decide. Without this,
             // replaying an approve N times would graduate a package
             // after a single run.
-            let already_approved = self.entries[at]
-                .handoff_decision
-                .as_ref()
-                .is_some_and(|d| d.decision == "approve" && d.fingerprint == decision.fingerprint);
+            let already_approved = self.entries[at].handoff_decision.as_ref().is_some_and(|d| {
+                d.decision.eq_ignore_ascii_case("approve") && d.fingerprint == decision.fingerprint
+            });
             if !Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run) {
                 return Ok(false);
             }
@@ -3857,7 +3857,7 @@ impl Queue {
                 decision.fingerprint, expected
             )));
         }
-        let is_approve = decision.decision == "approve";
+        let is_approve = decision.decision.eq_ignore_ascii_case("approve");
         if self.entries[at].testing_graduated {
             return Err(QueueError(format!("{package} is already graduated")));
         }
@@ -8519,6 +8519,141 @@ mod tests {
     }
 
     #[test]
+    fn testing_mixed_case_approve_bumps_streak() {
+        // #455: the streak is_approve in record_handoff_decision
+        // folds case like testing_review_approved — "Approve" on a
+        // clean GO bumps the streak instead of resetting it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        let tree = q
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .expect("filing present")
+            .tree
+            .clone();
+        q.record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+            .expect("verdict records");
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "Approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_replayed_mixed_case_approve_does_not_inflate_streak() {
+        // #455: the replay guard already_approved folds case — a
+        // re-run of the same approve in a different casing is the
+        // same approve, not a new streak step.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        let tree = q
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .expect("filing present")
+            .tree
+            .clone();
+        q.record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+            .expect("verdict records");
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "Approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 1);
+        for value in ["approve", "APPROVE"] {
+            q.record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, value, "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+            assert_eq!(
+                q.find("foo").unwrap().testing_graduation_streak,
+                1,
+                "{value:?} re-run must not count again"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_review_declined_ignores_case_variants_of_approve() {
+        // #455: testing_review_declined folds case like
+        // testing_review_approved — "Approve" is an approve, never
+        // a decline, so it is neither approved-and-declined nor a
+        // refusal of the tree.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        for value in ["Approve", "APPROVE"] {
+            q.record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, value, "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+            assert!(
+                !q.find("foo").unwrap().testing_review_declined(),
+                "{value:?} is an approve, not a decline"
+            );
+        }
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "rework the bump", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().testing_review_declined());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn no_go_clears_stale_mixed_case_approve() {
+        // #455: the stale-approve clear in record_ocr_verdict
+        // folds case — a stored "Approve" is cleared by a NO-GO
+        // just like a stored "approve", so a re-approve after a
+        // fresh clean GO counts instead of reading as a replay.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        let tree = q
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .expect("filing present")
+            .tree
+            .clone();
+        q.record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+            .expect("verdict records");
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "Approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 1);
+        q.record_ocr_verdict("foo", "", no_go_verdict(&tree), &tree, &live())
+            .expect("NO-GO records");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.testing_graduation_streak, 0);
+        assert!(entry.handoff_decision.is_none());
+        assert!(!entry.testing_review_approved());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn graduation_decision_does_not_inflate_streak() {
         // HIGH 1 (plusky round 1): a graduation "not yet" must not
         // disturb the replay guard — the approve it overwrote made
@@ -8822,6 +8957,51 @@ mod tests {
             "approve"
         );
         assert!(entry.testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_graduation_decision_accepts_case_variants() {
+        // #455: record_graduation_decision folds case like
+        // testing_review_approved — "Approve", "APPROVE", and any
+        // other casing of `approve` graduate too. Only the exact
+        // word (case-insensitively) graduates — "approved" is
+        // feedback, like the review rule.
+        for value in ["Approve", "APPROVE", "aPpRoVe"] {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            assert_eq!(approve_held(&mut q, go_verdict), 1);
+            let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+            let graduated = q
+                .record_graduation_decision(
+                    "foo",
+                    HandoffDecision::new(&graduation, value, "tom", None, None),
+                    None,
+                    &live(),
+                )
+                .unwrap();
+            assert!(graduated, "{value:?} should graduate");
+            let entry = q.find("foo").unwrap();
+            assert!(entry.testing_graduated);
+            assert_eq!(entry.graduation_decision.as_ref().unwrap().decision, value);
+            drop(q);
+            let _ = fs::remove_file(&path);
+        }
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
+        let graduated = q
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "approved", "tom", None, None),
+                None,
+                &live(),
+            )
+            .unwrap();
+        assert!(!graduated);
+        assert!(!q.find("foo").unwrap().testing_graduated);
         drop(q);
         let _ = fs::remove_file(&path);
     }
