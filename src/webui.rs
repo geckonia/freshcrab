@@ -12,6 +12,13 @@
 //! and no live forge section: every value is store-read, from the
 //! last poll, labelled as such on every page.
 //!
+//! Leaf 2 adds the budget panel (§2.5) and `GET /api/budget`:
+//! the money control from the daemon's in-memory observer
+//! (`Observer::snapshot`, live reservations included), the
+//! review-action caps and the daily SR cap from the queue
+//! snapshot and the config, and the last-cycle dispatch line —
+//! all rendered from one per-request panel, HTML and JSON alike.
+//!
 //! Leaf 6 is the activity view (issue #39): `GET /activity` (the
 //! server-rendered page) and `GET /api/activity` (the same stats
 //! as JSON). The stats are an aggregation over the snapshot's
@@ -53,13 +60,15 @@ use serde::Serialize;
 
 use crate::config::{load_config, Config, Priority};
 use crate::notify::submission_url;
+use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{now_unix, LastCycleDispatch, Queue, QueueEntry, UpdateKind};
 use crate::review_queue::{
-    enumerate_instances, InstanceScan, ReviewRecord, TERMINAL_RETENTION_DAYS,
+    enumerate_instances, today_action_usage, InstanceScan, ReviewActionKind, ReviewRecord,
+    TERMINAL_RETENTION_DAYS,
 };
 use crate::status::{
-    credential_sources, escalated_entries, escalated_records, format_cycle_time, held_filings,
-    in_progress_entries, in_progress_records, orphaned_records, parked_records,
+    credential_sources, escalated_entries, escalated_records, format_cycle_time, format_micros,
+    held_filings, in_progress_entries, in_progress_records, orphaned_records, parked_records,
     present_instance_names,
 };
 
@@ -129,6 +138,11 @@ pub(crate) struct QueueSnapshot {
     pub(crate) entries: Vec<QueueEntry>,
     pub(crate) reviews: Vec<ReviewRecord>,
     pub(crate) last_cycle_dispatch: Option<LastCycleDispatch>,
+    /// SRs filed today, counted by the same rule the daily SR
+    /// cap enforces (`Queue::srs_filed_today`): the snapshot
+    /// carries the count so the budget panel reads it without
+    /// re-deriving it from the entries.
+    pub(crate) srs_filed_today: usize,
     pub(crate) hygiene_watched: HashSet<String>,
     pub(crate) snapshot_at: u64,
 }
@@ -140,6 +154,7 @@ impl QueueSnapshot {
             entries: queue.entries().to_vec(),
             reviews: queue.reviews().to_vec(),
             last_cycle_dispatch: queue.last_cycle_dispatch().cloned(),
+            srs_filed_today: queue.srs_filed_today(),
             hygiene_watched: queue.hygiene_watched_packages(),
             snapshot_at: now_unix(),
         }
@@ -147,10 +162,15 @@ impl QueueSnapshot {
 }
 
 /// The state the server thread shares with the daemon: the
-/// in-memory queue behind a mutex, and the config path the thread
-/// reloads per request (last-good on a bad reload).
+/// in-memory queue and the in-memory observer behind mutexes,
+/// and the config path the thread reloads per request (last-good
+/// on a bad reload).
 pub(crate) struct UiState {
     pub(crate) queue: Arc<Mutex<Queue>>,
+    /// The daemon's observer: the budget snapshot is taken from
+    /// here per request, never from the ledger file, so the panel
+    /// shows live reservations.
+    pub(crate) observer: Arc<Mutex<Observer>>,
     pub(crate) config_path: String,
 }
 
@@ -266,6 +286,16 @@ pub(crate) fn lock_queue(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Lock the shared observer, recovering from a poisoned mutex:
+/// a cycle that panicked while holding the lock must not wedge
+/// the daemon (or the dashboard) forever — the observer it held
+/// is still readable.
+pub(crate) fn lock_observer(observer: &Mutex<Observer>) -> MutexGuard<'_, Observer> {
+    observer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Spawn the dashboard server thread, bound once at startup to
 /// `bind:port`. The thread starts from the daemon's already-loaded
 /// config (`initial`) and reloads it per request for the
@@ -328,6 +358,7 @@ fn accept_log_due(last: Option<Instant>) -> bool {
 /// panic drops that connection, never the loop.
 fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
     let mut cached: Option<Arc<QueueSnapshot>> = None;
+    let mut budget_cached: Option<Arc<BudgetTake>> = None;
     let mut config = initial;
     let mut last_accept_log: Option<Instant> = None;
     let mut config_cache = ConfigCache::default();
@@ -355,6 +386,7 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
                 &mut stream,
                 &state,
                 &mut cached,
+                &mut budget_cached,
                 &mut config,
                 &mut config_cache,
                 &mut scan_cache,
@@ -373,6 +405,7 @@ fn handle_connection(
     stream: &mut TcpStream,
     state: &UiState,
     cached: &mut Option<Arc<QueueSnapshot>>,
+    budget_cached: &mut Option<Arc<BudgetTake>>,
     config: &mut Config,
     config_cache: &mut ConfigCache,
     scan_cache: &mut ScanCache,
@@ -389,12 +422,26 @@ fn handle_connection(
             let Some(snapshot) = snapshot_for(&state.queue, cached) else {
                 respond(
                     stream,
-                    &Response::service_unavailable(request.path.starts_with("/api/")),
+                    &Response::service_unavailable(
+                        request.path.starts_with("/api/"),
+                        "no queue snapshot yet, try again after the first cycle",
+                    ),
+                );
+                return;
+            };
+            let Some(budget) = budget_take_for(&state.observer, budget_cached) else {
+                respond(
+                    stream,
+                    &Response::service_unavailable(
+                        request.path.starts_with("/api/"),
+                        "no budget snapshot yet, try again after the first cycle",
+                    ),
                 );
                 return;
             };
             config_cache.reload_if_stale(&state.config_path, config);
-            route(&request, &snapshot, config, &mut *scan_cache)
+            let panel = BudgetPanel::from_snapshots(&budget, &snapshot, config);
+            route(&request, &snapshot, &panel, config, &mut *scan_cache)
         }
         Err(ParseError::Oversized(target)) => {
             Response::payload_too_large(is_api_target(target.as_deref()))
@@ -425,6 +472,48 @@ fn snapshot_for(
             let snapshot = Arc::new(QueueSnapshot::from_queue(&poisoned.into_inner()));
             *cached = Some(Arc::clone(&snapshot));
             Some(snapshot)
+        }
+        Err(TryLockError::WouldBlock) => cached.clone(),
+    }
+}
+
+/// The observer snapshot for one request: the budget snapshot
+/// plus the degraded warning, stamped when taken — the same
+/// take/cache discipline as the queue snapshot: a fresh take
+/// when the daemon is between cycles, the last take while a
+/// cycle holds the lock, and nothing when no take exists yet
+/// (the daemon has not finished its first cycle — 503, not a
+/// stale page).
+struct BudgetTake {
+    snapshot: BudgetSnapshot,
+    degraded: Option<String>,
+    at: u64,
+}
+
+/// Take one budget snapshot from the observer: the snapshot plus
+/// the degraded warning, stamped now.
+fn take_budget(observer: &Observer) -> BudgetTake {
+    BudgetTake {
+        snapshot: observer.snapshot(),
+        degraded: observer.degraded().map(|e| e.0.clone()),
+        at: now_unix(),
+    }
+}
+
+fn budget_take_for(
+    observer: &Mutex<Observer>,
+    cached: &mut Option<Arc<BudgetTake>>,
+) -> Option<Arc<BudgetTake>> {
+    match observer.try_lock() {
+        Ok(observer) => {
+            let take = Arc::new(take_budget(&observer));
+            *cached = Some(Arc::clone(&take));
+            Some(take)
+        }
+        Err(TryLockError::Poisoned(poisoned)) => {
+            let take = Arc::new(take_budget(&poisoned.into_inner()));
+            *cached = Some(Arc::clone(&take));
+            Some(take)
         }
         Err(TryLockError::WouldBlock) => cached.clone(),
     }
@@ -785,7 +874,7 @@ impl Response {
         }
     }
 
-    fn service_unavailable(json: bool) -> Self {
+    fn service_unavailable(json: bool, message: &str) -> Self {
         Self {
             status: 503,
             reason: "Service Unavailable",
@@ -795,10 +884,9 @@ impl Response {
                 "text/plain; charset=utf-8"
             },
             body: if json {
-                "{\"error\":\"no queue snapshot yet, try again after the first cycle\"}\n"
-                    .to_string()
+                format!("{{\"error\":\"{message}\"}}\n")
             } else {
-                "no queue snapshot yet, try again after the first cycle\n".to_string()
+                format!("{message}\n")
             },
         }
     }
@@ -823,9 +911,10 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
 }
 
 /// Route one request (§2.2): `GET /` is the dashboard, `GET
-/// /api/queue` the same list as JSON, `GET /item?...` and `GET
-/// /api/item?...` one item as HTML or JSON, `GET /activity` the
-/// activity page and `GET /api/activity` the same stats as JSON.
+/// /api/queue` the same list as JSON, `GET /api/budget` the
+/// budget panel as JSON, `GET /item?...` and `GET /api/item?...`
+/// one item as HTML or JSON, `GET /activity` the activity page
+/// and `GET /api/activity` the same stats as JSON.
 /// The path is matched
 /// first: an unknown path is 404 whatever the method, a known
 /// path with anything but GET is 405. A route 404 and an item
@@ -835,6 +924,7 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
 fn route(
     request: &HttpRequest,
     snapshot: &QueueSnapshot,
+    panel: &BudgetPanel,
     config: &Config,
     scan_cache: &mut ScanCache,
 ) -> Response {
@@ -843,7 +933,7 @@ fn route(
     // path is a 404 (there is no such route), not a 405.
     if !matches!(
         request.path.as_str(),
-        "/" | "/api/queue" | "/item" | "/api/item" | "/activity" | "/api/activity"
+        "/" | "/api/queue" | "/api/budget" | "/item" | "/api/item" | "/activity" | "/api/activity"
     ) {
         return Response::not_found_route(json);
     }
@@ -866,6 +956,7 @@ fn route(
                 "text/html; charset=utf-8",
                 render_dashboard(
                     snapshot,
+                    panel,
                     config,
                     &ListQuery::from_query(&request.query),
                     present.as_ref(),
@@ -889,6 +980,10 @@ fn route(
                 serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string()),
             )
         }
+        "/api/budget" => Response::ok(
+            "application/json",
+            serde_json::to_string_pretty(&budget_json(panel)).unwrap_or_else(|_| "{}".to_string()),
+        ),
         "/activity" => {
             let now = now_unix();
             Response::ok(
@@ -1505,6 +1600,7 @@ fn forge_link_entry(entry: &QueueEntry) -> Option<String> {
 /// orphaned section says so instead of guessing.
 fn render_dashboard(
     snapshot: &QueueSnapshot,
+    panel: &BudgetPanel,
     config: &Config,
     query: &ListQuery,
     present: Option<&HashSet<String>>,
@@ -1605,12 +1701,12 @@ fn render_dashboard(
         ));
     }
     out.push_str("</p>\n");
+    out.push_str(&render_budget_panel(panel));
     out.push_str(&render_held_section(snapshot));
     out.push_str(&render_escalated_section(snapshot));
     out.push_str(&render_in_progress_section(snapshot));
     out.push_str(&render_parked_section(snapshot));
     out.push_str(&render_orphaned_section(snapshot, present));
-    out.push_str(&render_last_cycle_section(snapshot));
     out.push_str("</body></html>\n");
     out
 }
@@ -1873,24 +1969,252 @@ fn render_orphaned_section(snapshot: &QueueSnapshot, present: Option<&HashSet<St
 
 /// The last-cycle dispatch line: when the last counts-changing
 /// pass ran, with the per-forge dispatched/skipped counts.
-fn render_last_cycle_section(snapshot: &QueueSnapshot) -> String {
-    let Some(dispatch) = &snapshot.last_cycle_dispatch else {
-        return "<h2>Last cycle dispatch (store-read)</h2>\n<p>none recorded</p>\n".to_string();
-    };
-    let mut out = format!(
-        "<h2>Last cycle dispatch (store-read): {}</h2>\n<ul>\n",
-        escape_html(&format_cycle_time(&dispatch.at))
-    );
-    for (key, counts) in &dispatch.by_forge {
+/// One review-action kind's usage against its day cap, as the
+/// budget panel shows it: the counts the cap enforces
+/// (`today_action_usage`), so the panel and the cap can never
+/// disagree about "today".
+struct ActionCapRow {
+    kind: &'static str,
+    used: usize,
+    day_cap: usize,
+    cap_reached: bool,
+}
+
+/// The budget panel's data (§2.5): the money control from the
+/// observer snapshot, the review-action caps and the daily SR
+/// cap from the queue snapshot and the config, and the last-cycle
+/// dispatch from the snapshot. Built once per request and
+/// rendered as HTML and JSON from the same values, so the page
+/// and the API can never disagree. The pacing inputs come from
+/// `BudgetSnapshot.pacing` — the allowance math is never
+/// recomputed in this layer; the computed allowances are already
+/// in `daily_allowances`.
+struct BudgetPanel {
+    snapshot: BudgetSnapshot,
+    caps: [ActionCapRow; 4],
+    total_used: usize,
+    total_cap: usize,
+    total_reached: bool,
+    srs_filed_today: usize,
+    daily_sr_cap: u32,
+    last_cycle: Option<LastCycleDispatch>,
+    degraded: Option<String>,
+    snapshot_at: u64,
+}
+
+impl BudgetPanel {
+    /// Build the panel from one budget take, the queue snapshot,
+    /// and the config: the snapshot's month / today /
+    /// reservations / pacing, the caps from `today_action_usage`
+    /// against the config's per-kind and total day caps, the SR
+    /// count from the snapshot, the last-cycle dispatch from the
+    /// snapshot.
+    fn from_snapshots(take: &BudgetTake, snapshot: &QueueSnapshot, config: &Config) -> Self {
+        let usage = today_action_usage(&snapshot.reviews);
+        let kinds = [
+            (
+                ReviewActionKind::Comment,
+                config.max_comment_actions_per_day as usize,
+            ),
+            (
+                ReviewActionKind::RequestChanges,
+                config.max_request_changes_actions_per_day as usize,
+            ),
+            (
+                ReviewActionKind::FollowUp,
+                config.max_follow_up_actions_per_day as usize,
+            ),
+            (
+                ReviewActionKind::Accept,
+                config.max_accept_actions_per_day as usize,
+            ),
+        ];
+        let caps = kinds.map(|(kind, day_cap)| {
+            let used = usage.count(kind);
+            ActionCapRow {
+                kind: kind.name(),
+                used,
+                day_cap,
+                cap_reached: used >= day_cap,
+            }
+        });
+        let total_cap = config.max_review_actions_per_day as usize;
+        Self {
+            snapshot: take.snapshot.clone(),
+            caps,
+            total_used: usage.total,
+            total_cap,
+            total_reached: usage.total >= total_cap,
+            srs_filed_today: snapshot.srs_filed_today,
+            daily_sr_cap: config.daily_sr_cap,
+            last_cycle: snapshot.last_cycle_dispatch.clone(),
+            degraded: take.degraded.clone(),
+            snapshot_at: take.at,
+        }
+    }
+}
+
+/// Render the budget panel (§2.5) as HTML: the month and today
+/// lines, the pacing line, live reservations, the review-action
+/// caps with cap-reached marking, the daily SR cap, the degraded
+/// warning when the observer is degraded, and the last-cycle
+/// dispatch. The money wording mirrors `render_budget_section`
+/// in status.rs, so the dashboard and `freshcrab status` can
+/// never disagree about the numbers.
+fn render_budget_panel(panel: &BudgetPanel) -> String {
+    let snapshot = &panel.snapshot;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<h2>Budget — {}</h2>\n",
+        escape_html(&snapshot.month)
+    ));
+    let (spent_tokens, spent_micros) = snapshot.spent_month;
+    let (token_cap, money_cap) = snapshot.month_caps;
+    let cap_tokens = token_cap.map_or("unlimited".to_string(), |cap| cap.to_string());
+    let cap_money = money_cap.map_or("unlimited".to_string(), format_micros);
+    out.push_str(&format!(
+        "<p>month {spent_tokens}/{cap_tokens} tokens, {}/{cap_money}</p>\n",
+        format_micros(spent_micros)
+    ));
+    let (today_tokens, today_micros) = snapshot.spent_today;
+    let (allowance_tokens, allowance_micros) = snapshot.daily_allowances;
+    let allowance_tokens =
+        allowance_tokens.map_or("unlimited".to_string(), |allowance| allowance.to_string());
+    let allowance_money = allowance_micros.map_or("unlimited".to_string(), format_micros);
+    out.push_str(&format!(
+        "<p>today {today_tokens}/{allowance_tokens} tokens, {}/{allowance_money}</p>\n",
+        format_micros(today_micros)
+    ));
+    let (pacing_tokens, pacing_micros, days_remaining) = snapshot.pacing;
+    if pacing_tokens.is_some() || pacing_micros.is_some() {
+        let pacing_tokens =
+            pacing_tokens.map_or("unlimited".to_string(), |remaining| remaining.to_string());
+        let pacing_money = pacing_micros.map_or("unlimited".to_string(), format_micros);
+        let days = if days_remaining == 1 {
+            "1 day".to_string()
+        } else {
+            format!("{days_remaining} days")
+        };
         out.push_str(&format!(
-            "<li>{}: {} dispatched, {} skipped</li>\n",
-            escape_html(key),
-            counts.dispatched,
-            counts.skipped,
+            "<p>pacing {pacing_tokens} tokens ({pacing_money}) over {days} remaining</p>\n"
         ));
     }
-    out.push_str("</ul>\n");
+    let (reserved_tokens, reserved_micros) = snapshot.reserved;
+    if reserved_tokens == 0 && reserved_micros == 0 {
+        out.push_str("<p>live reservations: none</p>\n");
+    } else {
+        out.push_str(&format!(
+            "<p>live reservations: {reserved_tokens} tokens ({})</p>\n",
+            format_micros(reserved_micros)
+        ));
+    }
+    let mut kinds = String::new();
+    for row in &panel.caps {
+        if !kinds.is_empty() {
+            kinds.push_str(", ");
+        }
+        kinds.push_str(&format!("{} {}/{}", row.kind, row.used, row.day_cap));
+        if row.cap_reached {
+            kinds.push_str(" (cap reached)");
+        }
+    }
+    let total = format!("total {}/{}", panel.total_used, panel.total_cap);
+    let total = if panel.total_reached {
+        format!("{total} (cap reached)")
+    } else {
+        total
+    };
+    out.push_str(&format!(
+        "<p>Review action caps today: {kinds} — {total}</p>\n"
+    ));
+    let sr = format!(
+        "{} filed today / {}",
+        panel.srs_filed_today, panel.daily_sr_cap
+    );
+    let sr = if panel.srs_filed_today >= panel.daily_sr_cap as usize {
+        format!("{sr} (cap reached)")
+    } else {
+        sr
+    };
+    out.push_str(&format!("<p>Daily SR cap: {sr}</p>\n"));
+    if let Some(degraded) = &panel.degraded {
+        out.push_str(&format!(
+            "<p class=\"banner\">warning: budget ledger degraded: {}</p>\n",
+            escape_html(degraded)
+        ));
+    }
+    match &panel.last_cycle {
+        Some(dispatch) => {
+            out.push_str(&format!(
+                "<h2>Last cycle dispatch (store-read): {}</h2>\n<ul>\n",
+                escape_html(&format_cycle_time(&dispatch.at))
+            ));
+            for (key, counts) in &dispatch.by_forge {
+                out.push_str(&format!(
+                    "<li>{}: {} dispatched, {} skipped</li>\n",
+                    escape_html(key),
+                    counts.dispatched,
+                    counts.skipped,
+                ));
+            }
+            out.push_str("</ul>\n");
+        }
+        None => {
+            out.push_str("<h2>Last cycle dispatch (store-read)</h2>\n<p>none recorded</p>\n");
+        }
+    }
     out
+}
+
+/// The budget panel as JSON (`GET /api/budget`): the same values
+/// the HTML panel renders, so the API and the page can never
+/// disagree. Caps and allowances are `null` when unlimited; the
+/// warning is `null` unless the observer is degraded.
+fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
+    let snapshot = &panel.snapshot;
+    serde_json::json!({
+        "snapshot_at": panel.snapshot_at,
+        "month": snapshot.month.clone(),
+        "spent_month": {"tokens": snapshot.spent_month.0, "micros": snapshot.spent_month.1},
+        "month_caps": {"tokens": snapshot.month_caps.0, "micros": snapshot.month_caps.1},
+        "spent_today": {"tokens": snapshot.spent_today.0, "micros": snapshot.spent_today.1},
+        "daily_allowances": {"tokens": snapshot.daily_allowances.0, "micros": snapshot.daily_allowances.1},
+        "pacing": {
+            "remaining_tokens": snapshot.pacing.0,
+            "remaining_micros": snapshot.pacing.1,
+            "days_remaining": snapshot.pacing.2,
+        },
+        "reserved": {"tokens": snapshot.reserved.0, "micros": snapshot.reserved.1},
+        "review_action_caps": panel.caps.iter().map(|row| {
+            serde_json::json!({
+                "kind": row.kind,
+                "used": row.used,
+                "day_cap": row.day_cap,
+                "cap_reached": row.cap_reached,
+            })
+        }).collect::<Vec<_>>(),
+        "review_action_total": {
+            "used": panel.total_used,
+            "day_cap": panel.total_cap,
+            "cap_reached": panel.total_reached,
+        },
+        "daily_sr_cap": {
+            "filed_today": panel.srs_filed_today,
+            "cap": panel.daily_sr_cap,
+        },
+        "last_cycle": panel.last_cycle.as_ref().map(|dispatch| {
+            serde_json::json!({
+                "at": dispatch.at.clone(),
+                "by_forge": dispatch.by_forge.iter().map(|(key, counts)| {
+                    (key.clone(), serde_json::json!({
+                        "dispatched": counts.dispatched,
+                        "skipped": counts.skipped,
+                    }))
+                }).collect::<serde_json::Map<String, serde_json::Value>>(),
+            })
+        }),
+        "warning": panel.degraded.clone(),
+    })
 }
 
 /// The item page (§2.4): the key fields as a readable list, the
@@ -2882,6 +3206,7 @@ mod tests {
                 cap_stopped: 0,
             }),
             hygiene_watched: HashSet::from(["zeta".to_string()]),
+            srs_filed_today: 0,
             snapshot_at: 1_700_000_000,
         }
     }
@@ -2910,7 +3235,59 @@ mod tests {
     /// Route one request in tests, with a fresh scan cache: the
     /// production  takes the cache the server thread owns.
     fn route_test(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Response {
-        route(request, snapshot, config, &mut ScanCache::default())
+        route_test_with_budget(request, snapshot, &canned_budget(), config)
+    }
+
+    fn route_test_with_budget(
+        request: &HttpRequest,
+        snapshot: &QueueSnapshot,
+        budget: &BudgetTake,
+        config: &Config,
+    ) -> Response {
+        let panel = BudgetPanel::from_snapshots(budget, snapshot, config);
+        route(request, snapshot, &panel, config, &mut ScanCache::default())
+    }
+
+    /// A canned budget take for the handler tests: a fixed
+    /// snapshot with both caps set, so the panel tests pin
+    /// rendered values without a ledger on disk.
+    fn canned_budget() -> BudgetTake {
+        BudgetTake {
+            snapshot: BudgetSnapshot {
+                month: "2026-12".to_string(),
+                spent_month: (1_000, 2_000_000),
+                month_caps: (Some(100_000), Some(50_000_000)),
+                spent_today: (100, 200_000),
+                daily_allowances: (Some(5_000), Some(2_500_000)),
+                reserved: (0, 0),
+                pacing: (Some(99_000), Some(48_000_000), 20),
+            },
+            degraded: None,
+            at: 1_700_000_000,
+        }
+    }
+
+    fn canned_panel(snapshot: &QueueSnapshot, config: &Config) -> BudgetPanel {
+        BudgetPanel::from_snapshots(&canned_budget(), snapshot, config)
+    }
+
+    /// An observer for the socket smoke tests: dry-run, so the
+    /// ledger is in-memory only and no budget file is written
+    /// next to the temp queue.
+    fn test_observer(queue_path: &str) -> Arc<Mutex<Observer>> {
+        let settings = crate::config::ObserverSettings {
+            token_cap: None,
+            money_cap_micros: None,
+            model_prices: std::collections::BTreeMap::new(),
+            budget_file: String::new(),
+            action_unit_model: String::new(),
+            action_unit_estimate_input_tokens: 0,
+            action_unit_estimate_output_tokens: 0,
+        };
+        Arc::new(Mutex::new(
+            Observer::initialize(&settings, queue_path, &crate::dry_run::DryRun::new(true))
+                .unwrap(),
+        ))
     }
 
     #[test]
@@ -3119,6 +3496,7 @@ mod tests {
         assert_eq!(json["total"], 15);
         let html = render_dashboard(
             &snapshot,
+            &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::from_query(&parse_query("page=99")),
             Some(&HashSet::new()),
@@ -3153,7 +3531,13 @@ mod tests {
         // render the same "—" as a row with no cooldown at all.
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let html = render_dashboard(&snapshot, &config, &ListQuery::default(), None);
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            None,
+        );
         assert!(html.contains("<td>expired</td>"), "got: {html}");
     }
 
@@ -3162,7 +3546,13 @@ mod tests {
         let snapshot = canned_snapshot();
         let config = canned_config();
         let present = HashSet::from(["default".to_string()]);
-        let html = render_dashboard(&snapshot, &config, &ListQuery::default(), Some(&present));
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            Some(&present),
+        );
         assert!(html.contains("Store-read snapshot as of"), "got: {html}");
         assert!(html.contains("values reflect the last poll"), "got: {html}");
         assert!(html.contains("15 of 15 shown (page 1)"), "got: {html}");
@@ -3201,11 +3591,184 @@ mod tests {
     }
 
     #[test]
+    fn budget_panel_pins_rendered_values() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let html = render_budget_panel(&canned_panel(&snapshot, &config));
+        assert!(html.contains("<h2>Budget — 2026-12</h2>"), "got: {html}");
+        assert!(
+            html.contains("month 1000/100000 tokens, $2.00/$50.00"),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("today 100/5000 tokens, $0.20/$2.50"),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("pacing 99000 tokens ($48.00) over 20 days remaining"),
+            "got: {html}"
+        );
+        assert!(html.contains("live reservations: none"), "got: {html}");
+        let kinds = format!(
+            "comment 0/{}, request-changes 0/{}, follow-up 0/{}, accept 0/{}",
+            config.max_comment_actions_per_day,
+            config.max_request_changes_actions_per_day,
+            config.max_follow_up_actions_per_day,
+            config.max_accept_actions_per_day,
+        );
+        assert!(html.contains(&kinds), "got: {html}");
+        assert!(
+            html.contains(&format!("total 0/{}", config.max_review_actions_per_day)),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("Daily SR cap: 0 filed today / 10"),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("Last cycle dispatch (store-read)"),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("obs/default: 2 dispatched, 1 skipped"),
+            "got: {html}"
+        );
+        assert!(!html.contains("budget ledger degraded"), "got: {html}");
+    }
+
+    #[test]
+    fn budget_panel_marks_cap_reached() {
+        let mut snapshot = canned_snapshot();
+        // Two comment actions today against a day cap of two:
+        // the kind and the total both read cap reached.
+        let mut one = test_record("obs:9", "default");
+        one.action_history = vec![
+            crate::review_queue::ReviewAction {
+                action: "comment".to_string(),
+                id: "1".to_string(),
+                at: now_unix().to_string(),
+                fingerprint: String::new(),
+            },
+            crate::review_queue::ReviewAction {
+                action: "comment".to_string(),
+                id: "2".to_string(),
+                at: now_unix().to_string(),
+                fingerprint: String::new(),
+            },
+        ];
+        snapshot.reviews.push(one);
+        let mut config = canned_config();
+        config.max_comment_actions_per_day = 2;
+        config.max_review_actions_per_day = 2;
+        let html = render_budget_panel(&canned_panel(&snapshot, &config));
+        assert!(html.contains("comment 2/2 (cap reached)"), "got: {html}");
+        assert!(html.contains("total 2/2 (cap reached)"), "got: {html}");
+    }
+
+    #[test]
+    fn budget_panel_warns_when_degraded() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        budget.degraded = Some("cannot save budget ledger /tmp/budget.json: disk full".to_string());
+        let panel = BudgetPanel::from_snapshots(&budget, &snapshot, &config);
+        let html = render_budget_panel(&panel);
+        assert!(
+            html.contains(
+                "warning: budget ledger degraded: cannot save budget ledger /tmp/budget.json"
+            ),
+            "got: {html}"
+        );
+    }
+
+    #[test]
+    fn budget_panel_unlimited_reads_unlimited() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        budget.snapshot.month_caps = (None, None);
+        budget.snapshot.daily_allowances = (None, None);
+        budget.snapshot.pacing = (None, None, 20);
+        let panel = BudgetPanel::from_snapshots(&budget, &snapshot, &config);
+        let html = render_budget_panel(&panel);
+        assert!(
+            html.contains("month 1000/unlimited tokens, $2.00/unlimited"),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("today 100/unlimited tokens, $0.20/unlimited"),
+            "got: {html}"
+        );
+        assert!(!html.contains("pacing"), "got: {html}");
+    }
+
+    #[test]
+    fn api_budget_returns_the_panel_as_json() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let response = route_test(&get("/api/budget"), &snapshot, &config);
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["snapshot_at"], 1_700_000_000);
+        assert_eq!(json["month"], "2026-12");
+        assert_eq!(json["spent_month"]["tokens"], 1000);
+        assert_eq!(json["month_caps"]["tokens"], 100_000);
+        assert_eq!(json["pacing"]["remaining_tokens"], 99_000);
+        assert_eq!(json["pacing"]["days_remaining"], 20);
+        assert_eq!(json["review_action_caps"][0]["kind"], "comment");
+        assert_eq!(json["review_action_caps"][0]["used"], 0);
+        assert_eq!(json["review_action_caps"][0]["cap_reached"], false);
+        assert_eq!(json["daily_sr_cap"]["filed_today"], 0);
+        assert_eq!(json["daily_sr_cap"]["cap"], 10);
+        assert_eq!(
+            json["last_cycle"]["by_forge"]["obs/default"]["dispatched"],
+            2
+        );
+        assert!(json["warning"].is_null());
+    }
+
+    #[test]
+    fn dashboard_shows_the_budget_panel() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let response = route_test(&get("/"), &snapshot, &config);
+        assert_eq!(response.status, 200);
+        assert!(
+            response.body.contains("<h2>Budget — 2026-12</h2>"),
+            "got: {}",
+            response.body
+        );
+        assert!(
+            response
+                .body
+                .contains("pacing 99000 tokens ($48.00) over 20 days remaining"),
+            "got: {}",
+            response.body
+        );
+    }
+
+    #[test]
+    fn api_budget_refuses_a_post() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut post = get("/api/budget");
+        post.method = "POST".to_string();
+        let response = route_test(&post, &snapshot, &config);
+        assert_eq!(response.status, 405);
+    }
+
+    #[test]
     fn dashboard_shows_kill_switch_banner() {
         let snapshot = canned_snapshot();
         let mut config = canned_config();
         config.kill_switch = true;
-        let html = render_dashboard(&snapshot, &config, &ListQuery::default(), None);
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            None,
+        );
         assert!(html.contains("Kill switch is ON"), "got: {html}");
         assert!(
             html.contains("instance scan unavailable, orphaned state unknown"),
@@ -3221,6 +3784,7 @@ mod tests {
         snapshot.entries.push(evil);
         let html = render_dashboard(
             &snapshot,
+            &canned_panel(&snapshot, &canned_config()),
             &canned_config(),
             &ListQuery::default(),
             Some(&HashSet::new()),
@@ -3393,7 +3957,10 @@ mod tests {
         assert_eq!(response.status, 400);
         assert_eq!(response.content_type, "text/plain; charset=utf-8");
         assert_eq!(response.body, "bad request\n");
-        let response = Response::service_unavailable(true);
+        let response = Response::service_unavailable(
+            true,
+            "no queue snapshot yet, try again after the first cycle",
+        );
         assert_eq!(response.status, 503);
         assert_eq!(response.content_type, "application/json");
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -3401,7 +3968,10 @@ mod tests {
             json["error"],
             "no queue snapshot yet, try again after the first cycle"
         );
-        let response = Response::service_unavailable(false);
+        let response = Response::service_unavailable(
+            false,
+            "no queue snapshot yet, try again after the first cycle",
+        );
         assert_eq!(response.status, 503);
         assert_eq!(response.content_type, "text/plain; charset=utf-8");
         let response = Response::payload_too_large(true);
@@ -3710,6 +4280,7 @@ mod tests {
             .unwrap();
         let state = Arc::new(UiState {
             queue: Arc::new(Mutex::new(queue)),
+            observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
@@ -3762,6 +4333,7 @@ mod tests {
         let queue = Queue::open(path.to_str().unwrap()).unwrap();
         let state = Arc::new(UiState {
             queue: Arc::new(Mutex::new(queue)),
+            observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
         });
         let port = {
@@ -3815,6 +4387,7 @@ mod tests {
             .unwrap();
         let state = Arc::new(UiState {
             queue: Arc::new(Mutex::new(queue)),
+            observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "::1");
@@ -3855,6 +4428,7 @@ mod tests {
         let queue = Queue::open(path.to_str().unwrap()).unwrap();
         let state = Arc::new(UiState {
             queue: Arc::new(Mutex::new(queue)),
+            observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
@@ -4065,6 +4639,7 @@ mod tests {
             entries: vec![e1, e2],
             reviews: vec![a, b, c, old],
             last_cycle_dispatch: None,
+            srs_filed_today: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         }
@@ -4254,6 +4829,7 @@ mod tests {
             entries: vec![],
             reviews: vec![],
             last_cycle_dispatch: None,
+            srs_filed_today: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: 0,
         };
