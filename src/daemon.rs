@@ -209,7 +209,10 @@ pub struct IngestReport {
 /// alias and the reference (`obs:<id>`,
 /// `gitea:<owner>/<repo>#<number>`,
 /// `github:<owner>/<repo>#<number>`,
-/// `gitlab:<project-path>!<iid>`, or `bugzilla:<id>`). The handle
+/// `gitlab:<project-path>!<iid>`, or `bugzilla:<id>`), plus the
+/// handle label the item arrived under: the label resolves to the
+/// instance host (`label_to_host`), which is what the
+/// configured-alias check keys on. The handle
 /// is built by `obs_handle` / `gitea_handle` / `github_handle` /
 /// `gitlab_handle` / `bugzilla_handle` in [`crate::sources`]; this
 /// is the inverse parse. `label_to_alias` maps the handle's label
@@ -222,25 +225,33 @@ pub struct IngestReport {
 fn ingest_key(
     item: &SourceItem,
     label_to_alias: &HashMap<String, String>,
-) -> Option<(String, String)> {
+) -> Option<(String, String, String)> {
     match item.forge {
         ForgeKind::Obs => {
             let rest = item.handle.strip_prefix("obs:")?;
             let (label, id) = rest.rsplit_once(':')?;
             let alias = label_to_alias.get(label)?;
-            Some((alias.clone(), format!("obs:{id}")))
+            Some((alias.clone(), format!("obs:{id}"), label.to_string()))
         }
         ForgeKind::Gitea => {
             let rest = item.handle.strip_prefix("gitea:")?;
             let (label, repo_ref) = rest.rsplit_once(':')?;
             let alias = label_to_alias.get(label)?;
-            Some((alias.clone(), format!("gitea:{repo_ref}")))
+            Some((
+                alias.clone(),
+                format!("gitea:{repo_ref}"),
+                label.to_string(),
+            ))
         }
         ForgeKind::GitHub => {
             let rest = item.handle.strip_prefix("github:")?;
             let (label, repo_ref) = rest.rsplit_once(':')?;
             let alias = label_to_alias.get(label)?;
-            Some((alias.clone(), format!("github:{repo_ref}")))
+            Some((
+                alias.clone(),
+                format!("github:{repo_ref}"),
+                label.to_string(),
+            ))
         }
         ForgeKind::GitLab => {
             let rest = item.handle.strip_prefix("gitlab:")?;
@@ -250,13 +261,17 @@ fn ingest_key(
             if item.target.is_empty() {
                 return None;
             }
-            Some((alias.clone(), format!("gitlab:{}!{iid}", item.target)))
+            Some((
+                alias.clone(),
+                format!("gitlab:{}!{iid}", item.target),
+                label.to_string(),
+            ))
         }
         ForgeKind::Bugwarden => {
             let rest = item.handle.strip_prefix("bugzilla:")?;
             let (label, id) = rest.rsplit_once(':')?;
             let alias = label_to_alias.get(label)?;
-            Some((alias.clone(), format!("bugzilla:{id}")))
+            Some((alias.clone(), format!("bugzilla:{id}"), label.to_string()))
         }
         _ => None,
     }
@@ -329,10 +344,14 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// leaves an open-but-out-of-scope ref untouched.
 /// The ingest saves the queue, so the records survive a pipeline
 /// that fails before its own save.
+// The label maps and the configured-alias set push this one past
+// clippy's argument count.
+#[allow(clippy::too_many_arguments)]
 pub fn ingest_poll_items(
     review: &mut ReviewQueue,
     items: &[SourceItem],
     label_to_alias: &HashMap<String, String>,
+    label_to_host: &HashMap<String, String>,
     config: &Config,
     complete_polls: &[(ForgeKind, String)],
     dry_run: &DryRun,
@@ -342,6 +361,7 @@ pub fn ingest_poll_items(
         review,
         items,
         label_to_alias,
+        label_to_host,
         config,
         complete_polls,
         dry_run,
@@ -354,12 +374,16 @@ pub fn ingest_poll_items(
 /// whether a variable supplies a credential value (non-blank after
 /// trimming), so tests pin the credential reference with a canned
 /// map instead of the process environment. `configured_aliases` is
-/// the set of (forge, alias) pairs literally configured in geectl's
+/// the set of (forge, host) pairs literally configured in geectl's
 /// `[instances]` table: a `default` in it reads its `..._DEFAULT`
 /// variables in geectl, while a synthesized default never does.
-/// Keyed per forge, not per alias: two scan instances can share
-/// the alias `default` with different flags, and a bare alias set
-/// would let one forge's item read the other forge's flag.
+/// Keyed per (forge, host), not per alias: two scan instances can
+/// share the alias `default` with different flags — across forges,
+/// and on one forge at different URLs — and a bare alias set would
+/// let one instance's item read another's flag. `label_to_host`
+/// resolves the handle label to the host the item was polled from,
+/// first-wins the same way `client_for` resolves the label to its
+/// client.
 // The function takes its inputs flat; the injected variable lookup
 // and the configured-alias set push this one past clippy's
 // argument count.
@@ -368,6 +392,7 @@ fn ingest_poll_items_with_vars(
     review: &mut ReviewQueue,
     items: &[SourceItem],
     label_to_alias: &HashMap<String, String>,
+    label_to_host: &HashMap<String, String>,
     config: &Config,
     complete_polls: &[(ForgeKind, String)],
     dry_run: &DryRun,
@@ -384,7 +409,7 @@ fn ingest_poll_items_with_vars(
         // a record a complete poll did not list at all left the
         // server or the poll-level watch.
         let key = ingest_key(item, label_to_alias);
-        if let Some((instance, reference)) = &key {
+        if let Some((instance, reference, _)) = &key {
             delivered.insert((instance.clone(), reference.clone()));
         }
         // A bug carries a `product/component` target, never an OBS
@@ -404,7 +429,7 @@ fn ingest_poll_items_with_vars(
             );
             continue;
         }
-        let Some((instance, reference)) = key else {
+        let Some((instance, reference, label)) = key else {
             report.skipped_unknown += 1;
             eprintln!(
                 "ingest: cannot map {} to a review record; skipped",
@@ -430,9 +455,18 @@ fn ingest_poll_items_with_vars(
         // supplied the credentials: for a `default` alias that is
         // literally configured, geectl reads its `..._DEFAULT`
         // variables, so only then do they apply.
-        // Keyed per forge: the alias alone cannot tell the two
-        // `default` instances apart.
-        let alias_configured = configured_aliases.contains(&(item.forge, instance.clone()));
+        // Keyed per (forge, host): the alias alone cannot tell two
+        // `default` instances on one forge apart — a configured
+        // `default` at one URL and a synthesized one at another
+        // share the alias, so the flag comes from the host the
+        // handle label resolves to. `label_to_host` first-wins the
+        // same way `client_for` does, so an alias- or forge-labeled
+        // item resolves to the instance that client would serve.
+        // An unknown label counts as unconfigured: never name
+        // `..._DEFAULT` variables on a guess.
+        let alias_configured = label_to_host
+            .get(label.as_str())
+            .is_some_and(|host| configured_aliases.contains(&(item.forge, host.clone())));
         record.credential_ref =
             credential_ref_for(item.forge.as_str(), &instance, alias_configured, vars);
         // The Bugzilla status rides on the record beside the queue
@@ -715,13 +749,18 @@ fn poll_and_ingest_with_tokens(
     let mut obs_labels: Vec<(String, usize)> = Vec::new();
     let mut gitea_labels: Vec<(String, usize)> = Vec::new();
     let mut label_to_alias: HashMap<String, String> = HashMap::new();
+    let mut label_to_host: HashMap<String, String> = HashMap::new();
     for instance in &scan.instances {
+        let host = url_host(&instance.url).to_string();
         if let Some(creds) = &instance.obs_credentials {
             match ObsClient::with_base_and_credentials(geectl_http, &instance.url, creds.clone()) {
                 Ok(obs) => {
                     obs_backends.push(obs);
                     let index = obs_backends.len() - 1;
                     for label in client_labels(instance, "obs") {
+                        label_to_host
+                            .entry(label.clone())
+                            .or_insert_with(|| host.clone());
                         obs_labels.push((label, index));
                     }
                 }
@@ -737,6 +776,9 @@ fn poll_and_ingest_with_tokens(
                     gitea_backends.push(gitea);
                     let index = gitea_backends.len() - 1;
                     for label in client_labels(instance, "gitea") {
+                        label_to_host
+                            .entry(label.clone())
+                            .or_insert_with(|| host.clone());
                         gitea_labels.push((label, index));
                     }
                 }
@@ -746,9 +788,8 @@ fn poll_and_ingest_with_tokens(
                 ),
             }
         }
-        let host = url_host(&instance.url).to_string();
         label_to_alias
-            .entry(host)
+            .entry(host.clone())
             .or_insert_with(|| instance.alias.clone());
         label_to_alias
             .entry(instance.alias.clone())
@@ -772,6 +813,9 @@ fn poll_and_ingest_with_tokens(
             "bugwarden" => crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
             _ => continue,
         };
+        label_to_host
+            .entry(label.clone())
+            .or_insert_with(|| label.clone());
         label_to_alias.entry(label.clone()).or_insert(label);
     }
     let obs_clients: Vec<PullRequestClient> = obs_backends
@@ -868,26 +912,28 @@ fn poll_and_ingest_with_tokens(
         down,
         ..PollSummary::default()
     };
-    // The (forge, alias) pairs literally configured in `[instances]`,
+    // The (forge, host) pairs literally configured in `[instances]`,
     // so the ingest names a configured `default`'s `..._DEFAULT`
-    // variables instead of the plain scope. Keyed per forge, not per
-    // alias: two scan instances can share the alias `default` with
-    // different flags — the OBS default configured, the Gitea default
-    // synthesized — and a bare alias set would let a Gitea item read
-    // the OBS default's flag. An instance counts for a forge when
-    // credentials resolved for it there: that is what makes it
-    // scannable on that backend.
+    // variables instead of the plain scope. Keyed per (forge, host),
+    // not per alias: two scan instances can share the alias
+    // `default` with different flags — across forges, and on one
+    // forge at different URLs (a configured `default` at one URL
+    // and a synthesized one at another) — and a bare alias set
+    // would let one instance's item read another's flag. An
+    // instance counts for a forge when credentials resolved for it
+    // there: that is what makes it scannable on that backend.
     let configured_aliases: HashSet<(ForgeKind, String)> = scan
         .instances
         .iter()
         .filter(|instance| instance.alias_configured)
         .flat_map(|instance| {
+            let host = url_host(&instance.url).to_string();
             let mut pairs = Vec::with_capacity(2);
             if instance.obs_credentials.is_some() {
-                pairs.push((ForgeKind::Obs, instance.alias.clone()));
+                pairs.push((ForgeKind::Obs, host.clone()));
             }
             if instance.gitea_credentials.is_some() {
-                pairs.push((ForgeKind::Gitea, instance.alias.clone()));
+                pairs.push((ForgeKind::Gitea, host.clone()));
             }
             pairs
         })
@@ -897,6 +943,7 @@ fn poll_and_ingest_with_tokens(
         &mut review,
         &report.items,
         &label_to_alias,
+        &label_to_host,
         config,
         &complete_polls,
         dry_run,
@@ -1890,6 +1937,34 @@ mod tests {
         ])
     }
 
+    fn label_hosts() -> HashMap<String, String> {
+        // The production shape for `label_to_host`: a host label
+        // maps to itself, and the `obs` / `gitea` labels resolve
+        // first-wins to the default instance on that forge — the
+        // same resolution `client_for` applies.
+        HashMap::from([
+            (
+                "api.opensuse.org".to_string(),
+                "api.opensuse.org".to_string(),
+            ),
+            (
+                "src.opensuse.org".to_string(),
+                "src.opensuse.org".to_string(),
+            ),
+            ("obs".to_string(), "api.opensuse.org".to_string()),
+            ("gitea".to_string(), "src.opensuse.org".to_string()),
+            ("github.com".to_string(), "github.com".to_string()),
+            (
+                "gitlab.example.com".to_string(),
+                "gitlab.example.com".to_string(),
+            ),
+            (
+                "bugzilla.opensuse.org".to_string(),
+                "bugzilla.opensuse.org".to_string(),
+            ),
+        ])
+    }
+
     fn submission(handle: String, forge: ForgeKind) -> SourceItem {
         SourceItem {
             handle,
@@ -2069,6 +2144,7 @@ mod tests {
             &mut review,
             &items,
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2103,6 +2179,7 @@ mod tests {
             &mut review,
             &items,
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2130,6 +2207,7 @@ mod tests {
             &mut review,
             &[item],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2157,6 +2235,7 @@ mod tests {
             &mut review,
             &[item],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2182,6 +2261,7 @@ mod tests {
             &mut review,
             &[item],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2216,6 +2296,7 @@ mod tests {
             &mut review,
             &[item],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2236,6 +2317,7 @@ mod tests {
             &mut review,
             &[item],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2290,6 +2372,7 @@ mod tests {
             &mut review,
             &items,
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2315,6 +2398,7 @@ mod tests {
             &mut review,
             &[merged],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2328,6 +2412,7 @@ mod tests {
             &mut review,
             &[open],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2365,6 +2450,17 @@ mod tests {
             ),
             ("api.opensuse.org".to_string(), "default".to_string()),
         ]);
+        let hosts = HashMap::from([
+            ("ghe.example.com".to_string(), "ghe.example.com".to_string()),
+            (
+                "gitlab.example.com".to_string(),
+                "gitlab.example.com".to_string(),
+            ),
+            (
+                "api.opensuse.org".to_string(),
+                "api.opensuse.org".to_string(),
+            ),
+        ]);
         let set = [
             "GITHUB_TOKEN",
             "GITLAB_TOKEN",
@@ -2377,6 +2473,7 @@ mod tests {
             &mut review,
             &[github, gitlab, obs],
             &labels,
+            &hosts,
             &Config::default(),
             &[],
             &live(),
@@ -2419,14 +2516,19 @@ mod tests {
         let mut review = ReviewQueue::new(&mut queue);
         let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
         let labels = HashMap::from([("api.opensuse.org".to_string(), "default".to_string())]);
+        let hosts = HashMap::from([(
+            "api.opensuse.org".to_string(),
+            "api.opensuse.org".to_string(),
+        )]);
         let configured: HashSet<(ForgeKind, String)> =
-            HashSet::from([(ForgeKind::Obs, "default".to_string())]);
+            HashSet::from([(ForgeKind::Obs, "api.opensuse.org".to_string())]);
         let set = ["GEECTL_OBS_APIKEY_DEFAULT"];
         let is_set = |name: &str| set.contains(&name);
         let report = ingest_poll_items_with_vars(
             &mut review,
             &[obs],
             &labels,
+            &hosts,
             &Config::default(),
             &[],
             &live(),
@@ -2451,7 +2553,7 @@ mod tests {
         // `..._DEFAULT` variables while the synthesized Gitea
         // default never does — even though both instances share
         // the alias `default`. The ingest keys the configured
-        // flag per (forge, alias), so a Gitea item labeled
+        // flag per (forge, host), so a Gitea item labeled
         // `default` names the plain token, never the
         // `GEECTL_GITEA_TOKEN_DEFAULT` the environment happens
         // to carry.
@@ -2467,8 +2569,18 @@ mod tests {
             ("api.opensuse.org".to_string(), "default".to_string()),
             ("src.opensuse.org".to_string(), "default".to_string()),
         ]);
+        let hosts = HashMap::from([
+            (
+                "api.opensuse.org".to_string(),
+                "api.opensuse.org".to_string(),
+            ),
+            (
+                "src.opensuse.org".to_string(),
+                "src.opensuse.org".to_string(),
+            ),
+        ]);
         let configured: HashSet<(ForgeKind, String)> =
-            HashSet::from([(ForgeKind::Obs, "default".to_string())]);
+            HashSet::from([(ForgeKind::Obs, "api.opensuse.org".to_string())]);
         let set = [
             "GEECTL_OBS_APIKEY_DEFAULT",
             "GEECTL_GITEA_TOKEN_DEFAULT",
@@ -2479,6 +2591,7 @@ mod tests {
             &mut review,
             &[obs, gitea],
             &labels,
+            &hosts,
             &Config::default(),
             &[],
             &live(),
@@ -2500,6 +2613,89 @@ mod tests {
                 .unwrap()
                 .credential_ref,
             "gitea:default:GEECTL_GITEA_TOKEN"
+        );
+    }
+
+    #[test]
+    fn ingest_poll_items_with_vars_keys_configured_default_per_host() {
+        // The residual same-forge case: `[instances]` configures
+        // `default` for Gitea at one URL while the effective
+        // `gitea_url` synthesizes a second `default` at another —
+        // same forge, same alias, different flags. The ingest keys
+        // the configured flag per (forge, host), so the
+        // synthesized-host item names the plain token, never the
+        // `GEECTL_GITEA_TOKEN_DEFAULT` the environment happens to
+        // carry — while an item labeled with the bare alias
+        // resolves first-wins to the configured host, the same
+        // resolution `client_for` applies to the label.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let configured_host = submission(
+            gitea_handle("gitea.example.com", "openSUSE", "foo", 7),
+            ForgeKind::Gitea,
+        );
+        let synthesized_host = submission(
+            gitea_handle("src.opensuse.org", "openSUSE", "foo", 8),
+            ForgeKind::Gitea,
+        );
+        let alias_labeled = submission(
+            gitea_handle("gitea", "openSUSE", "foo", 9),
+            ForgeKind::Gitea,
+        );
+        let labels = HashMap::from([
+            ("gitea.example.com".to_string(), "default".to_string()),
+            ("src.opensuse.org".to_string(), "default".to_string()),
+            ("gitea".to_string(), "default".to_string()),
+        ]);
+        let hosts = HashMap::from([
+            (
+                "gitea.example.com".to_string(),
+                "gitea.example.com".to_string(),
+            ),
+            (
+                "src.opensuse.org".to_string(),
+                "src.opensuse.org".to_string(),
+            ),
+            ("gitea".to_string(), "gitea.example.com".to_string()),
+        ]);
+        let configured: HashSet<(ForgeKind, String)> =
+            HashSet::from([(ForgeKind::Gitea, "gitea.example.com".to_string())]);
+        let set = ["GEECTL_GITEA_TOKEN_DEFAULT", "GEECTL_GITEA_TOKEN"];
+        let is_set = |name: &str| set.contains(&name);
+        let report = ingest_poll_items_with_vars(
+            &mut review,
+            &[configured_host, synthesized_host, alias_labeled],
+            &labels,
+            &hosts,
+            &Config::default(),
+            &[],
+            &live(),
+            &configured,
+            &is_set,
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 3);
+        assert_eq!(
+            review
+                .record("default", "gitea:openSUSE/foo#7")
+                .unwrap()
+                .credential_ref,
+            "gitea:default:GEECTL_GITEA_TOKEN_DEFAULT"
+        );
+        assert_eq!(
+            review
+                .record("default", "gitea:openSUSE/foo#8")
+                .unwrap()
+                .credential_ref,
+            "gitea:default:GEECTL_GITEA_TOKEN"
+        );
+        assert_eq!(
+            review
+                .record("default", "gitea:openSUSE/foo#9")
+                .unwrap()
+                .credential_ref,
+            "gitea:default:GEECTL_GITEA_TOKEN_DEFAULT"
         );
     }
 
@@ -2531,6 +2727,7 @@ mod tests {
             &mut review,
             &[github, gitlab],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2545,6 +2742,7 @@ mod tests {
             &mut review,
             &[],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2586,6 +2784,7 @@ mod tests {
             &mut review,
             &[github, obs],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2597,6 +2796,7 @@ mod tests {
             &mut review,
             &[],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2617,6 +2817,7 @@ mod tests {
             &mut review,
             &[],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2650,6 +2851,7 @@ mod tests {
             &mut review,
             &[bug(bugzilla_handle("bugzilla.opensuse.org", 1234567))],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2662,6 +2864,7 @@ mod tests {
             &mut review,
             &[],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2691,6 +2894,7 @@ mod tests {
             &mut review,
             &[bug(bugzilla_handle("bugzilla.opensuse.org", 1234567))],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2702,6 +2906,7 @@ mod tests {
             &mut review,
             &[],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2731,6 +2936,7 @@ mod tests {
             &mut review,
             &[bug(bugzilla_handle("bugzilla.opensuse.org", 1234567))],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -2744,6 +2950,7 @@ mod tests {
             &mut review,
             &[bug(bugzilla_handle("bugzilla.opensuse.org", 1234567))],
             &labels(),
+            &label_hosts(),
             &config,
             &complete,
             &live(),
@@ -2780,6 +2987,7 @@ mod tests {
             &mut review,
             &[gitlab],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2798,6 +3006,7 @@ mod tests {
             &mut review,
             &[renamed],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2840,6 +3049,7 @@ mod tests {
             &mut review,
             &[github.clone()],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2856,6 +3066,7 @@ mod tests {
             &mut review,
             &[github],
             &labels(),
+            &label_hosts(),
             &config,
             &complete,
             &live(),
@@ -2911,6 +3122,7 @@ mod tests {
             &mut review,
             &[listed.clone(), ordinary.clone()],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2929,6 +3141,7 @@ mod tests {
             &mut review,
             &[listed.clone(), ordinary.clone()],
             &labels(),
+            &label_hosts(),
             &config,
             &complete,
             &live(),
@@ -2953,6 +3166,7 @@ mod tests {
             &mut review,
             &[],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -2976,6 +3190,7 @@ mod tests {
             &mut review,
             &[ordinary],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &complete,
             &live(),
@@ -3014,6 +3229,7 @@ mod tests {
             &mut review,
             &items,
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -3042,6 +3258,7 @@ mod tests {
             &mut review,
             &items,
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -3075,6 +3292,7 @@ mod tests {
             &mut review,
             &[gitlab],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -3111,6 +3329,7 @@ mod tests {
             &mut review,
             &[github.clone(), gitlab.clone()],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -3140,6 +3359,7 @@ mod tests {
             &mut review,
             &[github, gitlab],
             &labels(),
+            &label_hosts(),
             &Config::default(),
             &[],
             &live(),
@@ -3175,7 +3395,8 @@ mod tests {
             ingest_key(&github, &labels),
             Some((
                 "default".to_string(),
-                "github:geckonia/freshcrab#12".to_string()
+                "github:geckonia/freshcrab#12".to_string(),
+                "github.com".to_string()
             ))
         );
         // The GitLab reference keys on the project path while the
@@ -3187,7 +3408,11 @@ mod tests {
         gitlab.target = "group/project".to_string();
         assert_eq!(
             ingest_key(&gitlab, &labels),
-            Some(("default".to_string(), "gitlab:group/project!7".to_string()))
+            Some((
+                "default".to_string(),
+                "gitlab:group/project!7".to_string(),
+                "gitlab.example.com".to_string()
+            ))
         );
         // No path maps to no key: path-less requests would collide
         // on one reference.
@@ -3209,7 +3434,8 @@ mod tests {
             ingest_key(&item, &labels),
             Some((
                 "bugzilla.opensuse.org".to_string(),
-                "bugzilla:1234567".to_string()
+                "bugzilla:1234567".to_string(),
+                "bugzilla.opensuse.org".to_string()
             ))
         );
         // An unknown label maps to no key.
@@ -3423,6 +3649,7 @@ mod tests {
             &mut review,
             &items,
             &labels(),
+            &label_hosts(),
             &config,
             &[],
             &live(),
