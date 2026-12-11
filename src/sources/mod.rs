@@ -242,7 +242,7 @@ pub struct SourceItem {
     /// The title (request title, bug summary).
     pub title: String,
     /// The creator (OBS) / author login (Gitea) / reporter
-    /// (Bugzilla), when known.
+    /// (Bugzilla) / reporter accountId (Jira), when known.
     pub author: String,
     /// What the item is.
     pub kind: ItemKind,
