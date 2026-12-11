@@ -1127,7 +1127,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
 
     let forges = validate_forges(require_list(map, "forges")?)?;
     let github_repos_by_host = validate_github_repos_by_host(map, &forges)?;
-    let jira_search = validate_jira_search(require_string(map, "jira_search")?);
+    let jira_search = validate_jira_search(require_string(map, "jira_search")?)?;
     let jira_assignees = validate_jira_assignees(require_list(map, "jira_assignees")?)?;
     let jira_projects = validate_jira_projects(require_list(map, "jira_projects")?)?;
     let jira_base_url = validate_jira_base_url(require_string(map, "jira_base_url")?)?;
@@ -1886,9 +1886,59 @@ pub(crate) fn build_jira_jql(base: &str, projects: &[String], assignees: &[Strin
 /// fragment, trimmed. A whitespace-only base is empty, not
 /// configured — the poll gates on `is_empty()`, so a blank base
 /// must not count as one. Trimming is safe: JQL ignores
-/// surrounding whitespace.
-fn validate_jira_search(raw: String) -> String {
-    raw.trim().to_string()
+/// surrounding whitespace. The builder wraps the base in parens,
+/// so an unbalanced paren would break out of that containment and
+/// widen the query (`X) OR (Y` turns the appended clauses into one
+/// arm of the `OR`): parens must balance outside string literals,
+/// and a string literal must close. The scan is quote-aware — a
+/// paren inside `'...'` or `"..."` is literal, and a backslash
+/// escapes the next character — so a fragment like
+/// `summary ~ "foo ("` still loads.
+fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    let mut depth: i32 = 0;
+    let mut string: Option<char> = None;
+    let mut escaped = false;
+    for c in trimmed.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match string {
+            Some(q) => {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    string = None;
+                }
+            }
+            None => match c {
+                '\\' => escaped = true,
+                '\'' | '"' => string = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(ConfigError(format!(
+                            "invalid jira_search {raw:?}: unbalanced ')' in the base JQL fragment — the builder wraps the base in parens, so an unbalanced paren breaks out of that containment"
+                        )));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    if let Some(q) = string {
+        return Err(ConfigError(format!(
+            "invalid jira_search {raw:?}: unterminated {q} string in the base JQL fragment"
+        )));
+    }
+    if depth != 0 {
+        return Err(ConfigError(format!(
+            "invalid jira_search {raw:?}: unbalanced '(' in the base JQL fragment — the builder wraps the base in parens, so an unbalanced paren breaks out of that containment"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Validate the `jira_assignees` value at config load: every entry
@@ -2838,6 +2888,28 @@ mod tests {
         assert_eq!(cfg.jira_search, "");
         let cfg = load_config_text("jira_search: ' issuetype = Bug '\n").unwrap();
         assert_eq!(cfg.jira_search, "issuetype = Bug");
+    }
+
+    #[test]
+    fn jira_search_rejects_unbalanced_parens() {
+        // The builder wraps the base in parens: an unbalanced
+        // paren would break out of that containment and widen the
+        // query (X) OR (Y turns the appended clauses into one arm
+        // of the OR), so it fails at load.
+        assert!(load_config_text("jira_search: 'X) OR (Y'\n").is_err());
+        assert!(load_config_text("jira_search: '(issuetype = Bug'\n").is_err());
+        assert!(load_config_text("jira_search: 'issuetype = Bug)'\n").is_err());
+        assert!(load_config_text("jira_search: '((a = 1)'\n").is_err());
+        // Balanced parens stay fine, including inside a string
+        // literal, where they are literal, not structure.
+        let cfg = load_config_text("jira_search: '(a = 1) OR (b = 2)'\n").unwrap();
+        assert_eq!(cfg.jira_search, "(a = 1) OR (b = 2)");
+        let cfg = load_config_text("jira_search: 'summary ~ \"foo (\"'\n").unwrap();
+        assert_eq!(cfg.jira_search, "summary ~ \"foo (\"");
+        // An unterminated string literal fails at load too: the
+        // built JQL would not parse at Jira.
+        assert!(load_config_text("jira_search: 'summary ~ \"foo'\n").is_err());
+        assert!(load_config_text("jira_search: \"summary ~ 'foo\"\n").is_err());
     }
 
     #[test]
