@@ -291,6 +291,15 @@ fn forge_web_base(
     if instance.is_empty() || instance == "default" {
         return Some(cloud_web_base.to_string());
     }
+    // The label is a host, never a path: a `/` or a `\` in it
+    // would build a base with a path, linking under a host the
+    // label only pretends to name — `is_http_base` splits the
+    // authority on `/` and never rejects either separator (a `\`
+    // is a path separator too: WHATWG treats it as `/` in an
+    // https URL). A port in the label still links.
+    if instance.contains('/') || instance.contains('\\') {
+        return None;
+    }
     let base = format!("https://{instance}");
     if !is_http_base(&base) {
         return None;
@@ -1324,6 +1333,36 @@ mod tests {
         assert_eq!(
             submission_url("github:owner/repo/extra#12", "github.com", ""),
             None
+        );
+    }
+
+    #[test]
+    fn submission_url_path_bearing_label_links_nothing() {
+        // The label is a host, never a path: a `/` in it would
+        // build a base under a path the label only pretends to
+        // name (issue #422), and a scheme in it is not a bare
+        // host either. A port in the label still links.
+        assert_eq!(
+            submission_url("github:acme/widgets#7", "ghe.example.com/evil", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("github:acme/widgets#7", "https://ghe.example.com", ""),
+            None
+        );
+        // A backslash is a path separator too (WHATWG treats it
+        // as `/` in an https URL), so it links nothing as well.
+        assert_eq!(
+            submission_url("github:acme/widgets#7", "ghe.example.com\\evil", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("gitlab:group/project!3", "gl.example.com/evil", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("github:acme/widgets#7", "ghe.example.com:8443", ""),
+            Some("https://ghe.example.com:8443/acme/widgets/pull/7".to_string())
         );
     }
 
