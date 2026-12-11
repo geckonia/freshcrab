@@ -178,16 +178,67 @@ pub(crate) struct UiState {
     pub(crate) config_path: String,
 }
 
-/// The per-request config reload cache: the mtime of the config
-/// file at the last load, and the last reload failure. A reload
+/// The shared reload discipline for the per-request caches: the
+/// mtime at the last good load and the last load failure. A reload
 /// runs only when the file changed since the last load; a
 /// missing/unreadable file has no mtime and reloads on every
 /// request, with the failure logged once per distinct error
-/// instead of once per request. Last-good on failure, as before.
+/// instead of once per request. The gate is the mechanics only:
+/// what a cache serves on failure is its own policy.
 #[derive(Default)]
-struct ConfigCache {
+struct ReloadGate {
     mtime: Option<SystemTime>,
     last_error: Option<String>,
+}
+
+impl ReloadGate {
+    /// True when `current` is a different mtime from the last good
+    /// load, or when either side has no mtime to compare: without
+    /// a mtime the file cannot be proven unchanged, so the caller
+    /// reloads.
+    fn stale(&self, current: Option<SystemTime>) -> bool {
+        match (current, self.mtime) {
+            (Some(current), Some(last)) => current != last,
+            _ => true,
+        }
+    }
+
+    /// True when `current` matches the mtime of the last good
+    /// load exactly, including both missing: a successful load
+    /// with no mtime (a missing config file, the default config)
+    /// caches like any other unchanged file. The scan cache uses
+    /// this; `stale` treats unknown as changed, which is right
+    /// for the config failure path but would rescan a
+    /// missing-config scan on every request.
+    fn unchanged(&self, current: Option<SystemTime>) -> bool {
+        self.mtime == current
+    }
+
+    /// Record a good load at `mtime`: the gate stops reloading
+    /// until the file changes, and forgets the last failure.
+    fn note_success(&mut self, mtime: Option<SystemTime>) {
+        self.mtime = mtime;
+        self.last_error = None;
+    }
+
+    /// Record a failed load; true when this failure has not been
+    /// logged yet (the caller logs it), false when the same
+    /// failure was already logged.
+    fn note_failure(&mut self, message: &str) -> bool {
+        if self.last_error.as_deref() == Some(message) {
+            return false;
+        }
+        self.last_error = Some(message.to_string());
+        true
+    }
+}
+
+/// The per-request config reload cache: a reload gate plus the
+/// last-good policy — a failed reload keeps serving the
+/// last-good config.
+#[derive(Default)]
+struct ConfigCache {
+    gate: ReloadGate,
 }
 
 impl ConfigCache {
@@ -197,33 +248,30 @@ impl ConfigCache {
         let mtime = std::fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .ok();
-        if !mtime_changed(self.mtime, mtime) {
+        if !self.gate.stale(mtime) {
             return;
         }
         match load_config(path) {
             Ok(reloaded) => {
                 *config = reloaded;
-                self.mtime = mtime;
-                self.last_error = None;
+                self.gate.note_success(mtime);
             }
             Err(e) => {
                 let message = e.to_string();
-                if self.last_error.as_deref() != Some(message.as_str()) {
+                if self.gate.note_failure(&message) {
                     eprintln!("freshcrab-ui: config reload failed: {message}, keeping last good");
-                    self.last_error = Some(message);
                 }
             }
         }
     }
 }
 
-/// The per-request instance-scan cache: the geectl config mtime
-/// at the last scan, the last scan, and the last scan failure.
-/// The scan runs only when the geectl config file changed since
-/// the last scan; the mtime is compared by equality, so a missing
-/// config file (no mtime, default config) caches like any other
-/// unchanged file, while a file appearing later still rescans.
-/// Last-good on failure, as before: a failed rescan keeps serving
+/// The per-request instance-scan cache: a reload gate plus the
+/// last scan. The scan runs only when the geectl config file
+/// changed since the last scan; the mtime is compared by equality,
+/// so a missing config file (no mtime, default config) caches like
+/// any other unchanged file, while a file appearing later still
+/// rescans. Last-good on failure: a failed rescan keeps serving
 /// the last scan and rescans on the next request, with the failure
 /// logged once per distinct error instead of once per request,
 /// and a request before any good scan renders the warning.
@@ -232,9 +280,8 @@ impl ConfigCache {
 /// cache keys on.
 #[derive(Default)]
 struct ScanCache {
-    mtime: Option<SystemTime>,
+    gate: ReloadGate,
     scan: Option<Arc<InstanceScan>>,
-    last_error: Option<String>,
 }
 
 impl ScanCache {
@@ -251,40 +298,28 @@ impl ScanCache {
     /// The scan for a given geectl config mtime, so tests pin the
     /// caching without touching the real config file.
     fn current_with(&mut self, mtime: Option<SystemTime>) -> Option<Arc<InstanceScan>> {
-        // Equality, not mtime_changed: a missing config file has
-        // no mtime, and a successful scan with mtime None (the
+        // Equality, not stale: a missing config file has no
+        // mtime, and a successful scan with mtime None (the
         // default config) caches like any other unchanged file.
-        // mtime_changed treats unknown as changed, which is right
-        // for the ConfigCache failure path but would rescan here
-        // on every request.
-        if self.scan.is_some() && self.mtime == mtime {
+        // stale treats unknown as changed, which is right for the
+        // ConfigCache failure path but would rescan here on every
+        // request.
+        if self.scan.is_some() && self.gate.unchanged(mtime) {
             return self.scan.clone();
         }
         match enumerate_instances() {
             Ok(scan) => {
-                self.mtime = mtime;
+                self.gate.note_success(mtime);
                 self.scan = Some(Arc::new(scan));
-                self.last_error = None;
             }
             Err(e) => {
                 let message = e.to_string();
-                if self.last_error.as_deref() != Some(message.as_str()) {
+                if self.gate.note_failure(&message) {
                     eprintln!("freshcrab-ui: instance scan failed: {message}");
-                    self.last_error = Some(message);
                 }
             }
         }
         self.scan.clone()
-    }
-}
-
-/// True when `current` is a different mtime from `last`, or when
-/// either side has no mtime to compare: without a mtime the file
-/// cannot be proven unchanged, so the caller reloads.
-fn mtime_changed(last: Option<SystemTime>, current: Option<SystemTime>) -> bool {
-    match (current, last) {
-        (Some(current), Some(last)) => current != last,
-        _ => true,
     }
 }
 
@@ -4694,14 +4729,35 @@ mod tests {
     }
 
     #[test]
-    fn mtime_changed_needs_a_new_mtime() {
+    fn reload_gate_is_stale_only_on_a_new_mtime() {
         let t0 = SystemTime::UNIX_EPOCH;
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        assert!(!mtime_changed(Some(t0), Some(t0)));
-        assert!(mtime_changed(Some(t0), Some(t1)));
-        assert!(mtime_changed(Some(t0), None));
-        assert!(mtime_changed(None, Some(t0)));
-        assert!(mtime_changed(None, None));
+        let mut gate = ReloadGate::default();
+        assert!(gate.stale(Some(t0)));
+        assert!(gate.stale(None));
+        gate.note_success(Some(t0));
+        assert!(!gate.stale(Some(t0)));
+        assert!(gate.stale(Some(t1)));
+        assert!(gate.stale(None));
+    }
+
+    #[test]
+    fn reload_gate_unchanged_matches_a_missing_mtime() {
+        let mut gate = ReloadGate::default();
+        assert!(gate.unchanged(None));
+        gate.note_success(Some(SystemTime::UNIX_EPOCH));
+        assert!(!gate.unchanged(None));
+        assert!(gate.unchanged(Some(SystemTime::UNIX_EPOCH)));
+    }
+
+    #[test]
+    fn reload_gate_logs_a_failure_once_per_distinct_error() {
+        let mut gate = ReloadGate::default();
+        assert!(gate.note_failure("boom"));
+        assert!(!gate.note_failure("boom"));
+        assert!(gate.note_failure("other"));
+        gate.note_success(Some(SystemTime::UNIX_EPOCH));
+        assert!(gate.note_failure("boom"));
     }
 
     #[test]
@@ -4720,7 +4776,7 @@ mod tests {
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
         assert_eq!(config.ui_port, 9001);
         assert_eq!(
-            cache.mtime,
+            cache.gate.mtime,
             std::fs::metadata(&path).unwrap().modified().ok()
         );
         // A changed file reloads; a missing file keeps last-good.
@@ -4735,7 +4791,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
         assert_eq!(config.ui_port, 9002);
-        assert!(cache.last_error.is_some());
+        assert!(cache.gate.last_error.is_some());
         let _ = std::fs::remove_file(&path);
     }
 
