@@ -1314,7 +1314,7 @@ fn run_prioritize_cli(args: &[std::ffi::OsString]) -> ExitCode {
             match args.get(i) {
                 Some(path) => config_path = std::path::PathBuf::from(path),
                 None => {
-                    eprintln!("--config needs a path");
+                    eprintln!("error: --config needs a path");
                     print_prioritize_usage(false);
                     return ExitCode::from(2);
                 }
@@ -1330,7 +1330,7 @@ fn run_prioritize_cli(args: &[std::ffi::OsString]) -> ExitCode {
         i += 1;
     }
     if positional.len() != 2 {
-        eprintln!("prioritize needs exactly a handle and a priority");
+        eprintln!("error: prioritize needs exactly a handle and a priority");
         print_prioritize_usage(false);
         return ExitCode::from(2);
     }
@@ -1339,7 +1339,7 @@ fn run_prioritize_cli(args: &[std::ffi::OsString]) -> ExitCode {
     // error names the value instead of guessing at it.
     let Some(handle) = positional[0].to_str() else {
         eprintln!(
-            "invalid handle {:?}: must be UTF-8 with no whitespace",
+            "error: invalid handle {:?}: must be UTF-8 with no whitespace",
             positional[0]
         );
         print_prioritize_usage(false);
@@ -1353,7 +1353,7 @@ fn run_prioritize_cli(args: &[std::ffi::OsString]) -> ExitCode {
         Some(priority) => priority,
         None => {
             eprintln!(
-                "invalid priority {:?} (expected security, hotfix, or routine)",
+                "error: invalid priority {:?} (expected security, hotfix, or routine)",
                 positional[1]
             );
             print_prioritize_usage(false);
@@ -1361,7 +1361,7 @@ fn run_prioritize_cli(args: &[std::ffi::OsString]) -> ExitCode {
         }
     };
     if !freshcrab::config::valid_override_handle(&handle) {
-        eprintln!("invalid handle {handle:?}: must be non-empty with no whitespace");
+        eprintln!("error: invalid handle {handle:?}: must be non-empty with no whitespace");
         print_prioritize_usage(false);
         return ExitCode::from(2);
     }

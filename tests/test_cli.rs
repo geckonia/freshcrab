@@ -494,6 +494,39 @@ fn prioritize_existing_config_stores_the_override() {
 }
 
 #[test]
+fn prioritize_usage_errors_carry_the_error_prefix() {
+    // The hand-rolled prioritize parser predates the clap CLI:
+    // its usage errors print with the same `error: ` prefix clap
+    // puts on argument errors, so the error line reads as an
+    // error instead of running into the usage block bare.
+    let out = freshcrab()
+        .args(["prioritize"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("error: prioritize needs exactly a handle and a priority"),
+        "stderr was: {stderr}"
+    );
+    let out = freshcrab()
+        .args(["prioritize", "foo", "bogus"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("error: invalid priority \"bogus\""),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
 fn status_ignores_missing_config() {
     // Status is live and read-only: it runs before the config
     // load, so a missing config file must not block the view.
