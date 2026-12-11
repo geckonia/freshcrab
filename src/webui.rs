@@ -2101,6 +2101,11 @@ struct BudgetPanel {
     total_reached: bool,
     srs_filed_today: usize,
     daily_sr_cap: u32,
+    /// Whether the daily SR cap is reached: computed once in
+    /// `from_snapshots`, so the HTML panel and the JSON API read
+    /// the same bool (page/API invariant, no re-computed inline
+    /// comparison).
+    daily_sr_cap_reached: bool,
     last_cycle: Option<LastCycleDispatch>,
     degraded: Option<String>,
     config_warning: Option<String>,
@@ -2158,6 +2163,7 @@ impl BudgetPanel {
             total_reached: usage.total >= total_cap,
             srs_filed_today: snapshot.srs_filed_today,
             daily_sr_cap: config.daily_sr_cap,
+            daily_sr_cap_reached: snapshot.srs_filed_today >= config.daily_sr_cap as usize,
             last_cycle: snapshot.last_cycle_dispatch.clone(),
             degraded: take.degraded.clone(),
             config_warning: StatusData::config_warning_for(config_error),
@@ -2243,7 +2249,7 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
         "{} filed today / {}",
         panel.srs_filed_today, panel.daily_sr_cap
     );
-    let sr = if panel.srs_filed_today >= panel.daily_sr_cap as usize {
+    let sr = if panel.daily_sr_cap_reached {
         format!("{sr} (cap reached)")
     } else {
         sr
@@ -2320,6 +2326,7 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
         "daily_sr_cap": {
             "filed_today": panel.srs_filed_today,
             "cap": panel.daily_sr_cap,
+            "cap_reached": panel.daily_sr_cap_reached,
         },
         "last_cycle": panel.last_cycle.as_ref().map(|dispatch| {
             serde_json::json!({
@@ -3840,6 +3847,27 @@ mod tests {
     }
 
     #[test]
+    fn budget_panel_marks_daily_sr_cap_reached() {
+        let mut snapshot = canned_snapshot();
+        snapshot.srs_filed_today = 10;
+        let config = canned_config();
+        assert_eq!(config.daily_sr_cap, 10);
+        let panel = canned_panel(&snapshot, &config);
+        assert!(panel.daily_sr_cap_reached);
+        let html = render_budget_panel(&panel);
+        assert!(
+            html.contains("Daily SR cap: 10 filed today / 10 (cap reached)"),
+            "got: {html}"
+        );
+        let response = route_test(&get("/api/budget"), &snapshot, &config);
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["daily_sr_cap"]["filed_today"], 10);
+        assert_eq!(json["daily_sr_cap"]["cap"], 10);
+        assert_eq!(json["daily_sr_cap"]["cap_reached"], true);
+    }
+
+    #[test]
     fn budget_panel_shows_cap_stopped() {
         let mut snapshot = canned_snapshot();
         let config = canned_config();
@@ -3965,6 +3993,7 @@ mod tests {
         assert_eq!(json["review_action_caps"][0]["cap_reached"], false);
         assert_eq!(json["daily_sr_cap"]["filed_today"], 0);
         assert_eq!(json["daily_sr_cap"]["cap"], 10);
+        assert_eq!(json["daily_sr_cap"]["cap_reached"], false);
         assert_eq!(
             json["last_cycle"]["by_forge"]["obs/default"]["dispatched"],
             2
