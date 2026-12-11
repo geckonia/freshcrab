@@ -811,6 +811,8 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
                 | "hygiene_projects"
                 | "forges"
                 | "bugzilla_assignees"
+                | "jira_assignees"
+                | "jira_projects"
                 | "github_repos"
                 | "priority_overrides"
                 | "observer"
@@ -829,10 +831,13 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
 /// only fails fast without a `/`. Lists whose entries legitimately
 /// contain a colon (`forges:`, `hygiene_projects:`,
 /// `priority_overrides:`, `prices:`) never trip this.
+/// `jira_projects:` entries are `[A-Z][A-Z0-9]+` keys, so a `:` there
+/// is a typo too. `jira_assignees:` stays out — accountIds contain
+/// a colon (`557058:<uuid>`), so a `:` there is legitimate.
 fn list_item_colon_is_typo(key: &str, item: &str) -> bool {
     if !matches!(
         key,
-        "packages" | "exclusions" | "bugzilla_assignees" | "targets"
+        "packages" | "exclusions" | "bugzilla_assignees" | "targets" | "jira_projects"
     ) {
         return false;
     }
@@ -3664,6 +3669,11 @@ mod tests {
         assert!(load_config_text("planner: null\n").is_err());
         assert!(load_config_text("observer:\n  prices: null\n").is_err());
         assert!(load_config_text("targets: null\n").is_err());
+        // The Jira list keys are covered too: an explicit null
+        // must fail, not fall through to a silent empty.
+        assert!(load_config_text("jira_assignees: null\n").is_err());
+        assert!(load_config_text("jira_projects: null\n").is_err());
+        assert!(load_config_text("jira_projects: ~\n").is_err());
         let cfg = load_config_text("packages:\n").unwrap();
         assert!(cfg.packages.is_empty());
         let cfg = load_config_text("observer:\n").unwrap();
@@ -3930,6 +3940,18 @@ mod tests {
         assert!(err.to_string().contains("line 2"), "got: {err}");
         let err = load_config_text("bugzilla_assignees:\n  - alice:foo@example.com\n").unwrap_err();
         assert!(err.to_string().contains("line 2"), "got: {err}");
+        // A Jira project key cannot contain a colon, so a `:` in a
+        // jira_projects item is the same mistyped mapping.
+        // The pre-pass names it, not the project-key validator
+        // below: without the guard the load still fails, but with
+        // the key-shape message instead of the line-numbered typo.
+        let err = load_config_text("jira_projects:\n  - FACTORY:FOO\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "got: {err}");
+        assert!(err.to_string().contains("is not a mapping"), "got: {err}");
+        // An accountId legitimately contains a colon, so
+        // jira_assignees stays out of the guard.
+        let cfg = load_config_text("jira_assignees:\n  - 557058:f14b7e17\n").unwrap();
+        assert_eq!(cfg.jira_assignees, vec!["557058:f14b7e17".to_string()]);
         // A quoted item is literal: it passes the pre-pass and loads.
         let cfg = load_config_text("packages:\n  - \"foo:bar\"\n").unwrap();
         assert_eq!(cfg.packages, vec!["foo:bar".to_string()]);
