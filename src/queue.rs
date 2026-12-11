@@ -4076,9 +4076,25 @@ pub fn unreadable_wait(until: Option<&str>) -> bool {
 }
 
 fn filed_on_day(ts: &str, day: u64) -> bool {
-    ts.parse::<u64>()
-        .map(|t| day_of_epoch(t) == day)
-        .unwrap_or(true)
+    ts.parse::<u64>().map_or(true, |t| is_on_day(t, day))
+}
+
+/// True when the epoch-seconds timestamp `ts` falls on UTC day `day`
+/// (a day number from `day_of_epoch`): the one day-window primitive
+/// every "today" read derives from, so a window change lands once.
+/// The observer keeps civil dates for its month/day keys; the window
+/// predicate itself is shared.
+pub fn is_on_day(ts: u64, day: u64) -> bool {
+    day_of_epoch(ts) == day
+}
+
+/// True when the stored epoch-seconds timestamp `at` falls in the
+/// UTC day containing `now`. An unparsable timestamp counts as
+/// today's: a corrupt value must not escape the cap (fail-closed),
+/// the same rule `filed_on_day` applies to SR filings.
+pub fn is_today(at: &str, now: u64) -> bool {
+    at.parse::<u64>()
+        .map_or(true, |ts| is_on_day(ts, day_of_epoch(now)))
 }
 
 /// The UTC day number for an epoch-seconds timestamp (seconds / 86400).

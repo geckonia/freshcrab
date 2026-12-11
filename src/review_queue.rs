@@ -261,8 +261,8 @@ use crate::forward::ForwardDecision;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
 use crate::queue::{
-    now_unix, unreadable_wait, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
-    Queue, QueueEntry, ReclaimReport, UpdateKind,
+    is_today, now_unix, unreadable_wait, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord,
+    ItemLock, Queue, QueueEntry, ReclaimReport, UpdateKind,
 };
 use crate::sources::ForgeKind;
 use crate::target::Target;
@@ -8979,10 +8979,10 @@ impl ReviewActionKind {
 /// Today's landed review actions, per kind, read from the
 /// records' `action_history`: the same count `can_spend`
 /// enforces against, so the status view and the budget can never
-/// disagree about "today". The UTC day starts at
-/// `now - (now % 86_400)`; an unparsable timestamp counts as
-/// today's, so the cap fails closed, like the retention rule
-/// keeps unparsable `updated_at`.
+/// disagree about "today". The UTC day is the one `is_today`
+/// reads; an unparsable timestamp counts as today's, so the cap
+/// fails closed, like the retention rule keeps unparsable
+/// `updated_at`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TodayActionUsage {
     /// All landed actions today, every kind.
@@ -9007,12 +9007,11 @@ impl TodayActionUsage {
 /// `can_spend` counted it before this helper existed.
 pub fn today_action_usage(records: &[ReviewRecord]) -> TodayActionUsage {
     let now = now_unix();
-    let day_start = now - (now % 86_400);
     let mut usage = TodayActionUsage::default();
     for action in records
         .iter()
         .flat_map(|r| r.action_history.iter())
-        .filter(|a| a.at.parse::<u64>().map_or(true, |ts| ts >= day_start))
+        .filter(|a| is_today(&a.at, now))
     {
         usage.total += 1;
         for kind in [
@@ -9096,12 +9095,10 @@ impl ActionBudget {
         queue: &'a ReviewQueue,
     ) -> Vec<(usize, usize, &'a ReviewRecord, &'a ReviewAction)> {
         let now = now_unix();
-        let day_start = now - (now % 86_400);
         let mut actions = Vec::new();
         for (position, record) in queue.entries().iter().enumerate() {
             for (index, action) in record.action_history.iter().enumerate() {
-                let at = action.at.parse::<u64>().ok();
-                if at.is_none_or(|ts| ts >= day_start) {
+                if is_today(&action.at, now) {
                     actions.push((position, index, record, action));
                 }
             }
