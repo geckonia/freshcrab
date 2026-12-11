@@ -3881,17 +3881,35 @@ impl Queue {
             .and_then(|e| e.source_states.get(source).copied())
     }
 
-    /// Record a bounded-wait state for `package` (issue #40). Errors
-    /// when there is no entry for the package. In dry-run, logs the
-    /// would-do and changes nothing. Re-recording the same verdict
-    /// keeps the original `recorded_at`: the window start is the
-    /// first recheck that saw this verdict, so the STUCK window in
-    /// `judge_build` can elapse across rechecks instead of
-    /// restarting on every one. A changed verdict starts a new
-    /// window from its own `recorded_at`.
+    /// Record a bounded-wait state for `package` (issue #40), on
+    /// the entry with no instance (see `set_wait_state_for`).
+    /// Errors when there is no entry for the package. In dry-run,
+    /// logs the would-do and changes nothing.
     pub fn set_wait_state(
         &mut self,
         package: &str,
+        state: WaitState,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.set_wait_state_for(package, "", state, dry_run)
+    }
+
+    /// Record a bounded-wait state on the entry for the (package,
+    /// instance) pair. Matches strictly (see
+    /// `QueueEntry::matches_identity`): a wait recorded for one
+    /// instance never lands on another instance's entry for the
+    /// same package. Errors when there is no entry for the pair.
+    /// In dry-run, logs the would-do and changes nothing.
+    /// Re-recording the same verdict keeps the original
+    /// `recorded_at`: the window start is the first recheck that
+    /// saw this verdict, so the STUCK window in `judge_build` can
+    /// elapse across rechecks instead of restarting on every one.
+    /// A changed verdict starts a new window from its own
+    /// `recorded_at`.
+    pub fn set_wait_state_for(
+        &mut self,
+        package: &str,
+        instance: &str,
         state: WaitState,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
@@ -3904,8 +3922,8 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         let mut state = state;
         if let Some(existing) = &entry.wait {
             if existing.verdict == state.verdict {
@@ -9842,6 +9860,72 @@ mod tests {
         let wait = q.find("foo").unwrap().wait.as_ref().unwrap();
         assert_eq!(wait.recorded_at, 1700);
         assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn set_wait_state_for_matches_strict_identity() {
+        // Two Hotfix entries for the same package on different
+        // instances coexist (see `add_second_instance_hotfix_coexists`);
+        // a wait recorded for one must never land on the other.
+        // (A Routine entry and a Hotfix entry for the same package
+        // collide by design, so the two-entry setup is Hotfix-only.)
+        use crate::waits::{BuildWaitVerdict, WaitState};
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            hotfix_entry("foo", "github:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        q.add(
+            hotfix_entry("foo", "gitlab:example"),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        let state = WaitState {
+            verdict: BuildWaitVerdict::Pending,
+            next_check_at: 1600,
+            reason: "build in flight".to_string(),
+            recorded_at: 1000,
+        };
+        // Record on the second entry: the package-only first
+        // match would have landed it on the first.
+        q.set_wait_state_for("foo", "gitlab:example", state, &live())
+            .unwrap();
+        let github = q
+            .entries()
+            .iter()
+            .find(|e| e.package == "foo" && e.instance == "github:example")
+            .unwrap();
+        assert!(github.wait.is_none());
+        let gitlab = q
+            .entries()
+            .iter()
+            .find(|e| e.package == "foo" && e.instance == "gitlab:example")
+            .unwrap();
+        assert!(gitlab.wait.is_some());
+        // And the strict setter refuses an unknown instance
+        // instead of landing the wait on the first entry for the
+        // package.
+        assert!(q
+            .set_wait_state_for(
+                "foo",
+                "other",
+                WaitState {
+                    verdict: BuildWaitVerdict::Pending,
+                    next_check_at: 1600,
+                    reason: "build in flight".to_string(),
+                    recorded_at: 1000,
+                },
+                &live(),
+            )
+            .is_err());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

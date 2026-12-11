@@ -1405,7 +1405,12 @@ impl<'a> Dispatcher<'a> {
                         reason: reason.clone(),
                         recorded_at: entry_now,
                     };
-                    if let Err(e) = queue.set_wait_state(&entry.package, state, self.dry_run) {
+                    if let Err(e) = queue.set_wait_state_for(
+                        &entry.package,
+                        &entry.instance,
+                        state,
+                        self.dry_run,
+                    ) {
                         eprintln!(
                             "bounded wait: cannot record wait state for {}: {e}",
                             entry.package
