@@ -2103,13 +2103,16 @@ fn retain_recent_grace_seeds(seeds: &mut Vec<String>) {
 /// until ..., tier)" line per seed, and the seed list is the
 /// structured copy of the same proof. Records written before
 /// `grace_seeds` existed carry the proof only here; the load
-/// backfill restores it from these lines. A line that does not
-/// match the shape is skipped, never misread.
+/// backfill restores it from these lines. A line must match the
+/// full shape — `FP, until <deadline>, <tier>)` — to count: a
+/// truncated line is skipped, never misread.
 fn grace_fingerprints_from_audit(audit_log: &[String]) -> impl Iterator<Item = &str> {
     audit_log.iter().filter_map(|line| {
         let rest = line.split_once("grace started (")?.1;
-        let (fingerprint, _) = rest.split_once(", until ")?;
-        if fingerprint.is_empty() {
+        let (fingerprint, tail) = rest.split_once(", until ")?;
+        let (deadline, tier) = tail.split_once(", ")?;
+        if fingerprint.is_empty() || deadline.is_empty() || tier.is_empty() || !tier.ends_with(')')
+        {
             None
         } else {
             Some(fingerprint)
@@ -2179,13 +2182,28 @@ pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRec
             // restore it into the structured list on load, so a
             // still-Open superseded accept verifies instead of
             // pausing "grace not seeded" until the next re-seed.
-            // Idempotent: only missing fingerprints are added, and
-            // the list is capped the same way `set_grace` caps it.
+            // Merge in audit (chronological) order, then truncate:
+            // appending missing fingerprints at the tail inverted
+            // the order ([new.., old..]) and, past the cap, rotated
+            // the window every load — each load re-appended
+            // already-evicted old fingerprints and drained the head
+            // until it evicted the fingerprint the Accept canary
+            // needs (plusky CR on #460). Audit-ordered merge is a
+            // no-op on the second load. Hand-added seeds the audit
+            // does not name go last, so a truncate can never evict
+            // proof that cannot be re-derived from the audit.
+            let mut merged: Vec<String> = Vec::new();
             for fingerprint in grace_fingerprints_from_audit(&record.audit_log) {
-                if !record.grace_seeds.iter().any(|seed| seed == fingerprint) {
-                    record.grace_seeds.push(fingerprint.to_string());
+                if !merged.iter().any(|seed| seed == fingerprint) {
+                    merged.push(fingerprint.to_string());
                 }
             }
+            for seed in &record.grace_seeds {
+                if !merged.iter().any(|fingerprint| fingerprint == seed) {
+                    merged.push(seed.clone());
+                }
+            }
+            record.grace_seeds = merged;
             retain_recent_grace_seeds(&mut record.grace_seeds);
             Some(record)
         })
@@ -27337,7 +27355,9 @@ mod tests {
         // audit trail, so load repair restores it into the
         // structured list. Lines that do not match the seed shape
         // are skipped, and a seed already present is not
-        // duplicated.
+        // duplicated. The merge is in audit (chronological) order:
+        // an older audit fingerprint restores ahead of a newer
+        // stored seed, never behind it.
         let mut record =
             ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
         record.action = Some("accept-trivial".to_string());
@@ -27352,7 +27372,7 @@ mod tests {
         assert_eq!(repaired.len(), 1);
         assert_eq!(
             repaired[0].grace_seeds,
-            vec!["fp-new".to_string(), "fp-old".to_string()]
+            vec!["fp-old".to_string(), "fp-new".to_string()]
         );
     }
 
@@ -27373,6 +27393,55 @@ mod tests {
         assert_eq!(repaired[0].grace_seeds.len(), MAX_GRACE_SEEDS);
         assert_eq!(repaired[0].grace_seeds[0], "fp-08");
         assert_eq!(repaired[0].grace_seeds[MAX_GRACE_SEEDS - 1], "fp-39");
+    }
+
+    #[test]
+    fn repair_backfill_is_stable_across_loads() {
+        // The rotation bug (plusky CR on #460): the old backfill
+        // appended missing audit fingerprints at the tail, so past
+        // the cap each load re-appended already-evicted old
+        // fingerprints and drained the head, rotating the window
+        // ([08..39] -> [16..39,00..07] -> ...) until it evicted
+        // the fingerprint the Accept canary needs. Merging in
+        // audit order heals a rotated list on the next load and is
+        // a no-op on the load after that.
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        record.action = Some("accept-trivial".to_string());
+        record.audit_log = (0..40)
+            .map(|i| {
+                format!("2026-01-01T00:00:00Z: grace started (fp-{i:02}, until 606800, package)")
+            })
+            .collect();
+        record.grace_seeds = (16..40)
+            .map(|i| format!("fp-{i:02}"))
+            .chain((0..8).map(|i| format!("fp-{i:02}")))
+            .collect();
+        let repaired = repair_review_records(vec![record]);
+        let expected: Vec<String> = (8..40).map(|i| format!("fp-{i:02}")).collect();
+        assert_eq!(repaired[0].grace_seeds, expected);
+        let repaired_again = repair_review_records(repaired);
+        assert_eq!(repaired_again[0].grace_seeds, expected);
+    }
+
+    #[test]
+    fn repair_backfill_skips_truncated_audit_lines() {
+        // A seed line cut short (truncated audit) must be skipped,
+        // never misread: only the full `FP, until <deadline>,
+        // <tier>)` shape counts.
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        record.action = Some("accept-trivial".to_string());
+        record.audit_log = vec![
+            "2026-01-01T00:00:00Z: grace started (fp-good, until 606800, package)".to_string(),
+            "2026-01-02T00:00:00Z: grace started (fp-cut-deadline, until 6068".to_string(),
+            "2026-01-03T00:00:00Z: grace started (fp-cut-tier, until 606800, pack".to_string(),
+            "2026-01-04T00:00:00Z: grace started (fp-trailing, until 606800, package) extra"
+                .to_string(),
+            "2026-01-05T00:00:00Z: grace started (fp-no-deadline, until , package)".to_string(),
+        ];
+        let repaired = repair_review_records(vec![record]);
+        assert_eq!(repaired[0].grace_seeds, vec!["fp-good".to_string()]);
     }
 
     #[test]
