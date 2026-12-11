@@ -923,6 +923,27 @@ impl Response {
         }
     }
 
+    /// One JSON error body, built with `serde_json`: a message
+    /// carrying a quote or a backslash can never break the shape
+    /// (see `service_unavailable`, the #450 escape fix). Every
+    /// named error builds its JSON body here, never a hand-written
+    /// literal.
+    fn json_error_body(message: &str) -> String {
+        serde_json::to_string(&serde_json::json!({ "error": message }))
+            .expect("error value holds only a string, so serialization cannot fail")
+    }
+
+    /// One JSON success response: the value pretty-serialized, or
+    /// `{}` when serialization fails. Every `/api/*` success arm
+    /// answers through here, so the serialize-or-`{}` tail lives
+    /// in one place.
+    fn json(value: &impl Serialize) -> Self {
+        Self::ok(
+            "application/json",
+            serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()),
+        )
+    }
+
     /// One error constructor. The error shape follows the path,
     /// like `not_found` and `method_not_allowed`: `/api/*` errors
     /// are JSON, page errors are HTML or text. `json` selects the
@@ -957,7 +978,7 @@ impl Response {
             400,
             "Bad Request",
             json,
-            "{\"error\":\"bad request\"}",
+            &Self::json_error_body("bad request"),
             "bad request",
         )
     }
@@ -970,7 +991,7 @@ impl Response {
             400,
             "Bad Request",
             json,
-            "{\"error\":\"ambiguous item\"}",
+            &Self::json_error_body("ambiguous item"),
             "ambiguous item",
         )
     }
@@ -980,7 +1001,7 @@ impl Response {
             404,
             "Not Found",
             json,
-            "{\"error\":\"no such item\"}",
+            &Self::json_error_body("no such item"),
             "<!DOCTYPE html><html><body><h1>404 no such item</h1><p><a href=\"/\">back to the queue</a></p></body></html>",
         )
     }
@@ -993,7 +1014,7 @@ impl Response {
             404,
             "Not Found",
             json,
-            "{\"error\":\"no such route\"}",
+            &Self::json_error_body("no such route"),
             "<!DOCTYPE html><html><body><h1>404 no such route</h1><p><a href=\"/\">back to the queue</a></p></body></html>",
         )
     }
@@ -1003,7 +1024,7 @@ impl Response {
             405,
             "Method Not Allowed",
             json,
-            "{\"error\":\"method not allowed, use GET\"}",
+            &Self::json_error_body("method not allowed, use GET"),
             "method not allowed, use GET",
         )
     }
@@ -1063,15 +1084,19 @@ impl Response {
             413,
             "Payload Too Large",
             json,
-            "{\"error\":\"request too large\"}",
+            &Self::json_error_body("request too large"),
             "request too large",
         )
     }
 
     fn service_unavailable(json: bool, message: &str) -> Self {
-        let json_body = serde_json::to_string(&serde_json::json!({ "error": message }))
-            .expect("error value holds only a string, so serialization cannot fail");
-        Self::error(503, "Service Unavailable", json, &json_body, message)
+        Self::error(
+            503,
+            "Service Unavailable",
+            json,
+            &Self::json_error_body(message),
+            message,
+        )
     }
 
     fn render(&self) -> String {
@@ -1365,15 +1390,9 @@ fn route(
                 "page": page,
                 "rows": page_rows,
             });
-            Response::ok(
-                "application/json",
-                serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string()),
-            )
+            Response::json(&body)
         }
-        "/api/budget" => Response::ok(
-            "application/json",
-            serde_json::to_string_pretty(&budget_json(panel)).unwrap_or_else(|_| "{}".to_string()),
-        ),
+        "/api/budget" => Response::json(&budget_json(panel)),
         "/activity" => {
             let now = now_unix();
             Response::ok(
@@ -1385,11 +1404,7 @@ fn route(
             let now = now_unix();
             let query = ActivityQuery::from_query(&request.query);
             let (from, to) = resolve_activity_range(&query, now);
-            Response::ok(
-                "application/json",
-                serde_json::to_string_pretty(&activity_stats(snapshot, from, to, now))
-                    .unwrap_or_else(|_| "{}".to_string()),
-            )
+            Response::json(&activity_stats(snapshot, from, to, now))
         }
         "/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(item)) => Response::ok(
@@ -1401,22 +1416,14 @@ fn route(
             Err(ItemLookupError::BadRequest) => Response::bad_request(false),
         },
         "/api/item" => match item_from_query(snapshot, &request.query) {
-            Ok(Some(Item::Updater(entry))) => Response::ok(
-                "application/json",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "kind": "updater",
-                    "item": entry,
-                }))
-                .unwrap_or_else(|_| "{}".to_string()),
-            ),
-            Ok(Some(Item::Reviewer(record))) => Response::ok(
-                "application/json",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "kind": "review",
-                    "item": record,
-                }))
-                .unwrap_or_else(|_| "{}".to_string()),
-            ),
+            Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
+                "kind": "updater",
+                "item": entry,
+            })),
+            Ok(Some(Item::Reviewer(record))) => Response::json(&serde_json::json!({
+                "kind": "review",
+                "item": record,
+            })),
             Ok(None) => Response::not_found(true),
             Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(true),
             Err(ItemLookupError::BadRequest) => Response::bad_request(true),
@@ -3889,6 +3896,46 @@ mod tests {
         let taken = take_cached(&mutex, &mut cached, |v| v.to_string()).unwrap();
         assert_eq!(&*taken, "2");
         assert!(cached.is_some());
+    }
+
+    #[test]
+    fn json_error_body_escapes_the_message() {
+        // The shared error-body home, pinned on a hostile
+        // message: a quote and a backslash in the message must
+        // round-trip through JSON, never break the shape — the
+        // #450 escape fix, now owned by every error constructor.
+        let body = Response::json_error_body("bad \"quoted\" \\ request");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["error"], "bad \"quoted\" \\ request");
+    }
+
+    #[test]
+    fn json_error_constructors_share_the_body() {
+        // Every named error builds its JSON body through the one
+        // helper: the bodies parse, carry the message, and the
+        // success constructor answers pretty JSON.
+        for (error, message) in [
+            (Response::bad_request(true), "bad request"),
+            (Response::ambiguous_item(true), "ambiguous item"),
+            (Response::not_found(true), "no such item"),
+            (Response::not_found_route(true), "no such route"),
+            (
+                Response::method_not_allowed(true),
+                "method not allowed, use GET",
+            ),
+            (Response::payload_too_large(true), "request too large"),
+            (
+                Response::service_unavailable(true, "no queue snapshot yet"),
+                "no queue snapshot yet",
+            ),
+        ] {
+            assert_eq!(error.content_type, "application/json");
+            let value: serde_json::Value = serde_json::from_str(error.body.trim()).unwrap();
+            assert_eq!(value["error"], message);
+        }
+        let ok = Response::json(&serde_json::json!({"a": 1}));
+        assert_eq!(ok.content_type, "application/json");
+        assert_eq!(ok.body, "{\n  \"a\": 1\n}");
     }
 
     /// An observer for the socket smoke tests: dry-run, so the
