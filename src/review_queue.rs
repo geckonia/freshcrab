@@ -25801,10 +25801,10 @@ mod tests {
 
     #[test]
     fn verify_canary_for_arms_resolves_whoami_when_canary_outstanding() {
-        // The control for the idle case: an outstanding canary
-        // still resolves the acting identity once per arm — the
-        // verification re-read needs it to match the canary
-        // action's author.
+        // The control for the idle case, and the laziness must not
+        // break verification: an outstanding canary still resolves
+        // the acting identity once per arm, so the verification
+        // re-read can match the canary action author.
         let path = tmp_path("canary-joined-pass-outstanding-whoami");
         let live_run = live();
         let ruleset = shipped_ruleset();
