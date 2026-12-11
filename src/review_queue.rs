@@ -255,7 +255,7 @@
 //! failed re-check leaves the record as it is.
 
 use crate::config::{Config, Priority};
-use crate::discovery::{expand_maintainer_logins, GroupDirectory};
+use crate::discovery::{expand_maintainer_logins, GroupDirectory, TeamMembershipCache};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardDecision;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
@@ -10530,6 +10530,7 @@ fn holds_asked_review(
     source: &dyn PullRequestSource,
     backend: PullRequestBackend,
     login: &str,
+    teams: &TeamMembershipCache,
     fresh: &PullRequest,
 ) -> Result<bool, GeectlError> {
     let asked_reviewer = asked_reviewer_for(backend, login);
@@ -10548,7 +10549,7 @@ fn holds_asked_review(
                 .filter(|r| r.state == OpinionState::Asked)
             {
                 if let Some(team_id) = review.team_id {
-                    if source.is_team_member(team_id, login)? {
+                    if teams.is_team_member(source, team_id, login)? {
                         return Ok(true);
                     }
                 }
@@ -11641,6 +11642,9 @@ pub fn request_changes_on(
         backend: backend.as_str().to_string(),
         ..RequestChangesInstanceReport::default()
     };
+    // The team memberships, read once per team per run and shared
+    // by every authority check in the run.
+    let teams = TeamMembershipCache::new();
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     let Some(setup) = ArmSetup::prepare(
         source,
@@ -11788,7 +11792,7 @@ pub fn request_changes_on(
             report.skipped_other += 1;
             continue;
         };
-        match holds_asked_review(source, backend, login, &fresh) {
+        match holds_asked_review(source, backend, login, &teams, &fresh) {
             Ok(true) => {}
             Ok(false) => {
                 eprintln!(
@@ -14294,6 +14298,10 @@ mod tests {
         /// answer) pairs: a member read the queue performs when
         /// a Gitea review is asked of a team.
         team_member_answers: Vec<((i64, String), Result<bool, GeectlError>)>,
+        /// How many times `is_team_member` was read: the record
+        /// that proves the team cache reads once per team per run,
+        /// not once per record.
+        team_member_calls: std::cell::Cell<usize>,
         /// Canned group-member answers, as (group, answer) pairs:
         /// the member logins a group read returns when a review
         /// is asked of an OBS group.
@@ -14353,6 +14361,7 @@ mod tests {
                 whoami_login: "freshcrab".to_string(),
                 whoami_calls: std::cell::Cell::new(0),
                 team_member_answers: Vec::new(),
+                team_member_calls: std::cell::Cell::new(0),
                 group_members_answers: Vec::new(),
                 group_list_answer: Vec::new(),
                 group_list_error: None,
@@ -14449,6 +14458,10 @@ mod tests {
 
         fn group_members_calls(&self) -> usize {
             self.group_members_calls.get()
+        }
+
+        fn team_member_calls(&self) -> usize {
+            self.team_member_calls.get()
         }
 
         fn with_group_list(mut self, groups: Vec<String>) -> Self {
@@ -14841,6 +14854,7 @@ mod tests {
         }
 
         fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
+            self.team_member_calls.set(self.team_member_calls.get() + 1);
             for ((stored_id, stored_login), answer) in &self.team_member_answers {
                 if *stored_id == team_id && *stored_login == login {
                     return match answer {
@@ -21471,6 +21485,37 @@ mod tests {
             comment: String::new(),
             when: None,
         }
+    }
+
+    #[test]
+    fn holds_asked_review_reads_team_membership_once() {
+        // The same team ask checked twice reads the membership
+        // once: the second check reuses the cached answer.
+        let mut source = FakeSource::new(vec![]);
+        source
+            .team_member_answers
+            .push(((11, "carol".to_string()), Ok(true)));
+        let mut opinion = review_opinion("@team-a", OpinionState::Asked);
+        opinion.team_id = Some(11);
+        let mut pr = fake_pr(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            PullRequestStatus::Open,
+            "openSUSE/foo",
+            None,
+        );
+        pr.reviews = vec![opinion];
+        let cache = TeamMembershipCache::new();
+        assert!(
+            holds_asked_review(&source, PullRequestBackend::Gitea, "carol", &cache, &pr).unwrap()
+        );
+        assert!(
+            holds_asked_review(&source, PullRequestBackend::Gitea, "carol", &cache, &pr).unwrap()
+        );
+        assert_eq!(source.team_member_calls(), 1);
     }
 
     /// The same opinion with a server timestamp: the approval the
