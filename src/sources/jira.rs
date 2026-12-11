@@ -3,20 +3,19 @@
 //! The source interface is built — the registry knows Jira, the
 //! poll report names it, and the queue key shape is fixed
 //! (`jira:<instance>:<key>`, see [`crate::sources::jira_handle`])
-//! — but plusky's Jira client is not up yet, so the source stays
-//! inert until his client lands. No Jira client is invented here: a
-//! hand-rolled client would be forge logic freshcrab must not own
-//! for a forge it does not yet know how to reach, and it would
-//! guess at the instance, the auth, and the issue shape. When the
-//! client lands, this type gains a client field and `poll` reads
-//! through it; until then it reports NotConfigured with the reason
-//! why.
+//! — but the poll is not built yet, so the source stays inert.
+//! The client route is decided (gap 4): direct REST over the
+//! shared `HttpClient` against `GET/POST /rest/api/3/search/jql`,
+//! Basic auth via `get_auth` — no client crate, and jirakeep is
+//! not the source. When the poll lands (gap 4 leaf 2), this type
+//! gains the poll and reads through it; until then it reports
+//! NotConfigured with the reason why.
 
 use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, PollPage, PollScope, SourceError, SourceHealth,
 };
 
-/// The Jira source. Inert until plusky's Jira client lands.
+/// The Jira source. Inert until the poll lands (gap 4 leaf 2).
 pub struct JiraSource {
     /// The configured instance label, as the registry passes it.
     instance: String,
@@ -39,7 +38,8 @@ impl JiraSource {
 
     /// Why the source polls nothing.
     fn reason() -> String {
-        "plusky's Jira client is not up yet; the Jira source stays inert until it lands".to_string()
+        "the Jira poll is not built yet (gap 4 leaf 2); the Jira source stays inert until it lands"
+            .to_string()
     }
 }
 
@@ -88,7 +88,7 @@ mod tests {
         ));
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert!(matches!(err, SourceError::NotConfigured(_)));
-        assert!(err.to_string().contains("Jira client"));
+        assert!(err.to_string().contains("Jira poll"));
     }
 
     #[test]
