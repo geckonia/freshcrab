@@ -40,6 +40,7 @@ pub mod sources;
 pub mod status;
 pub mod submitter;
 pub mod target;
+pub mod test_support;
 pub mod testing;
 pub mod version;
 pub mod waits;

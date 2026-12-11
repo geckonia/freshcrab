@@ -13938,38 +13938,13 @@ mod tests {
     use crate::http::FakeHttpClient;
     use crate::queue::{QueueEntry, UpdateKind};
     use crate::target::Target;
+    use crate::test_support::{dry, live, tmp_path};
     use geectl::obs::{parse_request, BuildResult, PackageBuildStatus};
     use geectl::obs::{AcceptInfo, SourceFile, SourceUpdate};
     use geectl::pull_request::{PullRequestEndpoint, ReviewOpinion};
-    use std::env;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn tmp_path(suffix: &str) -> String {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!(
-            "{}/freshcrab-test-review-{}-{:?}-{}-{n}-{nanos}.json",
-            env::temp_dir().display(),
-            std::process::id(),
-            std::thread::current().id(),
-            suffix
-        )
-    }
-
-    fn live() -> DryRun {
-        DryRun::new(false)
-    }
-
-    fn dry() -> DryRun {
-        DryRun::new(true)
-    }
 
     fn test_config() -> Config {
         Config {
