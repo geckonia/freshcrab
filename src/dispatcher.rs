@@ -99,7 +99,6 @@ use crate::queue::{
 };
 use crate::sources::registry::{DownMatch, DownSet};
 use crate::sources::ForgeKind;
-use crate::target::MaintenanceRoute;
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
 use crate::worker::{AuthForge, Worker, WorkerOutcome};
 use geectl::error::{ErrorKind, GeectlError};
@@ -763,15 +762,14 @@ impl<'a> Dispatcher<'a> {
         // per-outcome saves persist it as the scan proceeds; the
         // end-of-run save persists it finally. In dry-run the
         // save is a no-op, so the cursor never moves.
-        let filed_today = queue.srs_filed_today() as u32;
         // The cap counts the filings this run will hand over: each
-        // ReadyToFile handoff below spends one (the submitter files
-        // it in the same pipeline run). Once the cap is exhausted
-        // an entry that can only file an SR skips at the top of the
-        // loop with a skipped outcome, and the loop continues — a
-        // Gitea-bound entry behind it still evaluates, and the
-        // handoff needs no stop.
-        let mut remaining_cap = self.config.daily_sr_cap.saturating_sub(filed_today);
+        // ReadyToFile handoff below reserves one in the store gate
+        // (the submitter files it in the same pipeline run, and
+        // releases the reservation as it decides the filing). Once
+        // the gate is exhausted an entry that can only file an SR
+        // skips at the top of the loop with a cap-stopped outcome,
+        // and the loop continues — a Gitea-bound entry behind it
+        // still evaluates, and the handoff needs no stop.
         let mut report = DispatchReport {
             dispatched: 0,
             filed: 0,
@@ -782,7 +780,7 @@ impl<'a> Dispatcher<'a> {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: remaining_cap,
+            cap_remaining: queue.sr_slots_remaining(self.config.daily_sr_cap),
             dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
@@ -1046,11 +1044,6 @@ impl<'a> Dispatcher<'a> {
             // entry spends no
             // batch slot and the cursor moves on, like a gated
             // entry.
-            let sr_bound = !entry.target.is_leap()
-                || matches!(
-                    entry.target.maintenance_route(),
-                    MaintenanceRoute::Obs { .. }
-                );
             // A testing run files nothing, so the cap never stops
             // it: the worker must still run and hand the filing
             // over, or the submitter has nothing to hold. A live
@@ -1058,14 +1051,18 @@ impl<'a> Dispatcher<'a> {
             // in an earlier run: its filing is held, never filed,
             // so it spends no cap — skipping it would count the
             // package skipped while the submitter counts it held.
-            if remaining_cap == 0 && sr_bound && !self.testing && !entry.testing {
+            if queue.sr_slots_remaining(self.config.daily_sr_cap) == 0
+                && Queue::sr_bound(entry)
+                && !self.testing
+                && !entry.testing
+            {
                 report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
                     forge: ForgeKind::Obs.as_str().to_string(),
                     instance: entry.instance.clone(),
                     outcome: "cap-stopped".to_string(),
-                    reason: "daily SR cap reached".to_string(),
+                    reason: crate::queue::DAILY_SR_CAP_REASON.to_string(),
                     sr_id: None,
                     forward: false,
                 });
@@ -1801,8 +1798,16 @@ impl<'a> Dispatcher<'a> {
                         // spends nothing either: the submitter holds
                         // it in a live run too, so spending cap for
                         // it would understate the remaining cap.
-                        if !self.testing && !entry.testing && filing.kind != "maintenance-gitea" {
-                            remaining_cap = remaining_cap.saturating_sub(1);
+                        if !self.testing && !entry.testing {
+                            // Reserve the filing's cap slot in the
+                            // store gate: the submitter releases it
+                            // as it decides the filing, so a stale
+                            // or duplicate drop never spends the
+                            // cap. The pre-check passed, and nothing
+                            // else consumes a slot between it and
+                            // this handoff, so the reservation
+                            // always succeeds here.
+                            let _ = queue.reserve_sr_slot(self.config.daily_sr_cap, &entry);
                         }
                         queue.record_pending_filing_for(
                             &entry.package,
@@ -1893,7 +1898,7 @@ impl<'a> Dispatcher<'a> {
                 break;
             }
         }
-        report.cap_remaining = remaining_cap;
+        report.cap_remaining = queue.sr_slots_remaining(self.config.daily_sr_cap);
         // Decision ledger (issue #40, component 7): one record per
         // outcome, with the landed SR id when the decision filed
         // one. The ledger is the record of what the dispatcher

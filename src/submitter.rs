@@ -389,17 +389,18 @@ fn run_direct_filings(
         }
         // The daily SR cap bounds the run: OBS filings stop when
         // the cap is reached. Gitea pull requests are not SRs and
-        // do not count against it.
-        if filing.kind != "maintenance-gitea"
-            && queue.srs_filed_today() as u32 >= config.daily_sr_cap
-        {
+        // do not count against it. Return this filing's reservation
+        // first: the check reads the gate, and a filing that
+        // already holds a slot must not count against itself.
+        queue.release_sr_slot(&entry);
+        if Queue::sr_bound(&entry) && queue.sr_slots_remaining(config.daily_sr_cap) == 0 {
             report.count_direct_cap_stopped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
                 forge: ForgeKind::Obs.as_str().to_string(),
                 instance: instance.clone(),
                 outcome: "cap-stopped".to_string(),
-                reason: "daily SR cap reached".to_string(),
+                reason: crate::queue::DAILY_SR_CAP_REASON.to_string(),
                 sr_id: None,
                 forward: false,
             });
@@ -2386,10 +2387,11 @@ fn file_forward(
     dry_run: &DryRun,
 ) -> Result<ForwardOutcome, GeectlError> {
     // The daily SR cap bounds the run: forwards stop when the cap
-    // is reached.
-    if queue.srs_filed_today() as u32 >= config.daily_sr_cap {
+    // is reached. The gate counts the dispatcher's reservations
+    // too, so a forward never takes a slot a direct filing holds.
+    if queue.sr_slots_remaining(config.daily_sr_cap) == 0 {
         return Ok(ForwardOutcome::CapStopped(
-            "daily SR cap reached".to_string(),
+            crate::queue::DAILY_SR_CAP_REASON.to_string(),
         ));
     }
     let payload = match build_forward_payload(gateway, candidate, original) {
@@ -6245,6 +6247,80 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn forward_filings_see_a_reserved_slot() {
+        let _clock = crate::observer::PinnedToday::pin();
+        // Cap 1, and the dispatcher has already reserved the only
+        // slot for a direct filing still in flight: a forward must
+        // not take it — the submitter's refusal reads the same gate
+        // the dispatcher reserves from, not just the filed count.
+        // With the filed count alone the forward would file here
+        // (nothing filed yet) and steal the direct filing's slot.
+        let dry = live();
+        let mut queue = test_queue();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        assert!(queue.reserve_sr_slot(1, &entry));
+        let gateway = forward_gateway();
+        let candidate = ForwardCandidate {
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: None,
+            fingerprint: "fp".to_string(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        };
+        let original = geectl::obs::Request {
+            id: 1001,
+            creator: "alice".to_string(),
+            title: None,
+            description: String::new(),
+            actions: Vec::new(),
+            priority: None,
+            state: geectl::obs::RequestStateInfo {
+                name: geectl::obs::RequestState::New,
+                who: "alice".to_string(),
+                when: String::new(),
+                created: None,
+                superseded_by: None,
+                approver: None,
+                comment: String::new(),
+            },
+            reviews: Vec::new(),
+            history: Vec::new(),
+            accept_at: None,
+        };
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(1),
+            &candidate,
+            &original,
+            &dry,
+        )
+        .expect("forward filing");
+        assert!(matches!(
+            outcome,
+            ForwardOutcome::CapStopped(reason)
+                if reason == crate::queue::DAILY_SR_CAP_REASON
+        ));
+        // Once the direct filing's reservation is released the slot
+        // is free again — it was held, not spent.
+        queue.release_sr_slot(&entry);
+        assert_eq!(queue.sr_slots_remaining(1), 1);
     }
 
     #[test]
