@@ -2461,8 +2461,11 @@ mod tests {
     use super::*;
     use crate::obs_gateway::FakeObsGateway;
     use crate::queue::DedupChecks;
+    use crate::test_support::{
+        gateway_for_foo, gateway_for_leap_16_foo, gateway_for_leap_foo, leap_15_5_instance,
+        leap_15_6_instance,
+    };
     use geectl::auth::Credentials;
-    use geectl::gitea::PoolResolution;
 
     fn entry(package: &str) -> QueueEntry {
         QueueEntry::new(
@@ -2473,26 +2476,6 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         )
-    }
-
-    /// A canned gateway for one Factory package: a devel project, a
-    /// devel version, and an open-SR answer.
-    fn gateway_for_foo(devel_version: &str, open_sr: bool) -> FakeObsGateway {
-        let mut gateway = FakeObsGateway::new();
-        gateway.devel_project = Ok(Some((
-            "devel:languages:python".to_string(),
-            "foo".to_string(),
-        )));
-        // The server-side target for the fixture: no link on
-        // Factory foo, so the devel pair the step-1 lookup
-        // already resolved.
-        gateway.resolve_changelog_target_server = Ok(Some((
-            "devel:languages:python".to_string(),
-            "foo".to_string(),
-        )));
-        gateway.devel_version = Ok(Some(devel_version.to_string()));
-        gateway.has_open_sr = Ok(open_sr);
-        gateway
     }
 
     #[test]
@@ -3880,32 +3863,6 @@ mod tests {
         e
     }
 
-    /// The 15.6 maintained instance for `foo`: the source project is
-    /// the update project, and the branch project is the listing's
-    /// target project.
-    fn leap_15_6_instance() -> MaintainedInstance {
-        MaintainedInstance {
-            source_project: "openSUSE:Leap:15.6:Update".to_string(),
-            source_package: "foo".to_string(),
-            devel_project: Some("devel:languages:python".to_string()),
-            devel_package: Some("foo".to_string()),
-            target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-            target_package: "foo.openSUSE_Leap_15.6_Update".to_string(),
-        }
-    }
-
-    /// The 15.5 maintained instance for `foo` (no devel project).
-    fn leap_15_5_instance() -> MaintainedInstance {
-        MaintainedInstance {
-            source_project: "openSUSE:Leap:15.5:Update".to_string(),
-            source_package: "foo".to_string(),
-            devel_project: None,
-            devel_package: None,
-            target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-            target_package: "foo.openSUSE_Leap_15.5_Update".to_string(),
-        }
-    }
-
     /// A fresh single store for one `run`: a unique temp path so
     /// parallel tests never share a queue file (and its flock).
     /// The store file itself is never saved by a `run`, so only
@@ -3966,36 +3923,6 @@ mod tests {
         assert!(entry.record_gate_build("log"));
         assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
         entry
-    }
-
-    /// A canned gateway for a Leap 16.0 `foo`: the pool resolution
-    /// and Gitea login the Gitea arm reads, and no OBS instances
-    /// (a git-maintained release has none).
-    fn gateway_for_leap_16_foo() -> FakeObsGateway {
-        let mut gateway = FakeObsGateway::new();
-        gateway.maintenance_pool = Ok(PoolResolution {
-            owner: "pool".to_string(),
-            repo: "foo".to_string(),
-            branch: "slfo-1.2".to_string(),
-            head: "abc123def456".to_string(),
-        });
-        gateway.gitea_login = Ok("scarabeus_iv".to_string());
-        gateway.maintenance_branch_gitea = Ok(None);
-        gateway
-    }
-
-    /// A canned gateway for a Leap `foo`: the maintained-instances
-    /// listing for 15.6 (plus the 15.5 instance the listing carries).
-    fn gateway_for_leap_foo() -> FakeObsGateway {
-        let mut gateway = FakeObsGateway::new();
-        gateway.maintained_instances = Ok(vec![leap_15_6_instance(), leap_15_5_instance()]);
-        // The server-side target for the fixture: the branch
-        // package's link origin is the maintained source.
-        gateway.resolve_changelog_target_server = Ok(Some((
-            "openSUSE:Leap:15.6:Update".to_string(),
-            "foo".to_string(),
-        )));
-        gateway
     }
 
     #[test]

@@ -9,14 +9,12 @@ use freshcrab::review_queue::{
     Instance, OwnFiling, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
 };
 use freshcrab::target::Target;
+use freshcrab::test_support::FakeSource;
 use geectl::auth::Credentials;
-use geectl::error::{ErrorKind, GeectlError};
-use geectl::gitea::GiteaUser;
 use geectl::pull_request::{
-    PullRequest, PullRequestBackend, PullRequestEndpoint, PullRequestRef, PullRequestSearch,
-    PullRequestStatus, PullRequestSummary, ReviewComment, ReviewOpinion,
+    PullRequest, PullRequestBackend, PullRequestEndpoint, PullRequestRef, PullRequestStatus,
+    PullRequestSummary, ReviewOpinion,
 };
-use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -69,241 +67,6 @@ fn test_instance() -> Instance {
         }),
         obs_error: None,
         gitea_error: None,
-    }
-}
-
-/// A recorded request-changes call: ref, message, commit pin.
-type RequestedChange = (String, Option<String>, Option<String>);
-
-struct FakeSource {
-    search_results: Vec<PullRequestSummary>,
-    show_answers: Vec<(String, Result<PullRequest, GeectlError>)>,
-    posted_comments: RefCell<Vec<(String, ReviewComment)>>,
-    next_comment_id: Cell<u64>,
-    requested_changes: RefCell<Vec<RequestedChange>>,
-    requested_reviews: RefCell<Vec<(String, ReviewOpinion)>>,
-}
-
-impl FakeSource {
-    fn new(search_results: Vec<PullRequestSummary>) -> Self {
-        FakeSource {
-            search_results,
-            show_answers: Vec::new(),
-            posted_comments: RefCell::new(Vec::new()),
-            next_comment_id: Cell::new(0),
-            requested_changes: RefCell::new(Vec::new()),
-            requested_reviews: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn with_show(mut self, reference: &str, answer: PullRequest) -> Self {
-        self.show_answers.push((reference.to_string(), Ok(answer)));
-        self
-    }
-
-    /// The comments this fake posted, as (ref, comment) pairs,
-    /// in posting order.
-    fn posted(&self) -> Vec<(String, ReviewComment)> {
-        self.posted_comments.borrow().clone()
-    }
-
-    /// The request-changes calls this fake served, as (ref,
-    /// message, commit) in call order.
-    fn requested(&self) -> Vec<RequestedChange> {
-        self.requested_changes.borrow().clone()
-    }
-}
-
-impl freshcrab::review_queue::PullRequestSource for FakeSource {
-    fn search(&self, _query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
-        Ok(self.search_results.clone())
-    }
-
-    fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
-        let key = reference.to_string();
-        for (stored, answer) in &self.show_answers {
-            if *stored == key {
-                return match answer {
-                    Ok(pr) => {
-                        let mut pr = pr.clone();
-                        pr.reviews.extend(
-                            self.requested_reviews
-                                .borrow()
-                                .iter()
-                                .filter(|(stored, _)| *stored == key)
-                                .map(|(_, opinion)| opinion.clone()),
-                        );
-                        Ok(pr)
-                    }
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
-                };
-            }
-        }
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no show answer for {key}"),
-        ))
-    }
-
-    fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no diff answer for {reference}"),
-        ))
-    }
-
-    fn build_results(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<geectl::obs::BuildResults, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no build answer for {project}/{package}"),
-        ))
-    }
-
-    fn maintainers(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<Vec<geectl::obs::NamedRole>, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no maintainers answer for {project}/{package}"),
-        ))
-    }
-
-    fn project_maintainers(
-        &self,
-        project: &str,
-    ) -> Result<Vec<geectl::obs::NamedRole>, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no project maintainers answer for {project}"),
-        ))
-    }
-
-    fn comment(
-        &self,
-        reference: &PullRequestRef,
-        body: &str,
-        dry_run: &geectl::obs::DryRun,
-    ) -> Result<Option<ReviewComment>, GeectlError> {
-        if dry_run.enabled() {
-            return Ok(None);
-        }
-        let id = self.next_comment_id.get() + 1;
-        self.next_comment_id.set(id);
-        let comment = ReviewComment {
-            id,
-            author: "freshcrab".to_string(),
-            created: "0".to_string(),
-            body: body.to_string(),
-            parent_id: None,
-            diff_target: None,
-            diff_file: None,
-            diff_line: None,
-        };
-        self.posted_comments
-            .borrow_mut()
-            .push((reference.to_string(), comment.clone()));
-        Ok(Some(comment))
-    }
-
-    fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
-        let key = reference.to_string();
-        Ok(self
-            .posted_comments
-            .borrow()
-            .iter()
-            .filter(|(stored, _)| *stored == key)
-            .map(|(_, comment)| comment.clone())
-            .collect())
-    }
-
-    fn request_changes(
-        &self,
-        reference: &PullRequestRef,
-        message: Option<&str>,
-        commit: Option<&str>,
-        dry_run: &geectl::obs::DryRun,
-    ) -> Result<Option<ReviewOpinion>, GeectlError> {
-        if dry_run.enabled() {
-            return Ok(None);
-        }
-        self.requested_changes.borrow_mut().push((
-            reference.to_string(),
-            message.map(str::to_string),
-            commit.map(str::to_string),
-        ));
-        // The reviewer is the form geectl returns: `user
-        // <login>` on OBS, the bare login on Gitea.
-        let reviewer = match reference {
-            PullRequestRef::Obs(_) => "user freshcrab".to_string(),
-            PullRequestRef::Gitea { .. } => "freshcrab".to_string(),
-        };
-        let opinion = ReviewOpinion {
-            reviewer,
-            team_id: None,
-            group: None,
-            event_id: None,
-            state: geectl::pull_request::OpinionState::ChangesRequested,
-            comment: message.unwrap_or_default().to_string(),
-            when: None,
-        };
-        self.requested_reviews
-            .borrow_mut()
-            .push((reference.to_string(), opinion.clone()));
-        Ok(Some(opinion))
-    }
-
-    fn obs_request(&self, id: u64) -> Result<geectl::obs::Request, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no obs_request answer for {id}"),
-        ))
-    }
-
-    fn list_files(
-        &self,
-        project: &str,
-        package: &str,
-        _rev: Option<&str>,
-    ) -> Result<geectl::obs::DirectoryListing, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no list_files answer for {project}/{package}"),
-        ))
-    }
-
-    fn whoami(&self) -> Result<GiteaUser, GeectlError> {
-        Ok(GiteaUser {
-            login: "freshcrab".to_string(),
-            full_name: String::new(),
-            email: String::new(),
-        })
-    }
-
-    fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no team member answer for team {team_id} user {login}"),
-        ))
-    }
-
-    fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no group members answer for {group}"),
-        ))
-    }
-
-    fn group_list(&self) -> Result<Vec<String>, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            "fake source has no group list answer".to_string(),
-        ))
     }
 }
 
@@ -436,7 +199,7 @@ fn discovery_marks_merged_records_terminal_across_runs() {
         // shows the ref merged and marks it terminal.
         let source = FakeSource::new(vec![]).with_show(
             "obs:44",
-            fake_pr(PullRequestRef::Obs(44), PullRequestStatus::Merged),
+            Ok(fake_pr(PullRequestRef::Obs(44), PullRequestStatus::Merged)),
         );
         let report = discover_on(
             &source,
@@ -553,7 +316,7 @@ fn comment_stage_posts_once_across_runs() {
     let ruleset = Ruleset::load("review_ruleset.json").unwrap();
     let source = FakeSource::new(vec![]).with_show(
         "obs:42",
-        fake_pr(PullRequestRef::Obs(42), PullRequestStatus::Open),
+        Ok(fake_pr(PullRequestRef::Obs(42), PullRequestStatus::Open)),
     );
     {
         let mut store = Queue::open(&path).unwrap();
@@ -695,7 +458,7 @@ fn request_changes_stage_posts_once_across_runs() {
         comment: String::new(),
         when: None,
     }];
-    let source = FakeSource::new(vec![]).with_show("obs:42", show);
+    let source = FakeSource::new(vec![]).with_show("obs:42", Ok(show));
     {
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);

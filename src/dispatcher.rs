@@ -1989,13 +1989,13 @@ mod tests {
     use crate::queue::{DedupChecks, HandoffDecision, PendingFiling, QueueEntry, UpdateKind};
     use crate::sources::registry::{ForgePoll, PollOutcome};
     use crate::target::Target;
+    use crate::test_support::{gateway_for_foo, gateway_for_leap_foo};
     use crate::worker::{
         CompletedSteps, DryRunExecutor, Execution, OcrFinding, OcrGrade, OcrVerdict,
         OcrVerdictKind, UpdateExecutor, UpdatePlan,
     };
     use geectl::error::{ErrorKind, GeectlError};
     use geectl::gitea::PoolResolution;
-    use geectl::obs::MaintainedInstance;
     use geectl::pull_request::{PullRequestRef, Submitted};
     use std::env;
     use std::fs;
@@ -2247,28 +2247,6 @@ mod tests {
         }
     }
 
-    /// A canned gateway for Factory packages: a devel project, a
-    /// devel version, and an open-SR answer. The fake is
-    /// package-agnostic, so one gateway serves every package in a
-    /// test.
-    fn gateway_for(_package: &str, devel_version: &str, open_sr: bool) -> FakeObsGateway {
-        let mut gateway = FakeObsGateway::new();
-        gateway.devel_project = Ok(Some((
-            "devel:languages:python".to_string(),
-            "foo".to_string(),
-        )));
-        // The server-side target for the fixture: no link on
-        // Factory foo, so the devel pair the step-1 lookup
-        // already resolved.
-        gateway.resolve_changelog_target_server = Ok(Some((
-            "devel:languages:python".to_string(),
-            "foo".to_string(),
-        )));
-        gateway.devel_version = Ok(Some(devel_version.to_string()));
-        gateway.has_open_sr = Ok(open_sr);
-        gateway
-    }
-
     /// A spec that passes geectl's changelog validation, at the
     /// given version: the shape the `gates` fixtures use.
     fn changelog_spec(package: &str, version: &str) -> String {
@@ -2388,37 +2366,6 @@ mod tests {
             ),
             changelog_target_changes(),
         );
-    }
-
-    /// A canned gateway for a Leap `foo`: the maintained-instances
-    /// listing for 15.6 (plus the 15.5 instance the listing carries).
-    fn gateway_for_leap_foo() -> FakeObsGateway {
-        let mut gateway = FakeObsGateway::new();
-        gateway.maintained_instances = Ok(vec![
-            MaintainedInstance {
-                source_project: "openSUSE:Leap:15.6:Update".to_string(),
-                source_package: "foo".to_string(),
-                devel_project: Some("devel:languages:python".to_string()),
-                devel_package: Some("foo".to_string()),
-                target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                target_package: "foo.openSUSE_Leap_15.6_Update".to_string(),
-            },
-            MaintainedInstance {
-                source_project: "openSUSE:Leap:15.5:Update".to_string(),
-                source_package: "foo".to_string(),
-                devel_project: None,
-                devel_package: None,
-                target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                target_package: "foo.openSUSE_Leap_15.5_Update".to_string(),
-            },
-        ]);
-        // The server-side target for the fixture: the branch
-        // package's link origin is the maintained source.
-        gateway.resolve_changelog_target_server = Ok(Some((
-            "openSUSE:Leap:15.6:Update".to_string(),
-            "foo".to_string(),
-        )));
-        gateway
     }
 
     /// An executor that reports the update as completed (for live-mode
@@ -2550,7 +2497,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -2601,7 +2548,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(false);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -2671,7 +2618,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -2724,7 +2671,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -2820,7 +2767,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -2866,7 +2813,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(false);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -2921,7 +2868,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -2958,7 +2905,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(false);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -3006,7 +2953,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -3153,7 +3100,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -3208,7 +3155,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("a-pkg", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(1, 20);
@@ -3258,7 +3205,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("a-pkg", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -3304,7 +3251,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("routine-pkg", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -3658,7 +3605,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("a", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(2, 20);
@@ -3687,7 +3634,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("a", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         // Concurrency 4 with a reviewer stage on: each entry counts
@@ -3728,7 +3675,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
@@ -3789,7 +3736,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -3867,7 +3814,7 @@ mod tests {
         // Live mode: the filing drops only on a live run — in
         // dry-run the guard keeps it (see
         // `clear_pending_filing_respects_dry_run`).
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -3919,7 +3866,7 @@ mod tests {
         // Live mode: the filing drops only on a live run — in
         // dry-run the guard keeps it (see
         // `clear_pending_filing_respects_dry_run`).
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -3968,7 +3915,7 @@ mod tests {
         // Live mode: the filing drops only on a live run — in
         // dry-run the guard keeps it (see
         // `clear_pending_filing_respects_dry_run`).
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4017,7 +3964,7 @@ mod tests {
         // Live mode: the filing drops only on a live run — in
         // dry-run the guard keeps it (see
         // `clear_pending_filing_respects_dry_run`).
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4072,7 +4019,7 @@ mod tests {
         // Live, not dry-run: lock_entry in dry-run returns Ok
         // without checking contention, so the lock arm never fires
         // under DryRun::new(true) — the entry would dispatch.
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4106,7 +4053,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -4147,7 +4094,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -4198,7 +4145,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -4260,7 +4207,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -4306,7 +4253,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4344,7 +4291,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -4406,7 +4353,7 @@ mod tests {
         // both, not discard them — the queue saves first, so both
         // report state that landed.
         let client = seed_retry(&mut queue);
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         // The open-SR check names the devel package, so the fake
         // must return bar's own devel name for bar: the canned
         // answer names foo for every package, which would route
@@ -4518,7 +4465,7 @@ mod tests {
                 &live,
             )
             .unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4674,7 +4621,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4744,7 +4691,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4794,7 +4741,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 0);
@@ -4833,7 +4780,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4875,7 +4822,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -4941,7 +4888,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -5016,7 +4963,7 @@ mod tests {
                 &live,
             )
             .unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -5076,7 +5023,7 @@ mod tests {
         ));
         // foo's worker escalates on a devel-version read failure;
         // bar's gate then skips bar, and the run completes.
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -5142,7 +5089,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(2, 20);
@@ -5185,7 +5132,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(2, 20);
@@ -5240,7 +5187,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(2, 20);
@@ -5296,7 +5243,7 @@ mod tests {
         ));
         queue.escalate("foo", "no devel project", &live).unwrap();
         assert!(client.posted().is_empty());
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -5352,7 +5299,7 @@ mod tests {
         // opening (see `failed_save_cleans_up_its_tmp`).
         fs::create_dir(&path).unwrap();
         queue.escalate("foo", "no devel project", &live).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -5399,7 +5346,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -5441,7 +5388,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -5501,7 +5448,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -5569,7 +5516,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -5632,7 +5579,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -5696,7 +5643,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -5745,7 +5692,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
@@ -5802,7 +5749,7 @@ mod tests {
         let mut queue = Queue::open(&path).unwrap();
         // Devel already at 2.0: the worker skips, the dispatcher marks
         // the entry done, and the cap is not consumed.
-        let gateway = gateway_for("foo", "2.0", false);
+        let gateway = gateway_for_foo("2.0", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -5844,7 +5791,7 @@ mod tests {
         // credentials): the run fails loudly instead of escalating foo
         // and moving on to bar. Both entries stay pending for the next
         // run.
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -5933,7 +5880,7 @@ mod tests {
             .unwrap();
         queue.save(&live).unwrap();
         let client = seed_retry(&mut queue);
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -5971,7 +5918,7 @@ mod tests {
         // The save fails: the queue path becomes a directory
         // after opening (see `failed_save_cleans_up_its_tmp`).
         fs::create_dir(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -6007,7 +5954,7 @@ mod tests {
             .unwrap();
         let client = seed_retry(&mut queue);
         fs::create_dir(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_project = Ok(None);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -6047,7 +5994,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -6090,7 +6037,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -6131,7 +6078,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -6180,7 +6127,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("bar", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -6238,7 +6185,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -6296,7 +6243,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -6343,7 +6290,7 @@ mod tests {
         // in_progress in the file and is not dispatched.
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -6380,7 +6327,7 @@ mod tests {
         // escalates fail-closed — and the dispatcher persists the
         // reason on the entry instead of only printing it.
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -6437,7 +6384,7 @@ mod tests {
         // The devel version check passes, but the open-SR check fails
         // — escalate fail-closed.
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -6480,7 +6427,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 0);
@@ -6536,7 +6483,7 @@ mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for("bar", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 1);
@@ -6582,7 +6529,7 @@ mod tests {
         // filing is attempted, so the gateway failure is never
         // reached — the entry escalates and carries no SR id.
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
@@ -6874,7 +6821,7 @@ mod tests {
         let live = DryRun::new(false);
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -6916,7 +6863,7 @@ mod tests {
         let live = DryRun::new(false);
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -6954,7 +6901,7 @@ mod tests {
         let live = DryRun::new(false);
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -6979,7 +6926,7 @@ mod tests {
         let path = dir.path().join("queue.json");
         let path_str = path.to_str().unwrap().to_string();
         let mut queue = Queue::open(&path_str).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         let cfg = config(4, 20);
@@ -7042,7 +6989,7 @@ mod tests {
 
         let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
         let mut queue = Queue::open(&qpath_str).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -7124,7 +7071,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("slow-a", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "slow-a");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = SlowThenCrashExecutor;
@@ -7186,7 +7133,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -7255,7 +7202,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -8267,7 +8214,7 @@ mod tests {
             None,
             client.clone(),
         ));
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         pin_changelog(&mut gateway, "bar");
         pin_changelog(&mut gateway, "baz");
@@ -8423,7 +8370,7 @@ mod tests {
             None,
             client.clone(),
         ));
-        let gateway = gateway_for("foo", "1.9", false);
+        let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, 20);
@@ -8480,7 +8427,7 @@ mod tests {
             None,
             client.clone(),
         ));
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
@@ -8604,7 +8551,7 @@ mod tests {
             None,
             client.clone(),
         ));
-        let mut gateway = gateway_for("foo", "1.9", false);
+        let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
