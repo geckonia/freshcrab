@@ -3941,8 +3941,12 @@ impl Queue {
     /// before `filed_at` existed — counts through the `filed`
     /// decision, never through `updated_at`: any store write bumps
     /// `updated_at`, so reading the filing date from it re-dates
-    /// the filing. A `gitea:` pull-request handle is not an SR and
-    /// never counts.
+    /// the filing. The decision leg is bounded by the ledger cap
+    /// (`DECISION_LEDGER_CAP`, oldest-first drain), so a filing
+    /// whose `filed` decision has drained out counts through
+    /// neither leg — unreachable for today's count, whose
+    /// decisions are the newest in the ledger. A `gitea:`
+    /// pull-request handle is not an SR and never counts.
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
         let mut ids = std::collections::BTreeSet::new();
         for entry in &self.entries {
