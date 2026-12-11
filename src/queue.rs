@@ -2128,6 +2128,51 @@ impl Queue {
         Ok(())
     }
 
+    /// Persist the store, then notify for what landed (the stage
+    /// contract, M4): a successful save flushes the notifications
+    /// the run recorded; a failed save discards the pending events
+    /// and returns the error. The discard is the point: the pending
+    /// set is shared across views of the store, so without it the
+    /// next stage's successful save and flush would send them for
+    /// state that never landed. Retries stay queued for a later
+    /// flush — the run continues past a stage failure, so one
+    /// exists. When the save set markers for the discarded events
+    /// (cooldown markers, hygiene first-seen), the caller clears
+    /// them in the `Err` arm: a later save must not persist
+    /// markers for events that were discarded.
+    pub fn save_and_flush(&mut self, dry_run: &DryRun) -> Result<(), QueueError> {
+        match self.save(dry_run) {
+            Ok(()) => {
+                self.notifier().flush(dry_run);
+                Ok(())
+            }
+            Err(e) => {
+                self.notifier().discard_pending();
+                Err(e)
+            }
+        }
+    }
+
+    /// Like `save_and_flush`, for the last save in the run: a
+    /// failed save discards the pending events and then flushes
+    /// the retries — they report state that already landed, and
+    /// the run ends here, so no later flush exists to send them.
+    /// The dispatcher is the last stage; a per-entry save failure
+    /// aborts the batch the same way.
+    pub fn save_and_flush_last(&mut self, dry_run: &DryRun) -> Result<(), QueueError> {
+        match self.save(dry_run) {
+            Ok(()) => {
+                self.notifier().flush(dry_run);
+                Ok(())
+            }
+            Err(e) => {
+                self.notifier().discard_pending();
+                self.notifier().flush(dry_run);
+                Err(e)
+            }
+        }
+    }
+
     /// Write `text` to `tmp`, fsync it, atomically rename it over
     /// `path`, then fsync the parent directory so the rename itself
     /// survives a crash. Owns the tmp file handle; the caller removes

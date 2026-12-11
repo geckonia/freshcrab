@@ -2087,6 +2087,26 @@ impl<'a> ReviewQueue<'a> {
         self.store.save(dry_run).map_err(|e| ReviewQueueError(e.0))
     }
 
+    /// Persist the view, then notify for what landed: the same
+    /// stage contract as `Queue::save_and_flush` — a successful
+    /// save flushes the notifications the stage recorded, a failed
+    /// save discards the pending events and returns the error.
+    /// Retries wait for a later flush. When the save set markers
+    /// for the discarded events, the caller clears them in the
+    /// `Err` arm (see `notify_expired_cooldowns`).
+    pub fn save_and_flush(&mut self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
+        match self.save(dry_run) {
+            Ok(()) => {
+                self.notifier().flush(dry_run);
+                Ok(())
+            }
+            Err(e) => {
+                self.notifier().discard_pending();
+                Err(e)
+            }
+        }
+    }
+
     /// Clear the cooldown-expiry marker on the given records, in
     /// this view and in the store behind it. `save` copies the
     /// view's records into the store before writing, so a failed
@@ -5123,11 +5143,7 @@ pub(crate) fn discover_bugwarden(
             }
         }
     }
-    if let Err(e) = queue.save(dry_run) {
-        queue.notifier().discard_pending();
-        return Err(e);
-    }
-    queue.notifier().flush(dry_run);
+    queue.save_and_flush(dry_run)?;
     Ok(Some(report))
 }
 
@@ -5454,19 +5470,7 @@ where
             summary.push_instance(instance_report);
         }
     }
-    if let Err(e) = queue.save(dry_run) {
-        // The save failed: drop the notifications the stage
-        // recorded — the pending set is shared across views of
-        // the store, so without the drop the next stage's
-        // successful save and flush would send them for state
-        // that never landed.
-        queue.notifier().discard_pending();
-        return Err(e);
-    }
-    // The save succeeded: send the notifications the stage
-    // recorded (a failed save means nothing was sent, so no
-    // notification goes out for state that did not land).
-    queue.notifier().flush(dry_run);
+    queue.save_and_flush(dry_run)?;
     Ok(summary)
 }
 
@@ -7815,19 +7819,7 @@ pub fn classify_records(
             );
         }
     }
-    if let Err(e) = queue.save(dry_run) {
-        // The save failed: drop the notifications the stage
-        // recorded (see `run_arms`: the pending set is shared
-        // across views of the store, so without the drop the
-        // next stage's flush would send them for state that
-        // never landed).
-        queue.notifier().discard_pending();
-        return Err(e);
-    }
-    // The save succeeded: send the notifications the stage
-    // recorded (see `run_arms`: a failed save means nothing was
-    // sent).
-    queue.notifier().flush(dry_run);
+    queue.save_and_flush(dry_run)?;
     Ok(report)
 }
 
@@ -7867,16 +7859,14 @@ pub fn notify_expired_cooldowns(
         queue.notifier().flush(dry_run);
         return Ok(0);
     }
-    if let Err(e) = queue.save(dry_run) {
+    if let Err(e) = queue.save_and_flush(dry_run) {
         // The save failed: the markers were already copied into
         // the store (see `save`), so clear them there and here —
         // a later stage's successful save would otherwise persist
         // markers for events that were discarded.
         queue.clear_cooldown_expired_notified(&marked);
-        queue.notifier().discard_pending();
         return Err(e);
     }
-    queue.notifier().flush(dry_run);
     Ok(notified)
 }
 
@@ -7919,16 +7909,14 @@ pub fn notify_hotfix_arrivals(
         queue.notifier().flush(dry_run);
         return Ok(0);
     }
-    if let Err(e) = queue.save(dry_run) {
+    if let Err(e) = queue.save_and_flush(dry_run) {
         // The save failed: the markers were already copied into
         // the store (see `save`), so clear them there and here —
         // a later stage's successful save would otherwise persist
         // markers for events that were discarded.
         queue.clear_hotfix_arrival_notified(&marked);
-        queue.notifier().discard_pending();
         return Err(e);
     }
-    queue.notifier().flush(dry_run);
     Ok(notified)
 }
 
@@ -8181,18 +8169,7 @@ pub fn record_pending_verdicts(
             }
         }
     }
-    if let Err(e) = queue.save(dry_run) {
-        // The save failed: drop the notifications the stage
-        // recorded (see `classify_records`: the pending set is
-        // shared across views of the store, so without the drop
-        // the next stage's flush would send them for state that
-        // never landed).
-        queue.notifier().discard_pending();
-        return Err(e);
-    }
-    // The save succeeded: send the notifications the stage
-    // recorded.
-    queue.notifier().flush(dry_run);
+    queue.save_and_flush(dry_run)?;
     Ok(report)
 }
 
@@ -31707,12 +31684,10 @@ mod tests {
         let source = FakeSource::new(vec![]);
         let http = FakeHttpClient::new();
         let mut store = Queue::open(&path).unwrap();
-        let mut queue = ReviewQueue::new(&mut store);
         // The reclaim runs in the pipeline before the stages (see
         // `reclaim_for_cycle`): the stale lock with its persisted
         // intent parks the record there, so the arm never writes
         // the follow-up twice.
-        drop(queue);
         crate::pipeline::reclaim_for_cycle(&mut store, 1000 + 3600, &live_run).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = follow_up_trivial_on(

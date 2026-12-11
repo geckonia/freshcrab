@@ -983,12 +983,11 @@ fn rollback_hygiene_first_seen(queue: &mut Queue, recorded: &[(String, Option<Hy
     }
 }
 
-/// Save the queue after a cleanup run: flush the recorded
-/// notifications after a successful save, and on a failed save
-/// discard the pending events and restore the first-seen records
-/// the cleanup just set or replaced (see
-/// [`rollback_hygiene_first_seen`]) — a later save must not
-/// persist records for notifications that were discarded. The
+/// Save the queue after a cleanup run (`Queue::save_and_flush`):
+/// on a failed save restore the first-seen records the cleanup
+/// just set or replaced (see [`rollback_hygiene_first_seen`]) —
+/// a later save must not persist records for notifications that
+/// were discarded. The
 /// last-run time is set by the cleanup run before
 /// the save, so the save persists it: the next cycle reloads the
 /// store from disk, and a last-run set only in memory would be
@@ -1005,19 +1004,9 @@ pub fn save_after_cleanup(
     newly_recorded: &[(String, Option<HygieneFirstSeen>)],
     prev_last_run: Option<u64>,
 ) -> bool {
-    match queue.save(dry_run) {
-        Ok(()) => {
-            // The cleanup may have recorded hygiene notifications
-            // (see `run_cleanup_if_due`): flush them after the save
-            // lands, like the reclaim does — a save that succeeded
-            // must send what it recorded, and a save that failed
-            // must drop the pending events instead of leaving them
-            // to be sent for state that never landed.
-            queue.notifier().flush(dry_run);
-            true
-        }
+    match queue.save_and_flush(dry_run) {
+        Ok(()) => true,
         Err(e) => {
-            queue.notifier().discard_pending();
             // The save failed, so the first-seen records the
             // cleanup just set never landed: roll them back, or a
             // later save would persist records for notifications

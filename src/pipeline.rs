@@ -447,20 +447,12 @@ pub(crate) fn reclaim_for_cycle(
         let report = review.reclaim_stale_records(now, dry_run);
         let silence = review.escalate_content_silence_records(now, dry_run);
         // The reclaim may have queued escalation notifications
-        // (see `reclaim_stale_records`): flush them after the
-        // save lands, like every pipeline stage — a save that
-        // succeeded must send what it recorded, and a save that
-        // failed must drop the pending events instead of leaving
-        // them to be sent for state that never landed.
-        match review.save(dry_run) {
-            Ok(()) => {
-                review.notifier().flush(dry_run);
-                (report, silence)
-            }
-            Err(e) => {
-                review.notifier().discard_pending();
-                return Err(format!("reclaim failed: {}", e.0));
-            }
+        // (see `reclaim_stale_records`): they ride the same
+        // save-then-flush contract as every pipeline stage
+        // (`ReviewQueue::save_and_flush`).
+        match review.save_and_flush(dry_run) {
+            Ok(()) => (report, silence),
+            Err(e) => return Err(format!("reclaim failed: {}", e.0)),
         }
     };
     Ok(ReclaimSummary {
@@ -488,7 +480,6 @@ pub(crate) fn reclaim_for_cycle(
 /// and `report_only` suppresses the acting stages (no comments
 /// posted, no changes requested) as well as the dispatcher (no
 /// submit requests filed).
-
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
