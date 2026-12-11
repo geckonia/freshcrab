@@ -1299,6 +1299,18 @@ pub enum VerdictProof {
     WrongTree,
 }
 
+/// Whether a testing hold still withholds its filing (R2-L2):
+/// the hold applies while it is recorded and no release lifts
+/// it — neither an exact approval for the held tree nor a
+/// graduation release. The one hold-release rule, read by the
+/// direct leg (whose "held" is the testing-mode condition, via
+/// `QueueEntry::testing_hold_applies`) and the forward leg (whose
+/// "held" is the sticky mark), so a new release leg lands once
+/// instead of once per filing kind.
+pub(crate) fn testing_hold_withholds(held: bool, approved: bool, released: bool) -> bool {
+    held && !approved && !released
+}
+
 impl QueueEntry {
     pub fn new(
         package: &str,
@@ -1494,9 +1506,11 @@ impl QueueEntry {
     /// the dispatcher's handoff reserve, so the definition of
     /// "held" changes once, in one place.
     pub fn testing_hold_applies(&self, testing: bool) -> bool {
-        (testing || self.testing)
-            && !self.testing_review_approved()
-            && (!self.testing_graduated || self.testing_review_declined())
+        testing_hold_withholds(
+            testing || self.testing,
+            self.testing_review_approved(),
+            self.testing_graduated && !self.testing_review_declined(),
+        )
     }
 
     /// Whether the entry carries an explicit refusal of its held
@@ -8764,6 +8778,18 @@ mod tests {
         entry.handoff_decision = None;
         assert!(!entry.has_recorded_approve_for("fp"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_hold_withholds_needs_a_hold_and_no_release() {
+        // R2-L2: the one hold-release rule — a hold withholds
+        // while it is recorded and no approval or graduation
+        // release lifts it.
+        assert!(testing_hold_withholds(true, false, false));
+        assert!(!testing_hold_withholds(false, false, false));
+        assert!(!testing_hold_withholds(true, true, false));
+        assert!(!testing_hold_withholds(true, false, true));
+        assert!(!testing_hold_withholds(true, true, true));
     }
 
     #[test]
