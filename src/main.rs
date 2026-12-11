@@ -81,6 +81,99 @@ type RecordVerdictArgs = (
     String,
 );
 
+/// Refuse a top-level flag that has no effect on this command: print
+/// the refusal and return exit code 2 when the flag was passed.
+fn refuse_unused(present: bool, flag: &str, command: &str, reason: &str) -> Option<ExitCode> {
+    if present {
+        eprintln!("--{flag} has no effect on {command}: {reason}");
+        return Some(ExitCode::from(2));
+    }
+    None
+}
+
+/// Refuse a top-level flag passed on the command line, by clap
+/// `value_source`: the flag name is the clap id (`review_decide`),
+/// the message spells it hyphenated (`--review-decide`).
+fn refuse_unused_flag(
+    matches: &clap::ArgMatches,
+    flag: &str,
+    command: &str,
+    reason: &str,
+) -> Option<ExitCode> {
+    refuse_unused(
+        matches.value_source(flag) == Some(ValueSource::CommandLine),
+        &flag.replace('_', "-"),
+        command,
+        reason,
+    )
+}
+
+/// Refuse every listed top-level flag that was passed on the command
+/// line, in order: the first refused flag wins, like the hand-written
+/// blocks this replaces.
+fn refuse_unused_flags(
+    matches: &clap::ArgMatches,
+    command: &str,
+    flags: &[(&str, &str)],
+) -> Option<ExitCode> {
+    for (flag, reason) in flags {
+        if let Some(code) = refuse_unused_flag(matches, flag, command, reason) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Run a review-record operator action: open the queue store, act on
+/// the review queue, save, and report. The act returns true when it
+/// matched a record, false for no record. Any store failure (open,
+/// act, save) exits 1 — the operator-action contract: exit 2 is
+/// reserved for usage errors, so a store error never exits 2.
+fn run_review_record_action<F>(
+    queue_path: &str,
+    dry_run: &freshcrab::dry_run::DryRun,
+    instance: &str,
+    reference: &str,
+    would_message: &str,
+    did_message: &str,
+    act: F,
+) -> ExitCode
+where
+    F: FnOnce(&mut ReviewQueue) -> Result<bool, freshcrab::review_queue::ReviewQueueError>,
+{
+    match Queue::open(queue_path) {
+        Ok(mut store) => {
+            let mut queue = ReviewQueue::new(&mut store);
+            match act(&mut queue) {
+                Ok(true) => {
+                    if let Err(e) = queue.save(dry_run) {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                    if dry_run.enabled() {
+                        eprintln!("{would_message}");
+                    } else {
+                        eprintln!("{did_message}");
+                    }
+                    ExitCode::from(0)
+                }
+                Ok(false) => {
+                    eprintln!("no review record for {reference} on {instance}");
+                    ExitCode::from(1)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // The prioritize subcommand predates the clap CLI: intercept it
     // before parsing so it keeps its hand-rolled parsing. It is the
@@ -127,15 +220,18 @@ fn main() -> ExitCode {
     // `--live` / `--dry-run` set the mode like the one-shot path.
     let mut daemon_config: Option<Option<String>> = None;
     if let Some(freshcrab::cli::Commands::Daemon { config }) = &cli.command {
-        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
-            eprintln!("--packages has no effect on daemon: the daemon polls the broad default from the config");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-decide has no effect on daemon: record decisions with the one-shot path"
-            );
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "daemon",
+            &[
+                (
+                    "packages",
+                    "the daemon polls the broad default from the config",
+                ),
+                ("review_decide", "record decisions with the one-shot path"),
+            ],
+        ) {
+            return code;
         }
         daemon_config = Some(config.clone());
     }
@@ -159,23 +255,17 @@ fn main() -> ExitCode {
         snapshot_hash,
     }) = &cli.command
     {
-        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
-            eprintln!("--packages has no effect on decide: the decision answers one package");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-ruleset has no effect on decide: the decision lands in the queue store"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--testing has no effect on decide: the decision files nothing");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--no-testing has no effect on decide: the decision files nothing");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "decide",
+            &[
+                ("packages", "the decision answers one package"),
+                ("review_ruleset", "the decision lands in the queue store"),
+                ("testing", "the decision files nothing"),
+                ("no_testing", "the decision files nothing"),
+            ],
+        ) {
+            return code;
         }
         decide_args = Some((
             package.clone(),
@@ -201,31 +291,21 @@ fn main() -> ExitCode {
     // of the defaults.
     let mut status_config: Option<(usize, String)> = None;
     if let Some(freshcrab::cli::Commands::Status { limit, config }) = &cli.command {
-        if cli.live {
-            eprintln!("--live has no effect on status: the view is read-only");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused(cli.live, "live", "status", "the view is read-only") {
+            return code;
         }
-        if matches.value_source("dry_run") == Some(ValueSource::CommandLine) {
-            eprintln!("--dry-run has no effect on status: the view is read-only");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
-            eprintln!("--review-ruleset has no effect on status: the view takes no review ruleset");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-decide has no effect on status: record decisions with the one-shot path"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--testing has no effect on status: the view is read-only");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--no-testing has no effect on status: the view is read-only");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "status",
+            &[
+                ("dry_run", "the view is read-only"),
+                ("review_ruleset", "the view takes no review ruleset"),
+                ("review_decide", "record decisions with the one-shot path"),
+                ("testing", "the view is read-only"),
+                ("no_testing", "the view is read-only"),
+            ],
+        ) {
+            return code;
         }
         status_config = Some((*limit, config.clone().unwrap_or_else(|| cli.config.clone())));
     }
@@ -236,29 +316,18 @@ fn main() -> ExitCode {
     // mode resolves.
     let mut clear_backoff_package: Option<String> = None;
     if let Some(freshcrab::cli::Commands::ClearBackoff { package }) = &cli.command {
-        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
-            eprintln!("--packages has no effect on clear-backoff: name the package with --package");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-ruleset has no effect on clear-backoff: the command reads no ruleset"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-decide has no effect on clear-backoff: the command records no decision"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--testing has no effect on clear-backoff: the command files nothing");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--no-testing has no effect on clear-backoff: the command files nothing");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "clear-backoff",
+            &[
+                ("packages", "name the package with --package"),
+                ("review_ruleset", "the command reads no ruleset"),
+                ("review_decide", "the command records no decision"),
+                ("testing", "the command files nothing"),
+                ("no_testing", "the command files nothing"),
+            ],
+        ) {
+            return code;
         }
         clear_backoff_package = Some(package.clone());
     }
@@ -282,29 +351,18 @@ fn main() -> ExitCode {
         stamp_key,
     }) = &cli.command
     {
-        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
-            eprintln!("--packages has no effect on record-verdict: the grade answers one record");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-ruleset has no effect on record-verdict: the grade stages on the queue store"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-decide has no effect on record-verdict: record one verdict per run"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--testing has no effect on record-verdict: the grade files nothing");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--no-testing has no effect on record-verdict: the grade files nothing");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "record-verdict",
+            &[
+                ("packages", "the grade answers one record"),
+                ("review_ruleset", "the grade stages on the queue store"),
+                ("review_decide", "record one verdict per run"),
+                ("testing", "the grade files nothing"),
+                ("no_testing", "the grade files nothing"),
+            ],
+        ) {
+            return code;
         }
         record_verdict_args = Some((
             instance.clone(),
@@ -335,27 +393,18 @@ fn main() -> ExitCode {
         instance,
     }) = &cli.command
     {
-        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
-            eprintln!("--packages has no effect on heartbeat: the report answers one target");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-ruleset has no effect on heartbeat: the report lands in the queue store"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!("--review-decide has no effect on heartbeat: record one report per run");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--testing has no effect on heartbeat: the report files nothing");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--no-testing has no effect on heartbeat: the report files nothing");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "heartbeat",
+            &[
+                ("packages", "the report answers one target"),
+                ("review_ruleset", "the report lands in the queue store"),
+                ("review_decide", "record one report per run"),
+                ("testing", "the report files nothing"),
+                ("no_testing", "the report files nothing"),
+            ],
+        ) {
+            return code;
         }
         match step {
             Some(step) if !freshcrab::cli::HEARTBEAT_STEPS.contains(&step.as_str()) => {
@@ -397,41 +446,34 @@ fn main() -> ExitCode {
         // `--queue` pointing at state the report-only sweeps never
         // read. The check is presence-based, so a default change
         // cannot drift it.
-        if cli.live && !enforce {
-            eprintln!(
-                "--live has no effect on hygiene: the sweeps are report-only without --enforce"
-            );
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused(
+            cli.live && !enforce,
+            "live",
+            "hygiene",
+            "the sweeps are report-only without --enforce",
+        ) {
+            return code;
         }
-        if matches.value_source("packages") == Some(ValueSource::CommandLine) {
-            eprintln!("--packages has no effect on hygiene: the sweeps read their projects from the config");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused(
+            matches.value_source("queue") == Some(ValueSource::CommandLine) && !enforce,
+            "queue",
+            "hygiene",
+            "the report-only sweeps keep no queue state",
+        ) {
+            return code;
         }
-        if matches.value_source("queue") == Some(ValueSource::CommandLine) && !enforce {
-            eprintln!(
-                "--queue has no effect on hygiene: the report-only sweeps keep no queue state"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_ruleset") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-ruleset has no effect on hygiene: the sweeps take no review ruleset"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-decide has no effect on hygiene: the sweeps record no human decision"
-            );
-            return ExitCode::from(2);
-        }
-        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--testing has no effect on hygiene: the sweeps file nothing");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--no-testing has no effect on hygiene: the sweeps file nothing");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "hygiene",
+            &[
+                ("packages", "the sweeps read their projects from the config"),
+                ("review_ruleset", "the sweeps take no review ruleset"),
+                ("review_decide", "the sweeps record no human decision"),
+                ("testing", "the sweeps file nothing"),
+                ("no_testing", "the sweeps file nothing"),
+            ],
+        ) {
+            return code;
         }
         let config_path = config.unwrap_or(cli.config);
         if enforce {
@@ -638,56 +680,38 @@ fn main() -> ExitCode {
         stamp_key,
     )) = &record_verdict_args
     {
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!(
-                "--review-decide has no effect on record-verdict: record one verdict per run"
-            );
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flag(
+            &matches,
+            "review_decide",
+            "record-verdict",
+            "record one verdict per run",
+        ) {
+            return code;
         }
-        match Queue::open(&queue_path) {
-            Ok(mut store) => {
-                let mut queue = ReviewQueue::new(&mut store);
-                let grade = PendingGrade {
-                    role: role.clone(),
-                    verdict: verdict.clone(),
-                    grader: grader.clone(),
-                    finding: VerdictFinding {
-                        grade: grade.clone().unwrap_or_default(),
-                        touches_secrets: *touches_secrets,
-                        touches_auth: *touches_auth,
-                        touches_secrecy: *touches_secrecy,
-                        borderline: *borderline,
-                    },
-                    stamp_key: stamp_key.clone(),
-                };
-                match queue.stage_pending_grade(instance, reference, grade) {
-                    Ok(true) => {
-                        if let Err(e) = queue.save(&dry_run) {
-                            eprintln!("{e}");
-                            return ExitCode::from(1);
-                        }
-                        if dry_run.enabled() {
-                            eprintln!("would stage {verdict} verdict for {reference} ({instance})");
-                        } else {
-                            eprintln!("staged {verdict} verdict for {reference} ({instance})");
-                        }
-                        return ExitCode::from(0);
-                    }
-                    Ok(false) => {
-                        eprintln!("no review record for {reference} on {instance}");
-                        return ExitCode::from(1);
-                    }
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
-        }
+        let grade = PendingGrade {
+            role: role.clone(),
+            verdict: verdict.clone(),
+            grader: grader.clone(),
+            finding: VerdictFinding {
+                grade: grade.clone().unwrap_or_default(),
+                touches_secrets: *touches_secrets,
+                touches_auth: *touches_auth,
+                touches_secrecy: *touches_secrecy,
+                borderline: *borderline,
+            },
+            stamp_key: stamp_key.clone(),
+        };
+        let would_message = format!("would stage {verdict} verdict for {reference} ({instance})");
+        let did_message = format!("staged {verdict} verdict for {reference} ({instance})");
+        return run_review_record_action(
+            &queue_path,
+            &dry_run,
+            instance,
+            reference,
+            &would_message,
+            &did_message,
+            |queue| queue.stage_pending_grade(instance, reference, grade),
+        );
     }
 
     // A human decision on a review item (--review-decide): record
@@ -705,13 +729,15 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        if matches.value_source("testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--testing has no effect on --review-decide: the decision files nothing");
-            return ExitCode::from(2);
-        }
-        if matches.value_source("no_testing") == Some(ValueSource::CommandLine) {
-            eprintln!("--no-testing has no effect on --review-decide: the decision files nothing");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "--review-decide",
+            &[
+                ("testing", "the decision files nothing"),
+                ("no_testing", "the decision files nothing"),
+            ],
+        ) {
+            return code;
         }
         // A repeated flag keeps only the last triple (the clap
         // action is Set, so an earlier triple is replaced, never
@@ -724,41 +750,18 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         };
-        match Queue::open(&queue_path) {
-            Ok(mut store) => {
-                let mut queue = ReviewQueue::new(&mut store);
-                match queue.record_human_decision(instance, reference, decision) {
-                    Ok(true) => {
-                        if let Err(e) = queue.save(&dry_run) {
-                            eprintln!("{e}");
-                            return ExitCode::from(1);
-                        }
-                        if dry_run.enabled() {
-                            eprintln!(
-                            "would record human decision {decision} on {reference} ({instance})"
-                        );
-                        } else {
-                            eprintln!(
-                                "recorded human decision {decision} on {reference} ({instance})"
-                            );
-                        }
-                        return ExitCode::from(0);
-                    }
-                    Ok(false) => {
-                        eprintln!("no review record for {reference} on {instance}");
-                        return ExitCode::from(1);
-                    }
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
-        }
+        let would_message =
+            format!("would record human decision {decision} on {reference} ({instance})");
+        let did_message = format!("recorded human decision {decision} on {reference} ({instance})");
+        return run_review_record_action(
+            &queue_path,
+            &dry_run,
+            instance,
+            reference,
+            &would_message,
+            &did_message,
+            |queue| queue.record_human_decision(instance, reference, decision),
+        );
     }
 
     // A human decision on an escalated update-queue item (`decide`):
@@ -773,9 +776,13 @@ fn main() -> ExitCode {
     if let Some((package, fingerprint, decision, decided_by, review_event_id, snapshot_hash)) =
         decide_args
     {
-        if matches.value_source("review_decide") == Some(ValueSource::CommandLine) {
-            eprintln!("--review-decide has no effect on decide: record one decision per run");
-            return ExitCode::from(2);
+        if let Some(code) = refuse_unused_flag(
+            &matches,
+            "review_decide",
+            "decide",
+            "record one decision per run",
+        ) {
+            return code;
         }
         if review_event_id.is_some() != snapshot_hash.is_some() {
             eprintln!("--review-event-id and --snapshot-hash travel together (the approval-evidence triple)");
