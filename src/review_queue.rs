@@ -773,7 +773,11 @@ pub struct ReviewRecord {
     /// superseded accept still verifies. A fingerprint is
     /// recorded once: a re-seed of the same content adds no
     /// duplicate. Empty for records written before the field
-    /// existed. Never cleared by `clear_grace` or by a binding
+    /// existed; the load backfill restores those seeds from the
+    /// audit trail (see `repair_review_records`). Capped at
+    /// `MAX_GRACE_SEEDS` recent seeds (see
+    /// `retain_recent_grace_seeds`). Never cleared by `clear_grace`
+    /// or by a binding
     /// change: the seeds are the durable proof, like the audit
     /// trail — only an alias rebind resets the record.
     #[serde(default)]
@@ -2073,6 +2077,46 @@ pub(crate) fn compact_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRe
 /// panic the delta watch on every daemon cycle — a stale queue
 /// file from before enumeration rejected `::` aliases, or a hand
 /// edit, must degrade to a warning, never a crash loop.
+/// How many grace seeds a record keeps: the Accept canary
+/// verifies at most the first few accept actions (canary_size,
+/// default 3), so the seeds that can ever be consulted are
+/// recent; each re-seed is a content move, and 32 covers any
+/// realistic re-seed chain while bounding the list. The oldest
+/// seeds drop first — the accept they proved has long since
+/// resolved or been superseded (see `retain_recent_grace_seeds`).
+const MAX_GRACE_SEEDS: usize = 32;
+
+/// Keep only the most recent grace seeds on a record (see
+/// `MAX_GRACE_SEEDS`): called wherever seeds are added — by
+/// `set_grace` on every push and by the load backfill in
+/// `repair_review_records` — so the list is bounded at every
+/// entry point, not just one.
+fn retain_recent_grace_seeds(seeds: &mut Vec<String>) {
+    if seeds.len() > MAX_GRACE_SEEDS {
+        let excess = seeds.len() - MAX_GRACE_SEEDS;
+        seeds.drain(..excess);
+    }
+}
+
+/// The fingerprints a record's audit trail proves a grace was
+/// started for: `set_grace` writes one "grace started (FP,
+/// until ..., tier)" line per seed, and the seed list is the
+/// structured copy of the same proof. Records written before
+/// `grace_seeds` existed carry the proof only here; the load
+/// backfill restores it from these lines. A line that does not
+/// match the shape is skipped, never misread.
+fn grace_fingerprints_from_audit(audit_log: &[String]) -> impl Iterator<Item = &str> {
+    audit_log.iter().filter_map(|line| {
+        let rest = line.split_once("grace started (")?.1;
+        let (fingerprint, _) = rest.split_once(", until ")?;
+        if fingerprint.is_empty() {
+            None
+        } else {
+            Some(fingerprint)
+        }
+    })
+}
+
 pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
     records
         .into_iter()
@@ -2130,6 +2174,19 @@ pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRec
                 record.approval_head = None;
                 record.approval_at = None;
             }
+            // Pre-`grace_seeds` records carry the seed proof only
+            // in the audit trail ("grace started (FP, until ...)");
+            // restore it into the structured list on load, so a
+            // still-Open superseded accept verifies instead of
+            // pausing "grace not seeded" until the next re-seed.
+            // Idempotent: only missing fingerprints are added, and
+            // the list is capped the same way `set_grace` caps it.
+            for fingerprint in grace_fingerprints_from_audit(&record.audit_log) {
+                if !record.grace_seeds.iter().any(|seed| seed == fingerprint) {
+                    record.grace_seeds.push(fingerprint.to_string());
+                }
+            }
+            retain_recent_grace_seeds(&mut record.grace_seeds);
             Some(record)
         })
         .collect()
@@ -2845,6 +2902,12 @@ impl<'a> ReviewQueue<'a> {
                 // human-readable trail of the same seed.
                 if !existing.grace_seeds.iter().any(|seed| seed == fingerprint) {
                     existing.grace_seeds.push(fingerprint.to_string());
+                    // The seeds are durable proof, not an archive:
+                    // the canary only verifies the first few accept
+                    // actions, so keep the recent seeds and drop
+                    // the oldest once the list grows past the cap
+                    // (see `MAX_GRACE_SEEDS`).
+                    retain_recent_grace_seeds(&mut existing.grace_seeds);
                 }
                 existing.audit_log.push(format!(
                     "{now}: grace started ({fingerprint}, until {grace_until}, {tier})"
@@ -27263,6 +27326,175 @@ mod tests {
             .any(|line| line.contains(&format!("grace started ({fingerprint},"))));
         assert_eq!(record.grace_seeds, vec![fingerprint.clone()]);
         queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn repair_backfills_grace_seeds_from_audit_log() {
+        // The upgrade backfill gap (#452): a record seeded before
+        // `grace_seeds` existed carries the proof only in the
+        // audit trail, so load repair restores it into the
+        // structured list. Lines that do not match the seed shape
+        // are skipped, and a seed already present is not
+        // duplicated.
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        record.action = Some("accept-trivial".to_string());
+        record.grace_seeds = vec!["fp-new".to_string()];
+        record.audit_log = vec![
+            "2026-01-01T00:00:00Z: grace started (fp-old, until 606800, package)".to_string(),
+            "2026-01-02T00:00:00Z: some other audit line".to_string(),
+            "2026-01-03T00:00:00Z: grace started (fp-new, until 606800, package)".to_string(),
+            "2026-01-04T00:00:00Z: grace started (, until 606800, package)".to_string(),
+        ];
+        let repaired = repair_review_records(vec![record]);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(
+            repaired[0].grace_seeds,
+            vec!["fp-new".to_string(), "fp-old".to_string()]
+        );
+    }
+
+    #[test]
+    fn repair_backfill_caps_the_seed_list() {
+        // Forty audit seed lines backfill to the cap, oldest
+        // first out: the list stays bounded wherever seeds are
+        // added, not just on `set_grace` push.
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        record.action = Some("accept-trivial".to_string());
+        record.audit_log = (0..40)
+            .map(|i| {
+                format!("2026-01-01T00:00:00Z: grace started (fp-{i:02}, until 606800, package)")
+            })
+            .collect();
+        let repaired = repair_review_records(vec![record]);
+        assert_eq!(repaired[0].grace_seeds.len(), MAX_GRACE_SEEDS);
+        assert_eq!(repaired[0].grace_seeds[0], "fp-08");
+        assert_eq!(repaired[0].grace_seeds[MAX_GRACE_SEEDS - 1], "fp-39");
+    }
+
+    #[test]
+    fn set_grace_caps_the_seed_list() {
+        // Thirty-four re-seeds keep only the 32 most recent: the
+        // canary only verifies the first few accept actions, so
+        // the seeds are proof, not an archive.
+        let path = tmp_path("set-grace-caps-seeds");
+        let live_run = live();
+        accept_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        for i in 0..34 {
+            assert!(queue.set_grace(
+                "default",
+                "obs:123",
+                FOLLOW_UP_GRACE_FUTURE,
+                "package",
+                &format!("fp-{i:02}"),
+                FOLLOW_UP_GRACE_STARTED
+            ));
+        }
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_seeds.len(), MAX_GRACE_SEEDS);
+        assert_eq!(record.grace_seeds[0], "fp-02");
+        assert_eq!(record.grace_seeds[MAX_GRACE_SEEDS - 1], "fp-33");
+        assert_eq!(record.grace_fingerprint.as_deref(), Some("fp-33"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_action_accept_verifies_audit_only_seed() {
+        // The upgrade backfill gap (#452) end to end: a record
+        // seeded before `grace_seeds` existed carries the proof
+        // only in the audit trail, so a still-Open superseded
+        // accept paused "grace not seeded" until the next re-seed.
+        // Load repair restores the seed from the audit line, and
+        // the accept verifies.
+        let path = tmp_path("accept-canary-audit-only-seed");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let fingerprint = follow_up_fingerprint();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "accept",
+            &format!("200@{fingerprint}"),
+            "fp0"
+        ));
+        assert!(queue.set_grace(
+            "default",
+            "obs:123",
+            FOLLOW_UP_GRACE_FUTURE,
+            "package",
+            &fingerprint,
+            FOLLOW_UP_GRACE_STARTED
+        ));
+        // The pre-upgrade shape: the audit line stays, the seed
+        // list is empty — then the owner pushed new content and
+        // the arm re-seeded the grace for it, overwriting the
+        // live grace.
+        queue
+            .record_mut("default", "obs:123")
+            .unwrap()
+            .grace_seeds
+            .clear();
+        assert!(queue.set_grace(
+            "default",
+            "obs:123",
+            FOLLOW_UP_GRACE_FUTURE,
+            "package",
+            "0123456789abcdef",
+            FOLLOW_UP_GRACE_STARTED
+        ));
+        queue.save(&live_run).unwrap();
+        drop(queue);
+        drop(store);
+        // Reopen: load repair backfills the seed from the audit
+        // line.
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.grace_seeds.iter().any(|seed| seed == &fingerprint));
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: format!("200@{fingerprint}"),
+            fingerprint: "fp0".to_string(),
+        };
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                PullRequestBackend::Obs,
+                ReviewActionKind::Accept,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            ),
+            None
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
