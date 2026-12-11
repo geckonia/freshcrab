@@ -1683,7 +1683,11 @@ fn forge_link_entry(entry: &QueueEntry) -> Option<String> {
 /// and the store-read sections below it. `present` is the set of
 /// instance names still configured (for the orphaned section);
 /// None when the instance scan failed, in which case the
-/// orphaned section says so instead of guessing.
+/// orphaned section says so instead of guessing. The section
+/// also says so when the config did not load (`panel` carries
+/// the warning): the present set is partial then — hosts known
+/// only via config are missing — and a wrong section is worse
+/// than none, the same suppression the status view applies.
 fn render_dashboard(
     snapshot: &QueueSnapshot,
     panel: &BudgetPanel,
@@ -1708,6 +1712,11 @@ fn render_dashboard(
     ));
     if config.kill_switch {
         out.push_str("<p class=\"banner\">Kill switch is ON &mdash; the daemon is paused (kill_switch in config.yaml).</p>\n");
+    } else if panel.config_warning.is_some() {
+        // The config did not load, so the kill-switch state is
+        // unknown (defaults read false): say so where the banner
+        // would be, instead of silently hiding it.
+        out.push_str("<p class=\"banner\">Kill switch state unknown &mdash; config unreadable, showing defaults (kill_switch in config.yaml).</p>\n");
     }
     out.push_str("<form method=\"get\" action=\"/\">\n");
     out.push_str(&format!(
@@ -1792,6 +1801,15 @@ fn render_dashboard(
     out.push_str(&render_escalated_section(snapshot));
     out.push_str(&render_in_progress_section(snapshot));
     out.push_str(&render_parked_section(snapshot));
+    // The orphaned section reads the present set: on an
+    // unreadable config it is partial (hosts known only via
+    // config are missing), so the section says unknown instead
+    // of listing false orphans.
+    let present = if panel.config_warning.is_some() {
+        None
+    } else {
+        present
+    };
     out.push_str(&render_orphaned_section(snapshot, present));
     out.push_str("</body></html>\n");
     out
@@ -3988,6 +4006,70 @@ mod tests {
         post.method = "POST".to_string();
         let response = route_test(&post, &snapshot, &config);
         assert_eq!(response.status, 405);
+    }
+
+    #[test]
+    fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
+        let mut snapshot = canned_snapshot();
+        let mut gone = test_record("obs:301", "gone");
+        gone.updated_at = "100".to_string();
+        snapshot.reviews.push(gone);
+        let config = canned_config();
+        let present: HashSet<String> = HashSet::from(["default".to_string()]);
+        // Config unreadable: the present set is partial, so the
+        // section says unknown instead of listing the record
+        // on the missing instance as orphaned.
+        let panel = BudgetPanel::from_snapshots(
+            &canned_budget(),
+            &snapshot,
+            &config,
+            Some("config unreadable: no such file"),
+        );
+        let html = render_dashboard(
+            &snapshot,
+            &panel,
+            &config,
+            &ListQuery::default(),
+            Some(&present),
+        );
+        assert!(
+            html.contains("instance scan unavailable, orphaned state unknown"),
+            "got: {html}"
+        );
+        assert!(!html.contains("orphaned instance gone"), "got: {html}");
+        // Config fine: the same present set lists the orphans
+        // (the canned snapshot already holds one on "gone").
+        let panel = canned_panel(&snapshot, &config);
+        let html = render_dashboard(
+            &snapshot,
+            &panel,
+            &config,
+            &ListQuery::default(),
+            Some(&present),
+        );
+        assert!(
+            html.contains("orphaned instance gone: 2 record(s)"),
+            "got: {html}"
+        );
+    }
+
+    #[test]
+    fn dashboard_shows_kill_switch_unknown_on_unreadable_config() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        assert!(!config.kill_switch);
+        let panel = BudgetPanel::from_snapshots(
+            &canned_budget(),
+            &snapshot,
+            &config,
+            Some("config unreadable: no such file"),
+        );
+        let html = render_dashboard(&snapshot, &panel, &config, &ListQuery::default(), None);
+        assert!(html.contains("Kill switch state unknown"), "got: {html}");
+        // Config fine and switch off: no note at all.
+        let panel = canned_panel(&snapshot, &config);
+        let html = render_dashboard(&snapshot, &panel, &config, &ListQuery::default(), None);
+        assert!(!html.contains("Kill switch"), "got: {html}");
     }
 
     #[test]
