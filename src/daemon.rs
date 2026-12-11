@@ -625,6 +625,7 @@ fn watch_scope(config: &Config) -> PollScope {
     PollScope {
         repositories,
         limit: None,
+        admit_none: false,
     }
 }
 
@@ -641,10 +642,7 @@ fn watch_scope(config: &Config) -> PollScope {
 fn scope_for_forge(config: &Config, shared: &PollScope, forge: ForgeKind) -> PollScope {
     match config.forge_scope(forge) {
         ForgeScope::ExclusionsOnly => PollScope::default(),
-        ForgeScope::Listed(projects) => PollScope {
-            repositories: projects.to_vec(),
-            limit: None,
-        },
+        ForgeScope::Listed(projects) => PollScope::listed(projects),
         ForgeScope::Shared => shared.clone(),
     }
 }
@@ -4343,6 +4341,23 @@ mod tests {
         assert!(github.admits("owner/repo"));
         let bugwarden = scope_for_forge(&config, &shared, ForgeKind::Bugwarden);
         assert!(bugwarden.admits("product/component"));
+    }
+
+    #[test]
+    fn scope_for_forge_empty_listed_list_admits_nothing() {
+        // R3-L1: a Listed scope with an empty list admits nothing —
+        // the poll scope and the ingest admission agree, so an empty
+        // jira_projects cannot poll broad while ingest drops.
+        let config = Config::default();
+        let shared = watch_scope(&config);
+        let jira = scope_for_forge(&config, &shared, ForgeKind::Jira);
+        assert!(jira.repositories.is_empty());
+        assert!(!jira.admits("FACTORY"));
+        assert!(!jira.admits("OTHER"));
+        assert!(!jira.admits(""));
+        assert!(!config.admits_target(ForgeKind::Jira, "FACTORY"));
+        assert!(!config.admits_target(ForgeKind::Jira, "OTHER"));
+        assert!(!config.admits_target(ForgeKind::Jira, ""));
     }
 
     /// Temp queue path for the poll tests, unique per thread.

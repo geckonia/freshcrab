@@ -722,6 +722,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(1),
+            admit_none: false,
         };
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
@@ -766,6 +767,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(1),
+            admit_none: false,
         };
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
@@ -789,6 +791,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(1),
+            admit_none: false,
         };
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
@@ -875,6 +878,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["group/project".to_string()],
             limit: None,
+            admit_none: false,
         };
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         for page in 1..=MAX_POLL_PAGES {
@@ -913,6 +917,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["group/other".to_string()],
             limit: None,
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(!page.truncated);
@@ -921,6 +926,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["group/project".to_string()],
             limit: None,
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(!page.truncated);
@@ -954,6 +960,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["group/project".to_string()],
             limit: None,
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(page.truncated);
