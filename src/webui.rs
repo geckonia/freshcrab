@@ -686,6 +686,26 @@ impl Response {
         }
     }
 
+    /// A 404 for an unknown route: distinct from `not_found`, so
+    /// a bad path is never confused with a valid lookup that
+    /// missed ("no such route" vs "no such item").
+    fn not_found_route(json: bool) -> Self {
+        Self {
+            status: 404,
+            reason: "Not Found",
+            content_type: if json {
+                "application/json"
+            } else {
+                "text/html; charset=utf-8"
+            },
+            body: if json {
+                "{\"error\":\"no such route\"}\n".to_string()
+            } else {
+                "<!DOCTYPE html><html><body><h1>404 no such route</h1><p><a href=\"/\">back to the queue</a></p></body></html>\n".to_string()
+            },
+        }
+    }
+
     fn method_not_allowed(json: bool) -> Self {
         Self {
             status: 405,
@@ -759,9 +779,12 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
 
 /// Route one request (§2.2): `GET /` is the dashboard, `GET
 /// /api/queue` the same list as JSON, `GET /item?...` and `GET
-/// /api/item?...` one item as HTML or JSON. Anything else is
-/// 404; anything but GET is 405. The error shape follows the
-/// path: `/api/*` errors are JSON, page errors are HTML or text.
+/// /api/item?...` one item as HTML or JSON. The path is matched
+/// first: an unknown path is 404 whatever the method, a known
+/// path with anything but GET is 405. A route 404 and an item
+/// 404 are different errors ("no such route" vs "no such item").
+/// The error shape follows the path: `/api/*` errors are JSON,
+/// page errors are HTML or text.
 fn route(
     request: &HttpRequest,
     snapshot: &QueueSnapshot,
@@ -769,6 +792,14 @@ fn route(
     scan_cache: &mut ScanCache,
 ) -> Response {
     let json = request.path.starts_with("/api/");
+    // The path is matched before the method: POST to an unknown
+    // path is a 404 (there is no such route), not a 405.
+    if !matches!(
+        request.path.as_str(),
+        "/" | "/api/queue" | "/item" | "/api/item"
+    ) {
+        return Response::not_found_route(json);
+    }
     if request.method != "GET" {
         return Response::method_not_allowed(json);
     }
@@ -839,7 +870,7 @@ fn route(
             Ok(None) => Response::not_found(true),
             Err(_) => Response::bad_request(true),
         },
-        _ => Response::not_found(json),
+        _ => Response::not_found_route(json),
     }
 }
 
@@ -2369,6 +2400,7 @@ mod tests {
         assert!(response.body.contains("\"kind\": \"review\""));
         let response = route_test(&get("/item?kind=updater&package=nope"), &snapshot, &config);
         assert_eq!(response.status, 404);
+        assert!(response.body.contains("no such item"));
         let response = route_test(
             &get("/api/item?kind=updater&package=nope"),
             &snapshot,
@@ -2380,10 +2412,24 @@ mod tests {
         assert_eq!(response.status, 400);
         let response = route_test(&get("/nope"), &snapshot, &config);
         assert_eq!(response.status, 404);
+        assert!(response.body.contains("no such route"));
         let mut post = get("/");
         post.method = "POST".to_string();
         let response = route_test(&post, &snapshot, &config);
         assert_eq!(response.status, 405);
+        // An unknown path is a 404 whatever the method; a known
+        // path with a wrong method stays a 405.
+        let mut post = get("/nope");
+        post.method = "POST".to_string();
+        let response = route_test(&post, &snapshot, &config);
+        assert_eq!(response.status, 404);
+        assert!(response.body.contains("no such route"));
+        let mut post = get("/api/nope");
+        post.method = "POST".to_string();
+        let response = route_test(&post, &snapshot, &config);
+        assert_eq!(response.status, 404);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["error"], "no such route");
     }
 
     #[test]
