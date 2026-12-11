@@ -93,35 +93,6 @@ struct GitHubTeamMembership {
     state: String,
 }
 
-/// The host for a forges-entry instance label: a bare host, the
-/// `github.com` default, or a full base URL
-/// (`https://<host>/api/v3`), reduced to the host so the instance
-/// key stays one spelling. Mirrors the GitLab spelling. The host
-/// is lowercased before stripping: host names are case-insensitive,
-/// so `GitHub.COM` is the cloud host, not an Enterprise host with
-/// a differently-cased instance key. The cloud API host maps to
-/// the cloud host too: `api.github.com` is the same instance as
-/// `github.com`. Only `https://` is stripped: an `http://` label
-/// keeps its scheme, so the poll guard can reject it explicitly
-/// instead of silently upgrading it to https.
-pub(crate) fn normalize_host(host: &str) -> String {
-    let host = host.trim();
-    // Lowercase before the scheme strip and the suffix strip, so
-    // a case-variant `Https://` label strips the same way as
-    // `https://`: it reaches the cloud host instead of surviving
-    // with its scheme and being rejected as an `http://` label by
-    // the poll guard.
-    let host = host.to_lowercase();
-    let host = host.strip_prefix("https://").unwrap_or(host.as_str());
-    let host = host.trim_end_matches('/');
-    let host = host.strip_suffix("/api/v3").unwrap_or(host);
-    let host = host.trim_end_matches('/');
-    match host {
-        "" | "github" | "github.com" | "api.github.com" => "github.com".to_string(),
-        other => other.to_string(),
-    }
-}
-
 /// Split a `github_repos` entry the way config validation does
 /// (`validate_github_repos` in `src/config.rs`): trimmed, exactly
 /// one `/`, non-empty owner and name, no whitespace anywhere. The
@@ -179,7 +150,7 @@ impl<'a> GitHubSource<'a> {
     ) -> Self {
         GitHubSource {
             http,
-            host: normalize_host(host),
+            host: ForgeKind::GitHub.normalize_host(host),
             repos: repos.to_vec(),
             token: token
                 .map(|token| token.trim().to_string())
@@ -419,7 +390,7 @@ impl ForgeSource for GitHubSource<'_> {
         // to https: the normalizer strips `https://` only, so a
         // schemed host reaching here is an http label, and a bearer
         // token must never go out over plain http.
-        reject_schemed_host(&self.host, "github")?;
+        reject_schemed_host(&self.host, ForgeKind::GitHub)?;
         // The identity read is best-effort, never a precondition
         // of the poll: a transient user-read failure cannot fail
         // an ingest-only poll — the poll lists without an identity
@@ -748,51 +719,105 @@ mod tests {
 
     #[test]
     fn normalize_host_trims_and_strips_scheme_and_slash() {
-        assert_eq!(normalize_host(""), "github.com");
-        assert_eq!(normalize_host("github"), "github.com");
-        assert_eq!(normalize_host("github.com"), "github.com");
-        assert_eq!(normalize_host("github.com/"), "github.com");
-        assert_eq!(normalize_host("github.com/api/v3"), "github.com");
-        assert_eq!(normalize_host("github.com//api/v3"), "github.com");
-        assert_eq!(normalize_host("github.com//api/v3//"), "github.com");
-        assert_eq!(normalize_host("https://github.com"), "github.com");
-        assert_eq!(normalize_host("https://github.com/"), "github.com");
+        assert_eq!(ForgeKind::GitHub.normalize_host(""), "github.com");
+        assert_eq!(ForgeKind::GitHub.normalize_host("github"), "github.com");
+        assert_eq!(ForgeKind::GitHub.normalize_host("github.com"), "github.com");
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("github.com/"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("github.com/api/v3"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("github.com//api/v3"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("github.com//api/v3//"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("https://github.com"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("https://github.com/"),
+            "github.com"
+        );
         // A case-variant scheme strips the same way: the label
         // reaches the cloud host instead of surviving with its
         // scheme and being rejected as an `http://` label.
-        assert_eq!(normalize_host("Https://github.com"), "github.com");
-        assert_eq!(normalize_host("HTTPS://GITHUB.COM"), "github.com");
-        assert_eq!(normalize_host("Https://API.GITHUB.COM/"), "github.com");
-        assert_eq!(normalize_host("Http://github.com"), "http://github.com");
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("Https://github.com"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("HTTPS://GITHUB.COM"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("Https://API.GITHUB.COM/"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("Http://github.com"),
+            "http://github.com"
+        );
         // An `http://` label is never silently upgraded: it keeps
         // its scheme, and the poll guard rejects it explicitly.
-        assert_eq!(normalize_host("http://github.com"), "http://github.com");
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("http://github.com"),
+            "http://github.com"
+        );
         // Host names are case-insensitive: a differently-cased
         // cloud label is the cloud host, not an Enterprise host.
-        assert_eq!(normalize_host("GitHub.COM"), "github.com");
-        assert_eq!(normalize_host("GHE.EXAMPLE.COM"), "ghe.example.com");
+        assert_eq!(ForgeKind::GitHub.normalize_host("GitHub.COM"), "github.com");
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("GHE.EXAMPLE.COM"),
+            "ghe.example.com"
+        );
         // The cloud API host is the cloud host.
-        assert_eq!(normalize_host("api.github.com"), "github.com");
-        assert_eq!(normalize_host("API.GITHUB.COM"), "github.com");
-        assert_eq!(normalize_host("https://API.GITHUB.COM/"), "github.com");
-        assert_eq!(normalize_host("GITHUB.COM/API/V3"), "github.com");
-        assert_eq!(normalize_host("ghe.example.com/"), "ghe.example.com");
         assert_eq!(
-            normalize_host("https://ghe.example.com/api/v3"),
+            ForgeKind::GitHub.normalize_host("api.github.com"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("API.GITHUB.COM"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("https://API.GITHUB.COM/"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("GITHUB.COM/API/V3"),
+            "github.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("ghe.example.com/"),
             "ghe.example.com"
         );
         assert_eq!(
-            normalize_host("https://ghe.example.com/api/v3/"),
+            ForgeKind::GitHub.normalize_host("https://ghe.example.com/api/v3"),
             "ghe.example.com"
         );
         assert_eq!(
-            normalize_host("https://ghe.example.com//api/v3"),
+            ForgeKind::GitHub.normalize_host("https://ghe.example.com/api/v3/"),
             "ghe.example.com"
         );
-        assert_eq!(normalize_host("  ghe.example.com  "), "ghe.example.com");
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("https://ghe.example.com//api/v3"),
+            "ghe.example.com"
+        );
+        assert_eq!(
+            ForgeKind::GitHub.normalize_host("  ghe.example.com  "),
+            "ghe.example.com"
+        );
         // A host that is not the default never silently resolves
         // to it: it stays verbatim and fails loudly downstream.
-        assert_eq!(normalize_host("not-a-host"), "not-a-host");
+        assert_eq!(ForgeKind::GitHub.normalize_host("not-a-host"), "not-a-host");
     }
 
     #[test]

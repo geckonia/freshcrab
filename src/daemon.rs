@@ -117,22 +117,6 @@ pub fn budget_headroom(observer: &mut Observer) -> Result<BudgetDecision, Budget
     Ok(decision)
 }
 
-/// The host part of an API base or host string: the scheme and
-/// any path are stripped (`https://api.opensuse.org` and
-/// `api.opensuse.org` both give `api.opensuse.org`). The registry
-/// labels its clients by host, so the host is what a polled
-/// handle's label maps through.
-pub fn url_host(url: &str) -> &str {
-    let without_scheme = match url.split_once("://") {
-        Some((_, rest)) => rest,
-        None => url,
-    };
-    match without_scheme.split_once('/') {
-        Some((host, _)) => host,
-        None => without_scheme,
-    }
-}
-
 /// The outcome of ingesting one poll's items into the review queue.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestReport {
@@ -507,7 +491,10 @@ fn ingest_poll_items_with_vars(
 /// alias-labeled entries. Mirrors `label_to_alias` (the ingest
 /// side), which maps the same labels, per forge, to the alias.
 fn client_labels(instance: &Instance, forge: &str) -> Vec<String> {
-    let labels = vec![url_host(&instance.url).to_string(), instance.alias.clone()];
+    let labels = vec![
+        crate::url::url_host(&instance.url).to_string(),
+        instance.alias.clone(),
+    ];
     let mut labels = if instance.alias == "default" {
         labels.into_iter().chain([forge.to_string()]).collect()
     } else {
@@ -702,16 +689,15 @@ pub fn poll_and_ingest(
 /// `forges:` list, first-seen order: the hosts the per-host token
 /// map covers. A bare entry names the forge's default host.
 fn hosts_for(config: &Config, forge: &str) -> Vec<String> {
+    let Ok(kind) = forge.parse::<ForgeKind>() else {
+        return Vec::new();
+    };
     let mut hosts = Vec::new();
     for entry in &config.forges {
         if entry.forge != forge {
             continue;
         }
-        let host = if forge == "github" {
-            crate::sources::github::normalize_host(&entry.instance)
-        } else {
-            crate::sources::gitlab::normalize_host(&entry.instance)
-        };
+        let host = kind.normalize_host(&entry.instance);
         if !hosts.contains(&host) {
             hosts.push(host);
         }
@@ -745,7 +731,7 @@ fn poll_and_ingest_with_tokens(
     let mut label_to_alias: HashMap<(ForgeKind, String), String> = HashMap::new();
     let mut label_to_host: HashMap<(ForgeKind, String), String> = HashMap::new();
     for instance in &scan.instances {
-        let host = url_host(&instance.url).to_string();
+        let host = crate::url::url_host(&instance.url).to_string();
         let mut obs_built = false;
         let mut gitea_built = false;
         if let Some(creds) = &instance.obs_credentials {
@@ -801,19 +787,12 @@ fn poll_and_ingest_with_tokens(
     // label is the host the registry polls, and the alias is the
     // label itself.
     for entry in &config.forges {
-        let (kind, label) = match entry.forge.as_str() {
-            "github" => (
-                ForgeKind::GitHub,
-                crate::sources::github::normalize_host(&entry.instance),
-            ),
-            "gitlab" => (
-                ForgeKind::GitLab,
-                crate::sources::gitlab::normalize_host(&entry.instance),
-            ),
-            "bugwarden" => (
-                ForgeKind::Bugwarden,
-                crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
-            ),
+        let Ok(kind) = entry.forge.parse::<ForgeKind>() else {
+            continue;
+        };
+        let label = match kind {
+            ForgeKind::GitHub | ForgeKind::GitLab => kind.normalize_host(&entry.instance),
+            ForgeKind::Bugwarden => crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
             _ => continue,
         };
         label_to_host
@@ -956,7 +935,7 @@ fn poll_and_ingest_with_tokens(
         .iter()
         .filter(|instance| instance.alias_configured)
         .flat_map(|instance| {
-            let host = url_host(&instance.url).to_string();
+            let host = crate::url::url_host(&instance.url).to_string();
             let mut pairs = Vec::with_capacity(2);
             if instance.obs_credentials.is_some() {
                 pairs.push((ForgeKind::Obs, host.clone()));
@@ -2257,17 +2236,6 @@ mod tests {
                 (ForgeKind::Gitea, "default".to_string()),
                 (ForgeKind::Gitea, "gitea".to_string()),
             ]
-        );
-    }
-
-    #[test]
-    fn url_host_strips_scheme_and_path() {
-        assert_eq!(url_host("https://api.opensuse.org"), "api.opensuse.org");
-        assert_eq!(url_host("https://api.opensuse.org/"), "api.opensuse.org");
-        assert_eq!(url_host("src.opensuse.org"), "src.opensuse.org");
-        assert_eq!(
-            url_host("https://gitea.example.com:3000/api"),
-            "gitea.example.com:3000"
         );
     }
 

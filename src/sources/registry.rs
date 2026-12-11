@@ -532,7 +532,7 @@ pub fn build_registry<'a>(
                 )));
             }
             ForgeKind::GitHub => {
-                let host = crate::sources::github::normalize_host(&entry.instance);
+                let host = ForgeKind::GitHub.normalize_host(&entry.instance);
                 register_direct_source(
                     &mut sources,
                     &mut seen_hosts,
@@ -544,18 +544,18 @@ pub fn build_registry<'a>(
                     )),
                 )
             }
-            ForgeKind::GitLab => register_direct_source(
-                &mut sources,
-                &mut seen_hosts,
-                Box::new(GitLabSource::new(
-                    http,
-                    &entry.instance,
-                    gitlab_tokens
-                        .get(&crate::sources::gitlab::normalize_host(&entry.instance))
-                        .cloned()
-                        .flatten(),
-                )),
-            ),
+            ForgeKind::GitLab => {
+                let host = ForgeKind::GitLab.normalize_host(&entry.instance);
+                register_direct_source(
+                    &mut sources,
+                    &mut seen_hosts,
+                    Box::new(GitLabSource::new(
+                        http,
+                        &entry.instance,
+                        gitlab_tokens.get(&host).cloned().flatten(),
+                    )),
+                )
+            }
             ForgeKind::Jira => {
                 sources.push(Box::new(JiraSource::with_instance(http, &entry.instance)))
             }

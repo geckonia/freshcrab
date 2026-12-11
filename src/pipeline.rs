@@ -1955,16 +1955,19 @@ fn discovery_sources_with<'a, S>(
     http: &'a dyn crate::http::HttpClient,
     config: &Config,
     read: &dyn Fn(&str) -> Option<String>,
-    forge: &str,
+    forge: ForgeKind,
     token_base: &str,
     default_host: &str,
-    normalize_host: fn(&str) -> String,
     build: impl Fn(&'a dyn crate::http::HttpClient, &str, &str, Option<String>) -> S,
 ) -> Vec<S> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut sources = Vec::new();
-    for entry in config.forges.iter().filter(|entry| entry.forge == forge) {
-        let host = normalize_host(&entry.instance);
+    for entry in config
+        .forges
+        .iter()
+        .filter(|entry| entry.forge == forge.as_str())
+    {
+        let host = forge.normalize_host(&entry.instance);
         if !seen.insert(host.clone()) {
             continue;
         }
@@ -1992,10 +1995,9 @@ fn github_discovery_sources_with<'a>(
         http,
         config,
         read,
-        "github",
+        ForgeKind::GitHub,
         "GITHUB_TOKEN",
         crate::sources::github::DEFAULT_HOST,
-        crate::sources::github::normalize_host,
         |http, instance, host, token| {
             GitHubSource::new(http, instance, config.github_repos_for_host(host), token)
         },
@@ -2028,10 +2030,9 @@ fn gitlab_discovery_sources_with<'a>(
         http,
         config,
         read,
-        "gitlab",
+        ForgeKind::GitLab,
         "GITLAB_TOKEN",
         crate::sources::gitlab::DEFAULT_HOST,
-        crate::sources::gitlab::normalize_host,
         |http, instance, _host, token| GitLabSource::new(http, instance, token),
     )
 }

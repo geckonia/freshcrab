@@ -130,6 +130,29 @@ impl ForgeKind {
     pub fn logins_equal(&self, left: &str, right: &str) -> bool {
         self.normalize_login(left) == self.normalize_login(right)
     }
+
+    /// Normalize a configured instance label to its host: trim,
+    /// lowercase, strip `https://`, strip trailing slashes and the
+    /// forge's API suffix; bare and cloud spellings map to the
+    /// forge's default host. Only `https://` is stripped: an
+    /// `http://` label keeps its scheme, so the poll guard can
+    /// reject it explicitly instead of silently upgrading it to
+    /// https. Forges without a cloud host or API suffix normalize
+    /// to the trimmed, lowercased label.
+    pub fn normalize_host(&self, host: &str) -> String {
+        match self {
+            ForgeKind::GitHub => normalize_host(
+                host,
+                "/api/v3",
+                "github.com",
+                &["github", "github.com", "api.github.com"],
+            ),
+            ForgeKind::GitLab => {
+                normalize_host(host, "/api/v4", "gitlab.com", &["gitlab", "gitlab.com"])
+            }
+            _ => host.trim().to_lowercase(),
+        }
+    }
 }
 
 impl fmt::Display for ForgeKind {
@@ -361,13 +384,39 @@ pub(crate) fn parse_failure_description(e: &serde_json::Error, response: &str) -
 }
 
 /// Reject a normalized host that still carries a scheme:
+/// The shared host-label normalization: trim, lowercase, strip
+/// `https://`, strip trailing slashes and `api_suffix`, then map
+/// a bare or cloud spelling to `default_host`. Lowercase before
+/// the scheme strip and the suffix strip, so a case-variant
+/// `Https://` label strips the same way as `https://`: it reaches
+/// the cloud host instead of surviving with its scheme and being
+/// rejected as an `http://` label by the poll guard.
+fn normalize_host(
+    host: &str,
+    api_suffix: &str,
+    default_host: &str,
+    cloud_names: &[&str],
+) -> String {
+    let host = host.trim();
+    let host = host.to_lowercase();
+    let host = host.strip_prefix("https://").unwrap_or(host.as_str());
+    let host = host.trim_end_matches('/');
+    let host = host.strip_suffix(api_suffix).unwrap_or(host);
+    let host = host.trim_end_matches('/');
+    if host.is_empty() || cloud_names.contains(&host) {
+        default_host.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
 /// `normalize_host` strips `https://` only, so an `http://` label
 /// survives normalization with its scheme — and must never be
 /// silently upgraded to https (a bearer token over plain http) nor
 /// baked into a broken base URL. The poll fails loudly instead;
 /// config load rejects the same spelling first, so a
 /// directly-constructed source is the only way here.
-pub(crate) fn reject_schemed_host(host: &str, forge: &str) -> Result<(), SourceError> {
+pub(crate) fn reject_schemed_host(host: &str, forge: ForgeKind) -> Result<(), SourceError> {
     if host.contains("://") {
         return Err(SourceError::Down(format!(
             "{forge} host label carries an http:// scheme; use the bare host (https only)"

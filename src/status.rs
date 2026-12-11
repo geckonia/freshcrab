@@ -1280,10 +1280,12 @@ pub(crate) fn present_instance_names(
         present.insert(alias.clone());
     }
     for entry in &config.forges {
-        let label = match entry.forge.as_str() {
-            "github" => crate::sources::github::normalize_host(&entry.instance),
-            "gitlab" => crate::sources::gitlab::normalize_host(&entry.instance),
-            "bugwarden" => crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
+        let Ok(kind) = entry.forge.parse::<ForgeKind>() else {
+            continue;
+        };
+        let label = match kind {
+            ForgeKind::GitHub | ForgeKind::GitLab => kind.normalize_host(&entry.instance),
+            ForgeKind::Bugwarden => crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
             _ => continue,
         };
         present.insert(label);
