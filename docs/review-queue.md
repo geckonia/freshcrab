@@ -775,10 +775,12 @@ closed — a status of Open, Merged, Withdrawn or Superseded,
 the recorded binding, and the kind's own proof: the comment id
 on the server, by the acting identity when it resolves; the
 review by the recorded reviewer, on the recorded head when one
-was pinned; or the follow-up diff proof. A declined or closed
-request does not verify, because the decline or close is new
-review state since the action landed, and a deleted request
-does not, because its id no longer exists. The gate is global
+was pinned; or the follow-up diff proof on Open or Merged,
+the history entry alone on Withdrawn or Superseded. A
+declined or closed request does not verify, because the
+decline or close is new review state since the action
+landed, and a deleted request does not, because its id no
+longer exists. The gate is global
 per kind: a failure on one arm pauses the kind on every arm
 until that arm verifies. A canary that never verifies stays
 paused for the day, and the pause is reported as a warning
@@ -789,7 +791,7 @@ A canary action on an arm that left the config is noted once
 per run and no longer pauses the kind. A canary size of 0
 disables the canary: the kind never pauses on it. The canary
 is not a cap: a pending canary skips the record as
-skipped_other, not a cap-hit. The 3-consecutive-failures arm
+canary_stopped, not a cap-hit. The 3-consecutive-failures arm
 stop stays as the failure tripwire underneath it, and the
 250 ms pacing between posts is unchanged.
 
