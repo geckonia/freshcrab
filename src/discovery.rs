@@ -402,11 +402,14 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// (`user_maintains_package` errs; `resolve_grace_tier` errs
 /// when the tier could shorten). A failed member read is an
 /// error: the caller fails closed, never "not a maintainer".
-pub(crate) fn expand_maintainer_logins(
+/// The error is the member read's own type: a caller whose
+/// read cannot fail gets `Result<_, Infallible>`, so the
+/// failure case is uninhabited rather than a dead error arm.
+pub(crate) fn expand_maintainer_logins<E>(
     roles: Vec<NamedRole>,
     groups: &BTreeSet<String>,
-    members: impl Fn(&str) -> Result<Vec<String>, GeectlError>,
-) -> Result<Vec<String>, GeectlError> {
+    members: impl Fn(&str) -> Result<Vec<String>, E>,
+) -> Result<Vec<String>, E> {
     let mut logins = BTreeSet::new();
     let mut expanded: BTreeSet<String> = BTreeSet::new();
     for role in roles {
@@ -3206,7 +3209,7 @@ mod tests {
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
         let logins = expand_maintainer_logins(roles, &groups, |group| {
             assert_eq!(group, "team");
-            Ok(vec!["carol".to_string(), "dave".to_string()])
+            Ok::<Vec<String>, GeectlError>(vec!["carol".to_string(), "dave".to_string()])
         })
         .unwrap();
         assert_eq!(
@@ -3224,7 +3227,10 @@ mod tests {
             realname: None,
         }];
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
-        let logins = expand_maintainer_logins(roles, &groups, |_| Ok(Vec::new())).unwrap();
+        let logins = expand_maintainer_logins(roles, &groups, |_| {
+            Ok::<Vec<String>, GeectlError>(Vec::new())
+        })
+        .unwrap();
         assert!(logins.is_empty());
     }
 
@@ -3260,7 +3266,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let logins = expand_maintainer_logins(roles, &groups, |_| {
             calls.set(calls.get() + 1);
-            Ok(vec!["carol".to_string()])
+            Ok::<Vec<String>, GeectlError>(vec!["carol".to_string()])
         })
         .unwrap();
         assert_eq!(calls.get(), 1);
@@ -3290,7 +3296,7 @@ mod tests {
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
         let logins = expand_maintainer_logins(roles, &groups, |group| {
             assert_eq!(group, "team");
-            Ok(vec!["carol".to_string()])
+            Ok::<Vec<String>, GeectlError>(vec!["carol".to_string()])
         })
         .unwrap();
         assert_eq!(logins, vec!["carol".to_string(), "team".to_string()]);
@@ -3308,8 +3314,37 @@ mod tests {
             realname: None,
         }];
         let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
-        let logins =
-            expand_maintainer_logins(roles, &groups, |_| Ok(vec!["carol".to_string()])).unwrap();
+        let logins = expand_maintainer_logins(roles, &groups, |_| {
+            Ok::<Vec<String>, GeectlError>(vec!["carol".to_string()])
+        })
+        .unwrap();
+        assert_eq!(logins, vec!["carol".to_string()]);
+    }
+
+    #[test]
+    fn expand_maintainer_logins_infallible_member_read_has_no_error_arm() {
+        // A member read that cannot fail — a pre-read map
+        // lookup — returns `Result<_, Infallible>`: the
+        // expansion carries no dead error arm.
+        let roles = vec![NamedRole {
+            name: "team".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+        let members: BTreeMap<String, Vec<String>> =
+            [("team".to_string(), vec!["carol".to_string()])]
+                .into_iter()
+                .collect();
+        let logins = match expand_maintainer_logins(roles, &groups, |group| {
+            Ok::<Vec<String>, std::convert::Infallible>(
+                members.get(group).cloned().unwrap_or_default(),
+            )
+        }) {
+            Ok(logins) => logins,
+            Err(never) => match never {},
+        };
         assert_eq!(logins, vec!["carol".to_string()]);
     }
 

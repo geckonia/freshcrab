@@ -11793,10 +11793,11 @@ fn resolve_grace_tier(
     // Each group reads its members once, up front: the
     // expansion below and the unprovability check after it
     // share the reads (a group in both lists reads once, not
-    // once per list). The side names the failing read: the
-    // package and project lists expand separately, so an
-    // identical failure string hid which side failed triage
-    // (issue #372).
+    // once per list). The side names the pass that attempted
+    // the read, not which list owns the group: a group in both
+    // lists is read on the package pass, so a package-side
+    // failure can be a shared group. The error names the group
+    // so triage sees which read failed (issue #372).
     let mut members_by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (side, roles) in [("package", &maintainers), ("project", &project_maintainers)] {
         for role in roles.iter() {
@@ -11806,7 +11807,10 @@ fn resolve_grace_tier(
                         members_by_group.insert(role.name.clone(), members);
                     }
                     Err(e) => {
-                        return Err(format!("{side} maintainer group expansion failed: {e}"));
+                        return Err(format!(
+                            "{side} maintainer group expansion failed for group {}: {e}",
+                            role.name
+                        ));
                     }
                 }
             }
@@ -11816,17 +11820,24 @@ fn resolve_grace_tier(
     // expansion moves them.
     let maintainers_for_check = maintainers.clone();
     let project_maintainers_for_check = project_maintainers.clone();
+    // The expansion cannot fail: every group was read up
+    // front into `members_by_group`, so the failure case is
+    // uninhabited.
     let package_logins = match expand_maintainer_logins(maintainers, &groups, |group| {
-        Ok(members_by_group.get(group).cloned().unwrap_or_default())
+        Ok::<Vec<String>, std::convert::Infallible>(
+            members_by_group.get(group).cloned().unwrap_or_default(),
+        )
     }) {
         Ok(logins) => logins,
-        Err(e) => return Err(format!("package maintainer group expansion failed: {e}")),
+        Err(never) => match never {},
     };
     let project_logins = match expand_maintainer_logins(project_maintainers, &groups, |group| {
-        Ok(members_by_group.get(group).cloned().unwrap_or_default())
+        Ok::<Vec<String>, std::convert::Infallible>(
+            members_by_group.get(group).cloned().unwrap_or_default(),
+        )
     }) {
         Ok(logins) => logins,
-        Err(e) => return Err(format!("project maintainer group expansion failed: {e}")),
+        Err(never) => match never {},
     };
     let package_only = package_logins
         .iter()
@@ -28659,11 +28670,10 @@ mod tests {
 
     #[test]
     fn resolve_grace_tier_names_the_package_side_on_expansion_failure() {
-        // A group read failing while expanding the package
-        // list names the package side (issue #372): the
-        // package and project lists expand separately, so an
-        // identical failure string hid which side failed
-        // triage.
+        // A group read failing on the package pass names the
+        // package side and the group (issue #372): the side is
+        // the pass that attempted the read, not which list owns
+        // the group.
         let mut snapshot = SignalSnapshot::unknown(vec![]);
         snapshot.target_repository = "devel:foo/foo".to_string();
         let source = FakeSource::new(vec![])
@@ -28685,15 +28695,16 @@ mod tests {
             );
         let err = resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap_err();
         assert!(
-            err.contains("package maintainer group expansion failed"),
+            err.contains("package maintainer group expansion failed for group team"),
             "unexpected error: {err}"
         );
     }
 
     #[test]
     fn resolve_grace_tier_names_the_project_side_on_expansion_failure() {
-        // A group read failing while expanding the project
-        // list names the project side (issue #372).
+        // A group read failing on the project pass names the
+        // project side and the group (issue #372): the side is
+        // the pass that attempted the read.
         let mut snapshot = SignalSnapshot::unknown(vec![]);
         snapshot.target_repository = "devel:foo/foo".to_string();
         let source = FakeSource::new(vec![])
@@ -28723,7 +28734,47 @@ mod tests {
             );
         let err = resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap_err();
         assert!(
-            err.contains("project maintainer group expansion failed"),
+            err.contains("project maintainer group expansion failed for group team"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_grace_tier_shared_group_failure_names_the_package_pass() {
+        // A group in both lists reads once, on the package
+        // pass: the failure names the package side and the
+        // group — the side is the pass that attempted the read,
+        // not which list owns the group.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_project_maintainers(
+                "devel:foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members(
+                "team",
+                Err(GeectlError::new(ErrorKind::ServerError, "boom")),
+            );
+        let err = resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap_err();
+        assert!(
+            err.contains("package maintainer group expansion failed for group team"),
             "unexpected error: {err}"
         );
     }
