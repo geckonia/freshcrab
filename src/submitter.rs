@@ -49,8 +49,8 @@ use crate::hygiene::is_branch_of;
 use crate::ident::split_repository;
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
-    now_iso, now_unix, testing_hold_withholds, DecisionRecord, HandoffKind, HandoffRecord,
-    PendingFiling, Queue, QueueEntry, VerdictProof, OCR_REVIEW_STEP,
+    graduation_releases, now_iso, now_unix, testing_hold_withholds, DecisionRecord, HandoffKind,
+    HandoffRecord, PendingFiling, Queue, QueueEntry, VerdictProof, OCR_REVIEW_STEP,
 };
 use crate::review_queue::{ReviewQueue, ReviewRecord};
 use crate::sources::ForgeKind;
@@ -1779,7 +1779,7 @@ fn forward_released_by_graduation(queue: &Queue, record: &ReviewRecord) -> bool 
     let Some(entry) = queue.find(package) else {
         return false;
     };
-    entry.testing_graduated && !record.testing_review_declined()
+    graduation_releases(entry.testing_graduated, record.testing_review_declined())
 }
 
 #[allow(clippy::too_many_arguments)]
