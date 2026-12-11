@@ -10875,6 +10875,77 @@ fn post_comments_with_scan(
     )
 }
 
+/// What taking the assignment lock decided: the body ran, or the
+/// record was skipped before it could.
+enum LockOutcome<R> {
+    /// Live mode, and the record is gone from the queue: the body
+    /// never ran, nothing is locked.
+    Gone,
+    /// Taking the lock failed: the body never ran, nothing is
+    /// locked. The lock error.
+    Failed(String),
+    /// The body ran; the lock (when one was taken) is released.
+    Ran(R),
+}
+
+/// What the locked body tells the arm loop to do next.
+#[derive(PartialEq, Eq)]
+enum LockFlow {
+    /// Move on to the next record.
+    Next,
+    /// Stop the arm.
+    Break,
+}
+
+/// Take the assignment lock for one record, run the arm body with
+/// it held, and release it once when the body returns — on every
+/// exit path, including the body's early returns. The four arms
+/// used to repeat this discipline with three to eight
+/// `unlock_record` exits each; the helper owns the single unlock,
+/// and the body returns `LockFlow` instead of continuing or
+/// breaking the loop itself. `take` is false only for the accept
+/// arm's already-done or adopted records, where no lock is taken
+/// and the grace phase runs without one: the helper then runs the
+/// body with nothing to release. In dry-run no lock is ever taken
+/// (the lock call itself is a would-do), so the planned path runs
+/// unlocked and the helper releases nothing — the dry-run plan
+/// loses the `would: unlock` line the per-exit unlocks used to
+/// record; no test asserts on it, and the plan still records the
+/// lock and the act. `unlock_record` is idempotent, so the single
+/// release is safe on paths where the body already released the
+/// lock through `escalate`.
+fn with_record_lock<R>(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    reference: &str,
+    now: u64,
+    dry_run: &DryRun,
+    take: bool,
+    body: impl FnOnce(&mut ReviewQueue) -> R,
+) -> LockOutcome<R> {
+    let mut locked = false;
+    if take {
+        match queue.lock_record(instance, reference, REVIEWER_EXECUTOR, now, dry_run) {
+            Ok(true) => locked = true,
+            Ok(false) => {
+                // No lock taken: in live mode the record is gone
+                // from the queue, so the body must not run without
+                // it; in dry-run the planned path records nothing
+                // either way.
+                if dry_run.live() {
+                    return LockOutcome::Gone;
+                }
+            }
+            Err(e) => return LockOutcome::Failed(e.to_string()),
+        }
+    }
+    let outcome = body(queue);
+    if locked {
+        queue.unlock_record(instance, reference, dry_run);
+    }
+    LockOutcome::Ran(outcome)
+}
+
 /// Post triage comments for the records on one instance arm whose
 /// decided action is `comment`. Each record's verdict is
 /// re-derived from its snapshot and the ruleset: a record whose
@@ -11037,31 +11108,98 @@ pub fn comment_on(
         // (mirroring the dispatcher's queue-item lock). The
         // adoption check above needed no lock: it only records
         // what the server already shows.
-        match queue.lock_record(
+        let flow = match with_record_lock(
+            &mut *queue,
             instance_alias,
             &record.reference,
-            REVIEWER_EXECUTOR,
             now,
             dry_run,
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
-                // No such record or dry-run (no lock taken). In
-                // live mode the record is gone from the queue —
-                // the target came from it, so this is unreachable
-                // in practice — and the write below must not run
-                // without the lock: skip it. In dry-run the
-                // planned path below records nothing either way.
-                if dry_run.live() {
-                    eprintln!(
-                        "warning: record {} on {instance_alias} is gone from the queue; skipping",
+            true,
+            |queue| {
+                if let Some(hit) = budget.gate(ReviewActionKind::Comment, queue) {
+                    match hit {
+                        GateHit::Cap(reason) => {
+                            eprintln!(
+                                "warning: {reason}; skipping comment on {} on {instance_alias}",
+                                record.reference
+                            );
+                            report.cap_stopped += 1;
+                        }
+                        GateHit::CanaryPending => {
+                            // Canary (gap 9 leaf 3): the kind pauses until the
+                            // run verifies the canary — skip without acting,
+                            // counted as canary-stopped, apart from skipped and
+                            // cap-stopped: no cap binds here, the pause is the
+                            // verification gate.
+                            eprintln!(
+                        "warning: comment canary pending verification; skipping comment on {} on {instance_alias}",
                         record.reference
                     );
-                    report.skipped_other += 1;
-                    continue;
+                            report.canary_stopped += 1;
+                        }
+                    }
+                    return LockFlow::Next;
                 }
+                if !dry_run.allow(&format!(
+                    "comment on {} on {instance_alias}",
+                    record.reference
+                )) {
+                    budget.spend(ReviewActionKind::Comment);
+                    report.planned += 1;
+                    return LockFlow::Next;
+                }
+                budget.pace();
+                let mut stop_arm = false;
+                match source.comment(&reference, &body, &geectl_dry) {
+                    Ok(Some(comment)) => {
+                        queue.record_action(
+                            instance_alias,
+                            &record.reference,
+                            "comment",
+                            &comment.id.to_string(),
+                            &fingerprint,
+                        );
+                        budget.spend(ReviewActionKind::Comment);
+                        report.posted += 1;
+                    }
+                    Ok(None) => {
+                        eprintln!(
+                    "warning: comment on {} on {instance_alias} returned no comment in live mode; skipping",
+                    record.reference
+                );
+                        report.failed += 1;
+                        if budget.note_failed() {
+                            report.skipped_other += targets.len() - i - 1;
+                            stop_arm = true;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: cannot comment on {} on {instance_alias}: {e}",
+                            record.reference
+                        );
+                        report.failed += 1;
+                        if budget.note_failed() {
+                            report.skipped_other += targets.len() - i - 1;
+                            stop_arm = true;
+                        }
+                    }
+                }
+                if stop_arm {
+                    return LockFlow::Break;
+                }
+                LockFlow::Next
+            },
+        ) {
+            LockOutcome::Gone => {
+                eprintln!(
+                    "warning: record {} on {instance_alias} is gone from the queue; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
             }
-            Err(e) => {
+            LockOutcome::Failed(e) => {
                 eprintln!(
                     "warning: cannot lock {} on {instance_alias}: {e}; skipping",
                     record.reference
@@ -11069,83 +11207,9 @@ pub fn comment_on(
                 report.skipped_other += 1;
                 continue;
             }
-        }
-        if let Some(hit) = budget.gate(ReviewActionKind::Comment, queue) {
-            match hit {
-                GateHit::Cap(reason) => {
-                    eprintln!(
-                        "warning: {reason}; skipping comment on {} on {instance_alias}",
-                        record.reference
-                    );
-                    report.cap_stopped += 1;
-                }
-                GateHit::CanaryPending => {
-                    // Canary (gap 9 leaf 3): the kind pauses until the
-                    // run verifies the canary — skip without acting,
-                    // counted as canary-stopped, apart from skipped and
-                    // cap-stopped: no cap binds here, the pause is the
-                    // verification gate.
-                    eprintln!(
-                        "warning: comment canary pending verification; skipping comment on {} on {instance_alias}",
-                        record.reference
-                    );
-                    report.canary_stopped += 1;
-                }
-            }
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            continue;
-        }
-        if !dry_run.allow(&format!(
-            "comment on {} on {instance_alias}",
-            record.reference
-        )) {
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            budget.spend(ReviewActionKind::Comment);
-            report.planned += 1;
-            continue;
-        }
-        budget.pace();
-        let mut stop_arm = false;
-        match source.comment(&reference, &body, &geectl_dry) {
-            Ok(Some(comment)) => {
-                queue.record_action(
-                    instance_alias,
-                    &record.reference,
-                    "comment",
-                    &comment.id.to_string(),
-                    &fingerprint,
-                );
-                budget.spend(ReviewActionKind::Comment);
-                report.posted += 1;
-            }
-            Ok(None) => {
-                eprintln!(
-                    "warning: comment on {} on {instance_alias} returned no comment in live mode; skipping",
-                    record.reference
-                );
-                report.failed += 1;
-                if budget.note_failed() {
-                    report.skipped_other += targets.len() - i - 1;
-                    stop_arm = true;
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot comment on {} on {instance_alias}: {e}",
-                    record.reference
-                );
-                report.failed += 1;
-                if budget.note_failed() {
-                    report.skipped_other += targets.len() - i - 1;
-                    stop_arm = true;
-                }
-            }
-        }
-        // Release the lock once the outcome is recorded: the lock
-        // is the assignment marker while the reviewer acts, not a
-        // status — a recorded outcome needs no lock.
-        queue.unlock_record(instance_alias, &record.reference, dry_run);
-        if stop_arm {
+            LockOutcome::Ran(flow) => flow,
+        };
+        if let LockFlow::Break = flow {
             break;
         }
     }
@@ -11659,122 +11723,95 @@ pub fn request_changes_on(
         // stolen (mirroring the dispatcher's queue-item lock). The
         // adoption check above needed no lock: it only records
         // what the server already shows.
-        match queue.lock_record(
+        let flow = match with_record_lock(
+            &mut *queue,
             instance_alias,
             &record.reference,
-            REVIEWER_EXECUTOR,
             now,
             dry_run,
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
-                // No such record or dry-run (no lock taken). In
-                // live mode the record is gone from the queue —
-                // the target came from it, so this is unreachable
-                // in practice — and the write below must not run
-                // without the lock: skip it. In dry-run the
-                // planned path below records nothing either way.
-                if dry_run.live() {
-                    eprintln!(
-                        "warning: record {} on {instance_alias} is gone from the queue; skipping",
-                        record.reference
-                    );
-                    report.skipped_other += 1;
-                    continue;
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot lock {} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
-                continue;
-            }
-        }
-        if let Some(hit) = budget.gate(ReviewActionKind::RequestChanges, queue) {
-            match hit {
-                GateHit::Cap(reason) => {
-                    eprintln!(
+            true,
+            |queue| {
+                if let Some(hit) = budget.gate(ReviewActionKind::RequestChanges, queue) {
+                    match hit {
+                        GateHit::Cap(reason) => {
+                            eprintln!(
                         "warning: {reason}; skipping request-changes on {} on {instance_alias}",
                         record.reference
                     );
-                    report.cap_stopped += 1;
-                }
-                GateHit::CanaryPending => {
-                    // Canary (gap 9 leaf 3): the kind pauses until the
-                    // run verifies the canary — skip without acting,
-                    // counted as canary-stopped, apart from skipped and
-                    // cap-stopped: no cap binds here, the pause is the
-                    // verification gate.
-                    eprintln!(
+                            report.cap_stopped += 1;
+                        }
+                        GateHit::CanaryPending => {
+                            // Canary (gap 9 leaf 3): the kind pauses until the
+                            // run verifies the canary — skip without acting,
+                            // counted as canary-stopped, apart from skipped and
+                            // cap-stopped: no cap binds here, the pause is the
+                            // verification gate.
+                            eprintln!(
                         "warning: request-changes canary pending verification; skipping request-changes on {} on {instance_alias}",
                         record.reference
                     );
-                    report.canary_stopped += 1;
+                            report.canary_stopped += 1;
+                        }
+                    }
+                    return LockFlow::Next;
                 }
-            }
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            continue;
-        }
-        if !dry_run.allow(&format!(
-            "request changes on {} on {instance_alias}",
-            record.reference
-        )) {
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            budget.spend(ReviewActionKind::RequestChanges);
-            report.planned += 1;
-            continue;
-        }
-        // On Gitea the review is pinned to the fresh head commit
-        // (geectl re-checks the head itself); on OBS no pin is
-        // passed — geectl refuses one.
-        let commit = match backend {
-            PullRequestBackend::Obs => None,
-            PullRequestBackend::Gitea => fresh.source.commit.as_deref(),
-        };
-        budget.pace();
-        let mut stop_arm = false;
-        match source.request_changes(&reference, Some(&body), commit, &geectl_dry) {
-            Ok(Some(opinion)) => {
-                // Post-read verification: the pin is
-                // best-effort — a push landing between the
-                // re-read and the post attaches the review to
-                // the old head. Re-read and verify the review is
-                // visible, on the pinned head, by the acting
-                // identity, with this body. A failed re-read is
-                // not a mismatch: the action is not recorded and
-                // the next run recovers it through the
-                // already-requested adoption above. A definite
-                // mismatch escalates the record for a human.
-                match source.show(&reference) {
-                    Ok(post) => {
-                        let review_visible = post.reviews.iter().any(|r| {
-                            review_is_ours(
-                                r,
-                                &opinion.reviewer,
-                                expected_head,
-                                post.source.commit.as_deref(),
-                                post.status == PullRequestStatus::Open,
-                                Some(&body),
-                            )
-                        });
-                        if post.status == PullRequestStatus::Open && review_visible {
-                            queue.record_action(
-                                instance_alias,
-                                &record.reference,
-                                "request-changes",
-                                &review_action_id(&opinion.reviewer, expected_head),
-                                &fingerprint,
-                            );
-                            budget.spend(ReviewActionKind::RequestChanges);
-                            report.requested += 1;
-                        } else {
-                            eprintln!(
+                if !dry_run.allow(&format!(
+                    "request changes on {} on {instance_alias}",
+                    record.reference
+                )) {
+                    budget.spend(ReviewActionKind::RequestChanges);
+                    report.planned += 1;
+                    return LockFlow::Next;
+                }
+                // On Gitea the review is pinned to the fresh head commit
+                // (geectl re-checks the head itself); on OBS no pin is
+                // passed — geectl refuses one.
+                let commit = match backend {
+                    PullRequestBackend::Obs => None,
+                    PullRequestBackend::Gitea => fresh.source.commit.as_deref(),
+                };
+                budget.pace();
+                let mut stop_arm = false;
+                match source.request_changes(&reference, Some(&body), commit, &geectl_dry) {
+                    Ok(Some(opinion)) => {
+                        // Post-read verification: the pin is
+                        // best-effort — a push landing between the
+                        // re-read and the post attaches the review to
+                        // the old head. Re-read and verify the review is
+                        // visible, on the pinned head, by the acting
+                        // identity, with this body. A failed re-read is
+                        // not a mismatch: the action is not recorded and
+                        // the next run recovers it through the
+                        // already-requested adoption above. A definite
+                        // mismatch escalates the record for a human.
+                        match source.show(&reference) {
+                            Ok(post) => {
+                                let review_visible = post.reviews.iter().any(|r| {
+                                    review_is_ours(
+                                        r,
+                                        &opinion.reviewer,
+                                        expected_head,
+                                        post.source.commit.as_deref(),
+                                        post.status == PullRequestStatus::Open,
+                                        Some(&body),
+                                    )
+                                });
+                                if post.status == PullRequestStatus::Open && review_visible {
+                                    queue.record_action(
+                                        instance_alias,
+                                        &record.reference,
+                                        "request-changes",
+                                        &review_action_id(&opinion.reviewer, expected_head),
+                                        &fingerprint,
+                                    );
+                                    budget.spend(ReviewActionKind::RequestChanges);
+                                    report.requested += 1;
+                                } else {
+                                    eprintln!(
                                 "warning: request-changes posted for {} on {instance_alias} but the post-read does not show it on the pinned head; escalating",
                                 record.reference
                             );
-                            queue.escalate(
+                                    queue.escalate(
                                 instance_alias,
                                 &record.reference,
                                 "Request-changes was posted but the post-read does not show it on the pinned head.",
@@ -11783,16 +11820,40 @@ pub fn request_changes_on(
                                 ),
                                 &fingerprint,
                             );
-                            report.failed += 1;
-                            if budget.note_failed() {
-                                report.skipped_other += targets.len() - i - 1;
-                                stop_arm = true;
+                                    report.failed += 1;
+                                    if budget.note_failed() {
+                                        report.skipped_other += targets.len() - i - 1;
+                                        stop_arm = true;
+                                    }
+                                }
                             }
+                            Err(e) => {
+                                eprintln!(
+                            "warning: cannot re-read {} on {instance_alias} after requesting changes ({e}); not recording the action",
+                            record.reference
+                        );
+                                report.failed += 1;
+                                if budget.note_failed() {
+                                    report.skipped_other += targets.len() - i - 1;
+                                    stop_arm = true;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        eprintln!(
+                    "warning: request changes on {} on {instance_alias} returned no review in live mode; skipping",
+                    record.reference
+                );
+                        report.failed += 1;
+                        if budget.note_failed() {
+                            report.skipped_other += targets.len() - i - 1;
+                            stop_arm = true;
                         }
                     }
                     Err(e) => {
                         eprintln!(
-                            "warning: cannot re-read {} on {instance_alias} after requesting changes ({e}); not recording the action",
+                            "warning: cannot request changes on {} on {instance_alias}: {e}",
                             record.reference
                         );
                         report.failed += 1;
@@ -11802,35 +11863,31 @@ pub fn request_changes_on(
                         }
                     }
                 }
-            }
-            Ok(None) => {
+                if stop_arm {
+                    return LockFlow::Break;
+                }
+                LockFlow::Next
+            },
+        ) {
+            LockOutcome::Gone => {
                 eprintln!(
-                    "warning: request changes on {} on {instance_alias} returned no review in live mode; skipping",
+                    "warning: record {} on {instance_alias} is gone from the queue; skipping",
                     record.reference
                 );
-                report.failed += 1;
-                if budget.note_failed() {
-                    report.skipped_other += targets.len() - i - 1;
-                    stop_arm = true;
-                }
+                report.skipped_other += 1;
+                continue;
             }
-            Err(e) => {
+            LockOutcome::Failed(e) => {
                 eprintln!(
-                    "warning: cannot request changes on {} on {instance_alias}: {e}",
+                    "warning: cannot lock {} on {instance_alias}: {e}; skipping",
                     record.reference
                 );
-                report.failed += 1;
-                if budget.note_failed() {
-                    report.skipped_other += targets.len() - i - 1;
-                    stop_arm = true;
-                }
+                report.skipped_other += 1;
+                continue;
             }
-        }
-        // Release the lock once the outcome is recorded: the lock
-        // is the assignment marker while the reviewer acts, not a
-        // status — a recorded outcome needs no lock.
-        queue.unlock_record(instance_alias, &record.reference, dry_run);
-        if stop_arm {
+            LockOutcome::Ran(flow) => flow,
+        };
+        if let LockFlow::Break = flow {
             break;
         }
     }
@@ -12556,168 +12613,150 @@ pub fn accept_trivial_on(
         // (mirroring the dispatcher's queue-item lock). The
         // adoption check above needed no lock: it only records
         // what the server already shows.
-        let mut locked = false;
-        let mut stop_arm = false;
-        let mut posted_ok = accept_done || adopted;
-        if !accept_done && !adopted {
-            match queue.lock_record(
-                instance_alias,
-                &record.reference,
-                REVIEWER_EXECUTOR,
-                now,
-                dry_run,
-            ) {
-                Ok(true) => {
-                    locked = true;
-                }
-                Ok(false) => {
-                    // No lock taken: in live mode the record is
-                    // gone from the queue, so the write below must
-                    // not run without it; in dry-run the planned
-                    // path below records nothing either way.
-                    if dry_run.live() {
-                        eprintln!(
-                            "warning: record {} on {instance_alias} is gone from the queue; skipping",
-                            record.reference
-                        );
-                        report.skipped_other += 1;
-                        continue;
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "warning: cannot lock {} on {instance_alias}: {e}; skipping",
-                        record.reference
-                    );
-                    report.skipped_other += 1;
-                    continue;
-                }
-            }
-            if let Some(hit) = budget.gate(ReviewActionKind::Accept, queue) {
-                match hit {
-                    GateHit::Cap(reason) => {
-                        eprintln!(
+        let flow = match with_record_lock(
+            &mut *queue,
+            instance_alias,
+            &record.reference,
+            now,
+            dry_run,
+            !accept_done && !adopted,
+            |queue| {
+                let mut stop_arm = false;
+                let mut posted_ok = accept_done || adopted;
+                if !accept_done && !adopted {
+                    if let Some(hit) = budget.gate(ReviewActionKind::Accept, queue) {
+                        match hit {
+                            GateHit::Cap(reason) => {
+                                eprintln!(
                             "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
                             record.reference
                         );
-                        report.cap_stopped += 1;
-                    }
-                    GateHit::CanaryPending => {
-                        // Canary (gap 9 leaf 3): the kind pauses until the
-                        // run verifies the canary — skip without acting,
-                        // counted as canary-stopped, apart from skipped and
-                        // cap-stopped: no cap binds here, the pause is the
-                        // verification gate.
-                        eprintln!(
+                                report.cap_stopped += 1;
+                            }
+                            GateHit::CanaryPending => {
+                                // Canary (gap 9 leaf 3): the kind pauses until the
+                                // run verifies the canary — skip without acting,
+                                // counted as canary-stopped, apart from skipped and
+                                // cap-stopped: no cap binds here, the pause is the
+                                // verification gate.
+                                eprintln!(
                             "warning: accept canary pending verification; skipping accept-trivial on {} on {instance_alias}",
                             record.reference
                         );
-                        report.canary_stopped += 1;
+                                report.canary_stopped += 1;
+                            }
+                        }
+                        return LockFlow::Next;
                     }
-                }
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
-                continue;
-            }
-            if !dry_run.allow(&format!(
-                "comment on {} on {instance_alias}",
-                record.reference
-            )) {
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
-                budget.spend(ReviewActionKind::Accept);
-                report.planned += 1;
-                continue;
-            }
-            budget.pace();
-            match source.comment(&reference, &body, &geectl_dry) {
-                Ok(Some(comment)) => {
-                    queue.record_action(
-                        instance_alias,
-                        &record.reference,
-                        "accept",
-                        &format!("{}@{}", comment.id, grace_fingerprint),
-                        &fingerprint,
-                    );
-                    budget.spend(ReviewActionKind::Accept);
-                    report.posted += 1;
-                    posted_ok = true;
-                }
-                Ok(None) => {
-                    eprintln!(
+                    if !dry_run.allow(&format!(
+                        "comment on {} on {instance_alias}",
+                        record.reference
+                    )) {
+                        budget.spend(ReviewActionKind::Accept);
+                        report.planned += 1;
+                        return LockFlow::Next;
+                    }
+                    budget.pace();
+                    match source.comment(&reference, &body, &geectl_dry) {
+                        Ok(Some(comment)) => {
+                            queue.record_action(
+                                instance_alias,
+                                &record.reference,
+                                "accept",
+                                &format!("{}@{}", comment.id, grace_fingerprint),
+                                &fingerprint,
+                            );
+                            budget.spend(ReviewActionKind::Accept);
+                            report.posted += 1;
+                            posted_ok = true;
+                        }
+                        Ok(None) => {
+                            eprintln!(
                         "warning: comment on {} on {instance_alias} returned no comment in live mode; skipping",
                         record.reference
                     );
-                    report.failed += 1;
-                    if budget.note_failed() {
-                        report.skipped_other += targets.len() - i - 1;
-                        stop_arm = true;
+                            report.failed += 1;
+                            if budget.note_failed() {
+                                report.skipped_other += targets.len() - i - 1;
+                                stop_arm = true;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "warning: cannot comment on {} on {instance_alias}: {e}",
+                                record.reference
+                            );
+                            report.failed += 1;
+                            if budget.note_failed() {
+                                report.skipped_other += targets.len() - i - 1;
+                                stop_arm = true;
+                            }
+                        }
+                    }
+                    if stop_arm {
+                        return LockFlow::Break;
+                    }
+                    // A failed post starts no grace: the owner was
+                    // never told.
+                    if !posted_ok {
+                        return LockFlow::Next;
                     }
                 }
-                Err(e) => {
-                    eprintln!(
-                        "warning: cannot comment on {} on {instance_alias}: {e}",
-                        record.reference
-                    );
-                    report.failed += 1;
-                    if budget.note_failed() {
-                        report.skipped_other += targets.len() - i - 1;
-                        stop_arm = true;
-                    }
+                // Start the grace — unless one already runs for this
+                // content (see `grace_running` above): the comment may
+                // have reposted on a review-only change, but the seed
+                // stands. In dry-run the grace is planned, never started.
+                if grace_running {
+                    // The comment is up (posted this run, adopted from
+                    // the server, or recorded earlier); the deadline
+                    // keeps running from its original seed.
+                    return LockFlow::Next;
                 }
-            }
-            if stop_arm {
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
-                break;
-            }
-            // A failed post starts no grace: the owner was
-            // never told.
-            if !posted_ok {
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
+                if !dry_run.allow(&format!(
+                    "accept-trivial grace on {} on {instance_alias}",
+                    record.reference
+                )) {
+                    // No budget spend here: starting a grace is a local
+                    // write, so the live path spends nothing — unlike the
+                    // comment plan above, which mirrors a live post.
+                    // Spending on the plan would let dry-run exhaust the
+                    // shared budget live never spends and under-report
+                    // what live will post.
+                    report.planned += 1;
+                    return LockFlow::Next;
+                }
+                queue.set_grace(
+                    instance_alias,
+                    &record.reference,
+                    deadline,
+                    tier,
+                    &grace_fingerprint,
+                    now,
+                );
+                report.graces_started += 1;
+                LockFlow::Next
+            },
+        ) {
+            LockOutcome::Gone => {
+                eprintln!(
+                    "warning: record {} on {instance_alias} is gone from the queue; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
                 continue;
             }
-        }
-        // Start the grace — unless one already runs for this
-        // content (see `grace_running` above): the comment may
-        // have reposted on a review-only change, but the seed
-        // stands. In dry-run the grace is planned, never started.
-        if grace_running {
-            // The comment is up (posted this run, adopted from
-            // the server, or recorded earlier); the deadline
-            // keeps running from its original seed.
-            if locked {
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
+            LockOutcome::Failed(e) => {
+                eprintln!(
+                    "warning: cannot lock {} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
             }
-            continue;
-        }
-        if !dry_run.allow(&format!(
-            "accept-trivial grace on {} on {instance_alias}",
-            record.reference
-        )) {
-            if locked {
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
-            }
-            // No budget spend here: starting a grace is a local
-            // write, so the live path spends nothing — unlike the
-            // comment plan above, which mirrors a live post.
-            // Spending on the plan would let dry-run exhaust the
-            // shared budget live never spends and under-report
-            // what live will post.
-            report.planned += 1;
-            continue;
-        }
-        queue.set_grace(
-            instance_alias,
-            &record.reference,
-            deadline,
-            tier,
-            &grace_fingerprint,
-            now,
-        );
-        report.graces_started += 1;
-        // Release the lock once the outcome is recorded: the lock
-        // is the assignment marker while the reviewer acts, not a
-        // status — a recorded outcome needs no lock.
-        if locked {
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
+            LockOutcome::Ran(flow) => flow,
+        };
+        if let LockFlow::Break = flow {
+            break;
         }
     }
     report
@@ -13164,246 +13203,213 @@ pub fn follow_up_trivial_on(
         // reviewer owns the record while it writes, and a record
         // locked by another executor is skipped, never stolen
         // (mirroring the dispatcher's queue-item lock).
-        let mut locked = false;
-        let mut stop_arm = false;
-        match queue.lock_record(
+        let flow = match with_record_lock(
+            &mut *queue,
             instance_alias,
             &record.reference,
-            REVIEWER_EXECUTOR,
             now,
             dry_run,
-        ) {
-            Ok(true) => {
-                locked = true;
-            }
-            Ok(false) => {
-                // No lock taken: in live mode the record is
-                // gone from the queue, so the write below must
-                // not run without it; in dry-run the planned
-                // path below records nothing either way.
-                if dry_run.live() {
-                    eprintln!(
-                        "warning: record {} on {instance_alias} is gone from the queue; skipping",
-                        record.reference
-                    );
-                    report.skipped_other += 1;
-                    continue;
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot lock {} on {instance_alias}: {e}; skipping",
-                    record.reference
-                );
-                report.skipped_other += 1;
-                continue;
-            }
-        }
-        if let Some(hit) = budget.gate(ReviewActionKind::FollowUp, queue) {
-            match hit {
-                GateHit::Cap(reason) => {
-                    eprintln!(
-                        "warning: {reason}; skipping follow-up on {} on {instance_alias}",
-                        record.reference
-                    );
-                    report.cap_stopped += 1;
-                }
-                GateHit::CanaryPending => {
-                    // Canary (gap 9 leaf 3): the kind pauses until the
-                    // run verifies the canary — skip without acting,
-                    // counted as canary-stopped, apart from skipped and
-                    // cap-stopped: no cap binds here, the pause is the
-                    // verification gate.
-                    eprintln!(
+            true,
+            |queue| {
+                let mut stop_arm = false;
+                if let Some(hit) = budget.gate(ReviewActionKind::FollowUp, queue) {
+                    match hit {
+                        GateHit::Cap(reason) => {
+                            eprintln!(
+                                "warning: {reason}; skipping follow-up on {} on {instance_alias}",
+                                record.reference
+                            );
+                            report.cap_stopped += 1;
+                        }
+                        GateHit::CanaryPending => {
+                            // Canary (gap 9 leaf 3): the kind pauses until the
+                            // run verifies the canary — skip without acting,
+                            // counted as canary-stopped, apart from skipped and
+                            // cap-stopped: no cap binds here, the pause is the
+                            // verification gate.
+                            eprintln!(
                         "warning: follow-up canary pending verification; skipping follow-up on {} on {instance_alias}",
                         record.reference
                     );
-                    report.canary_stopped += 1;
+                            report.canary_stopped += 1;
+                        }
+                    }
+                    return LockFlow::Next;
                 }
-            }
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            continue;
-        }
-        if !dry_run.allow(&format!(
-            "follow-up write on {} on {instance_alias}",
-            record.reference
-        )) {
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            budget.spend(ReviewActionKind::FollowUp);
-            report.planned += 1;
-            continue;
-        }
-        budget.pace();
-        // A pending intent means a previous run recorded it and
-        // may already have committed: the crash window is between
-        // the commit and the save below, and the lock is
-        // re-heartbeated by the next run long before it is old
-        // enough to reclaim. Re-committing would duplicate the
-        // follow-up, so the record escalates for manual handling
-        // instead — the human checks whether the write landed.
-        // (Reclaim parks intent-carrying records the same way
-        // once they are old enough; this covers the window
-        // before that.)
-        if let Some(intent) = queue.action_intent(instance_alias, &record.reference) {
-            eprintln!(
+                if !dry_run.allow(&format!(
+                    "follow-up write on {} on {instance_alias}",
+                    record.reference
+                )) {
+                    budget.spend(ReviewActionKind::FollowUp);
+                    report.planned += 1;
+                    return LockFlow::Next;
+                }
+                budget.pace();
+                // A pending intent means a previous run recorded it and
+                // may already have committed: the crash window is between
+                // the commit and the save below, and the lock is
+                // re-heartbeated by the next run long before it is old
+                // enough to reclaim. Re-committing would duplicate the
+                // follow-up, so the record escalates for manual handling
+                // instead — the human checks whether the write landed.
+                // (Reclaim parks intent-carrying records the same way
+                // once they are old enough; this covers the window
+                // before that.)
+                if let Some(intent) = queue.action_intent(instance_alias, &record.reference) {
+                    eprintln!(
                 "warning: follow-up on {} on {instance_alias} already has an unreconciled action intent ({intent}); escalating instead of re-committing",
                 record.reference
             );
-            queue.escalate(
-                instance_alias,
-                &record.reference,
-                &format!("{UNRECONCILED_INTENT_PREFIX}{intent}"),
-                verdict.question.as_deref(),
-                &fingerprint,
-            );
-            report.escalated += 1;
-            continue;
-        }
-        // Re-read the request immediately before writing: the
-        // first read and the commit are separated by the diff
-        // re-read, the lock, the budget, and the intent save, and
-        // a close, a head move, or a withdrawn approval in that
-        // window would otherwise authorize a write on a request
-        // that no longer matches. The re-read must show the same
-        // Open request with the exact recorded binding and a fresh
-        // non-self approval, or the item waits — a mismatch skips
-        // without recording an intent, so the next run re-checks
-        // instead of escalating a record nothing wrote.
-        let OpenBinding {
-            fresh: fresh_again, ..
-        } = match recheck_open_binding(
-            source,
-            record,
-            &reference,
-            instance_alias,
-            RecheckContext::BeforeWrite,
-        ) {
-            Ok(open) => open,
-            Err(skip) => {
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
-                skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
-                continue;
-            }
-        };
-        let fresh_review_again = review_state(&fresh_again);
-        let approver_again = if fresh_review_again.state == "approved" {
-            select_approval_for_write(&fresh_review_again, &asked, grace_seed, now, false)
-        } else {
-            None
-        };
-        let Some(approver_again) = approver_again else {
-            eprintln!(
+                    queue.escalate(
+                        instance_alias,
+                        &record.reference,
+                        &format!("{UNRECONCILED_INTENT_PREFIX}{intent}"),
+                        verdict.question.as_deref(),
+                        &fingerprint,
+                    );
+                    report.escalated += 1;
+                    return LockFlow::Next;
+                }
+                // Re-read the request immediately before writing: the
+                // first read and the commit are separated by the diff
+                // re-read, the lock, the budget, and the intent save, and
+                // a close, a head move, or a withdrawn approval in that
+                // window would otherwise authorize a write on a request
+                // that no longer matches. The re-read must show the same
+                // Open request with the exact recorded binding and a fresh
+                // non-self approval, or the item waits — a mismatch skips
+                // without recording an intent, so the next run re-checks
+                // instead of escalating a record nothing wrote.
+                let OpenBinding {
+                    fresh: fresh_again, ..
+                } = match recheck_open_binding(
+                    source,
+                    record,
+                    &reference,
+                    instance_alias,
+                    RecheckContext::BeforeWrite,
+                ) {
+                    Ok(open) => open,
+                    Err(skip) => {
+                        skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
+                        return LockFlow::Next;
+                    }
+                };
+                let fresh_review_again = review_state(&fresh_again);
+                let approver_again = if fresh_review_again.state == "approved" {
+                    select_approval_for_write(&fresh_review_again, &asked, grace_seed, now, false)
+                } else {
+                    None
+                };
+                let Some(approver_again) = approver_again else {
+                    eprintln!(
                 "warning: no fresh non-self approval for {} on {instance_alias} on the re-read; skipping (grace expired, approval pending)",
                 record.reference
             );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.awaiting_approval += 1;
-            continue;
-        };
-        // The write is authorized by the re-read approval, not the
-        // first read's: the evidence records the head and approver
-        // the write actually relied on.
-        let approver = approver_again;
-        let fresh_review = review_state(&fresh_again);
-        // The deterministic checks run before the intent is
-        // persisted: a record that would fail them must escalate
-        // without leaving an intent for the next run to reconcile.
-        // The size cap is not among them — it needs the read, so
-        // it fires in the write, and the escalation there consumes
-        // the intent.
-        if let Err(FollowUpWriteError::Validation(reason)) =
-            validate_follow_up_inputs(stored_binding, &fresh_diff.files)
-        {
-            eprintln!(
+                    report.awaiting_approval += 1;
+                    return LockFlow::Next;
+                };
+                // The write is authorized by the re-read approval, not the
+                // first read's: the evidence records the head and approver
+                // the write actually relied on.
+                let approver = approver_again;
+                let fresh_review = review_state(&fresh_again);
+                // The deterministic checks run before the intent is
+                // persisted: a record that would fail them must escalate
+                // without leaving an intent for the next run to reconcile.
+                // The size cap is not among them — it needs the read, so
+                // it fires in the write, and the escalation there consumes
+                // the intent.
+                if let Err(FollowUpWriteError::Validation(reason)) =
+                    validate_follow_up_inputs(stored_binding, &fresh_diff.files)
+                {
+                    eprintln!(
                 "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
                 record.reference
             );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            queue.escalate(
-                instance_alias,
-                &record.reference,
-                &format!("follow-up write invalid: {reason}"),
-                verdict.question.as_deref(),
-                &fingerprint,
-            );
-            report.escalated += 1;
-            continue;
-        }
-        // Record the intent before writing: a crash between
-        // the commit and the save below would otherwise lose the
-        // action record, and the next run would commit the same
-        // follow-up again. The intent is persisted now, so a crash
-        // leaves a parked record the next run escalates instead of
-        // re-writing. No write without a durable intent.
-        if !queue.record_action_intent(
-            instance_alias,
-            &record.reference,
-            &follow_up_intent(&record.reference),
-            dry_run,
-        ) {
-            eprintln!(
+                    queue.escalate(
+                        instance_alias,
+                        &record.reference,
+                        &format!("follow-up write invalid: {reason}"),
+                        verdict.question.as_deref(),
+                        &fingerprint,
+                    );
+                    report.escalated += 1;
+                    return LockFlow::Next;
+                }
+                // Record the intent before writing: a crash between
+                // the commit and the save below would otherwise lose the
+                // action record, and the next run would commit the same
+                // follow-up again. The intent is persisted now, so a crash
+                // leaves a parked record the next run escalates instead of
+                // re-writing. No write without a durable intent.
+                if !queue.record_action_intent(
+                    instance_alias,
+                    &record.reference,
+                    &follow_up_intent(&record.reference),
+                    dry_run,
+                ) {
+                    eprintln!(
                 "warning: cannot record the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
                 record.reference
             );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.skipped_other += 1;
-            continue;
-        }
-        if queue.save(dry_run).is_err() {
-            eprintln!(
+                    report.skipped_other += 1;
+                    return LockFlow::Next;
+                }
+                if queue.save(dry_run).is_err() {
+                    eprintln!(
                 "warning: cannot persist the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
                 record.reference
             );
-            // The intent was recorded in memory and copied into
-            // the store by the failed save: clear it in both, or
-            // a later save would persist an intent for a write
-            // that never happened, parking the record for
-            // escalation instead of letting the next run retry it.
-            queue.clear_action_intent(instance_alias, &record.reference);
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.skipped_other += 1;
-            continue;
-        }
-        let message = format!(
-            "Apply the approved trivial fix for {} (approved by {})",
-            record.reference, approver.reviewer
-        );
-        match follow_up_write_obs(
-            http,
-            instance,
-            stored_binding,
-            &fresh_diff.files,
-            &message,
-            &geectl_dry,
-        ) {
-            Ok(landed) => {
-                // The dedup key is the content fingerprint (see
-                // the check above): the write is for this content,
-                // whatever the review signal says now.
-                if !queue.record_action(
-                    instance_alias,
-                    &record.reference,
-                    "follow-up",
-                    &landed,
-                    &grace_fingerprint,
+                    // The intent was recorded in memory and copied into
+                    // the store by the failed save: clear it in both, or
+                    // a later save would persist an intent for a write
+                    // that never happened, parking the record for
+                    // escalation instead of letting the next run retry it.
+                    queue.clear_action_intent(instance_alias, &record.reference);
+                    report.skipped_other += 1;
+                    return LockFlow::Next;
+                }
+                let message = format!(
+                    "Apply the approved trivial fix for {} (approved by {})",
+                    record.reference, approver.reviewer
+                );
+                match follow_up_write_obs(
+                    http,
+                    instance,
+                    stored_binding,
+                    &fresh_diff.files,
+                    &message,
+                    &geectl_dry,
                 ) {
-                    eprintln!(
+                    Ok(landed) => {
+                        // The dedup key is the content fingerprint (see
+                        // the check above): the write is for this content,
+                        // whatever the review signal says now.
+                        if !queue.record_action(
+                            instance_alias,
+                            &record.reference,
+                            "follow-up",
+                            &landed,
+                            &grace_fingerprint,
+                        ) {
+                            eprintln!(
                         "warning: could not record the landed follow-up for {} on {instance_alias} (record gone)",
                         record.reference
                     );
-                }
-                queue.clear_grace(instance_alias, &record.reference);
-                // Record the approval evidence for the landed
-                // write only: the approval was read from the fresh
-                // snapshot at this fingerprint and head, and the
-                // write above is the act it authorizes. Recording
-                // it before the write would leave evidence for a
-                // write that never landed. The review-event id
-                // comes from the approval itself
-                // (`ReviewOpinion.event_id`); None on OBS, whose
-                // reviews carry no id.
-                let review_id = approver.event_id.map(|id| id.to_string());
-                match queue.record_approval(
+                        }
+                        queue.clear_grace(instance_alias, &record.reference);
+                        // Record the approval evidence for the landed
+                        // write only: the approval was read from the fresh
+                        // snapshot at this fingerprint and head, and the
+                        // write above is the act it authorizes. Recording
+                        // it before the write would leave evidence for a
+                        // write that never landed. The review-event id
+                        // comes from the approval itself
+                        // (`ReviewOpinion.event_id`); None on OBS, whose
+                        // reviews carry no id.
+                        let review_id = approver.event_id.map(|id| id.to_string());
+                        match queue.record_approval(
                     instance_alias,
                     &record.reference,
                     ApprovalEvidence {
@@ -13424,59 +13430,77 @@ pub fn follow_up_trivial_on(
                         record.reference
                     ),
                 }
-                budget.spend(ReviewActionKind::FollowUp);
-                report.followed_up += 1;
-            }
-            Err(FollowUpWriteError::Validation(reason)) => {
-                // Deterministic and pre-write: the record would
-                // fail identically on every retry, so it escalates
-                // for a human to repair instead of warning forever.
-                // The recorded intent is consumed by the escalation.
-                eprintln!(
+                        budget.spend(ReviewActionKind::FollowUp);
+                        report.followed_up += 1;
+                    }
+                    Err(FollowUpWriteError::Validation(reason)) => {
+                        // Deterministic and pre-write: the record would
+                        // fail identically on every retry, so it escalates
+                        // for a human to repair instead of warning forever.
+                        // The recorded intent is consumed by the escalation.
+                        eprintln!(
                     "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
                     record.reference
                 );
-                queue.escalate(
-                    instance_alias,
-                    &record.reference,
-                    &format!("follow-up write invalid: {reason}"),
-                    verdict.question.as_deref(),
-                    &fingerprint,
-                );
-                report.escalated += 1;
-            }
-            Err(FollowUpWriteError::Commit(reason)) => {
-                // Ambiguous: the write may have landed despite the
-                // error, so the record must not auto-retry and
-                // re-commit. It escalates for a human to check
-                // whether the write landed; the recorded intent is
-                // consumed by the escalation.
-                eprintln!(
+                        queue.escalate(
+                            instance_alias,
+                            &record.reference,
+                            &format!("follow-up write invalid: {reason}"),
+                            verdict.question.as_deref(),
+                            &fingerprint,
+                        );
+                        report.escalated += 1;
+                    }
+                    Err(FollowUpWriteError::Commit(reason)) => {
+                        // Ambiguous: the write may have landed despite the
+                        // error, so the record must not auto-retry and
+                        // re-commit. It escalates for a human to check
+                        // whether the write landed; the recorded intent is
+                        // consumed by the escalation.
+                        eprintln!(
                     "warning: cannot apply the follow-up on {} on {instance_alias}: {reason}; escalating",
                     record.reference
                 );
-                queue.escalate(
-                    instance_alias,
-                    &record.reference,
-                    &format!("{FOLLOW_UP_FAILED_PREFIX}{reason}{FOLLOW_UP_FAILED_SUFFIX}"),
-                    verdict.question.as_deref(),
-                    &fingerprint,
-                );
-                report.escalated += 1;
-                report.failed += 1;
-                if budget.note_failed() {
-                    report.skipped_other += targets.len() - i - 1;
-                    stop_arm = true;
+                        queue.escalate(
+                            instance_alias,
+                            &record.reference,
+                            &format!("{FOLLOW_UP_FAILED_PREFIX}{reason}{FOLLOW_UP_FAILED_SUFFIX}"),
+                            verdict.question.as_deref(),
+                            &fingerprint,
+                        );
+                        report.escalated += 1;
+                        report.failed += 1;
+                        if budget.note_failed() {
+                            report.skipped_other += targets.len() - i - 1;
+                            stop_arm = true;
+                        }
+                    }
                 }
+                if stop_arm {
+                    return LockFlow::Break;
+                }
+                LockFlow::Next
+            },
+        ) {
+            LockOutcome::Gone => {
+                eprintln!(
+                    "warning: record {} on {instance_alias} is gone from the queue; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
             }
-        }
-        // Release the lock once the outcome is recorded: the lock
-        // is the assignment marker while the reviewer acts, not a
-        // status — a recorded outcome needs no lock.
-        if locked {
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-        }
-        if stop_arm {
+            LockOutcome::Failed(e) => {
+                eprintln!(
+                    "warning: cannot lock {} on {instance_alias}: {e}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+            LockOutcome::Ran(flow) => flow,
+        };
+        if let LockFlow::Break = flow {
             break;
         }
     }
