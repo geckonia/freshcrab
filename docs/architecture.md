@@ -346,6 +346,15 @@ flowchart TD
   commits the configured action-unit estimate as the spend. The
   metering seam is `commit`'s `actual` argument — the estimate
   today, the metered actual once the live executor reports one.
+- The observer's pacing counts the worker's brief and tool output
+  as spend: the brief is bounded and a worker hands back a short
+  report, not a transcript. The brief is `worker/brief.md`,
+  under the 48 KB playbook cap; the report is the structured
+  execution return and the heartbeat refs, never free text, and
+  the step names are fixed. The recorded spend is the configured
+  action-unit estimate until the live executor reports metered
+  actuals; the metering seam is `Observer::commit`'s `actual`
+  argument.
   'Unlimited' is never the live acting
   default: a queue goes live only with a finite budget configured —
   unlimited is valid only for report-only and dry-run — and a live
