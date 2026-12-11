@@ -1114,6 +1114,10 @@ impl Observer {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
+        // Today, captured once for the whole commit: the rollover
+        // and the day key in the spend record see the same date,
+        // so the commit cannot straddle a midnight boundary.
+        let today = today_utc();
         // Snapshot before the prune: a failed commit restores both
         // the ledger and the reservations, so it changes nothing
         // but degrading the observer — the prune itself, and a
@@ -1152,14 +1156,16 @@ impl Observer {
         // the spend. The in-memory ledger is rolled back on a
         // failed record or a failed save, so a failed commit
         // changes nothing but degrading the observer.
-        let cost = match self.record_spend_inner(reservation.client, &reservation.model, actual) {
-            Ok(cost) => cost,
-            Err(error) => {
-                self.ledger = ledger_before;
-                self.reservations = reservations_before;
-                return Err(error);
-            }
-        };
+        let cost =
+            match self.record_spend_inner_at(reservation.client, &reservation.model, actual, today)
+            {
+                Ok(cost) => cost,
+                Err(error) => {
+                    self.ledger = ledger_before;
+                    self.reservations = reservations_before;
+                    return Err(error);
+                }
+            };
         if let Err(error) = self.save(dry_run) {
             self.ledger = ledger_before;
             self.reservations = reservations_before;
@@ -1273,8 +1279,12 @@ impl Observer {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
+        // Today, captured once for the whole record: the rollover
+        // and the day key see the same date, so the record cannot
+        // straddle a midnight boundary.
+        let today = today_utc();
         self.prune_expired_reservations(now_unix());
-        let cost = self.record_spend_inner(client, model, tokens)?;
+        let cost = self.record_spend_inner_at(client, model, tokens, today)?;
         self.save(dry_run)?;
         Ok(cost)
     }
@@ -1285,17 +1295,17 @@ impl Observer {
     /// ledger holds, never a recomputation that could differ by a
     /// micro. Zero-token records (the collectors' polls) need no
     /// price and record zero.
-    fn record_spend_inner(
+    ///
+    /// The record for one captured date: the single-date-read
+    /// seam — the caller captures today once, so the rollover and
+    /// the day key cannot straddle a midnight boundary.
+    fn record_spend_inner_at(
         &mut self,
         client: BudgetClient,
         model: &str,
         tokens: TokenUsage,
+        today: (u32, u32, u32),
     ) -> Result<u64, BudgetError> {
-        // Today, captured once: the rollover and the day key
-        // see the same date, so a record cannot straddle a
-        // midnight boundary and land under a new-month day key
-        // in a stale-month ledger.
-        let today = today_utc();
         self.maybe_rollover_at(today)?;
         let (year, month, day) = today;
         let key = day_key(year, month, day);
@@ -1723,6 +1733,89 @@ mod tests {
                     .saturating_sub(observer.spent_today_at(today).0)
             )
         );
+    }
+
+    #[test]
+    fn record_path_reads_today_once() {
+        // The record path captures today once and threads it
+        // through: the rollover and the day key see the same
+        // date, so a record cannot straddle a midnight boundary
+        // and land under a new-month day key in a stale-month
+        // ledger. The `_at` variant is the seam: the test reads
+        // through the same seam, so its own capture and the
+        // record cannot straddle midnight either.
+        let dir = tmpdir();
+        let clock = PinnedToday::pin();
+        let today = clock.today();
+        let (year, month, _) = today;
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let dry = DryRun::new(false);
+        // Backdate the ledger month: the record must roll over
+        // to this month under today key, not last month.
+        let (past_year, past_month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        observer.ledger.month = month_key(past_year, past_month);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(observer.month(), month_key(year, month).as_str());
+        assert_eq!(observer.spent_today_at(today).0, 10);
+        assert!(observer
+            .ledger
+            .days
+            .contains_key(&day_key(year, month, today.2)));
+        // The seam takes the caller date directly: a second
+        // record through it lands under the same key.
+        observer
+            .record_spend_inner_at(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 5,
+                    output: 0,
+                },
+                today,
+            )
+            .unwrap();
+        assert_eq!(observer.spent_today_at(today).0, 15);
+        // The commit path threads the same date: the committed
+        // spend lands under today key too.
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let reservation = match decision {
+            BudgetDecision::Proceed(reservation) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        observer
+            .commit(
+                reservation.id,
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(observer.spent_today_at(today).0, 115);
     }
 
     #[test]
