@@ -122,6 +122,14 @@ impl ForgeKind {
             _ => login.to_string(),
         }
     }
+
+    /// True when two logins name the same account on this forge:
+    /// the forge's case rule, so a case-variant login on GitHub,
+    /// Gitea, or GitLab still matches. OBS and the other exact
+    /// forges compare exactly.
+    pub fn logins_equal(&self, left: &str, right: &str) -> bool {
+        self.normalize_login(left) == self.normalize_login(right)
+    }
 }
 
 impl fmt::Display for ForgeKind {
@@ -682,6 +690,12 @@ mod tests {
         assert_eq!(ForgeKind::Jira.normalize_login("SomeOne"), "SomeOne");
         assert_eq!(ForgeKind::GitHub.normalize_login("someone"), "someone");
         assert_eq!(ForgeKind::Obs.normalize_login("someone"), "someone");
+        assert!(ForgeKind::GitHub.logins_equal("SomeOne", "someone"));
+        assert!(ForgeKind::Gitea.logins_equal("SomeOne", "SOMEONE"));
+        assert!(ForgeKind::GitLab.logins_equal("SomeOne", "someone"));
+        assert!(!ForgeKind::Obs.logins_equal("SomeOne", "someone"));
+        assert!(ForgeKind::Obs.logins_equal("someone", "someone"));
+        assert!(!ForgeKind::GitHub.logins_equal("alice", "bob"));
     }
 
     #[test]

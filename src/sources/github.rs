@@ -572,7 +572,9 @@ impl ForgeSource for GitHubSource<'_> {
                     // Without an identity every item counts foreign:
                     // the limit may truncate, and the next cycle
                     // re-polls — never a silent loss.
-                    if identity.as_deref() != Some(pull.user.login.as_str()) {
+                    if !identity.as_deref().is_some_and(|id| {
+                        ForgeKind::GitHub.logins_equal(id, pull.user.login.as_str())
+                    }) {
                         foreign += 1;
                     }
                     items.push(SourceItem {
@@ -621,7 +623,10 @@ impl ForgeSource for GitHubSource<'_> {
         // like any item).
         let mut foreign_kept = 0usize;
         items.retain(|item| {
-            if identity.as_deref() == Some(item.author.as_str()) {
+            if identity
+                .as_deref()
+                .is_some_and(|id| ForgeKind::GitHub.logins_equal(id, item.author.as_str()))
+            {
                 true
             } else {
                 foreign_kept += 1;
@@ -1187,6 +1192,32 @@ mod tests {
         assert_eq!(page.items.len(), 3);
         assert_eq!(page.items[2].author, "alice");
     }
+
+    #[test]
+    fn poll_counts_case_variant_own_items_as_own() {
+        // The acting user's own pull requests ride along past the
+        // limit even when the server spells the login with
+        // different case: GitHub logins fold case, so "OctoCat"
+        // is the acting user "octocat", not a foreign item.
+        let scope = PollScope {
+            repositories: Vec::new(),
+            limit: Some(1),
+        };
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", 2),
+                r#"[{"number": 12, "title": "mine", "state": "open", "user": {"login": "OctoCat"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}, {"number": 13, "title": "theirs", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            )
+            .with(&pulls_url_page("geckonia", "freshcrab", 2, 2), "[]");
+        let source = new_source(&http, &repos()[..1]);
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].author, "OctoCat");
+        assert_eq!(page.items[1].author, "alice");
+    }
+
     #[test]
     fn poll_skips_out_of_scope_repos_without_paging() {
         // The scope admits only the second repo: the first repo

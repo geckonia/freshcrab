@@ -694,7 +694,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     };
     let mut rows: Vec<R> = rows
         .into_iter()
-        .filter(|row| row.author() != user)
+        .filter(|row| !forge.logins_equal(row.author(), user))
         .collect();
     // Scope is a pre-filter hint for the cap, not a drop:
     // rows whose summary target is in scope sort first
@@ -1222,8 +1222,8 @@ fn classify_gitea(
         if review.state != OpinionState::Asked {
             continue;
         }
-        // Asked of the user by exact login.
-        if review.reviewer == user {
+        // Asked of the user by login, folded per the forge's case rule.
+        if ForgeKind::Gitea.logins_equal(&review.reviewer, user) {
             discovery.bucket_c.push(summary.clone());
             return;
         }
@@ -1292,13 +1292,21 @@ pub(crate) fn classify_github(
     if !in_scope(ForgeKind::GitHub, &row.target, packages) {
         return;
     }
-    // Asked of the user by exact login.
-    if row.asked_direct.iter().any(|login| login == user) {
+    // Asked of the user by login, folded per the forge's case rule.
+    if row
+        .asked_direct
+        .iter()
+        .any(|login| ForgeKind::GitHub.logins_equal(login, user))
+    {
         discovery.bucket_github.push(row.clone());
         return;
     }
-    // Assigned to the user by exact login.
-    if row.assignees.iter().any(|assignee| assignee == user) {
+    // Assigned to the user by login, folded per the forge's case rule.
+    if row
+        .assignees
+        .iter()
+        .any(|assignee| ForgeKind::GitHub.logins_equal(assignee, user))
+    {
         discovery.bucket_github.push(row.clone());
         return;
     }
@@ -1382,8 +1390,14 @@ pub(crate) fn classify_gitlab(
     if !in_scope(ForgeKind::GitLab, &row.target, packages) {
         return;
     }
-    if row.asked_direct.iter().any(|login| login == user)
-        || row.assignees.iter().any(|assignee| assignee == user)
+    if row
+        .asked_direct
+        .iter()
+        .any(|login| ForgeKind::GitLab.logins_equal(login, user))
+        || row
+            .assignees
+            .iter()
+            .any(|assignee| ForgeKind::GitLab.logins_equal(assignee, user))
     {
         discovery.bucket_gitlab.push(row.clone());
     }
@@ -5293,6 +5307,35 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("truncated")));
+    }
+
+    #[test]
+    fn discover_leg_drops_case_variant_own_items_on_github() {
+        // A case-variant own row drops like an exact one: GitHub
+        // logins fold case, so "OCTOCAT" is the acting user
+        // "octocat", not a foreign row against the cap.
+        let mut discovery = ReviewerDiscovery::default();
+        let rows = vec![
+            github_row("OCTOCAT", &["octocat"], &[], &[]),
+            github_row("bob", &["octocat"], &[], &[]),
+        ];
+        let outcome = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(rows),
+            "github",
+            "GitHub",
+            None,
+            Some("octocat"),
+            1,
+            None,
+            ForgeKind::GitHub,
+            &mut discovery,
+            &mut |_user, row: &ReviewRow, leg_discovery| {
+                leg_discovery.bucket_github.push(row.clone());
+            },
+        );
+        assert_eq!(outcome, LegOutcome::Known);
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert_eq!(discovery.bucket_github[0].author, "bob");
     }
 
     #[test]

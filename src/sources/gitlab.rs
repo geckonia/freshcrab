@@ -361,7 +361,9 @@ impl ForgeSource for GitLabSource<'_> {
                 // Without an identity every item counts foreign:
                 // the limit may truncate, and the next cycle
                 // re-polls — never a silent loss.
-                if identity.as_deref() != Some(mr.author.username.as_str()) {
+                if !identity.as_deref().is_some_and(|id| {
+                    ForgeKind::GitLab.logins_equal(id, mr.author.username.as_str())
+                }) {
                     foreign += 1;
                 }
                 items.push(SourceItem {
@@ -405,7 +407,10 @@ impl ForgeSource for GitLabSource<'_> {
         // like any item).
         let mut foreign_kept = 0usize;
         items.retain(|item| {
-            if identity.as_deref() == Some(item.author.as_str()) {
+            if identity
+                .as_deref()
+                .is_some_and(|id| ForgeKind::GitLab.logins_equal(id, item.author.as_str()))
+            {
                 true
             } else {
                 foreign_kept += 1;
@@ -777,6 +782,31 @@ mod tests {
         assert!(!page.truncated);
         assert_eq!(page.items.len(), 3);
         assert_eq!(page.items[2].author, "alice");
+    }
+
+    #[test]
+    fn poll_counts_case_variant_own_items_as_own() {
+        // The acting user's own merge requests ride along past
+        // the limit even when the server spells the login with
+        // different case: GitLab logins fold case, so "OctoCat"
+        // is the acting user "octocat", not a foreign item.
+        let scope = PollScope {
+            repositories: Vec::new(),
+            limit: Some(1),
+        };
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &mrs_url(2),
+                r#"[{"iid": 7, "project_id": 42, "title": "mine", "state": "opened", "author": {"username": "OctoCat"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}}, {"iid": 8, "project_id": 42, "title": "theirs", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!8"}}]"#,
+            )
+            .with(&mrs_url_page(2, 2), "[]");
+        let source = new_source(&http);
+        let page = source.poll(&scope).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].author, "OctoCat");
+        assert_eq!(page.items[1].author, "alice");
     }
 
     #[test]
