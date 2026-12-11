@@ -45,8 +45,8 @@ use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
-use crate::pipeline::run_pipeline_once;
-use crate::queue::{now_unix, HygieneFirstSeen, Queue};
+use crate::pipeline::{reclaim_for_cycle, run_pipeline_once};
+use crate::queue::{now_unix, HygieneFirstSeen, Queue, ReclaimSummary};
 use crate::review_queue::{
     credential_ref_for, enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
 };
@@ -74,26 +74,6 @@ pub enum CycleOutcome {
     Stop(String),
 }
 
-/// What the startup reclaim did, across both stores.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReclaimSummary {
-    /// Queue entries requeued (their lock dropped).
-    pub queue_requeued: usize,
-    /// Queue entries parked (reclaimed with an unreconciled
-    /// action intent — escalated, never auto-retried).
-    pub queue_parked: usize,
-    /// Review records requeued.
-    pub review_requeued: usize,
-    /// Review records parked.
-    pub review_parked: usize,
-    /// Queue entries escalated for content silence (alive but
-    /// not advancing for the reclaim window — escalated for
-    /// human judgment, never auto-retried).
-    pub queue_content_silence: usize,
-    /// Review records escalated for content silence.
-    pub review_content_silence: usize,
-}
-
 /// Reclaim stale locks in both stores at run start, and persist
 /// the result: a lock a dead worker held is dropped (or the item
 /// parked when the lock carries an unreconciled action intent),
@@ -105,44 +85,12 @@ pub fn reclaim_at_startup(
     now: u64,
     dry_run: &DryRun,
 ) -> Result<ReclaimSummary, String> {
-    let queue_report = queue
-        .reclaim_stale(now, dry_run)
-        .map_err(|e| e.to_string())?;
-    // Content silence, like reclaim, runs at run start: a lock
-    // heartbeating with frozen content escalates for human
-    // judgment (see `Queue::escalate_content_silence`).
-    let queue_silence = queue
-        .escalate_content_silence(now, dry_run)
-        .map_err(|e| e.to_string())?;
-    let (review_report, review_silence) = {
-        let mut review = ReviewQueue::new(queue);
-        let report = review.reclaim_stale_records(now, dry_run);
-        let silence = review.escalate_content_silence_records(now, dry_run);
-        // The reclaim may have queued escalation notifications
-        // (see `reclaim_stale_records`): flush them after the
-        // save lands, like every pipeline stage — a save that
-        // succeeded must send what it recorded, and a save that
-        // failed must drop the pending events instead of leaving
-        // them to be sent for state that never landed.
-        match review.save(dry_run) {
-            Ok(()) => {
-                review.notifier().flush(dry_run);
-                (report, silence)
-            }
-            Err(e) => {
-                review.notifier().discard_pending();
-                return Err(e.0);
-            }
-        }
-    };
-    Ok(ReclaimSummary {
-        queue_requeued: queue_report.requeued,
-        queue_parked: queue_report.parked,
-        review_requeued: review_report.requeued,
-        review_parked: review_report.parked,
-        queue_content_silence: queue_silence,
-        review_content_silence: review_silence,
-    })
+    // The startup reclaim is the one reclaim pass
+    // (`reclaim_for_cycle` in `pipeline.rs`): the daemon runs it
+    // once at start, and the pipeline runs it once per cycle, so
+    // the startup and per-cycle reclaims are the same driver, not
+    // two copies of the same four store calls.
+    reclaim_for_cycle(queue, now, dry_run)
 }
 
 /// Probe the budget headroom for one cycle: a `check` with a zero

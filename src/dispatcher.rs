@@ -54,10 +54,11 @@
 //! re-checking the exact-tree stamp. In dry-run the dispatcher logs
 //! the would-do plan for each entry and changes no queue state.
 //!
-//! Crash recovery: locks a crashed run left behind are reclaimed
-//! first (`Queue::reclaim_stale`: no intent requeues, an unreconciled action
-//! intent parks the entry for manual handling), and entries stranded
-//! in `in_progress` (`Queue::pending` only matches `pending`) are
+//! Crash recovery: the pipeline reclaims locks a crashed run left
+//! behind before dispatch (`reclaim_for_cycle` in `pipeline.rs`:
+//! no intent requeues, an unreconciled action intent parks the
+//! entry for manual handling), and entries stranded in
+//! `in_progress` (`Queue::pending` only matches `pending`) are
 //! reset to `pending` after it. The order matters: the reset drops
 //! the lock (`Queue::set_status` releases the assignment on leaving
 //! `in_progress`), so resetting first would strip the locks reclaim
@@ -659,37 +660,15 @@ impl<'a> Dispatcher<'a> {
         queue: &mut Queue,
         observer: Option<&mut Observer>,
     ) -> Result<DispatchReport, QueueError> {
-        // Lock recovery first, crash recovery second (see the module
-        // docs): locks a crashed run left behind are reclaimed
-        // (requeued, or parked when they carry an unreconciled
-        // action intent) before the batch is taken. The reset below
-        // clears `in_progress` entries back to `pending` through
-        // `set_status` — which drops the lock — so resetting first
-        // would strip the locks reclaim needs to see, and
-        // intent-carrying locks would never park. The daemon's run
-        // start does the same reclaim; doing it here too keeps the
-        // one-shot path from tripping over a stale lock a crashed
-        // daemon left behind.
+        // Lock recovery ran before this dispatch, once per
+        // pipeline run (`reclaim_for_cycle` in `pipeline.rs`):
+        // the reset below clears `in_progress` entries back to
+        // `pending` through `set_status` — which drops the lock —
+        // so reclaim must run first, or intent-carrying locks
+        // would never park. The dispatcher used to reclaim here;
+        // the one-shot path runs through the same pipeline, so
+        // the pass covers it without a second copy here.
         let now = now_unix();
-        let reclaimed = queue.reclaim_stale(now, self.dry_run)?;
-        if self.dry_run.live() && (reclaimed.requeued > 0 || reclaimed.parked > 0) {
-            eprintln!(
-                "reclaimed {} stale locks ({} requeued, {} parked with unreconciled intent)",
-                reclaimed.requeued + reclaimed.parked,
-                reclaimed.requeued,
-                reclaimed.parked
-            );
-        }
-        // Content silence, like reclaim, runs before the reset
-        // below: a lock heartbeating with frozen content escalates
-        // for human judgment (see `Queue::escalate_content_silence`),
-        // and the reset would drop the lock first.
-        let silenced = queue.escalate_content_silence(now, self.dry_run)?;
-        if self.dry_run.live() && silenced > 0 {
-            eprintln!(
-                "escalated {silenced} locks with content unchanged for the reclaim window while heartbeating"
-            );
-        }
         // Crash recovery: entries stranded in `in_progress` by a
         // crashed earlier run go back to `pending` before the batch
         // is taken, so this run retries them. Runs after reclaim,
@@ -5384,9 +5363,9 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_reclaims_intent_lock_before_resetting_in_progress() {
-        // Crash-recovery order: reclaim runs before the
-        // `in_progress` reset, so a stale lock carrying an
+    fn reclaim_for_cycle_parks_intent_lock_before_dispatch_reset() {
+        // Crash-recovery order: the pipeline reclaim runs
+        // before dispatch's `in_progress` reset, so a stale lock carrying an
         // unreconciled action intent parks (escalates) instead of
         // being stripped by the reset and requeued. Before the
         // swap the reset cleared the lock first, reclaim saw
@@ -5419,6 +5398,10 @@ mod tests {
         let cfg = config(4, 20);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        // The reclaim runs in the pipeline before dispatch (see
+        // `reclaim_for_cycle`): the entry is reclaimed or parked
+        // there, so dispatch only resets what is left.
+        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live).unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert!(report.outcomes.is_empty());
@@ -5435,9 +5418,10 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_escalates_content_silent_lock_before_resetting_in_progress() {
+    fn reclaim_for_cycle_escalates_content_silent_lock_before_dispatch_reset() {
         // Escalation order, like reclaim: the content-silence
-        // escalation runs before the `in_progress` reset, so a
+        // escalation runs in the pipeline reclaim, before
+        // dispatch's `in_progress` reset, so a
         // heartbeating lock with frozen content escalates instead
         // of being stripped by the reset and requeued.
         let path = tmp_path();
@@ -5478,6 +5462,10 @@ mod tests {
         let cfg = config(4, 20);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        // The reclaim runs in the pipeline before dispatch (see
+        // `reclaim_for_cycle`): the entry is reclaimed or parked
+        // there, so dispatch only resets what is left.
+        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live).unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert!(report.outcomes.is_empty());
@@ -5986,7 +5974,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_reclaims_stale_lock_at_start() {
+    fn reclaim_for_cycle_requeues_stale_lock_before_dispatch() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -6017,6 +6005,10 @@ mod tests {
         let cfg = config(4, 20);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        // The reclaim runs in the pipeline before dispatch (see
+        // `reclaim_for_cycle`): the entry is reclaimed or parked
+        // there, so dispatch only resets what is left.
+        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live).unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "stuck");
@@ -6038,7 +6030,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_parks_stale_lock_with_unreconciled_intent() {
+    fn reclaim_for_cycle_parks_intent_lock_with_unreconciled_intent_before_dispatch() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -6050,8 +6042,8 @@ mod tests {
             )
             .unwrap();
         // A crashed run left foo locked two hours ago with a
-        // recorded action intent: the dispatch parks it for manual
-        // handling instead of auto-retrying.
+        // recorded action intent: the pipeline reclaim parks it
+        // for manual handling instead of auto-retrying.
         let crashed_at = now_unix().saturating_sub(7200);
         queue
             .lock_entry("foo", "crashed-daemon", crashed_at, &live)
@@ -6069,6 +6061,10 @@ mod tests {
         let cfg = config(4, 20);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        // The reclaim runs in the pipeline before dispatch (see
+        // `reclaim_for_cycle`): the entry is reclaimed or parked
+        // there, so dispatch only resets what is left.
+        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live).unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The park happens in the reclaim before the batch is
         // taken, so it is not a batch outcome: the report counts
