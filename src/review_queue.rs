@@ -11662,7 +11662,8 @@ fn grace_tier_unprovable(
 /// grace periods — never in stage constants. The error names
 /// why the tier could not be resolved: a target that does not
 /// split into project/package, or a failed maintainer or group
-/// read, or an unprovable tier. All fail closed in the caller.
+/// read (naming the package or project side, issue #372), or an
+/// unprovable tier. All fail closed in the caller.
 fn resolve_grace_tier(
     source: &dyn PullRequestSource,
     snapshot: &SignalSnapshot,
@@ -11704,15 +11705,22 @@ fn resolve_grace_tier(
     // Each group reads its members once, up front: the
     // expansion below and the unprovability check after it
     // share the reads (a group in both lists reads once, not
-    // once per list).
+    // once per list). The side names the failing read: the
+    // package and project lists expand separately, so an
+    // identical failure string hid which side failed triage
+    // (issue #372).
     let mut members_by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for role in maintainers.iter().chain(project_maintainers.iter()) {
-        if groups.contains(&role.name) && !members_by_group.contains_key(&role.name) {
-            match source.group_members(&role.name) {
-                Ok(members) => {
-                    members_by_group.insert(role.name.clone(), members);
+    for (side, roles) in [("package", &maintainers), ("project", &project_maintainers)] {
+        for role in roles.iter() {
+            if groups.contains(&role.name) && !members_by_group.contains_key(&role.name) {
+                match source.group_members(&role.name) {
+                    Ok(members) => {
+                        members_by_group.insert(role.name.clone(), members);
+                    }
+                    Err(e) => {
+                        return Err(format!("{side} maintainer group expansion failed: {e}"));
+                    }
                 }
-                Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
             }
         }
     }
@@ -11724,13 +11732,13 @@ fn resolve_grace_tier(
         Ok(members_by_group.get(group).cloned().unwrap_or_default())
     }) {
         Ok(logins) => logins,
-        Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
+        Err(e) => return Err(format!("package maintainer group expansion failed: {e}")),
     };
     let project_logins = match expand_maintainer_logins(project_maintainers, &groups, |group| {
         Ok(members_by_group.get(group).cloned().unwrap_or_default())
     }) {
         Ok(logins) => logins,
-        Err(e) => return Err(format!("maintainer group expansion failed: {e}")),
+        Err(e) => return Err(format!("project maintainer group expansion failed: {e}")),
     };
     let package_only = package_logins
         .iter()
@@ -28059,6 +28067,77 @@ mod tests {
         assert_eq!(
             resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap(),
             ("package", 7)
+        );
+    }
+
+    #[test]
+    fn resolve_grace_tier_names_the_package_side_on_expansion_failure() {
+        // A group read failing while expanding the package
+        // list names the package side (issue #372): the
+        // package and project lists expand separately, so an
+        // identical failure string hid which side failed
+        // triage.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_project_maintainers("devel:foo", Ok(vec![]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members(
+                "team",
+                Err(GeectlError::new(ErrorKind::ServerError, "boom")),
+            );
+        let err = resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap_err();
+        assert!(
+            err.contains("package maintainer group expansion failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_grace_tier_names_the_project_side_on_expansion_failure() {
+        // A group read failing while expanding the project
+        // list names the project side (issue #372).
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![NamedRole {
+                    name: "carol".to_string(),
+                    role: "maintainer".to_string(),
+                    email: Some("carol@example.com".to_string()),
+                    realname: None,
+                }]),
+            )
+            .with_project_maintainers(
+                "devel:foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members(
+                "team",
+                Err(GeectlError::new(ErrorKind::ServerError, "boom")),
+            );
+        let err = resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap_err();
+        assert!(
+            err.contains("project maintainer group expansion failed"),
+            "unexpected error: {err}"
         );
     }
 
