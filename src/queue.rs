@@ -46,7 +46,6 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 
 pub const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked", "escalated"];
@@ -2107,51 +2106,14 @@ impl Queue {
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
-        // A unique tmp name (pid + nanoseconds, created with O_EXCL)
-        // so two writers get distinct tmp files, and fsync before
-        // the atomic rename so a crash leaves the queue file intact.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let mut tmp = String::new();
-        let mut file = None;
-        for attempt in 0..10 {
-            tmp = format!(
-                "{path}.{pid}.{nanos}.{attempt}.tmp",
-                path = self.path,
-                pid = pid,
-                nanos = nanos,
-                attempt = attempt
-            );
-            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                Ok(f) => {
-                    file = Some(f);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(QueueError(format!("cannot write queue file {tmp}: {e}")));
-                }
-            }
-        }
-        let file = match file {
-            Some(f) => f,
-            None => {
-                return Err(QueueError(format!(
-                    "cannot allocate a unique tmp queue file for {}",
-                    self.path
-                )));
-            }
-        };
-        // Write, fsync, rename, then fsync the parent directory so
-        // the rename itself is durable. Any failure removes the tmp
-        // file instead of leaving an orphan behind.
-        if let Err(e) = Self::persist(&self.path, &text, &tmp, file) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+
+        // One atomic write (see `crate::atomic::atomic_write`): the
+        // tmp file, fsync, rename, and parent-dir fsync live there
+        // now, so the queue, budget-ledger, and config saves share
+        // the sequence instead of each spelling it.
+        crate::atomic::atomic_write(Path::new(&self.path), &format!("{text}\n"))
+            .map_err(QueueError)?;
+
         Ok(())
     }
 
@@ -2198,41 +2160,6 @@ impl Queue {
                 Err(e)
             }
         }
-    }
-
-    /// Write `text` to `tmp`, fsync it, atomically rename it over
-    /// `path`, then fsync the parent directory so the rename itself
-    /// survives a crash. Owns the tmp file handle; the caller removes
-    /// `tmp` when this returns an error.
-    fn persist(
-        path: &str,
-        text: &str,
-        tmp: &str,
-        mut file: std::fs::File,
-    ) -> Result<(), QueueError> {
-        file.write_all(format!("{text}\n").as_bytes())
-            .map_err(|e| QueueError(format!("cannot write queue file {tmp}: {e}")))?;
-        file.sync_all()
-            .map_err(|e| QueueError(format!("cannot fsync queue file {tmp}: {e}")))?;
-        drop(file);
-        fs::rename(tmp, path)
-            .map_err(|e| QueueError(format!("cannot replace queue file {path}: {e}")))?;
-        // A crash before the directory entry is flushed can roll the
-        // rename back, so fsync the parent directory too ("." when the
-        // queue path has no parent component).
-        let parent = Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|e| {
-                QueueError(format!(
-                    "cannot fsync queue directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
-        Ok(())
     }
 
     /// The error for a lookup that found no entry for the
