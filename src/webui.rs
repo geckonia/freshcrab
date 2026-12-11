@@ -1315,8 +1315,8 @@ struct QueueRow {
     /// hotfix for a hotfix record, empty for other records
     /// (records carry no update kind).
     kind: String,
-    /// The effective priority word (security / hotfix / routine).
-    priority: String,
+    /// The effective priority class.
+    priority: Priority,
     /// True when a config priority override names this handle.
     priority_overridden: bool,
     /// The last-update epoch seconds, as stored.
@@ -1382,26 +1382,6 @@ fn update_kind_str(kind: UpdateKind) -> &'static str {
     }
 }
 
-/// The effective priority rank for the default sort: security
-/// (0) before hotfix (1) before routine (2).
-fn priority_rank(priority: &str) -> u8 {
-    match priority {
-        "security" => 0,
-        "hotfix" => 1,
-        _ => 2,
-    }
-}
-
-/// The effective priority of one item, with whether a config
-/// override names its handle.
-fn effective_priority(config: &Config, handle: &str, default: Priority) -> (Priority, bool) {
-    let overridden = config
-        .priority_overrides
-        .iter()
-        .any(|entry| entry.handle == handle);
-    (config.effective_priority(handle, default), overridden)
-}
-
 /// The epoch seconds a stored timestamp names, or 0 when it does
 /// not parse (a store written by hand): the list sort key — a
 /// corrupt value sorts oldest-first, so it surfaces instead of
@@ -1456,7 +1436,7 @@ fn remaining_secs(until: Option<&str>, now: u64) -> Option<u64> {
 /// One updater entry as a dashboard row.
 fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config) -> QueueRow {
     let (priority, overridden) =
-        effective_priority(config, &entry.package, entry.kind.default_priority());
+        config.effective_priority_with_override(&entry.package, entry.kind.default_priority());
     QueueRow {
         handle: entry.package.clone(),
         title: entry.package.clone(),
@@ -1466,7 +1446,7 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config) -> Q
         is_record: false,
         state: entry.status.clone(),
         kind: update_kind_str(entry.kind).to_string(),
-        priority: priority.as_str().to_string(),
+        priority,
         priority_overridden: overridden,
         updated_at: entry.updated_at.clone(),
         cooldown_expired: false,
@@ -1486,7 +1466,8 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
     } else {
         Priority::Routine
     };
-    let (priority, overridden) = effective_priority(config, &record.reference, default);
+    let (priority, overridden) =
+        config.effective_priority_with_override(&record.reference, default);
     QueueRow {
         handle: record.reference.clone(),
         title: record.title.clone(),
@@ -1500,7 +1481,7 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
         } else {
             String::new()
         },
-        priority: priority.as_str().to_string(),
+        priority,
         priority_overridden: overridden,
         updated_at: record.updated_at.clone(),
         cooldown_expired: record.cooldown_expired(now),
@@ -1583,8 +1564,9 @@ fn filtered_sorted_rows(
             || row.cooldown_expired
     });
     rows.sort_by(|a, b| {
-        priority_rank(&a.priority)
-            .cmp(&priority_rank(&b.priority))
+        a.priority
+            .rank()
+            .cmp(&b.priority.rank())
             .then_with(|| updated_at_secs(&a.updated_at).cmp(&updated_at_secs(&b.updated_at)))
             .then_with(|| a.handle.cmp(&b.handle))
     });
@@ -1746,7 +1728,7 @@ fn render_dashboard(
             escape_html(row.queue),
             escape_html(&row.state),
             escape_html(&row.kind),
-            escape_html(&row.priority),
+            escape_html(row.priority.as_str()),
             if row.priority_overridden { " (override)" } else { "" },
             escape_html(&format_cycle_time(&row.updated_at)),
             escape_html(&age_text(&row.updated_at, now_unix())),
@@ -2309,8 +2291,8 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
     ));
     match item {
         Item::Updater(entry) => {
-            let (priority, overridden) =
-                effective_priority(config, &entry.package, entry.kind.default_priority());
+            let (priority, overridden) = config
+                .effective_priority_with_override(&entry.package, entry.kind.default_priority());
             out.push_str(&format!("<h1>{}</h1>\n", escape_html(&entry.package)));
             out.push_str("<dl>\n");
             item_field(
@@ -2375,7 +2357,8 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
             } else {
                 Priority::Routine
             };
-            let (priority, overridden) = effective_priority(config, &record.reference, default);
+            let (priority, overridden) =
+                config.effective_priority_with_override(&record.reference, default);
             out.push_str(&format!(
                 "<h1>{} {}</h1>\n",
                 escape_html(&record.instance),
@@ -3542,7 +3525,7 @@ mod tests {
             });
         let rows = filtered_sorted_rows(&snapshot, &config, &ListQuery::default());
         let alpha = rows.iter().find(|row| row.handle == "alpha").unwrap();
-        assert_eq!(alpha.priority, "security");
+        assert_eq!(alpha.priority, Priority::Security);
         assert!(alpha.priority_overridden);
         assert_eq!(
             handles(&rows)[..2],
@@ -3976,6 +3959,8 @@ mod tests {
         assert_eq!(json["total"], 15);
         assert_eq!(json["shown"], 15);
         assert_eq!(json["rows"][0]["handle"], "beta");
+        // Priority serializes as the lowercase word, as before.
+        assert_eq!(json["rows"][0]["priority"], "security");
         let response = route_test(&get("/api/queue?queue=hotfix"), &snapshot, &config);
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["total"], 2);
