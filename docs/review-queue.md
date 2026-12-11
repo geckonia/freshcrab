@@ -796,7 +796,10 @@ until that arm verifies. A canary that never verifies stays
 paused for the day, and the pause is reported as a warning
 naming the arm and the cause; a human decides. A canary action
 on an arm that left the config is noted once
-per run and no longer pauses the kind. A canary size of 0
+per run and no longer pauses the kind. A canary action on an
+arm whose client fails to build no longer pauses the kind
+either: the arm cannot verify, and its stage reports the
+failed build. A canary size of 0
 disables the canary: the kind never pauses on it. The canary
 is not a cap: a pending canary skips the record as
 canary_stopped, not a cap-hit. The 3-consecutive-failures arm
