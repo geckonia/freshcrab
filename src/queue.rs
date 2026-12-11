@@ -1539,8 +1539,12 @@ impl std::error::Error for QueueError {}
 /// package on different instances are different work items (see
 /// `QueueEntry::matches_work_item`) and both survive; a Routine
 /// entry and a Hotfix entry for the same package collide, so the
-/// newer wins. Order follows first appearance, so a compacted
-/// file stays stable.
+/// newer wins. Recency is by stored `updated_at` alone: any store
+/// write refreshes it, including a sweep recording a source state
+/// on a `done` entry, so a swept `done` duplicate can be the kept
+/// entry; on equal `updated_at` the later file position wins,
+/// whatever the entries' statuses. Order follows first appearance,
+/// so a compacted file stays stable.
 fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     let mut kept: Vec<QueueEntry> = Vec::new();
     for entry in entries {
@@ -3961,8 +3965,9 @@ impl Queue {
     /// the filing. The decision leg is bounded by the ledger cap
     /// (`DECISION_LEDGER_CAP`, oldest-first drain): a filing
     /// counts through it only while its `filed` decision is still
-    /// in the ledger, which needs fewer than 1,000 later decisions
-    /// the same day. A `gitea:` pull-request handle is not an SR
+    /// in the ledger, which needs fewer than 1,000 decisions
+    /// recorded after it, on the queried day or any later day. A
+    /// `gitea:` pull-request handle is not an SR
     /// and never counts.
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
         let mut ids = std::collections::BTreeSet::new();
