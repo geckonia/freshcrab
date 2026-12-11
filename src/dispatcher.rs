@@ -2212,6 +2212,13 @@ mod tests {
             "devel:languages:python".to_string(),
             "foo".to_string(),
         )));
+        // The server-side target for the fixture: no link on
+        // Factory foo, so the devel pair the step-1 lookup
+        // already resolved.
+        gateway.resolve_changelog_target_server = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo".to_string(),
+        )));
         gateway.devel_version = Ok(Some(devel_version.to_string()));
         gateway.has_open_sr = Ok(open_sr);
         gateway
@@ -2360,6 +2367,12 @@ mod tests {
                 target_package: "foo.openSUSE_Leap_15.5_Update".to_string(),
             },
         ]);
+        // The server-side target for the fixture: the branch
+        // package's link origin is the maintained source.
+        gateway.resolve_changelog_target_server = Ok(Some((
+            "openSUSE:Leap:15.6:Update".to_string(),
+            "foo".to_string(),
+        )));
         gateway
     }
 
