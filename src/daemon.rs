@@ -1868,6 +1868,7 @@ pub fn run_daemon(
         }),
         &current.ui_bind,
         current.ui_port,
+        current.clone(),
     ) {
         Ok(handle) => handle,
         Err(e) => {
