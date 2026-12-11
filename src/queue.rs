@@ -3261,8 +3261,11 @@ impl Queue {
                         // entry waits forever on this value until an
                         // operator clears it.
                         if unreadable_wait(Some(until)) {
-                            eprintln!(
-                                "warning: preserving unreadable retry backoff for {package}: {until:?} (fail-closed); clear with freshcrab --live clear-backoff --package {package}"
+                            crate::review_queue::warn_unreadable_wait_for(
+                                package,
+                                "retry backoff",
+                                Some(until.as_str()),
+                                Some(package),
                             );
                         }
                         filing.retry_after = Some(until.clone());
@@ -6485,7 +6488,7 @@ mod tests {
         assert!(out.status.success(), "warning test failed in child");
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
-            stderr.contains("preserving unreadable retry backoff for foo"),
+            stderr.contains("retry backoff unreadable for foo"),
             "stderr was: {stderr}"
         );
         assert!(
