@@ -1286,6 +1286,28 @@ impl ReviewRecord {
         decision.fingerprint == fingerprint
     }
 
+    /// Whether the record carries an explicit refusal of its held
+    /// forward: a recorded decision whose value is not `approve`
+    /// and whose fingerprint is the testing-review fingerprint for
+    /// the forward. The mirror of `testing_review_approved` — a
+    /// human NO on the current forward holds it even for a
+    /// graduated package (the graduation exemption releases only
+    /// unreviewed forwards, never a declined one). Any non-approve
+    /// value counts: feedback text is a refusal of this forward,
+    /// not an approval deferred.
+    pub fn testing_review_declined(&self) -> bool {
+        let Some(decision) = self.testing_review_decision.as_ref() else {
+            return false;
+        };
+        if decision.decision.eq_ignore_ascii_case("approve") {
+            return false;
+        }
+        let Some(fingerprint) = self.testing_review_fingerprint() else {
+            return false;
+        };
+        decision.fingerprint == fingerprint
+    }
+
     /// True when this record's cooldown has run out: it was
     /// self-filed, a cooldown was recorded, and `now` is at or past
     /// it. This is the state the cooldown-expired notification
