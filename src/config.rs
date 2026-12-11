@@ -1832,14 +1832,40 @@ fn validate_bugzilla_assignees(assignees: Vec<String>) -> Result<Vec<String>, Co
 /// practical URL limits.
 pub const MAX_JIRA_BUILT_JQL_BYTES: usize = 4096;
 
+/// A JQL string literal: double-quoted, with backslash and double
+/// quote escaped (the JQL escaping rules). Assignees render through
+/// this so an accountId can never break out of the `IN (...)`
+/// list — a comma would split the list, a paren would break the
+/// containment. Load-time validation rejects those characters
+/// outright (see `validate_jira_assignees`); the quoting is the
+/// second half, so a value cannot break out of the quoted literal
+/// even for a caller that bypasses validation — only `"` and `\`
+/// can terminate a double-quoted JQL literal, and both are escaped
+/// here. (It does not escape control characters: those never reach
+/// the builder through validated config.)
+fn jql_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 /// The JQL the Jira source executes for this config (gap-4 design
 /// §2.2): the base fragment, parenthesised so an operator `OR`
 /// cannot escape the appended clauses, plus the invariant clauses
 /// the source owns (project scope, open rule, assignee rule). A
 /// clause with nothing to select is omitted, not rendered empty:
-/// `()` and `IN ()` are not valid JQL. This is the single
-/// definition of the built shape: the load-time length bound
-/// checks this string, and leaf 2's poll executes it.
+/// `()` and `IN ()` are not valid JQL. Assignees render as quoted
+/// JQL string literals (`jql_quote`), so a value can never split
+/// the `IN` list. This is the single definition of the built
+/// shape: the load-time length bound checks this string, and leaf
+/// 2's poll executes it.
 pub(crate) fn build_jira_jql(base: &str, projects: &[String], assignees: &[String]) -> String {
     let mut clauses = Vec::new();
     if !base.is_empty() {
@@ -1850,7 +1876,8 @@ pub(crate) fn build_jira_jql(base: &str, projects: &[String], assignees: &[Strin
     }
     clauses.push("statusCategory != Done".to_string());
     if !assignees.is_empty() {
-        clauses.push(format!("assignee IN ({})", assignees.join(", ")));
+        let quoted: Vec<String> = assignees.iter().map(|a| jql_quote(a)).collect();
+        clauses.push(format!("assignee IN ({})", quoted.join(", ")));
     }
     clauses.join(" AND ")
 }
@@ -1866,9 +1893,13 @@ fn validate_jira_search(raw: String) -> String {
 
 /// Validate the `jira_assignees` value at config load: every entry
 /// is a Jira accountId the Jira poll selects for (gap 4). An entry
-/// that is not an accountId — empty, whitespace, or an email
-/// address — can never match a JQL assignee, so it fails here, not
-/// as a poll that silently selects nothing. Entries are trimmed —
+/// that is not an accountId — empty, whitespace, an email address,
+/// or carrying a JQL metacharacter — can never match a JQL assignee,
+/// so it fails here, not as a poll that silently selects nothing.
+/// A comma would split the `IN` list, parens would break the base
+/// containment, and a quote or backslash would break out of the
+/// quoted literal the builder renders; a colon stays allowed, since
+/// accountIds carry one (`557058:<uuid>`). Entries are trimmed —
 /// a padded accountId never matches either. This mirrors
 /// `validate_bugzilla_assignees` with the Jira shape: the
 /// accountId has no `@`, and no email form is accepted.
@@ -1876,9 +1907,16 @@ fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<String>, Config
     let mut entries = Vec::new();
     for assignee in &assignees {
         let trimmed = assignee.trim();
-        if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.contains('@') {
+        let has_metachar = trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ',' | '(' | ')' | '"' | '\'' | '\\'));
+        if trimmed.is_empty()
+            || trimmed.contains(char::is_whitespace)
+            || trimmed.contains('@')
+            || has_metachar
+        {
             return Err(ConfigError(format!(
-                "invalid jira_assignees entry {assignee:?}: expected a Jira accountId (no whitespace, no '@' — an email address can never match a JQL assignee)"
+                "invalid jira_assignees entry {assignee:?}: expected a Jira accountId (no whitespace, no '@', and no JQL metacharacters — ',', '(', ')', quotes, or backslash)"
             )));
         }
         entries.push(trimmed.to_string());
@@ -2731,7 +2769,7 @@ mod tests {
         // The built JQL is the gap-4 design §2.2 shape exactly.
         assert_eq!(
             build_jira_jql(&cfg.jira_search, &cfg.jira_projects, &cfg.jira_assignees),
-            "(issuetype = Bug) AND project IN (FACTORY, OBS42) AND statusCategory != Done AND assignee IN (557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0, 5b10ac8d82e05b22cc7d4ef5)"
+            "(issuetype = Bug) AND project IN (FACTORY, OBS42) AND statusCategory != Done AND assignee IN (\"557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\", \"5b10ac8d82e05b22cc7d4ef5\")"
         );
     }
 
@@ -2748,6 +2786,33 @@ mod tests {
         assert!(load_config_text("jira_assignees:\n  - '   '\n").is_err());
         assert!(load_config_text("jira_assignees:\n  - 'alice@example.com'\n").is_err());
         assert!(load_config_text("jira_assignees:\n  - '5b10 ac8d'\n").is_err());
+        // JQL metacharacters fail at load: a comma would split the
+        // IN list, parens would break the containment, and a quote
+        // or backslash would break out of the quoted literal.
+        assert!(load_config_text("jira_assignees:\n  - 'a,b'\n").is_err());
+        assert!(load_config_text("jira_assignees:\n  - 'a(b)'\n").is_err());
+        assert!(load_config_text("jira_assignees:\n  - 'a)b'\n").is_err());
+        assert!(load_config_text("jira_assignees:\n  - 'a\"b'\n").is_err());
+        assert!(load_config_text("jira_assignees:\n  - \"a'b\"\n").is_err());
+        assert!(load_config_text("jira_assignees:\n  - \"a\\\\b\"\n").is_err());
+        // A colon stays allowed: accountIds carry one.
+        let cfg = load_config_text("jira_assignees:\n  - 557058:f14b7e17\n").unwrap();
+        assert_eq!(cfg.jira_assignees, vec!["557058:f14b7e17".to_string()]);
+    }
+
+    #[test]
+    fn jira_assignees_are_quoted_in_built_jql() {
+        // The builder quotes every assignee as a JQL string
+        // literal, so even a value that bypasses load-time
+        // validation cannot split the IN list or break out of it.
+        assert_eq!(
+            build_jira_jql("", &[], &["557058:f14b7e17".to_string()]),
+            "statusCategory != Done AND assignee IN (\"557058:f14b7e17\")"
+        );
+        assert_eq!(
+            build_jira_jql("", &[], &["a\"b\\c".to_string()]),
+            "statusCategory != Done AND assignee IN (\"a\\\"b\\\\c\")"
+        );
     }
 
     #[test]
@@ -2840,7 +2905,7 @@ mod tests {
         );
         assert_eq!(
             build_jira_jql("", &[], &["5b10ac8d82e05b22cc7d4ef5".to_string()]),
-            "statusCategory != Done AND assignee IN (5b10ac8d82e05b22cc7d4ef5)"
+            "statusCategory != Done AND assignee IN (\"5b10ac8d82e05b22cc7d4ef5\")"
         );
         assert_eq!(
             build_jira_jql("issuetype = Bug", &[], &[]),
