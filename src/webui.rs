@@ -535,36 +535,49 @@ fn handle_connection(
     respond(stream, &response);
 }
 
-/// The snapshot for one request: a fresh copy when the daemon is
-/// between cycles, the last snapshot taken while a cycle holds
-/// the lock, and nothing when no snapshot exists yet (the daemon
-/// has not finished its first cycle — 503, not a stale page).
-fn snapshot_for(
-    queue: &Mutex<Queue>,
-    cached: &mut Option<Arc<QueueSnapshot>>,
-) -> Option<Arc<QueueSnapshot>> {
-    match queue.try_lock() {
-        Ok(queue) => {
-            let snapshot = Arc::new(QueueSnapshot::from_queue(&queue));
-            *cached = Some(Arc::clone(&snapshot));
-            Some(snapshot)
+/// One take from a mutex-guarded value, cached for the next
+/// request: a fresh take when the daemon is between cycles, the
+/// last take while a cycle holds the lock, and nothing when no
+/// take exists yet (the daemon has not finished its first cycle
+/// — 503, not a stale page). The take/cache discipline lives
+/// here once; the queue snapshot and the budget take differ only
+/// in what they take.
+fn take_cached<T, U, F>(mutex: &Mutex<T>, cached: &mut Option<Arc<U>>, take: F) -> Option<Arc<U>>
+where
+    F: FnOnce(&T) -> U,
+{
+    match mutex.try_lock() {
+        Ok(guard) => {
+            let taken = Arc::new(take(&guard));
+            *cached = Some(Arc::clone(&taken));
+            Some(taken)
         }
         Err(TryLockError::Poisoned(poisoned)) => {
-            let snapshot = Arc::new(QueueSnapshot::from_queue(&poisoned.into_inner()));
-            *cached = Some(Arc::clone(&snapshot));
-            Some(snapshot)
+            let taken = Arc::new(take(&poisoned.into_inner()));
+            *cached = Some(Arc::clone(&taken));
+            Some(taken)
         }
         Err(TryLockError::WouldBlock) => cached.clone(),
     }
 }
 
+/// The queue snapshot for one request, via the shared
+/// take/cache discipline: a fresh copy when the daemon is
+/// between cycles, the last snapshot taken while a cycle holds
+/// the lock, and nothing when no snapshot exists yet.
+fn snapshot_for(
+    queue: &Mutex<Queue>,
+    cached: &mut Option<Arc<QueueSnapshot>>,
+) -> Option<Arc<QueueSnapshot>> {
+    take_cached(queue, cached, QueueSnapshot::from_queue)
+}
+
 /// The observer snapshot for one request: the budget snapshot
-/// plus the degraded warning, stamped when taken — the same
-/// take/cache discipline as the queue snapshot: a fresh take
-/// when the daemon is between cycles, the last take while a
-/// cycle holds the lock, and nothing when no take exists yet
-/// (the daemon has not finished its first cycle — 503, not a
-/// stale page).
+/// plus the degraded warning, stamped when taken — taken via the
+/// shared `take_cached` discipline, so a fresh take when the
+/// daemon is between cycles, the last take while a cycle holds
+/// the lock, and nothing when no take exists yet (the daemon has
+/// not finished its first cycle — 503, not a stale page).
 struct BudgetTake {
     snapshot: BudgetSnapshot,
     degraded: Option<String>,
@@ -581,23 +594,15 @@ fn take_budget(observer: &Observer) -> BudgetTake {
     }
 }
 
+/// The budget take for one request, via the shared take/cache
+/// discipline: a fresh take when the daemon is between cycles,
+/// the last take while a cycle holds the lock, and nothing when
+/// no take exists yet.
 fn budget_take_for(
     observer: &Mutex<Observer>,
     cached: &mut Option<Arc<BudgetTake>>,
 ) -> Option<Arc<BudgetTake>> {
-    match observer.try_lock() {
-        Ok(observer) => {
-            let take = Arc::new(take_budget(&observer));
-            *cached = Some(Arc::clone(&take));
-            Some(take)
-        }
-        Err(TryLockError::Poisoned(poisoned)) => {
-            let take = Arc::new(take_budget(&poisoned.into_inner()));
-            *cached = Some(Arc::clone(&take));
-            Some(take)
-        }
-        Err(TryLockError::WouldBlock) => cached.clone(),
-    }
+    take_cached(observer, cached, take_budget)
 }
 
 /// One parsed HTTP request: the method, the path, the query
@@ -3849,6 +3854,41 @@ mod tests {
 
     fn canned_panel(snapshot: &QueueSnapshot, config: &Config) -> BudgetPanel {
         BudgetPanel::from_snapshots(&canned_budget(), snapshot, config, None)
+    }
+
+    #[test]
+    fn take_cached_serves_the_cached_take_while_the_lock_is_held() {
+        // The shared take/cache discipline, pinned once for both
+        // takes: no cached take yet and the lock held means
+        // nothing (not a block); a fresh take caches; while the
+        // lock is held the cached take is served, the same Arc.
+        let mutex = Mutex::new(1u32);
+        let mut cached: Option<Arc<String>> = None;
+        let guard = mutex.lock().unwrap();
+        assert!(take_cached(&mutex, &mut cached, |v| v.to_string()).is_none());
+        drop(guard);
+        let taken = take_cached(&mutex, &mut cached, |v| v.to_string()).unwrap();
+        assert_eq!(&*taken, "1");
+        let _guard = mutex.lock().unwrap();
+        let served = take_cached(&mutex, &mut cached, |v| v.to_string()).unwrap();
+        assert!(Arc::ptr_eq(&taken, &served));
+    }
+
+    #[test]
+    fn take_cached_takes_from_a_poisoned_mutex() {
+        // The poisoned arm of the shared discipline: a poisoned
+        // mutex still takes from the inner value and caches it.
+        let mutex = std::sync::Arc::new(Mutex::new(2u32));
+        let poisoned = std::sync::Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the mutex for the test");
+        })
+        .join();
+        let mut cached: Option<Arc<String>> = None;
+        let taken = take_cached(&mutex, &mut cached, |v| v.to_string()).unwrap();
+        assert_eq!(&*taken, "2");
+        assert!(cached.is_some());
     }
 
     /// An observer for the socket smoke tests: dry-run, so the
