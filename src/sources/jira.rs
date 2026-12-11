@@ -83,12 +83,17 @@ pub(crate) fn is_open_category_key(key: &str) -> bool {
 /// travel in the `Authorization` header, so this URL is safe to
 /// record in tests. The first page omits `nextPageToken`, so a
 /// single-page poll requests exactly the URL the search builds.
-/// `maxResults` is the poll limit: the endpoint caps at 100 per
-/// page, which bounds the default limit to one page in the common
-/// case.
-fn search_url(base_url: &str, jql: &str, next_page_token: Option<&str>) -> String {
+/// `max_results` is the page size the poll asks for: the endpoint
+/// caps at 100 per page, which bounds the default limit to one
+/// page in the common case.
+fn search_url(
+    base_url: &str,
+    jql: &str,
+    next_page_token: Option<&str>,
+    max_results: u32,
+) -> String {
     let mut url = format!(
-        "{base_url}{SEARCH_JQL_PATH}?jql={}&fields={INCLUDE_FIELDS}&maxResults={POLL_LIMIT}",
+        "{base_url}{SEARCH_JQL_PATH}?jql={}&fields={INCLUDE_FIELDS}&maxResults={max_results}",
         encode_query(jql)
     );
     if let Some(token) = next_page_token {
@@ -277,7 +282,7 @@ impl<'a> JiraSource<'a> {
 
     /// One page of the search answer: the issues after
     /// `next_page_token` (None for the first page), at most
-    /// `POLL_LIMIT` of them. A request failure is a down forge
+    /// `max_results` of them. A request failure is a down forge
     /// and a malformed page a wrong response, as in the poll —
     /// except a 400, which is the server rejecting the JQL: a
     /// wrong response, loud, so a broken base fragment is a
@@ -288,8 +293,9 @@ impl<'a> JiraSource<'a> {
         next_page_token: Option<&str>,
         username: &str,
         token: &str,
+        max_results: u32,
     ) -> Result<JiraSearchResponse, SourceError> {
-        let url = search_url(&self.base_url, jql, next_page_token);
+        let url = search_url(&self.base_url, jql, next_page_token, max_results);
         let body = self
             .http
             .get_auth(&url, username, token)
@@ -369,8 +375,12 @@ impl ForgeSource for JiraSource<'_> {
         // MAX_POLL_PAGES pages: a narrow scope over a huge result
         // set must not turn one poll into an unbounded sweep, and
         // hitting the cap reports truncated (more may exist).
-        // `isLast` is the completeness signal, so no limit+1 probe
-        // is needed: a full page with `isLast` true is complete.
+        // `isLast` is the completeness signal, so a full page with
+        // `isLast` true is complete — but the page size is still
+        // the limit+1 probe: each page asks for only the slots
+        // still open plus one, so a page past the limit stops the
+        // sweep instead of fetching a full page the poll cannot
+        // use. Mirrors the Bugzilla poll's `limit + 1` page size.
         let limit = scope
             .limit
             .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
@@ -380,7 +390,15 @@ impl ForgeSource for JiraSource<'_> {
         let mut next_page_token: Option<String> = None;
         let mut pages = 0;
         loop {
-            let page = self.fetch_page(&jql, next_page_token.as_deref(), username, token)?;
+            // One past the slots still open, capped at the page
+            // cap: the probe item is what tells a full window
+            // from a truncated one.
+            let page_size = limit
+                .saturating_sub(items.len() as u32)
+                .saturating_add(1)
+                .min(POLL_LIMIT);
+            let page =
+                self.fetch_page(&jql, next_page_token.as_deref(), username, token, page_size)?;
             pages += 1;
             for issue in page.issues {
                 let JiraIssue { key, fields } = issue;
@@ -536,11 +554,12 @@ mod tests {
     /// The URL the configured source requests, from the one shared
     /// JQL definition: a poll that rebuilt the shape would request
     /// a different URL and fail here.
-    fn expected_url(next_page_token: Option<&str>) -> String {
+    fn expected_url(next_page_token: Option<&str>, max_results: u32) -> String {
         search_url(
             base_url(),
             &build_jira_jql(search(), &projects(), &assignees()),
             next_page_token,
+            max_results,
         )
     }
 
@@ -599,7 +618,7 @@ mod tests {
             true,
             None,
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(!page.truncated);
@@ -620,7 +639,7 @@ mod tests {
         assert_eq!(items[1].status, "indeterminate");
         // The poll reads through Basic auth, never a plain GET.
         assert!(http.gets().is_empty());
-        assert_eq!(http.authed_gets(), vec![expected_url(None)]);
+        assert_eq!(http.authed_gets(), vec![expected_url(None, POLL_LIMIT)]);
     }
 
     #[test]
@@ -650,11 +669,11 @@ mod tests {
         );
         let http = FakeHttpClient::new()
             .with_status(&legacy_url, 410, "The requested API has been removed.")
-            .with(&expected_url(None), &body);
+            .with(&expected_url(None, POLL_LIMIT), &body);
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 1);
-        assert_eq!(http.authed_gets(), vec![expected_url(None)]);
+        assert_eq!(http.authed_gets(), vec![expected_url(None, POLL_LIMIT)]);
     }
 
     #[test]
@@ -663,7 +682,7 @@ mod tests {
         // endpoint — is a down forge, never items and never a
         // wrong response: the next cycle re-polls instead of
         // reading a removal as an empty list.
-        let http = FakeHttpClient::new().with_status(&expected_url(None), 410, "gone");
+        let http = FakeHttpClient::new().with_status(&expected_url(None, POLL_LIMIT), 410, "gone");
         let source = configured_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert_eq!(err, SourceError::Down("jira request failed".to_string()));
@@ -676,7 +695,7 @@ mod tests {
         // can be keyed or scoped — the poll reads no items, and
         // reports truncated instead of a complete empty list.
         let body = r#"{"issues": [{"id": "10001", "key": "FACTORY-1"}, {"id": "10002", "key": "FACTORY-2"}], "isLast": true}"#;
-        let http = FakeHttpClient::new().with(&expected_url(None), body);
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), body);
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.items.is_empty());
@@ -698,7 +717,7 @@ mod tests {
             true,
             None,
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 2);
@@ -732,8 +751,8 @@ mod tests {
             None,
         );
         let http = FakeHttpClient::new()
-            .with(&expected_url(None), &first)
-            .with(&expected_url(Some("page-2")), &second);
+            .with(&expected_url(None, POLL_LIMIT), &first)
+            .with(&expected_url(Some("page-2"), POLL_LIMIT), &second);
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 2);
@@ -742,7 +761,55 @@ mod tests {
         assert!(!page.truncated);
         assert_eq!(
             http.authed_gets(),
-            vec![expected_url(None), expected_url(Some("page-2"))]
+            vec![
+                expected_url(None, POLL_LIMIT),
+                expected_url(Some("page-2"), POLL_LIMIT)
+            ]
+        );
+    }
+
+    #[test]
+    fn poll_requests_only_remaining_plus_one_on_later_pages() {
+        // The limit+1 probe: the second page asks for only the
+        // slots still open plus one, not a full page — a page past
+        // the limit stops the sweep instead of fetching a full
+        // page the poll cannot use.
+        let first = page(
+            vec![issue(
+                "FACTORY-1",
+                "Open",
+                "new",
+                Some(account()),
+                "FACTORY",
+            )],
+            false,
+            Some("page-2"),
+        );
+        let second = page(
+            vec![issue(
+                "FACTORY-2",
+                "Open",
+                "new",
+                Some(account()),
+                "FACTORY",
+            )],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new()
+            .with(&expected_url(None, 3), &first)
+            .with(&expected_url(Some("page-2"), 2), &second);
+        let source = configured_source(&http);
+        let scope = PollScope {
+            limit: Some(2),
+            ..PollScope::default()
+        };
+        let page = source.poll(&scope).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(!page.truncated);
+        assert_eq!(
+            http.authed_gets(),
+            vec![expected_url(None, 3), expected_url(Some("page-2"), 2)]
         );
     }
 
@@ -767,7 +834,10 @@ mod tests {
                 false,
                 Some(next_token.as_str()),
             );
-            http = http.with(&expected_url(token.as_deref()), &body);
+            // Each page contributes one item, so the probe asks
+            // for one fewer on every page after the second.
+            let page_size = (POLL_LIMIT + 1).saturating_sub(index).min(POLL_LIMIT);
+            http = http.with(&expected_url(token.as_deref(), page_size), &body);
         }
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
@@ -792,7 +862,7 @@ mod tests {
             false,
             None,
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 1);
@@ -818,7 +888,7 @@ mod tests {
             true,
             None,
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
         let source = configured_source(&http);
         let scope = PollScope {
             repositories: vec!["FACTORY".to_string()],
@@ -842,7 +912,7 @@ mod tests {
             true,
             None,
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 1);
@@ -851,7 +921,8 @@ mod tests {
 
     #[test]
     fn poll_rejects_a_bad_jql_as_a_wrong_response() {
-        let http = FakeHttpClient::new().with_status(&expected_url(None), 400, "bad JQL");
+        let http =
+            FakeHttpClient::new().with_status(&expected_url(None, POLL_LIMIT), 400, "bad JQL");
         let source = configured_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert_eq!(
@@ -863,7 +934,11 @@ mod tests {
     #[test]
     fn poll_maps_auth_rejection_to_auth_rejected() {
         for status in [401, 403] {
-            let http = FakeHttpClient::new().with_status(&expected_url(None), status, "denied");
+            let http = FakeHttpClient::new().with_status(
+                &expected_url(None, POLL_LIMIT),
+                status,
+                "denied",
+            );
             let source = configured_source(&http);
             let err = source.poll(&PollScope::default()).unwrap_err();
             assert_eq!(
@@ -875,7 +950,8 @@ mod tests {
 
     #[test]
     fn poll_maps_rate_limit_to_down() {
-        let http = FakeHttpClient::new().with_status(&expected_url(None), 429, "slow down");
+        let http =
+            FakeHttpClient::new().with_status(&expected_url(None, POLL_LIMIT), 429, "slow down");
         let source = configured_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert_eq!(
@@ -886,7 +962,8 @@ mod tests {
 
     #[test]
     fn poll_maps_a_missing_search_endpoint_to_down() {
-        let http = FakeHttpClient::new().with_status(&expected_url(None), 404, "not found");
+        let http =
+            FakeHttpClient::new().with_status(&expected_url(None, POLL_LIMIT), 404, "not found");
         let source = configured_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert_eq!(
@@ -897,14 +974,14 @@ mod tests {
 
     #[test]
     fn poll_rejects_a_malformed_response() {
-        let http = FakeHttpClient::new().with(&expected_url(None), "not json");
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), "not json");
         let source = configured_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert_eq!(
             err,
             SourceError::WrongResponse("invalid JSON syntax in jira search response".to_string())
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), "{}");
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), "{}");
         let source = configured_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert_eq!(
@@ -923,7 +1000,7 @@ mod tests {
             true,
             None,
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let http = FakeHttpClient::new().with(&expected_url(None, 2), &body);
         let source = configured_source(&http);
         let scope = PollScope {
             limit: Some(1),
@@ -948,7 +1025,7 @@ mod tests {
             true,
             None,
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let http = FakeHttpClient::new().with(&expected_url(None, 3), &body);
         let source = configured_source(&http);
         let scope = PollScope {
             limit: Some(2),
@@ -967,7 +1044,7 @@ mod tests {
             false,
             Some("page-2"),
         );
-        let http = FakeHttpClient::new().with(&expected_url(None), &body);
+        let http = FakeHttpClient::new().with(&expected_url(None, 3), &body);
         let source = configured_source(&http);
         let second = source.poll(&scope).unwrap();
         assert_eq!(second.items.len(), 2);
