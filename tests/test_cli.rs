@@ -1855,3 +1855,22 @@ fn record_verdict_invalid_role_exits_one() {
         "stderr was: {stderr}"
     );
 }
+
+#[test]
+fn hygiene_refuses_packages_before_queue() {
+    // The refusal order is the old hand-written order: with both
+    // --packages and --queue passed to report-only hygiene,
+    // --packages is refused first.
+    let out = freshcrab()
+        .args(["--packages", "foo", "--queue", "q.json", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--packages has no effect on hygiene"),
+        "stderr was: {stderr}"
+    );
+}
