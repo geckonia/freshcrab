@@ -143,6 +143,7 @@ fn summary_to_item(
         handle,
         forge,
         instance: instance.to_string(),
+        instance_url: String::new(),
         title: summary.title.clone(),
         author: summary.author.clone(),
         kind: ItemKind::Submission,

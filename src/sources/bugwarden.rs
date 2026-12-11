@@ -398,6 +398,7 @@ impl ForgeSource for BugwardenSource<'_> {
                     handle: bugzilla_handle(BUGZILLA_HOST, bug.id),
                     forge: ForgeKind::Bugwarden,
                     instance: BUGZILLA_HOST.to_string(),
+                    instance_url: String::new(),
                     title: bug.summary,
                     author: bug.creator,
                     kind: ItemKind::Bug,

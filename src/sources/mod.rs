@@ -228,6 +228,12 @@ pub struct SourceItem {
     pub forge: ForgeKind,
     /// The instance the item was discovered on.
     pub instance: String,
+    /// The forge instance base URL the item was polled from, when
+    /// the source carries one (Jira: its `base_url`); empty when
+    /// the poll carries none. Ingest stamps the record's instance
+    /// URL from it, forge-agnostically, instead of re-reading the
+    /// config per forge.
+    pub instance_url: String,
     /// The title (request title, bug summary).
     pub title: String,
     /// The creator (OBS) / author login (Gitea) / reporter
