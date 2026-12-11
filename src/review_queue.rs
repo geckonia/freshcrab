@@ -10779,6 +10779,49 @@ impl ArmSummary<FollowUpInstanceReport> for FollowUpReport {
 /// assignment lock names the executor holding the item.
 const REVIEWER_EXECUTOR: &str = "reviewer";
 
+/// Run one review stage over an already-enumerated scan: install
+/// the live arms, verify the kind's canary on every arm, then run
+/// the arm driver over the arms. The four stage entry points used
+/// to repeat this sequence with only the kind and the arm driver
+/// varying; the driver owns it once, and each stage passes its
+/// kind and its arm closure.
+#[allow(clippy::too_many_arguments)]
+fn run_stage<R, S>(
+    config: &Config,
+    own_filings: &[OwnFiling],
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut ReviewQueue,
+    dry_run: &DryRun,
+    scan: InstanceScan,
+    ruleset: &Ruleset,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+    kind: ReviewActionKind,
+    arm: impl Fn(
+        &dyn PullRequestSource,
+        PullRequestBackend,
+        &Instance,
+        &Config,
+        &[OwnFiling],
+        &mut ReviewQueue,
+        &DryRun,
+    ) -> R,
+) -> Result<S, ReviewQueueError>
+where
+    R: ArmReport,
+    S: ArmSummary<R>,
+{
+    // The canary gate counts only arms this run enumerates: a
+    // canary action on a retired arm never verifies and must not
+    // pause the kind (see `ActionBudget::set_live_arms`).
+    budget.set_live_arms(&scan, queue);
+    // Join the per-arm canary verification into one pass before
+    // any arm acts (issue #285): an early arm is never starved
+    // by a later holding arm that simply has not run yet.
+    verify_canary_on_scan(http, &scan, queue, budget, kind, ruleset, freshness);
+    run_arms(http, scan, config, own_filings, queue, dry_run, arm)
+}
+
 /// Post triage comments (step 5, comment-only stage): records
 /// whose decided action is `comment`, on every scannable
 /// instance arm, through geectl's `PullRequestClient::comment`.
@@ -10845,29 +10888,17 @@ fn post_comments_with_scan(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<CommentReport, ReviewQueueError> {
-    // The canary gate counts only arms this run enumerates: a
-    // canary action on a retired arm never verifies and must not
-    // pause the kind (see `ActionBudget::set_live_arms`).
-    budget.set_live_arms(&scan, queue);
-    // Join the per-arm canary verification into one pass before
-    // any arm acts (issue #285): an early arm is never starved
-    // by a later holding arm that simply has not run yet.
-    verify_canary_on_scan(
-        http,
-        &scan,
-        queue,
-        budget,
-        ReviewActionKind::Comment,
-        ruleset,
-        freshness,
-    );
-    run_arms(
-        http,
-        scan,
+    run_stage(
         config,
         own_filings,
+        http,
         queue,
         dry_run,
+        scan,
+        ruleset,
+        budget,
+        freshness,
+        ReviewActionKind::Comment,
         |source, backend, instance, config, _own_filings, queue, dry_run| {
             comment_on(
                 source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
@@ -11399,29 +11430,17 @@ fn request_changes_with_scan(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<RequestChangesReport, ReviewQueueError> {
-    // The canary gate counts only arms this run enumerates: a
-    // canary action on a retired arm never verifies and must not
-    // pause the kind (see `ActionBudget::set_live_arms`).
-    budget.set_live_arms(&scan, queue);
-    // Join the per-arm canary verification into one pass before
-    // any arm acts (issue #285): an early arm is never starved
-    // by a later holding arm that simply has not run yet.
-    verify_canary_on_scan(
-        http,
-        &scan,
-        queue,
-        budget,
-        ReviewActionKind::RequestChanges,
-        ruleset,
-        freshness,
-    );
-    run_arms(
-        http,
-        scan,
+    run_stage(
         config,
         own_filings,
+        http,
         queue,
         dry_run,
+        scan,
+        ruleset,
+        budget,
+        freshness,
+        ReviewActionKind::RequestChanges,
         |source, backend, instance, config, _own_filings, queue, dry_run| {
             request_changes_on(
                 source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
@@ -11935,29 +11954,17 @@ fn act_accept_trivial_with_scan(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<AcceptReport, ReviewQueueError> {
-    // The canary gate counts only arms this run enumerates: a
-    // canary action on a retired arm never verifies and must not
-    // pause the kind (see `ActionBudget::set_live_arms`).
-    budget.set_live_arms(&scan, queue);
-    // Join the per-arm canary verification into one pass before
-    // any arm acts (issue #285): an early arm is never starved
-    // by a later holding arm that simply has not run yet.
-    verify_canary_on_scan(
-        http,
-        &scan,
-        queue,
-        budget,
-        ReviewActionKind::Accept,
-        ruleset,
-        freshness,
-    );
-    run_arms(
-        http,
-        scan,
+    run_stage(
         config,
         own_filings,
+        http,
         queue,
         dry_run,
+        scan,
+        ruleset,
+        budget,
+        freshness,
+        ReviewActionKind::Accept,
         |source, backend, instance, config, _own_filings, queue, dry_run| {
             accept_trivial_on(
                 source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
@@ -12814,29 +12821,17 @@ fn act_follow_up_with_scan(
     freshness: Option<&str>,
     now: u64,
 ) -> Result<FollowUpReport, ReviewQueueError> {
-    // The canary gate counts only arms this run enumerates: a
-    // canary action on a retired arm never verifies and must not
-    // pause the kind (see `ActionBudget::set_live_arms`).
-    budget.set_live_arms(&scan, queue);
-    // Join the per-arm canary verification into one pass before
-    // any arm acts (issue #285): an early arm is never starved
-    // by a later holding arm that simply has not run yet.
-    verify_canary_on_scan(
-        http,
-        &scan,
-        queue,
-        budget,
-        ReviewActionKind::FollowUp,
-        ruleset,
-        freshness,
-    );
-    run_arms(
-        http,
-        scan,
+    run_stage(
         config,
         own_filings,
+        http,
         queue,
         dry_run,
+        scan,
+        ruleset,
+        budget,
+        freshness,
+        ReviewActionKind::FollowUp,
         |source, backend, instance, config, _own_filings, queue, dry_run| {
             follow_up_trivial_on(
                 source, backend, instance, queue, config, now, dry_run, ruleset, budget, freshness,
