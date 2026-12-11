@@ -5291,51 +5291,83 @@ pub(crate) struct InstanceClients<'a> {
     pub gitea_error: Option<String>,
 }
 
+/// One arm's built forge client: the OBS or the Gitea client.
+/// Owned, so the caller can hold it while the `PullRequestClient`
+/// borrowing it runs the arm's work.
+enum ArmClient<'a> {
+    Obs(ObsClient<'a>),
+    Gitea(GiteaClient<'a>),
+}
+
+/// Build the forge client for one arm: the OBS client or the
+/// Gitea client for the instance's credentials. One construction
+/// for both paths — `run_arms` built the same two clients inline
+/// while the canary pass went through `instance_clients`, with
+/// different failure handling (reported in the arm's report vs
+/// silently skipped modulo an `eprintln!`). The build is now
+/// shared; only the failure handling differs, and it differs at
+/// the call site: this function logs nothing. Ok(None) means the
+/// instance carries no credentials for the arm; Err means
+/// credentials were present but the client failed to build.
+fn build_arm_client<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    instance: &Instance,
+    backend: PullRequestBackend,
+) -> Result<Option<ArmClient<'a>>, String> {
+    let creds = match backend {
+        PullRequestBackend::Obs => instance.obs_credentials.clone(),
+        PullRequestBackend::Gitea => instance.gitea_credentials.clone(),
+    };
+    let Some(creds) = creds else {
+        return Ok(None);
+    };
+    match backend {
+        PullRequestBackend::Obs => ObsClient::with_base_and_credentials(http, &instance.url, creds)
+            .map(|obs| Some(ArmClient::Obs(obs)))
+            .map_err(|e| e.to_string()),
+        PullRequestBackend::Gitea => GiteaClient::with_base(http, &instance.url, creds)
+            .map(|gitea| Some(ArmClient::Gitea(gitea)))
+            .map_err(|e| e.to_string()),
+    }
+}
+
 /// Build the OBS and Gitea clients for an instance. A client that
 /// fails to build is None, and the build error is returned alongside
 /// (not just logged): the status view warns in the view itself when
 /// credentials are present but no client could be built, so a bad
 /// instance URL never renders as a bare `0 row(s)` with no warning.
+/// Both arms build through `build_arm_client`, shared with
+/// `run_arms`, so the two constructions cannot drift.
 pub(crate) fn instance_clients<'a>(
     http: &'a dyn geectl::http::HttpClient,
     instance: &Instance,
 ) -> InstanceClients<'a> {
-    let (obs, obs_error) = match &instance.obs_credentials {
-        Some(creds) => {
-            match ObsClient::with_base_and_credentials(http, &instance.url, creds.clone()) {
-                Ok(obs) => (Some(obs), None),
-                Err(e) => {
-                    eprintln!(
-                        "instance {}: obs client failed: {}",
-                        strip_newlines(&instance.alias),
-                        strip_newlines(&e.to_string())
-                    );
-                    (None, Some(e.to_string()))
+    let mut clients = InstanceClients {
+        obs: None,
+        gitea: None,
+        obs_error: None,
+        gitea_error: None,
+    };
+    for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
+        match build_arm_client(http, instance, backend) {
+            Ok(Some(ArmClient::Obs(obs))) => clients.obs = Some(obs),
+            Ok(Some(ArmClient::Gitea(gitea))) => clients.gitea = Some(gitea),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "instance {}: {} client failed: {}",
+                    strip_newlines(&instance.alias),
+                    backend.as_str(),
+                    strip_newlines(&e)
+                );
+                match backend {
+                    PullRequestBackend::Obs => clients.obs_error = Some(e),
+                    PullRequestBackend::Gitea => clients.gitea_error = Some(e),
                 }
             }
         }
-        None => (None, None),
-    };
-    let (gitea, gitea_error) = match &instance.gitea_credentials {
-        Some(creds) => match GiteaClient::with_base(http, &instance.url, creds.clone()) {
-            Ok(gitea) => (Some(gitea), None),
-            Err(e) => {
-                eprintln!(
-                    "instance {}: gitea client failed: {}",
-                    strip_newlines(&instance.alias),
-                    strip_newlines(&e.to_string())
-                );
-                (None, Some(e.to_string()))
-            }
-        },
-        None => (None, None),
-    };
-    InstanceClients {
-        obs,
-        gitea,
-        obs_error,
-        gitea_error,
     }
+    clients
 }
 
 /// Run one per-arm function over every instance arm: build the
@@ -5372,79 +5404,59 @@ where
     summary.set_unscannable(unscannable);
     for instance in &instances {
         for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
-            let (credentials, credential_error) = match backend {
-                PullRequestBackend::Obs => {
-                    (instance.obs_credentials.clone(), instance.obs_error.clone())
+            let credential_error = match backend {
+                PullRequestBackend::Obs => instance.obs_error.clone(),
+                PullRequestBackend::Gitea => instance.gitea_error.clone(),
+            };
+            let mut instance_report = match build_arm_client(http, instance, backend) {
+                Ok(Some(ArmClient::Obs(obs))) => {
+                    let client = PullRequestClient::new(Some(&obs), None);
+                    work(
+                        &client,
+                        backend,
+                        instance,
+                        config,
+                        own_filings,
+                        queue,
+                        dry_run,
+                    )
                 }
-                PullRequestBackend::Gitea => (
-                    instance.gitea_credentials.clone(),
-                    instance.gitea_error.clone(),
+                Ok(Some(ArmClient::Gitea(gitea))) => {
+                    let client = PullRequestClient::new(None, Some(&gitea));
+                    work(
+                        &client,
+                        backend,
+                        instance,
+                        config,
+                        own_filings,
+                        queue,
+                        dry_run,
+                    )
+                }
+                Ok(None) => {
+                    // No credentials for this arm. A real
+                    // misconfiguration is named in the report so the
+                    // skipped arm is never silent; the expected
+                    // "never forwarded" refusal carries no error and
+                    // stays silent.
+                    if let Some(error) = credential_error {
+                        summary.push_instance(R::failed(
+                            instance.alias.clone(),
+                            instance.url.clone(),
+                            backend.as_str().to_string(),
+                            error,
+                            true,
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => R::failed(
+                    instance.alias.clone(),
+                    instance.url.clone(),
+                    backend.as_str().to_string(),
+                    e,
+                    false,
                 ),
-            };
-            let Some(creds) = credentials else {
-                // No credentials for this arm. A real
-                // misconfiguration is named in the report so the
-                // skipped arm is never silent; the expected
-                // "never forwarded" refusal carries no error and
-                // stays silent.
-                if let Some(error) = credential_error {
-                    summary.push_instance(R::failed(
-                        instance.alias.clone(),
-                        instance.url.clone(),
-                        backend.as_str().to_string(),
-                        error,
-                        true,
-                    ));
-                }
-                continue;
-            };
-            let mut instance_report = match backend {
-                PullRequestBackend::Obs => {
-                    match ObsClient::with_base_and_credentials(http, &instance.url, creds) {
-                        Ok(obs) => {
-                            let client = PullRequestClient::new(Some(&obs), None);
-                            work(
-                                &client,
-                                backend,
-                                instance,
-                                config,
-                                own_filings,
-                                queue,
-                                dry_run,
-                            )
-                        }
-                        Err(e) => R::failed(
-                            instance.alias.clone(),
-                            instance.url.clone(),
-                            backend.as_str().to_string(),
-                            e.to_string(),
-                            false,
-                        ),
-                    }
-                }
-                PullRequestBackend::Gitea => {
-                    match GiteaClient::with_base(http, &instance.url, creds) {
-                        Ok(gitea) => {
-                            let client = PullRequestClient::new(None, Some(&gitea));
-                            work(
-                                &client,
-                                backend,
-                                instance,
-                                config,
-                                own_filings,
-                                queue,
-                                dry_run,
-                            )
-                        }
-                        Err(e) => R::failed(
-                            instance.alias.clone(),
-                            instance.url.clone(),
-                            backend.as_str().to_string(),
-                            e.to_string(),
-                            false,
-                        ),
-                    }
-                }
             };
             instance_report.set_url(instance.url.clone());
             summary.accumulate(&instance_report);
