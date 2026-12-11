@@ -1402,7 +1402,7 @@ fn updated_at_secs(updated_at: &str) -> u64 {
 
 /// The start of the UTC day a stored timestamp falls on, or None
 /// when it does not parse (a store written by hand): an
-/// unparseable timestamp matches no day filter, not even the
+/// unparsable timestamp matches no day filter, not even the
 /// epoch day.
 fn updated_day(updated_at: &str) -> Option<u64> {
     updated_at.parse::<u64>().ok().map(day_start)
@@ -5174,7 +5174,7 @@ mod tests {
     }
 
     #[test]
-    fn unparseable_updated_at_matches_no_day() {
+    fn unparsable_updated_at_matches_no_day() {
         let mut record = test_record("obs:201", "default");
         record.updated_at = "hand-written".to_string();
         let mut entry = test_entry("bad-pkg", UpdateKind::Routine);
