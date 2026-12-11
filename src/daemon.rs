@@ -150,7 +150,8 @@ pub struct IngestReport {
 /// instance host on the item's forge (`label_to_host`), which is
 /// what the configured-alias check keys on. The handle
 /// is built by `obs_handle` / `gitea_handle` / `github_handle` /
-/// `gitlab_handle` / `bugzilla_handle` in [`crate::sources`]; this
+/// `gitlab_handle` / `bugzilla_handle` / `jira_handle` in
+/// [`crate::sources`]; this
 /// is the inverse parse. `label_to_alias` maps the handle's label
 /// — the URL host, the geectl alias, or the forge name for the
 /// default instance — to the alias the record is keyed by, keyed
@@ -578,26 +579,46 @@ pub struct PollSummary {
 
 /// The poll scope for this cycle, from the config's watch list:
 /// the qualified `packages` entries (`project/package` on OBS,
-/// `owner/repo` on Gitea) are the repositories in scope, plus the
-/// configured Jira project keys. A Jira project key has no `/`, so
-/// the slash filter below would drop it before the scope is built
-/// — the keys are wired explicitly, never through the filter.
+/// `owner/repo` on Gitea) are the repositories in scope. Jira
+/// project keys are not folded in here: a bare key never equals a
+/// `project/package` or `owner/repo` target, so folding them in
+/// would narrow the shared scope to Jira keys only and silently
+/// drop every non-Jira poll item on the broad default. Jira polls
+/// in a scope of just its keys (`scope_for_forge`).
 /// Bare package names are updater entries, not repositories, so
 /// they do not narrow the poll — an empty list is the broad
 /// default (every repository), and the ingest filter still applies
 /// the exact predicate, exclusions included, which the scope's
 /// exact match cannot express.
 fn watch_scope(config: &Config) -> PollScope {
-    let mut repositories: Vec<String> = config
+    let repositories: Vec<String> = config
         .packages
         .iter()
         .filter(|p| p.contains('/'))
         .cloned()
         .collect();
-    repositories.extend(config.jira_projects.iter().cloned());
     PollScope {
         repositories,
         limit: None,
+    }
+}
+
+/// The poll scope for one forge: Bugwarden polls in the broad
+/// scope — its quicksearch vocabulary (`product/component`) never
+/// matches the package list, so the list must never filter bugs.
+/// Jira polls in a scope of just its configured project keys —
+/// the shared scope would admit no Jira issue (a bare key never
+/// equals a `project/package` target), and folding the keys into
+/// the shared scope would narrow it to Jira keys only. Every
+/// other forge polls in the shared watch scope.
+fn scope_for_forge(config: &Config, shared: &PollScope, forge: ForgeKind) -> PollScope {
+    match forge {
+        ForgeKind::Bugwarden => PollScope::default(),
+        ForgeKind::Jira => PollScope {
+            repositories: config.jira_projects.clone(),
+            limit: None,
+        },
+        _ => shared.clone(),
     }
 }
 
@@ -861,15 +882,13 @@ fn poll_and_ingest_with_tokens(
     // vocabulary a `product/component` bug target never matches,
     // so bugwarden polls in the broad scope and the package list
     // never filters bugs. The exclusions check still applies at
-    // ingest, on the component name.
+    // ingest, on the component name. Jira's scope is just its
+    // configured project keys, for the same reason in reverse: a
+    // bare key never matches a `project/package` target, so the
+    // shared scope would admit no Jira issue. `scope_for_forge`
+    // owns the per-forge split.
     let scope = watch_scope(config);
-    let report = registry.poll_all_scoped(|forge| {
-        if forge == ForgeKind::Bugwarden {
-            PollScope::default()
-        } else {
-            scope.clone()
-        }
-    });
+    let report = registry.poll_all_scoped(|forge| scope_for_forge(config, &scope, forge));
     // An auth rejection stops the poll, loudly: a rotated token
     // must never degrade to per-forge skips with a green exit (the
     // worker path aborts the run on AuthRejected the same way).
@@ -4154,31 +4173,47 @@ mod tests {
     }
 
     #[test]
-    fn watch_scope_admits_configured_jira_projects() {
+    fn watch_scope_excludes_jira_projects() {
         // A Jira project key has no `/`, so the qualified-entries
-        // filter would drop it before the scope is built: the keys
-        // are wired explicitly.
+        // filter would drop it before the scope is built — and the
+        // keys must not be wired into the shared scope: a bare key
+        // never equals a `project/package` target, so folding them
+        // in would narrow the scope to Jira keys only.
         let config = load_config_text(
             "packages:\n  - devel:foo/foo\njira_projects:\n  - FACTORY\n  - OBS42\n",
         )
         .unwrap();
         let scope = watch_scope(&config);
-        assert_eq!(
-            scope.repositories,
-            vec![
-                "devel:foo/foo".to_string(),
-                "FACTORY".to_string(),
-                "OBS42".to_string()
-            ]
-        );
-        assert!(scope.admits("FACTORY"));
-        assert!(scope.admits("OBS42"));
-        assert!(!scope.admits("OTHER"));
+        assert_eq!(scope.repositories, vec!["devel:foo/foo".to_string()]);
         assert!(scope.admits("devel:foo/foo"));
+        assert!(!scope.admits("FACTORY"));
+        assert!(!scope.admits("OBS42"));
+        assert!(!scope.admits("OTHER"));
         // The broad default names no repositories and admits all.
         let scope = watch_scope(&Config::default());
         assert!(scope.repositories.is_empty());
         assert!(scope.admits("FACTORY"));
+    }
+
+    #[test]
+    fn scope_for_forge_mixed_config_keeps_other_forges_broad() {
+        // The mixed config that broke the fold: `jira_projects`
+        // set, `packages:` empty (the broad default). Jira polls
+        // only its keys; every other forge still admits all.
+        let config = load_config_text("jira_projects:\n  - FACTORY\n").unwrap();
+        let shared = watch_scope(&config);
+        assert!(shared.repositories.is_empty());
+        let jira = scope_for_forge(&config, &shared, ForgeKind::Jira);
+        assert_eq!(jira.repositories, vec!["FACTORY".to_string()]);
+        assert!(jira.admits("FACTORY"));
+        assert!(!jira.admits("OTHER"));
+        let obs = scope_for_forge(&config, &shared, ForgeKind::Obs);
+        assert!(obs.admits("devel:foo/foo"));
+        assert!(obs.admits("FACTORY"));
+        let github = scope_for_forge(&config, &shared, ForgeKind::GitHub);
+        assert!(github.admits("owner/repo"));
+        let bugwarden = scope_for_forge(&config, &shared, ForgeKind::Bugwarden);
+        assert!(bugwarden.admits("product/component"));
     }
 
     /// Temp queue path for the poll tests, unique per thread.
