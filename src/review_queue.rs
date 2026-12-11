@@ -3956,8 +3956,12 @@ impl<'a> ReviewQueue<'a> {
 
     /// Record a posted action on the record for (`instance`,
     /// `reference`) (step 5): the action name (`comment`,
-    /// `request-changes`), the server-side id it produced, and
-    /// the fingerprint of the snapshot it was raised on. The
+    /// `request-changes`, `follow-up`, `accept`), the server-side
+    /// id it produced, and the fingerprint of the snapshot it
+    /// was raised on. An accept id packs the comment id and the
+    /// grace fingerprint ("{comment_id}@{grace_fingerprint}"):
+    /// the canary proves both halves of the accept from it (see
+    /// `verify_canary_action`). The
     /// record becomes `actioned` and the lock is released: the
     /// action is recorded, so a later reclaim must not park it as
     /// unreconciled intent. Returns false when no such record
@@ -8762,12 +8766,12 @@ fn check_body_size(body: &str) -> Result<(), ReviewQueueError> {
 pub struct ActionBudget {
     per_run_limit: usize,
     per_day_limit: usize,
-    per_kind_run_limits: [usize; 3],
-    per_kind_day_limits: [usize; 3],
+    per_kind_run_limits: [usize; 4],
+    per_kind_day_limits: [usize; 4],
     canary_size: usize,
     delay_ms: u64,
     used_this_run: std::cell::Cell<usize>,
-    used_this_run_by_kind: [std::cell::Cell<usize>; 3],
+    used_this_run_by_kind: [std::cell::Cell<usize>; 4],
     consecutive_failures: std::cell::Cell<usize>,
     /// Whether this run verified the canary of each kind, per
     /// (instance, backend) arm holding a canary record: set by
@@ -8808,12 +8812,15 @@ const MAX_CONSECUTIVE_ACTION_FAILURES: usize = 3;
 /// action name recorded in `ReviewAction.action`, so the per-day
 /// kind count reads the same history the total reads — no second
 /// store. Distinct from `ReviewStage`: the accept stage posts a
-/// comment, so its action kind is `Comment`, not `Accept`.
+/// comment AND seeds a grace, so its action kind is `Accept`,
+/// not `Comment` — the canary must prove the grace landed, not
+/// just the comment (see `verify_canary_action`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewActionKind {
     Comment,
     RequestChanges,
     FollowUp,
+    Accept,
 }
 
 impl ReviewActionKind {
@@ -8823,6 +8830,7 @@ impl ReviewActionKind {
             ReviewActionKind::Comment => "comment",
             ReviewActionKind::RequestChanges => "request-changes",
             ReviewActionKind::FollowUp => "follow-up",
+            ReviewActionKind::Accept => "accept",
         }
     }
 
@@ -8832,6 +8840,7 @@ impl ReviewActionKind {
             ReviewActionKind::Comment => 0,
             ReviewActionKind::RequestChanges => 1,
             ReviewActionKind::FollowUp => 2,
+            ReviewActionKind::Accept => 3,
         }
     }
 }
@@ -8849,7 +8858,7 @@ pub struct TodayActionUsage {
     pub total: usize,
     /// Landed actions today per kind, indexed by
     /// `ReviewActionKind::index`.
-    pub by_kind: [usize; 3],
+    pub by_kind: [usize; 4],
 }
 
 impl TodayActionUsage {
@@ -8879,6 +8888,7 @@ pub fn today_action_usage(records: &[ReviewRecord]) -> TodayActionUsage {
             ReviewActionKind::Comment,
             ReviewActionKind::RequestChanges,
             ReviewActionKind::FollowUp,
+            ReviewActionKind::Accept,
         ] {
             if action.action == kind.name() {
                 usage.by_kind[kind.index()] += 1;
@@ -8948,7 +8958,7 @@ impl ActionBudget {
 
     /// Today's action counts from the queue's history: the total
     /// and the per-kind counts, this UTC day.
-    fn today_counts(&self, queue: &ReviewQueue) -> (usize, [usize; 3]) {
+    fn today_counts(&self, queue: &ReviewQueue) -> (usize, [usize; 4]) {
         // One counting implementation for the cap checks and the
         // status view: `today_action_usage` reads the same
         // day-window over the same history.
@@ -8959,6 +8969,7 @@ impl ActionBudget {
                 usage.count(ReviewActionKind::Comment),
                 usage.count(ReviewActionKind::RequestChanges),
                 usage.count(ReviewActionKind::FollowUp),
+                usage.count(ReviewActionKind::Accept),
             ],
         )
     }
@@ -9102,6 +9113,7 @@ impl ActionBudget {
             ReviewActionKind::Comment,
             ReviewActionKind::RequestChanges,
             ReviewActionKind::FollowUp,
+            ReviewActionKind::Accept,
         ] {
             // Unfiltered on purpose: see `canary_actions_unfiltered`.
             for action in self.canary_actions_unfiltered(kind, queue) {
@@ -9267,16 +9279,19 @@ impl ActionBudget {
                 config.max_comment_actions_per_run as usize,
                 config.max_request_changes_actions_per_run as usize,
                 config.max_follow_up_actions_per_run as usize,
+                config.max_accept_actions_per_run as usize,
             ],
             per_kind_day_limits: [
                 config.max_comment_actions_per_day as usize,
                 config.max_request_changes_actions_per_day as usize,
                 config.max_follow_up_actions_per_day as usize,
+                config.max_accept_actions_per_day as usize,
             ],
             canary_size: config.review_canary_size as usize,
             delay_ms,
             used_this_run: std::cell::Cell::new(0),
             used_this_run_by_kind: [
+                std::cell::Cell::new(0),
                 std::cell::Cell::new(0),
                 std::cell::Cell::new(0),
                 std::cell::Cell::new(0),
@@ -9330,6 +9345,7 @@ impl ActionBudget {
                 ReviewActionKind::Comment => "comment cap reached (per run)",
                 ReviewActionKind::RequestChanges => "request-changes cap reached (per run)",
                 ReviewActionKind::FollowUp => "follow-up cap reached (per run)",
+                ReviewActionKind::Accept => "accept cap reached (per run)",
             });
         }
         if self.used_this_run.get() >= self.per_run_limit {
@@ -9341,6 +9357,7 @@ impl ActionBudget {
                 ReviewActionKind::Comment => "comment cap reached (per day)",
                 ReviewActionKind::RequestChanges => "request-changes cap reached (per day)",
                 ReviewActionKind::FollowUp => "follow-up cap reached (per day)",
+                ReviewActionKind::Accept => "accept cap reached (per day)",
             });
         }
         if today >= self.per_day_limit {
@@ -9697,6 +9714,43 @@ fn verify_canary_action(
                 if signal.truncated || signal.tarball_changed || signal.reason.is_some() {
                     return Some("follow-up landing inconclusive".to_string());
                 }
+            }
+            None
+        }
+        ReviewActionKind::Accept => {
+            // The accept is two writes: the comment on the server
+            // and the grace seed in the store. The action id packs
+            // both halves ("{comment_id}@{grace_fingerprint}",
+            // like the RequestChanges id packs reviewer and head):
+            // the leg proves the comment is on the server by the
+            // acting identity AND the grace was seeded for this
+            // content. A crash between recording the action and
+            // seeding the grace leaves the comment present but
+            // the grace absent, so the canary fails and the kind
+            // pauses instead of reading the accept as complete.
+            let Some((comment_id, grace_fingerprint)) = action.id.split_once('@') else {
+                return Some("accept id unparsable".to_string());
+            };
+            match source.comments(&reference) {
+                Ok(comments) => {
+                    if !comments.iter().any(|c| {
+                        c.id.to_string() == comment_id
+                            && acting.as_deref().is_some_and(|login| c.author == login)
+                    }) {
+                        return Some("comment not on server".to_string());
+                    }
+                }
+                Err(e) => return Some(format!("comment read failed: {e}")),
+            }
+            if record.grace_fingerprint.as_deref() != Some(grace_fingerprint) {
+                return Some("grace not seeded".to_string());
+            }
+            if record
+                .grace_until
+                .as_deref()
+                .is_some_and(|until| until.parse::<u64>().is_err())
+            {
+                return Some("grace deadline unparsable".to_string());
             }
             None
         }
@@ -11678,7 +11732,7 @@ fn act_accept_trivial_with_scan(
         &scan,
         queue,
         budget,
-        ReviewActionKind::Comment,
+        ReviewActionKind::Accept,
         ruleset,
         freshness,
     );
@@ -12170,7 +12224,7 @@ pub fn accept_trivial_on(
     // canary is not pending, the Gitea `whoami` is a wasted
     // server call per arm — and `verify_canary` would return
     // before reading anything anyway.
-    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::Comment, queue) {
+    if targets.is_empty() && !budget.canary_pending(ReviewActionKind::Accept, queue) {
         return report;
     }
     // The acting identity is resolved once per arm, not once per
@@ -12187,7 +12241,7 @@ pub fn accept_trivial_on(
         instance,
         queue,
         budget,
-        ReviewActionKind::Comment,
+        ReviewActionKind::Accept,
         &acting,
         ruleset,
         freshness,
@@ -12296,7 +12350,7 @@ pub fn accept_trivial_on(
                 .as_deref()
                 .is_some_and(|until| until.parse::<u64>().is_ok());
         let comment_done =
-            queue.action_recorded(instance_alias, &record.reference, "comment", &fingerprint);
+            queue.action_recorded(instance_alias, &record.reference, "accept", &fingerprint);
         // A grace already running for this content needs
         // nothing: the comment is up and the deadline runs.
         if comment_done && grace_running {
@@ -12431,7 +12485,7 @@ pub fn accept_trivial_on(
             // verification. The adoption is deferred to the next
             // run; the record below is skipped by the budget
             // check instead.
-            if !budget.canary_pending(ReviewActionKind::Comment, queue) {
+            if !budget.canary_pending(ReviewActionKind::Accept, queue) {
                 if let Some(existing) = server_comments.iter().find(|c| {
                     c.body.starts_with(&body)
                         && c.body.starts_with("freshcrab triage: ")
@@ -12442,8 +12496,8 @@ pub fn accept_trivial_on(
                     queue.record_action(
                         instance_alias,
                         &record.reference,
-                        "comment",
-                        &existing.id.to_string(),
+                        "accept",
+                        &format!("{}@{}", existing.id, grace_fingerprint),
                         &fingerprint,
                     );
                     adopted = true;
@@ -12494,7 +12548,7 @@ pub fn accept_trivial_on(
                     continue;
                 }
             }
-            if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
+            if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Accept, queue) {
                 eprintln!(
                     "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
                     record.reference
@@ -12503,14 +12557,14 @@ pub fn accept_trivial_on(
                 report.cap_stopped += 1;
                 continue;
             }
-            if budget.canary_pending(ReviewActionKind::Comment, queue) {
+            if budget.canary_pending(ReviewActionKind::Accept, queue) {
                 // Canary (gap 9 leaf 3): the kind pauses until the
                 // run verifies the canary — skip without acting,
                 // counted as canary-stopped, apart from skipped and
                 // cap-stopped: no cap binds here, the pause is the
                 // verification gate.
                 eprintln!(
-                    "warning: comment canary pending verification; skipping accept-trivial on {} on {instance_alias}",
+                    "warning: accept canary pending verification; skipping accept-trivial on {} on {instance_alias}",
                     record.reference
                 );
                 queue.unlock_record(instance_alias, &record.reference, dry_run);
@@ -12522,7 +12576,7 @@ pub fn accept_trivial_on(
                 record.reference
             )) {
                 queue.unlock_record(instance_alias, &record.reference, dry_run);
-                budget.spend(ReviewActionKind::Comment);
+                budget.spend(ReviewActionKind::Accept);
                 report.planned += 1;
                 continue;
             }
@@ -12532,11 +12586,11 @@ pub fn accept_trivial_on(
                     queue.record_action(
                         instance_alias,
                         &record.reference,
-                        "comment",
-                        &comment.id.to_string(),
+                        "accept",
+                        &format!("{}@{}", comment.id, grace_fingerprint),
                         &fingerprint,
                     );
-                    budget.spend(ReviewActionKind::Comment);
+                    budget.spend(ReviewActionKind::Accept);
                     report.posted += 1;
                     posted_ok = true;
                 }
@@ -26817,6 +26871,377 @@ mod tests {
     }
 
     #[test]
+    fn accept_crash_between_comment_and_grace_is_invisible_to_comment_canary() {
+        // H2 (abstraction audit 2026-12-11): the accept arm posts
+        // the comment, records it, then seeds the grace -- a crash
+        // between the record and the seed leaves the comment on
+        // the server with no grace, and the Comment canary
+        // verifies it anyway: the comment leg proves only the
+        // comment landed, never the grace. The Accept leg must
+        // distinguish this crash from a completed accept.
+        let path = tmp_path("accept-crash-invisible");
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // The comment posted and was recorded, exactly as the
+        // accept arm records it -- but the run crashed before
+        // `set_grace`, so the record carries no grace at all.
+        assert!(queue.record_action("default", "obs:123", "comment", "200", "fp0"));
+        assert!(queue
+            .find("default", "obs:123")
+            .unwrap()
+            .grace_fingerprint
+            .is_none());
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: "200".to_string(),
+            fingerprint: "fp0".to_string(),
+        };
+        // The hole: the comment verifies -- the canary cannot
+        // tell this crash from a completed accept.
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                PullRequestBackend::Obs,
+                ReviewActionKind::Comment,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            ),
+            None
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_action_accept_proves_grace_landed() {
+        // The Accept leg proves both halves of the accept: the
+        // comment is on the server by the acting identity, and
+        // the grace was seeded for this content.
+        let path = tmp_path("accept-canary-landed");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let fingerprint = follow_up_fingerprint();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "accept",
+            &format!("200@{fingerprint}"),
+            "fp0"
+        ));
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: format!("200@{fingerprint}"),
+            fingerprint: "fp0".to_string(),
+        };
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                PullRequestBackend::Obs,
+                ReviewActionKind::Accept,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            ),
+            None
+        );
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_action_accept_fails_when_grace_never_seeded() {
+        // The crash window H2 closes: the comment posted and was
+        // recorded, but the run died before `set_grace` — the
+        // Accept canary must fail, not read the accept as
+        // complete the way the Comment leg did.
+        let path = tmp_path("accept-canary-no-grace");
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let fingerprint = follow_up_fingerprint();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "accept",
+            &format!("200@{fingerprint}"),
+            "fp0"
+        ));
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: format!("200@{fingerprint}"),
+            fingerprint: "fp0".to_string(),
+        };
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                PullRequestBackend::Obs,
+                ReviewActionKind::Accept,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("grace not seeded")
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_action_accept_fails_when_grace_is_for_other_content() {
+        // A grace seeded for other content is not this accept's
+        // grace: the leg ties the seed to the action's content
+        // fingerprint, so a stale seed never verifies a new one.
+        let path = tmp_path("accept-canary-other-grace");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "accept", "200@other-content", "fp0"));
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![server_comment]);
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: "200@other-content".to_string(),
+            fingerprint: "fp0".to_string(),
+        };
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                PullRequestBackend::Obs,
+                ReviewActionKind::Accept,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("grace not seeded")
+        );
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_action_accept_fails_when_comment_missing() {
+        // The grace alone is not the accept: the comment must be
+        // on the server too, by the acting identity.
+        let path = tmp_path("accept-canary-no-comment");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let fingerprint = follow_up_fingerprint();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "accept",
+            &format!("200@{fingerprint}"),
+            "fp0"
+        ));
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![]);
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: format!("200@{fingerprint}"),
+            fingerprint: "fp0".to_string(),
+        };
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                PullRequestBackend::Obs,
+                ReviewActionKind::Accept,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("comment not on server")
+        );
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_action_accept_fails_on_unparsable_id() {
+        // An accept id that does not pack a grace fingerprint
+        // cannot prove the seed: fail closed, never verify.
+        let path = tmp_path("accept-canary-bad-id");
+        let live_run = live();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        let ruleset = shipped_ruleset();
+        let acting = Some("freshcrab".to_string());
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", "obs:123", "accept", "200", "fp0"));
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_comments("obs:123", vec![]);
+        let action = CanaryAction {
+            instance: "default".to_string(),
+            reference: "obs:123".to_string(),
+            backend: "obs".to_string(),
+            id: "200".to_string(),
+            fingerprint: "fp0".to_string(),
+        };
+        assert_eq!(
+            verify_canary_action(
+                &source,
+                PullRequestBackend::Obs,
+                ReviewActionKind::Accept,
+                &queue,
+                &action,
+                &acting,
+                &ruleset,
+                None,
+            )
+            .as_deref(),
+            Some("accept id unparsable")
+        );
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_spend_does_not_consume_comment_cap() {
+        // H2: the accept arm spends the Accept budget, not
+        // Comment's -- an accept never starves comments, and a
+        // spent comment cap never stops an accept.
+        let path = tmp_path("accept-own-budget");
+        let live_run = live();
+        accept_queue(&path);
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
+        let config = Config {
+            max_accept_actions_per_run: 1,
+            ..test_config()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &budget,
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        // The one accept spent the Accept run cap; the Comment
+        // run cap is untouched.
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::Accept, &queue),
+            Some("accept cap reached (per run)")
+        );
+        assert_eq!(
+            budget.cap_hit_reason(ReviewActionKind::Comment, &queue),
+            None
+        );
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::Accept, &queue));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn verify_canary_action_names_the_underlying_read_error() {
         // The pause message carries the forge read's own error,
         // not just the leg it failed in: an operator can tell a
@@ -29451,7 +29876,15 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "actioned");
         assert_eq!(record.action_history.len(), 1);
-        assert_eq!(record.action_history[0].action, "comment");
+        assert_eq!(record.action_history[0].action, "accept");
+        assert_eq!(
+            record.action_history[0].id,
+            format!(
+                "{}@{}",
+                source.posted()[0].1.id,
+                record.grace_fingerprint.as_deref().unwrap()
+            )
+        );
         assert_eq!(record.grace_tier.as_deref(), Some("package"));
         assert_eq!(record.grace_until.as_deref(), Some("605800"));
         assert!(record.grace_fingerprint.is_some());
@@ -31936,7 +32369,11 @@ mod tests {
         assert!(source.posted().is_empty());
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.action_history.len(), 1);
-        assert_eq!(record.action_history[0].id, "99");
+        assert_eq!(record.action_history[0].action, "accept");
+        assert_eq!(
+            record.action_history[0].id,
+            format!("99@{}", record.grace_fingerprint.as_deref().unwrap())
+        );
         assert_eq!(record.grace_tier.as_deref(), Some("package"));
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
@@ -34522,14 +34959,14 @@ mod tests {
     #[test]
     fn accept_trivial_on_counts_a_cap_hit_apart_from_skipped() {
         let _clock = crate::observer::PinnedToday::pin();
-        // The comment day cap is spent before the accept stage
+        // The accept day cap is spent before the accept stage
         // runs: the record skips with the cap reason, counted as
         // cap-stopped — no comment posted, no grace started, never
         // folded into skipped.
         let path = tmp_path("accept-cap-stopped");
         let live_run = live();
         accept_queue(&path);
-        spend_day_cap(&path, "obs:123", "comment", 60);
+        spend_day_cap(&path, "obs:123", "accept", 60);
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
@@ -34689,14 +35126,14 @@ mod tests {
     #[test]
     fn accept_trivial_on_counts_a_canary_skip_apart_from_cap_stopped() {
         let _clock = crate::observer::PinnedToday::pin();
-        // The comment canary is outstanding before the accept
+        // The accept canary is outstanding before the accept
         // stage runs: the record skips at the verification gate,
         // counted as canary-stopped — no comment posted, no grace
         // started, never folded into skipped, never a cap-hit.
         let path = tmp_path("accept-canary-stopped");
         let live_run = live();
         accept_queue(&path);
-        spend_day_cap(&path, "obs:123", "comment", 3);
+        spend_day_cap(&path, "obs:123", "accept", 3);
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))

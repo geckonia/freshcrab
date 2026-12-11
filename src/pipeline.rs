@@ -1166,7 +1166,7 @@ pub fn run_pipeline_once(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (comment cap {}/run, {}/day; total cap {}/run, {}/day)",
+                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed (accept cap {}/run, {}/day; total cap {}/run, {}/day)",
                 report.graces_started,
                 report.posted,
                 report.skipped_unchanged,
@@ -1178,8 +1178,8 @@ pub fn run_pipeline_once(
                 report.cap_stopped,
                 report.canary_stopped,
                 report.failed,
-                action_budget.per_kind_run_limit(ReviewActionKind::Comment),
-                action_budget.per_kind_day_limit(ReviewActionKind::Comment),
+                action_budget.per_kind_run_limit(ReviewActionKind::Accept),
+                action_budget.per_kind_day_limit(ReviewActionKind::Accept),
                 action_budget.per_run_limit(),
                 action_budget.per_day_limit()
             );
