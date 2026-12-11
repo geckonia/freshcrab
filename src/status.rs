@@ -82,6 +82,102 @@ impl SourceHead for NoHeads {
     }
 }
 
+/// The data one status run renders from, built once: the queue
+/// store, the config, and the budget ledger are each read a single
+/// time, so every section renders the same generation of the store
+/// instead of re-reading it per section — a torn read, where the
+/// daemon saves per cycle while `open_read` reads lock-free, let
+/// section N render generation G and section N+1 generation G+1.
+/// The web-UI handlers render the same struct from the daemon's
+/// in-memory queue and observer, so the view and the API can never
+/// disagree about the store.
+pub(crate) struct StatusData {
+    /// The queue store path the sections name in their headers.
+    pub(crate) queue_path: String,
+    /// The queue store, or `None` when it could not be read: the
+    /// sections render their unreadable warning from
+    /// `queue_error` instead.
+    pub(crate) queue: Option<Queue>,
+    /// The queue-store read error, unstripped; the sections strip
+    /// it when they render their warning.
+    pub(crate) queue_error: Option<String>,
+    /// The loaded config, or the defaults when it could not be
+    /// read (see `config_error`): a broken config never blocks
+    /// the read-only view.
+    pub(crate) config: Config,
+    /// The config-load error, unstripped; `None` when the config
+    /// loaded. The caps and budget sections share one fallback
+    /// warning built from it; the orphaned section is the named
+    /// exception — without the configured hosts the orphan call
+    /// cannot be made, so it renders no section at all.
+    pub(crate) config_error: Option<String>,
+    /// The budget ledger, read-only, or `None` when it could not
+    /// be read: the budget section renders its unreadable warning
+    /// from `observer_error` instead.
+    pub(crate) observer: Option<Observer>,
+    /// The ledger-read error, unstripped.
+    pub(crate) observer_error: Option<String>,
+    /// The ledger path the budget section names.
+    pub(crate) ledger_path: std::path::PathBuf,
+}
+
+impl StatusData {
+    /// Read the store, the config, and the ledger once each. A
+    /// store that cannot be read warns on stderr once — the
+    /// sections carry the warning in the view itself — and the
+    /// run still renders the live view. A config that cannot be
+    /// read falls back to the defaults; a ledger that cannot be
+    /// read warns on stderr once, and the budget section warns
+    /// in the view.
+    pub(crate) fn load(queue_path: &str, config_path: &str) -> Self {
+        let (queue, queue_error) = match Queue::open_read(queue_path) {
+            Ok(queue) => (Some(queue), None),
+            Err(e) => {
+                eprintln!("status: cannot read queue store {queue_path}: {e}");
+                (None, Some(e.to_string()))
+            }
+        };
+        let (config, config_error) = match load_config(config_path) {
+            Ok(config) => (config, None),
+            Err(e) => (Config::default(), Some(e.to_string())),
+        };
+        let ledger_path = Observer::ledger_path(&config.observer, queue_path);
+        let (observer, observer_error) = match Observer::load_readonly(&config.observer, queue_path)
+        {
+            Ok(observer) => (Some(observer), None),
+            Err(e) => {
+                eprintln!(
+                    "status: cannot read budget ledger {}: {e}",
+                    ledger_path.display()
+                );
+                (None, Some(e.to_string()))
+            }
+        };
+        StatusData {
+            queue_path: queue_path.to_string(),
+            queue,
+            queue_error,
+            config,
+            config_error,
+            observer,
+            observer_error,
+            ledger_path,
+        }
+    }
+
+    /// The store-unreadable warning for one section, in the view:
+    /// the section name, the stored read error, and the store
+    /// path — the same line every section rendered from its own
+    /// re-read, now from the one build.
+    pub(crate) fn store_warning(&self, section: &str) -> String {
+        format!(
+            "warning: {section} unreadable: {} (store-read from {})\n",
+            strip_newlines(self.queue_error.as_deref().unwrap_or("unknown")),
+            strip_newlines(&self.queue_path)
+        )
+    }
+}
+
 /// Render the live status view over all configured instances.
 /// `queue_path` is the queue store the held-filings section reads
 /// (the top-level `--queue`, default `queue.json`).
@@ -209,15 +305,16 @@ pub fn run_status_on_with_search_deadline(
     queue_path: &str,
     config_path: &str,
 ) -> Result<String, String> {
-    // The review records the per-instance credential-source rows
-    // read: one store read here, held for the live loop, so the
-    // loop never re-reads per instance — and the rows borrow the
-    // held queue's records instead of cloning them into a second
-    // vec. A store that cannot be read leaves no records: the
-    // source rows read unknown, and the orphaned section below
+    // The store, config, and ledger are read once, up front (see
+    // `StatusData`): every section below renders from this one
+    // build, so no section can disagree with another about the
+    // same run — and the live loop's credential-source rows borrow
+    // the held queue's records instead of cloning them into a
+    // second vec. A store that cannot be read leaves no records:
+    // the source rows read unknown, and the orphaned section below
     // carries the store warning.
-    let queue = Queue::open_read(queue_path).ok();
-    let records: &[ReviewRecord] = queue.as_ref().map_or(&[], |queue| queue.reviews());
+    let data = StatusData::load(queue_path, config_path);
+    let records: &[ReviewRecord] = data.queue.as_ref().map_or(&[], |queue| queue.reviews());
     for (alias, reason) in &scan.unscannable {
         eprintln!(
             "status: instance {} unscannable: {}",
@@ -464,14 +561,14 @@ pub fn run_status_on_with_search_deadline(
             out.push_str(&format!("warning: {}\n", strip_newlines(warning)));
         }
     }
-    out.push_str(&held_filings_section(queue_path, packages));
-    out.push_str(&escalated_section(queue_path, packages));
-    out.push_str(&in_progress_section(queue_path, packages));
-    out.push_str(&parked_section(queue_path));
-    out.push_str(&orphaned_section(scan, queue_path, config_path));
-    out.push_str(&review_action_caps_section(queue_path, config_path));
-    out.push_str(&last_cycle_dispatch_section(queue_path));
-    out.push_str(&budget_section(queue_path, config_path));
+    out.push_str(&held_filings_section(&data, packages));
+    out.push_str(&escalated_section(&data, packages));
+    out.push_str(&in_progress_section(&data, packages));
+    out.push_str(&parked_section(&data));
+    out.push_str(&orphaned_section(scan, &data));
+    out.push_str(&review_action_caps_section(&data));
+    out.push_str(&last_cycle_dispatch_section(&data));
+    out.push_str(&budget_section(&data));
     Ok(out)
 }
 
@@ -605,19 +702,10 @@ pub(crate) fn orphaned_records<'a>(
     orphaned
 }
 
-fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String {
+fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> String {
     let mut out = String::new();
-    let queue = match Queue::open_read(queue_path) {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("status: cannot read queue store {queue_path}: {e}");
-            out.push_str(&format!(
-                "warning: held filings unreadable: {} (store-read from {})\n",
-                strip_newlines(&e.to_string()),
-                strip_newlines(queue_path)
-            ));
-            return out;
-        }
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("held filings");
     };
     let held: Vec<(&QueueEntry, &PendingFiling)> = held_filings(queue.entries())
         .into_iter()
@@ -631,13 +719,13 @@ fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String
     if held.is_empty() {
         out.push_str(&format!(
             "== held filings (store-read from {}): none held\n",
-            strip_newlines(queue_path)
+            strip_newlines(&data.queue_path)
         ));
         return out;
     }
     out.push_str(&format!(
         "== held filings (store-read from {}): {} held\n",
-        strip_newlines(queue_path),
+        strip_newlines(&data.queue_path),
         held.len()
     ));
     for (entry, filing) in held {
@@ -664,37 +752,25 @@ fn held_filings_section(queue_path: &str, packages: Option<&[String]>) -> String
 /// the read-only view — but the caps shown are then the
 /// defaults, never the instance's tuned values, and the warning
 /// says so.
-fn review_action_caps_section(queue_path: &str, config_path: &str) -> String {
+fn review_action_caps_section(data: &StatusData) -> String {
     let mut out = String::new();
-    let queue = match Queue::open_read(queue_path) {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("status: cannot read queue store {queue_path}: {e}");
-            out.push_str(&format!(
-                "warning: review action caps unreadable: {} (store-read from {})\n",
-                strip_newlines(&e.to_string()),
-                strip_newlines(queue_path)
-            ));
-            return out;
-        }
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("review action caps");
     };
-    let (config, config_warning) = match load_config(config_path) {
-        Ok(config) => (config, None),
-        Err(e) => {
-            // No stderr line here: status runs before the config
-            // load, so a missing config must not surface as a
-            // config-read error on stderr (see
-            // `status_ignores_missing_config`) — the warning in
-            // the view itself is the disclosure.
-            (
-                Config::default(),
-                Some(format!(
-                    "config unreadable: {} (showing default caps)",
-                    strip_newlines(&e.to_string())
-                )),
-            )
-        }
-    };
+    // A config that cannot be read falls back to the defaults (see
+    // `StatusData`): the caps shown are then the defaults, never
+    // the instance's tuned values, and the warning says so. No
+    // stderr line here: status runs before the config load, so a
+    // missing config must not surface as a config-read error on
+    // stderr (see `status_ignores_missing_config`) — the warning
+    // in the view itself is the disclosure.
+    let config = &data.config;
+    let config_warning = data.config_error.as_ref().map(|e| {
+        format!(
+            "config unreadable: {} (showing default caps)",
+            strip_newlines(e)
+        )
+    });
     let usage = today_action_usage(queue.reviews());
     let mut kinds = String::new();
     for (kind, name, day_cap) in [
@@ -737,7 +813,7 @@ fn review_action_caps_section(queue_path: &str, config_path: &str) -> String {
     };
     out.push_str(&format!(
         "== review action caps today (store-read from {}): {kinds}, {total}\n",
-        strip_newlines(queue_path)
+        strip_newlines(&data.queue_path)
     ));
     if let Some(warning) = config_warning {
         out.push_str(&format!("warning: {warning}\n"));
@@ -817,57 +893,39 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
 /// budget is one global control, not per package. The read never
 /// writes: a stale-month rollover stays in memory, so a status
 /// run never persists a ledger change.
-fn budget_section(queue_path: &str, config_path: &str) -> String {
+fn budget_section(data: &StatusData) -> String {
     let mut out = String::new();
-    // The ledger path the section reads: from the loaded config, or
-    // from the defaults when the config cannot be read - the warning
-    // names it either way, so the operator sees which file the
-    // default budget comes from.
-    let (config, config_warning, ledger_path) = match load_config(config_path) {
-        Ok(config) => {
-            let ledger_path = Observer::ledger_path(&config.observer, queue_path);
-            (config, None, ledger_path)
+    // The ledger path the section reads comes from the loaded
+    // config, or from the defaults when the config cannot be read
+    // — the warning names it either way, so the operator sees
+    // which file the default budget comes from.
+    let ledger_path = &data.ledger_path;
+    let config_warning = data.config_error.as_ref().map(|e| {
+        format!(
+            "config unreadable: {} (default budget from {})",
+            strip_newlines(e),
+            strip_newlines(&ledger_path.display().to_string())
+        )
+    });
+    let Some(observer) = data.observer.as_ref() else {
+        out.push_str(&format!(
+            "warning: budget unreadable: {} (ledger-read from {})\n",
+            strip_newlines(data.observer_error.as_deref().unwrap_or("unknown")),
+            strip_newlines(&ledger_path.display().to_string())
+        ));
+        // The config warning rides along too: the caps the
+        // section would have shown come from the defaults, and
+        // the ledger warning alone would hide that.
+        if let Some(warning) = &config_warning {
+            out.push_str(&format!("warning: {warning}\n"));
         }
-        Err(e) => {
-            let config = Config::default();
-            let ledger_path = Observer::ledger_path(&config.observer, queue_path);
-            (
-                config,
-                Some(format!(
-                    "config unreadable: {} (default budget from {})",
-                    strip_newlines(&e.to_string()),
-                    strip_newlines(&ledger_path.display().to_string())
-                )),
-                ledger_path,
-            )
-        }
-    };
-    let observer = match Observer::load_readonly(&config.observer, queue_path) {
-        Ok(observer) => observer,
-        Err(e) => {
-            eprintln!(
-                "status: cannot read budget ledger {}: {e}",
-                ledger_path.display()
-            );
-            out.push_str(&format!(
-                "warning: budget unreadable: {} (ledger-read from {})\n",
-                strip_newlines(&e.to_string()),
-                strip_newlines(&ledger_path.display().to_string())
-            ));
-            // The config warning rides along too: the caps the
-            // section would have shown come from the defaults, and
-            // the ledger warning alone would hide that.
-            if let Some(warning) = config_warning {
-                out.push_str(&format!("warning: {warning}\n"));
-            }
-            return out;
-        }
+        return out;
     };
     out.push_str(&render_budget_section(
         &observer.snapshot(),
         &ledger_path.display().to_string(),
     ));
-    if let Some(warning) = config_warning {
+    if let Some(warning) = &config_warning {
         out.push_str(&format!("warning: {warning}\n"));
     }
     out
@@ -958,19 +1016,10 @@ fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
 /// they accumulate until a human clears them. A store that cannot
 /// be read warns in the view (and on stderr) and the live view
 /// still renders, like the held-filings section.
-fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
+fn escalated_section(data: &StatusData, packages: Option<&[String]>) -> String {
     let mut out = String::new();
-    let queue = match Queue::open_read(queue_path) {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("status: cannot read queue store {queue_path}: {e}");
-            out.push_str(&format!(
-                "warning: escalated entries unreadable: {} (store-read from {})\n",
-                strip_newlines(&e.to_string()),
-                strip_newlines(queue_path)
-            ));
-            return out;
-        }
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("escalated entries");
     };
     let escalated: Vec<&QueueEntry> = escalated_entries(queue.entries())
         .into_iter()
@@ -988,13 +1037,13 @@ fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
     if escalated.is_empty() && escalated_records.is_empty() {
         out.push_str(&format!(
             "== escalated (store-read from {}): none escalated\n",
-            strip_newlines(queue_path)
+            strip_newlines(&data.queue_path)
         ));
         return out;
     }
     out.push_str(&format!(
         "== escalated (store-read from {}): {} escalated\n",
-        strip_newlines(queue_path),
+        strip_newlines(&data.queue_path),
         escalated.len() + escalated_records.len()
     ));
     for entry in escalated {
@@ -1111,19 +1160,10 @@ fn in_progress_record_row(record: &ReviewRecord, lock: &ItemLock) -> String {
 /// instead of a missing section. A store that cannot be read
 /// warns in the view (and on stderr) and the live view still
 /// renders, like the held-filings section.
-fn in_progress_section(queue_path: &str, packages: Option<&[String]>) -> String {
+fn in_progress_section(data: &StatusData, packages: Option<&[String]>) -> String {
     let mut out = String::new();
-    let queue = match Queue::open_read(queue_path) {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("status: cannot read queue store {queue_path}: {e}");
-            out.push_str(&format!(
-                "warning: in progress unreadable: {} (store-read from {})\n",
-                strip_newlines(&e.to_string()),
-                strip_newlines(queue_path)
-            ));
-            return out;
-        }
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("in progress");
     };
     let mut rows: Vec<String> = Vec::new();
     for (entry, lock) in in_progress_entries(queue.entries()) {
@@ -1137,13 +1177,13 @@ fn in_progress_section(queue_path: &str, packages: Option<&[String]>) -> String 
     if rows.is_empty() {
         out.push_str(&format!(
             "== in progress (store-read from {}): none in progress\n",
-            strip_newlines(queue_path)
+            strip_newlines(&data.queue_path)
         ));
         return out;
     }
     out.push_str(&format!(
         "== in progress (store-read from {}): {} in progress\n",
-        strip_newlines(queue_path),
+        strip_newlines(&data.queue_path),
         rows.len()
     ));
     for row in rows {
@@ -1197,31 +1237,22 @@ fn parked_row(record: &ReviewRecord) -> String {
 /// also unscoped). A store that cannot be read warns in the view
 /// (and on stderr) and the live view still renders, like the
 /// held-filings section.
-fn parked_section(queue_path: &str) -> String {
+fn parked_section(data: &StatusData) -> String {
     let mut out = String::new();
-    let queue = match Queue::open_read(queue_path) {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("status: cannot read queue store {queue_path}: {e}");
-            out.push_str(&format!(
-                "warning: parked unreadable: {} (store-read from {})\n",
-                strip_newlines(&e.to_string()),
-                strip_newlines(queue_path)
-            ));
-            return out;
-        }
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("parked");
     };
     let parked: Vec<&ReviewRecord> = parked_records(queue.reviews());
     if parked.is_empty() {
         out.push_str(&format!(
             "== parked (store-read from {}): none parked\n",
-            strip_newlines(queue_path)
+            strip_newlines(&data.queue_path)
         ));
         return out;
     }
     out.push_str(&format!(
         "== parked (store-read from {}): {} parked\n",
-        strip_newlines(queue_path),
+        strip_newlines(&data.queue_path),
         parked.len()
     ));
     for record in parked {
@@ -1341,34 +1372,23 @@ fn orphaned_instance_row(instance: &str, records: &[&ReviewRecord]) -> String {
 /// orphan call cannot be made — a GitHub record would read as
 /// orphaned on the defaults' empty forges — so a wrong section
 /// is worse than none.
-fn orphaned_section(scan: &InstanceScan, queue_path: &str, config_path: &str) -> String {
+fn orphaned_section(scan: &InstanceScan, data: &StatusData) -> String {
     let mut out = String::new();
-    let queue = match Queue::open_read(queue_path) {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("status: cannot read queue store {queue_path}: {e}");
-            out.push_str(&format!(
-                "warning: orphaned unreadable: {} (store-read from {})\n",
-                strip_newlines(&e.to_string()),
-                strip_newlines(queue_path)
-            ));
-            return out;
-        }
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("orphaned");
     };
-    let config = match load_config(config_path) {
-        Ok(config) => config,
-        Err(e) => {
-            // No stderr line: like the caps section, a missing
-            // config must not surface as a config-read error on
-            // stderr — the warning in the view is the disclosure.
-            out.push_str(&format!(
-                "warning: orphaned unreadable: config unreadable: {} (showing no orphan section)\n",
-                strip_newlines(&e.to_string())
-            ));
-            return out;
-        }
-    };
-    let present = present_instance_names(scan, &config);
+    if let Some(e) = data.config_error.as_ref() {
+        // No stderr line: like the caps section, a missing
+        // config must not surface as a config-read error on
+        // stderr — the warning in the view is the disclosure.
+        out.push_str(&format!(
+            "warning: orphaned unreadable: config unreadable: {} (showing no orphan section)\n",
+            strip_newlines(e)
+        ));
+        return out;
+    }
+    let config = &data.config;
+    let present = present_instance_names(scan, config);
     // Grouped by missing instance, aliases sorted: the operator
     // reads which instance is gone first, then what it held.
     let orphaned = orphaned_records(queue.reviews(), &present);
@@ -1376,13 +1396,13 @@ fn orphaned_section(scan: &InstanceScan, queue_path: &str, config_path: &str) ->
     if total == 0 {
         out.push_str(&format!(
             "== orphaned (store-read from {}): none orphaned\n",
-            strip_newlines(queue_path)
+            strip_newlines(&data.queue_path)
         ));
         return out;
     }
     out.push_str(&format!(
         "== orphaned (store-read from {}): {} orphaned on {} missing instance(s)\n",
-        strip_newlines(queue_path),
+        strip_newlines(&data.queue_path),
         total,
         orphaned.len()
     ));
@@ -1422,31 +1442,22 @@ pub(crate) fn format_cycle_time(at: &str) -> String {
 /// "none recorded" instead of a missing section. A store that cannot be read warns in the
 /// view (and on stderr) and the live view still renders, like
 /// the held-filings section.
-fn last_cycle_dispatch_section(queue_path: &str) -> String {
+fn last_cycle_dispatch_section(data: &StatusData) -> String {
     let mut out = String::new();
-    let queue = match Queue::open_read(queue_path) {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("status: cannot read queue store {queue_path}: {e}");
-            out.push_str(&format!(
-                "warning: last cycle dispatch unreadable: {} (store-read from {})\n",
-                strip_newlines(&e.to_string()),
-                strip_newlines(queue_path)
-            ));
-            return out;
-        }
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("last cycle dispatch");
     };
     let Some(record) = queue.last_cycle_dispatch() else {
         out.push_str(&format!(
             "== last cycle dispatch (store-read from {}): none recorded\n",
-            strip_newlines(queue_path)
+            strip_newlines(&data.queue_path)
         ));
         return out;
     };
     let at = format_cycle_time(&record.at);
     out.push_str(&format!(
         "== last cycle dispatch (store-read from {}) at {}\n",
-        strip_newlines(queue_path),
+        strip_newlines(&data.queue_path),
         strip_newlines(&at)
     ));
     if record.by_forge.is_empty() {
