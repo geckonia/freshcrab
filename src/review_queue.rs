@@ -3292,7 +3292,7 @@ impl<'a> ReviewQueue<'a> {
                         (
                             r.instance.clone(),
                             r.reference.clone(),
-                            lock.content_silence_reason(),
+                            lock.content_silence_reason(r.pending_action_intent.as_deref()),
                             Self::reclaim_fingerprint(r),
                             r.pending_action_intent.clone(),
                         )

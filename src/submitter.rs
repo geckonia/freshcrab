@@ -763,11 +763,7 @@ fn file_pending_filing(
     // landed. Live runs only: in dry-run nothing files, so the
     // check is moot and the filing plans as usual.
     if dry_run.live() {
-        if let Some(intent) = entry
-            .lock
-            .as_ref()
-            .and_then(|lock| lock.action_intent.clone())
-        {
+        if let Some(intent) = entry.action_intent.clone() {
             return FileOutcome::Duplicate {
                 reason: format!("unreconciled action intent: {intent}"),
             };
