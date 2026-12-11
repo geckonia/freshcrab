@@ -149,15 +149,14 @@ struct JiraStatusCategory {
     key: String,
 }
 
-/// A Jira user: the accountId is the stable identity the poll
-/// selects on; the display name is display-only, never an
-/// identity.
+/// A Jira user: only the accountId is read — the stable identity
+/// the poll selects on. The display name is not carried: it is
+/// display-only, never an identity, and the record has no display
+/// field for it.
 #[derive(Debug, Clone, Deserialize)]
 struct JiraUser {
     #[serde(default, rename = "accountId")]
     account_id: String,
-    #[serde(default, rename = "displayName")]
-    display_name: String,
 }
 
 /// A Jira project: only the key is read — it is the item's target
@@ -460,10 +459,14 @@ impl ForgeSource for JiraSource<'_> {
                     forge: ForgeKind::Jira,
                     instance: self.instance.clone(),
                     title: fields.summary,
+                    // The reporter accountId is the author
+                    // identity: a display name is display-only,
+                    // never an identity, and the record carries
+                    // no display field, so it is dropped here.
                     author: fields
                         .reporter
                         .as_ref()
-                        .map(|user| user.display_name.clone())
+                        .map(|user| user.account_id.clone())
                         .unwrap_or_default(),
                     kind: ItemKind::Bug,
                     status: fields.status.status_category.key.clone(),
@@ -629,7 +632,7 @@ mod tests {
         assert_eq!(items[0].instance, "jira");
         assert_eq!(items[0].kind, ItemKind::Bug);
         assert_eq!(items[0].title, "summary of FACTORY-1");
-        assert_eq!(items[0].author, "Rex Porter");
+        assert_eq!(items[0].author, "reporter-id");
         assert_eq!(items[0].status, "new");
         assert_eq!(items[0].target, "FACTORY");
         assert!(items[0].assignees.is_empty());
