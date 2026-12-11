@@ -905,16 +905,8 @@ fn escalated_section(queue_path: &str, packages: Option<&[String]>) -> String {
     out
 }
 
-/// One escalated entry, one line: package and the escalation
-/// reason. Store-controlled fields render stripped, like the
-/// held-filings rows: a newline in a reason would forge rows in
-/// the operator view. An entry without a reason renders the
-/// package alone (no escalation writes one, so this is
-/// defensive).
 /// The escalation reason as a row suffix: ` — <reason>` when the
-/// row carries one, empty otherwise. Store-controlled fields render
-/// stripped, like the row fields: a newline in a reason would forge
-/// rows in the operator view.
+/// row carries one, empty otherwise.
 fn escalation_reason_suffix(reason: Option<&str>) -> String {
     let reason = reason.map(strip_newlines).unwrap_or_default();
     if reason.is_empty() {
@@ -924,6 +916,12 @@ fn escalation_reason_suffix(reason: Option<&str>) -> String {
     }
 }
 
+/// One escalated entry, one line: package and the escalation
+/// reason. Store-controlled fields render stripped, like the
+/// held-filings rows: a newline in a reason would forge rows in
+/// the operator view. An entry without a reason renders the
+/// package alone (a store file from before escalation_reason
+/// existed carries none, so this is defensive).
 fn escalated_row(entry: &QueueEntry) -> String {
     let reason = escalation_reason_suffix(entry.escalation_reason.as_deref());
     format!("{} escalated{}", strip_newlines(&entry.package), reason)
@@ -934,7 +932,8 @@ fn escalated_row(entry: &QueueEntry) -> String {
 /// fields render stripped, like the entry rows: a newline in
 /// a reason would forge rows in the operator view. A record
 /// without a reason renders the instance and reference alone
-/// (no escalation writes one, so this is defensive).
+/// (a store file from before escalation_reason existed carries
+/// none, so this is defensive).
 fn escalated_record_row(record: &ReviewRecord) -> String {
     let reason = escalation_reason_suffix(record.escalation_reason.as_deref());
     format!(
