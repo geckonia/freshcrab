@@ -624,16 +624,6 @@ impl ObsGateway for FakeObsGateway {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tmp_paths_are_unique() {
-        assert_ne!(tmp_path("a"), tmp_path("a"));
-    }
-}
-
 /// The one fake pull-request source: canned search results and
 /// canned show, diff, build, and maintainer answers (an error is
 /// canned by listing the ref in the matching answers with its
@@ -1473,4 +1463,14 @@ pub(crate) fn gateway_for_leap_foo() -> FakeObsGateway {
         "foo".to_string(),
     )));
     gateway
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tmp_paths_are_unique() {
+        assert_ne!(tmp_path("a"), tmp_path("a"));
+    }
 }
