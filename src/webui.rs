@@ -67,6 +67,33 @@ const PAGE_SIZE: usize = 100;
 /// so on every page, so a stale value is never mistaken for live.
 const STORE_READ_NOTE: &str = "values reflect the last poll, not a fresh forge read";
 
+/// The longest value a log line may carry from request- or
+/// remote-derived data: a crafted response is still diagnosable
+/// from its prefix, and it cannot flood the log.
+#[cfg(test)]
+const MAX_LOG_VALUE_CHARS: usize = 500;
+
+/// Render a value that may carry remote or request-derived bytes
+/// safe for a log line: every control character (newline,
+/// carriage return, NUL, ...) becomes U+FFFD and the result is
+/// capped, so a crafted value cannot forge a log line or flood
+/// the log. All request-fed log sites go through this — never
+/// interpolate raw remote data into a log message. Test-scoped:
+/// no production log site interpolates request data, so the
+/// helper's only callers are the socket smoke tests below.
+#[cfg(test)]
+fn sanitize_for_log(value: &str) -> String {
+    let mut out = String::with_capacity(value.len().min(MAX_LOG_VALUE_CHARS));
+    for ch in value.chars().take(MAX_LOG_VALUE_CHARS) {
+        if ch.is_control() {
+            out.push('\u{FFFD}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// An immutable copy of the queue store at one instant, taken by
 /// the server thread from the daemon's in-memory queue. Handlers
 /// render from this alone — never from the live `Queue` — so a
@@ -2371,13 +2398,23 @@ mod tests {
         stream.read_to_string(&mut response).unwrap();
         assert!(
             response.starts_with("HTTP/1.1 200 OK\r\n"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
-        assert!(response.contains("freshcrab queue"), "got: {response}");
-        assert!(response.contains("smoke"), "got: {response}");
+        assert!(
+            response.contains("freshcrab queue"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        assert!(
+            response.contains("smoke"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
         assert!(
             response.contains("Store-read snapshot as of"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
         drop(state);
         let _ = std::fs::remove_file(&path);
@@ -2423,9 +2460,14 @@ mod tests {
         stream.read_to_string(&mut response).unwrap();
         assert!(
             response.starts_with("HTTP/1.1 200 OK\r\n"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
-        assert!(response.contains("smoke-v6"), "got: {response}");
+        assert!(
+            response.contains("smoke-v6"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
         drop(state);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
@@ -2465,29 +2507,35 @@ mod tests {
         let response = request(b"GET /api/queue HTTP/1.1\r\nContent-Length: 70000\r\n\r\n");
         assert!(
             response.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
         assert!(
             response.contains("Content-Type: application/json\r\n"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
         assert!(
             response.contains("{\"error\":\"request too large\"}"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
         let response =
             request(b"GET /api/queue HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
         assert!(
             response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
         assert!(
             response.contains("Content-Type: application/json\r\n"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
         assert!(
             response.contains("{\"error\":\"bad request\"}"),
-            "got: {response}"
+            "got: {}",
+            sanitize_for_log(&response)
         );
         drop(state);
         let _ = std::fs::remove_file(&path);
@@ -2502,5 +2550,25 @@ mod tests {
         assert!(rendered.contains("Content-Length: 10\r\n"));
         assert!(rendered.contains("Connection: close\r\n"));
         assert!(rendered.ends_with("\r\n\r\n<h1>x</h1>"));
+    }
+
+    #[test]
+    fn sanitize_for_log_neutralizes_log_injection() {
+        // A crafted value with an embedded newline must not be able
+        // to forge a log line: no control character survives, and
+        // the value is capped at one line.
+        let crafted = "ok\nFAKE freshcrab-ui: listening on 1.2.3.4\r\nmore\x00tail";
+        let clean = sanitize_for_log(crafted);
+        assert_eq!(sanitize_for_log("a\nb"), "a\u{FFFD}b");
+        assert!(
+            clean.chars().all(|ch| !ch.is_control()),
+            "control characters survived: {clean:?}"
+        );
+        assert!(
+            !clean.contains('\n') && !clean.contains('\r'),
+            "forged line break intact: {clean:?}"
+        );
+        let long = "x".repeat(2000);
+        assert!(sanitize_for_log(&long).chars().count() <= 500);
     }
 }
