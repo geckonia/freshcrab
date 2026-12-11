@@ -27740,9 +27740,11 @@ mod tests {
     fn verify_canary_accept_verifies_merged_after_grace_cleared() {
         // The Accept equivalent of the merged-comment invariant
         // (OCR on #400): a merged request verifies on the comment
-        // alone — the merge clears the grace (`mark_terminal`,
-        // load normalization), so the grace leg must not stall
-        // the kind for the rest of the day.
+        // alone — the grace leg must not stall the kind for the
+        // rest of the day. No grace is seeded here on purpose:
+        // the audit trail carries no seed line, so the test passes
+        // only through the merged exemption, never through a grace
+        // the merge would have cleared.
         let path = tmp_path("canary-verify-accept-merged");
         let live_run = live();
         let config = Config {
@@ -27750,7 +27752,7 @@ mod tests {
             ..Config::default()
         };
         let budget = ActionBudget::from_config(&config);
-        follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
+        accept_queue(&path);
         let ruleset = shipped_ruleset();
         let fingerprint = follow_up_fingerprint();
         let mut store = Queue::open(&path).unwrap();
@@ -27763,7 +27765,7 @@ mod tests {
             "fp0"
         ));
         queue.save(&live_run).unwrap();
-        // The merge clears the grace, as refresh does.
+        // The merge marks the record terminal, as refresh does.
         assert!(queue.mark_terminal("default", "obs:123"));
         assert!(queue
             .find("default", "obs:123")
