@@ -115,12 +115,11 @@ pub struct PipelineReport {
 /// row is the dispatcher's row for the same leg (package, forge,
 /// instance): matching by package only takes back the count from
 /// the wrong leg when one package has rows on two legs. No row
-/// for the leg falls back to the row for the package unless that
-/// is the package's only non-forward row — with rows on two legs
-/// the outcome appends instead, so no leg's count is taken back
-/// for another leg's outcome, and an outcome that carries no leg
-/// key still supersedes the dispatcher's row for its package
-/// when that row is the only one. A forward cap
+/// for the leg falls back to the row for the package unless the
+/// outcome carries no leg key and that row is the package's only
+/// non-forward row — a legged outcome that matches no row appends
+/// instead, so no leg's count is taken back for another leg's
+/// outcome. A forward cap
 /// stop is appended as a `cap-stopped` row and counted apart, in
 /// `cap_stopped`. The submitter's per-forge skipped counts merge into
 /// the dispatch report's per-forge map, and a superseded skipped row's
@@ -176,12 +175,17 @@ fn fold_submitter_report(
             })
             .or_else(|| {
                 // No row for this leg: fall back to the row for
-                // the package only when it is the package's only
-                // non-forward row — with rows on two legs the
-                // fallback takes back the first leg's count for
-                // an outcome that belongs to another leg, so the
-                // outcome appends instead and both rows keep
-                // their counts.
+                // the package only when the outcome carries no
+                // leg key and that row is the package's only
+                // non-forward row — a legged outcome that matches
+                // no row belongs to its own leg, and superseding
+                // the package's only row would take back another
+                // leg's count for an outcome that is not its
+                // event, so the outcome appends instead and both
+                // rows keep their counts.
+                if !outcome.forge.is_empty() || !outcome.instance.is_empty() {
+                    return None;
+                }
                 let mut fallback = None;
                 for (idx, existing) in report.outcomes.iter().enumerate() {
                     if !existing.forward && existing.package == outcome.package {
@@ -7196,11 +7200,86 @@ mod gate_tests {
     }
 
     #[test]
-    fn fold_submitter_report_fallback_supersedes_the_packages_only_row() {
+    fn fold_submitter_report_legless_outcome_supersedes_the_packages_only_row() {
+        // One package with a single dispatcher row: a legless
+        // outcome still supersedes that row — it carries no leg
+        // key, so there is no other leg it could belong to.
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 1,
+            filed: 0,
+            planned: 0,
+            skipped: 1,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            held: 0,
+            cap_remaining: 10,
+            dispatch_by_forge: std::collections::BTreeMap::from([(
+                "obs/instance-a".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 1,
+                    skipped: 1,
+                },
+            )]),
+            outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
+                package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "instance-a".to_string(),
+                outcome: "skipped".to_string(),
+                reason: "cap stop".to_string(),
+                sr_id: None,
+                forward: false,
+            }],
+        };
+        let submitter = crate::submitter::SubmitterReport {
+            direct_filed: 1,
+            direct_planned: 0,
+            direct_skipped: 0,
+            direct_held: 0,
+            forwards_evaluated: 0,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            forwards_cap_stopped: 0,
+            forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::new(),
+            outcomes: vec![crate::submitter::SubmitterEntryOutcome {
+                package: "foo".to_string(),
+                forge: String::new(),
+                instance: String::new(),
+                outcome: "filed".to_string(),
+                reason: "1400001".to_string(),
+                sr_id: Some("1400001".to_string()),
+                forward: false,
+            }],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &submitter, 7);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.filed, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        let filed = &report.outcomes[0];
+        assert_eq!(filed.outcome, "filed");
+        assert_eq!(filed.sr_id.as_deref(), Some("1400001"));
+        // The leg's dispatched count stays: the entry was handed
+        // to the worker, only its skip was taken back.
+        let counts = report
+            .dispatch_by_forge
+            .get("obs/instance-a")
+            .expect("obs/instance-a counts");
+        assert_eq!(counts.skipped, 0);
+        assert_eq!(counts.dispatched, 1);
+    }
+
+    #[test]
+    fn fold_submitter_report_legged_outcome_with_one_row_appends() {
         // One package with a single dispatcher row: the
-        // submitter's filing for another leg still supersedes
-        // that row — it is the package's only row, so no other
-        // leg's count is at stake.
+        // submitter's filing for another leg must not supersede
+        // that row — the row is a real event on another leg, so
+        // the outcome appends and both rows keep their counts.
+        // A second same-package filing would otherwise take back
+        // the filed count and undercount two filings to one row.
         let mut report = crate::dispatcher::DispatchReport {
             dispatched: 1,
             filed: 0,
@@ -7253,20 +7332,74 @@ mod gate_tests {
             escalated: 0,
         };
         fold_submitter_report(&mut report, &submitter, 7);
-        assert_eq!(report.skipped, 0);
+        // The instance-a skip survives: its row and its count.
+        assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 1);
-        assert_eq!(report.outcomes.len(), 1);
-        let filed = &report.outcomes[0];
+        assert_eq!(report.outcomes.len(), 2);
+        let skipped = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.instance == "instance-a")
+            .expect("instance-a outcome");
+        assert_eq!(skipped.outcome, "skipped");
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .get("obs/instance-a")
+                .expect("obs/instance-a counts")
+                .skipped,
+            1
+        );
+        let filed = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.instance == "instance-b")
+            .expect("instance-b outcome");
         assert_eq!(filed.outcome, "filed");
-        assert_eq!(filed.instance, "instance-b");
-        // The leg's dispatched count stays: the entry was handed
-        // to the worker, only its skip was taken back.
-        let counts = report
-            .dispatch_by_forge
-            .get("obs/instance-a")
-            .expect("obs/instance-a counts");
-        assert_eq!(counts.skipped, 0);
-        assert_eq!(counts.dispatched, 1);
+        assert_eq!(filed.sr_id.as_deref(), Some("1400001"));
+        // A second same-package filing for a third leg appends
+        // too: two filings count as two, and the instance-a skip
+        // survives both folds instead of being taken back twice.
+        let second = crate::submitter::SubmitterReport {
+            direct_filed: 1,
+            direct_planned: 0,
+            direct_skipped: 0,
+            direct_held: 0,
+            forwards_evaluated: 0,
+            forwards_filed: 0,
+            forwards_planned: 0,
+            forwards_skipped: 0,
+            forwards_cap_stopped: 0,
+            forwards_held: 0,
+            skipped_by_forge: std::collections::BTreeMap::new(),
+            outcomes: vec![crate::submitter::SubmitterEntryOutcome {
+                package: "foo".to_string(),
+                forge: "obs".to_string(),
+                instance: "instance-c".to_string(),
+                outcome: "filed".to_string(),
+                reason: "1400002".to_string(),
+                sr_id: Some("1400002".to_string()),
+                forward: false,
+            }],
+            escalated: 0,
+        };
+        fold_submitter_report(&mut report, &second, 7);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.filed, 2);
+        assert_eq!(report.outcomes.len(), 3);
+        let skipped = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.instance == "instance-a")
+            .expect("instance-a outcome");
+        assert_eq!(skipped.outcome, "skipped");
+        let second_filed = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.instance == "instance-c")
+            .expect("instance-c outcome");
+        assert_eq!(second_filed.outcome, "filed");
+        assert_eq!(second_filed.sr_id.as_deref(), Some("1400002"));
     }
 
     #[test]
