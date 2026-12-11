@@ -2448,13 +2448,17 @@ fn file_forward(
             reviews.record_self_filed(
                 &candidate.instance,
                 &candidate.reference,
+                &filed.id,
                 now_unix(),
                 dry_run,
             );
             save_reviews(&mut reviews, dry_run)?;
             // A filed forward counts toward the daily SR cap like a
-            // direct filing: record it as a `filed` decision, since
-            // a forward has no queue entry to mark. The save
+            // direct filing: the count reads the durable mark
+            // `record_self_filed` just wrote on the review record
+            // (R-H1), so a flooded decision ledger cannot drain it
+            // out of the count. The `filed` decision below stays as
+            // the audit trail of what landed where. The save
             // propagates: a lost save loses the filed decision,
             // the `srs_filed_today` count, and the cooldown, so
             // the same forward would refile next cycle.
