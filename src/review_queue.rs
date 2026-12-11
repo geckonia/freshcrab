@@ -7401,11 +7401,12 @@ fn reconcile_on(
                     // The empty diff alone proves only that source
                     // equals target: a source branch reset to the
                     // target reads exactly the same with the fix
-                    // reverted, never merged. Bind the landing to
-                    // request state, as the stage pre-write path
-                    // re-reads it: only a request still open or
-                    // merged can carry the landing. Any other state
-                    // proves nothing, so the record stays parked.
+                    // reverted, never merged. The landing is the
+                    // one proof `follow_up_landed` decides — the
+                    // request still open or merged, with the
+                    // recorded binding — so a state or binding the
+                    // proof refuses stays parked here, the same
+                    // proof the canary leg and the arm guard use.
                     let fresh = match source.show(&reference) {
                         Ok(fresh) => fresh,
                         Err(e)
@@ -7427,36 +7428,19 @@ fn reconcile_on(
                             continue;
                         }
                     };
-                    if fresh.status != PullRequestStatus::Open
-                        && fresh.status != PullRequestStatus::Merged
-                    {
+                    let binding_matches = record
+                        .binding
+                        .as_ref()
+                        .is_some_and(|stored| binding_of(&fresh) == *stored);
+                    if !matches!(
+                        follow_up_landed(fresh.status, binding_matches, &signal),
+                        LandedProof::Landed
+                    ) {
                         eprintln!(
-                            "warning: cannot reconcile {} on {instance_alias}: request left the open lifecycle with an empty diff; staying parked",
-                            record.reference
-                        );
-                        report.inconclusive += 1;
-                        continue;
-                    }
-                    // Request state alone does not bind the landing
-                    // to this record: a source reset to the target
-                    // keeps the request open with an empty diff and
-                    // the fix reverted. The stored binding is the
-                    // exact revision the grace was seeded for — a
-                    // missing binding or a mismatch fails closed,
-                    // as the follow-up stage's own pre-write path
-                    // does, and the record stays parked.
-                    let Some(stored_binding) = &record.binding else {
-                        eprintln!(
-                            "warning: cannot reconcile {} on {instance_alias}: no binding recorded; staying parked",
-                            record.reference
-                        );
-                        report.inconclusive += 1;
-                        continue;
-                    };
-                    if binding_of(&fresh) != *stored_binding {
-                        eprintln!(
-                            "warning: cannot reconcile {} on {instance_alias}: binding changed since the grace was seeded; staying parked",
-                            record.reference
+                            "warning: cannot reconcile {} on {instance_alias}: no landing proof (status {}, binding matches: {}); staying parked",
+                            record.reference,
+                            fresh.status.as_str(),
+                            binding_matches
                         );
                         report.inconclusive += 1;
                         continue;
@@ -7504,21 +7488,14 @@ fn reconcile_on(
                     // Provably absent: the fix still waits in the
                     // source, so the intent clears and the record
                     // requeues for a fresh attempt — but only for
-                    // the binding the grace was seeded for. A head
+                    // the binding the grace was seeded for, on a
+                    // request still open or merged. The proof is
+                    // the one `follow_up_landed` decides: a head
                     // or base move since then means the diff above
-                    // belongs to new content: clearing the park
-                    // would drop the guard and the record would
-                    // stall in the stage's own binding skip, so a
-                    // missing binding or a mismatch leaves the
-                    // record parked instead.
-                    let Some(stored_binding) = &record.binding else {
-                        eprintln!(
-                            "warning: cannot reconcile {} on {instance_alias}: no binding recorded; staying parked",
-                            record.reference
-                        );
-                        report.inconclusive += 1;
-                        continue;
-                    };
+                    // belongs to new content, and a request that
+                    // left the lifecycle has no fresh attempt to
+                    // requeue for — either way the record stays
+                    // parked instead of clearing the guard.
                     let fresh = match source.show(&reference) {
                         Ok(fresh) => fresh,
                         Err(e)
@@ -7540,10 +7517,19 @@ fn reconcile_on(
                             continue;
                         }
                     };
-                    if binding_of(&fresh) != *stored_binding {
+                    let binding_matches = record
+                        .binding
+                        .as_ref()
+                        .is_some_and(|stored| binding_of(&fresh) == *stored);
+                    if !matches!(
+                        follow_up_landed(fresh.status, binding_matches, &signal),
+                        LandedProof::NotLanded
+                    ) {
                         eprintln!(
-                            "warning: cannot reconcile {} on {instance_alias}: binding changed since the grace was seeded; staying parked",
-                            record.reference
+                            "warning: cannot reconcile {} on {instance_alias}: no proof the fix is still present (status {}, binding matches: {}); staying parked",
+                            record.reference,
+                            fresh.status.as_str(),
+                            binding_matches
                         );
                         report.inconclusive += 1;
                         continue;
@@ -9520,9 +9506,13 @@ fn verify_canary(
 /// recorded: the lifecycle is over, so the binding and the
 /// pinned head are stale by definition once the request leaves
 /// Open, and the presence checks below still read. The
-/// follow-up leg re-proves landing from the diff instead, so a
-/// merged request whose diff still carries only the trivial fix
-/// stays paused as follow-up not landed. A request withdrawn or
+/// follow-up leg re-proves landing from the diff instead — the
+/// one proof `follow_up_landed` decides, shared with the
+/// reconcile pass and the arm's pre-write guard — so a merged
+/// request whose diff still carries only the trivial fix stays
+/// paused as follow-up not landed, and a merged request whose
+/// binding moved stays paused as inconclusive: the proof binds
+/// to the recorded binding. A request withdrawn or
 /// superseded verifies too: the write landed and the presence
 /// checks below still read. A declined request does not verify:
 /// the item was rejected, which is new review state since the
@@ -9651,23 +9641,26 @@ fn verify_canary_action(
             // landed: the canary action is built from that very
             // history, so asking it whether the action is
             // recorded can only ever answer yes. The independent
-            // check is the forge diff — the same landing proof
-            // the reconcile pass uses: on an open or merged
-            // request with the recorded binding, an empty,
-            // fully-inspected diff means the fix content reached
-            // the target. The fingerprint is the write-time
-            // content fingerprint: the write itself moves the
-            // request content, so a fingerprint recomputed from
-            // the record's current snapshot never matches the
-            // recorded action again. A diff that still carries
-            // only the trivial fix means the write did not land,
-            // or was reverted; any other non-empty diff proves
-            // neither landing nor absence, so the kind stays
-            // paused. A request that left the lifecycle as
-            // withdrawn or superseded cannot carry the proof —
+            // check is the forge diff — the one landing proof
+            // `follow_up_landed` decides, shared with the
+            // reconcile pass and the arm's pre-write guard: on an
+            // open or merged request with the recorded binding,
+            // an empty, fully-inspected diff means the fix
+            // content reached the target. The fingerprint is the
+            // write-time content fingerprint: the write itself
+            // moves the request content, so a fingerprint
+            // recomputed from the record's current snapshot never
+            // matches the recorded action again. A diff that
+            // still carries only the trivial fix means the write
+            // did not land, or was reverted; any other non-empty
+            // diff proves neither landing nor absence, so the
+            // kind stays paused. A request that left the lifecycle
+            // as withdrawn or superseded cannot carry the proof —
             // an empty diff there is equally a source reset to
             // the target, as the reconcile pass refuses it — so
-            // those rely on the history entry alone, and say so.
+            // those rely on the history entry alone, and say so:
+            // the lifecycle is over, so the kind must proceed
+            // rather than stall on a request that can never land.
             let Some(stored) = &record.signal_snapshot else {
                 return Some("snapshot missing".to_string());
             };
@@ -9692,24 +9685,28 @@ fn verify_canary_action(
             }
             if matches!(
                 fresh.status,
-                PullRequestStatus::Open | PullRequestStatus::Merged
+                PullRequestStatus::Withdrawn | PullRequestStatus::Superseded
             ) {
-                let text = match source.diff(&reference) {
-                    Ok(text) => text,
-                    Err(e) => return Some(format!("diff read failed: {e}")),
-                };
-                let signal = parse_diff(&text);
-                if !signal.files.is_empty() {
-                    if signal.trivial_only {
-                        return Some("follow-up not landed".to_string());
-                    }
-                    return Some("follow-up landing inconclusive".to_string());
-                }
-                if signal.truncated || signal.tarball_changed || signal.reason.is_some() {
-                    return Some("follow-up landing inconclusive".to_string());
-                }
+                // The lifecycle is over: the fix can never land,
+                // so the history entry is the only proof the kind
+                // needs to proceed. The reconcile pass still
+                // refuses to record a landing for these states —
+                // the two answers differ because the questions
+                // differ (may the kind proceed vs did the fix
+                // reach the target), and both are decided by the
+                // one landing proof below.
+                return None;
             }
-            None
+            let text = match source.diff(&reference) {
+                Ok(text) => text,
+                Err(e) => return Some(format!("diff read failed: {e}")),
+            };
+            let signal = parse_diff(&text);
+            match follow_up_landed(fresh.status, binding_of(&fresh) == *binding, &signal) {
+                LandedProof::Landed => None,
+                LandedProof::NotLanded => Some("follow-up not landed".to_string()),
+                LandedProof::Inconclusive => Some("follow-up landing inconclusive".to_string()),
+            }
         }
         ReviewActionKind::Accept => {
             // The accept is two writes: the comment on the server
@@ -10875,6 +10872,64 @@ fn binding_of(pr: &PullRequest) -> ReviewBinding {
         target_repository: pr.target.repository.clone(),
         target_commit: pr.target.commit.clone(),
     }
+}
+
+/// The one landing proof for a follow-up write, shared by the
+/// canary leg, the reconcile pass, and the arm's pre-write guard:
+/// whether the trivial fix the grace was seeded for reached the
+/// target. The three used to decide it three ways — the canary
+/// skipped the binding check once the request left Open, the
+/// reconcile pass required the binding even when merged, and the
+/// arm guard read only the diff shape — so one record could read
+/// "canary verified, kind unblocked" and "landing unproven,
+/// parked" at once. The table below is the single decision; the
+/// canary's withdrawn/superseded history-only verify is a
+/// separate, named rule (the lifecycle is over, so the kind must
+/// proceed), not a second landing proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LandedProof {
+    /// The fix content reached the target: the request is open
+    /// or merged, the recorded binding still matches, and the
+    /// diff is empty after a full inspection.
+    Landed,
+    /// The fix is provably still in the source: the request is
+    /// open or merged, the recorded binding still matches, and
+    /// the diff still carries only the trivial fix.
+    NotLanded,
+    /// Neither proof holds: the request left the open lifecycle,
+    /// the binding moved, the diff is non-trivial, or the diff
+    /// was not fully inspected.
+    Inconclusive,
+}
+
+/// Decide the follow-up landing proof once, from the request
+/// state, whether the recorded binding still matches, and the
+/// parsed diff. `trivial_only` already implies a fully-inspected,
+/// non-empty, changelog-only diff (see `parse_diff`), so the
+/// not-landed leg needs no separate inspection check; the empty
+/// leg does, because an empty file list proves nothing when the
+/// parse itself is incomplete.
+fn follow_up_landed(
+    status: PullRequestStatus,
+    binding_matches: bool,
+    diff: &DiffSignal,
+) -> LandedProof {
+    if !matches!(status, PullRequestStatus::Open | PullRequestStatus::Merged) {
+        return LandedProof::Inconclusive;
+    }
+    if !binding_matches {
+        return LandedProof::Inconclusive;
+    }
+    if diff.files.is_empty() {
+        if diff.truncated || diff.tarball_changed || diff.reason.is_some() {
+            return LandedProof::Inconclusive;
+        }
+        return LandedProof::Landed;
+    }
+    if diff.trivial_only {
+        return LandedProof::NotLanded;
+    }
+    LandedProof::Inconclusive
 }
 
 /// The outcome of a request-changes run across all instances.
@@ -13233,10 +13288,23 @@ pub fn follow_up_trivial_on(
                 continue;
             }
         };
-        if !fresh_diff.trivial_only
-            || fresh_diff.files.is_empty()
-            || !fresh_diff.files.iter().all(|f| f.ends_with(".changes"))
-        {
+        // The fresh diff must still carry only the trivial fix:
+        // the write is for the content the grace was seeded for,
+        // and a diff that moved past it is skipped, never written.
+        // The proof is the one `follow_up_landed` decides — the
+        // pre-write check above already proved the request open
+        // with the recorded binding, so the proof turns on the
+        // diff alone here. (`trivial_only` already implies a
+        // fully-inspected, non-empty, changelog-only diff, so the
+        // file checks the old guard spelled out are subsumed.)
+        if !matches!(
+            follow_up_landed(
+                fresh.status,
+                binding_of(&fresh) == *stored_binding,
+                &fresh_diff
+            ),
+            LandedProof::NotLanded
+        ) {
             eprintln!(
                 "warning: fresh diff for {} on {instance_alias} is no longer trivial-only; skipping",
                 record.reference
@@ -21636,6 +21704,69 @@ mod tests {
         let diff = parse_diff(&text);
         assert!(diff.truncated);
         assert!(!diff.trivial_only);
+    }
+
+    #[test]
+    fn follow_up_landed_decides_the_state_table_once() {
+        // The one landing proof: open/merged + matching binding
+        // + empty fully-inspected diff lands; the same with only
+        // the trivial fix still present does not land; anything
+        // else is inconclusive.
+        let empty = parse_diff("");
+        let trivial = parse_diff(CHANGES_ONLY_DIFF);
+        let bump = parse_diff(BUMP_DIFF);
+        let truncated = DiffSignal {
+            truncated: true,
+            reason: Some("diff truncated at the parse cap; uninspected tail".to_string()),
+            ..parse_diff("")
+        };
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Open, true, &empty),
+            LandedProof::Landed
+        );
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Merged, true, &empty),
+            LandedProof::Landed
+        );
+        // A merged request whose binding moved proves no landing:
+        // the canary used to verify here while reconcile parked.
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Merged, false, &empty),
+            LandedProof::Inconclusive
+        );
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Open, false, &empty),
+            LandedProof::Inconclusive
+        );
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Open, true, &trivial),
+            LandedProof::NotLanded
+        );
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Merged, true, &trivial),
+            LandedProof::NotLanded
+        );
+        // A request that left the lifecycle carries no proof
+        // either way — the canary's history-only verify for these
+        // states is a separate rule, not a landing proof.
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Withdrawn, true, &empty),
+            LandedProof::Inconclusive
+        );
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Superseded, true, &trivial),
+            LandedProof::Inconclusive
+        );
+        // A non-trivial diff, or an empty diff the parser did not
+        // fully inspect, proves neither landing nor absence.
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Open, true, &bump),
+            LandedProof::Inconclusive
+        );
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Open, true, &truncated),
+            LandedProof::Inconclusive
+        );
     }
 
     #[test]
