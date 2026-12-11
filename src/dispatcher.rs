@@ -402,14 +402,12 @@ impl<'a> Dispatcher<'a> {
     /// notifications so landed outcomes are not lost with the
     /// process. A failed save discards the pending notifications
     /// instead of flushing state that never landed (the
-    /// `record_outcome` save-failure pattern); the flush still
-    /// sends retries, which report state that already landed.
+    /// `Queue::save_and_flush_last`); the flush still sends
+    /// retries, which report state that already landed.
     fn flush_on_abort(&self, queue: &mut Queue) {
-        if let Err(e) = queue.save(self.dry_run) {
+        if let Err(e) = queue.save_and_flush_last(self.dry_run) {
             eprintln!("abort flush: cannot save queue: {e}; discarding pending notifications");
-            queue.notifier().discard_pending();
         }
-        queue.notifier().flush(self.dry_run);
     }
 
     /// Stamp the tokens remainder onto the handoff record, note the
@@ -615,16 +613,10 @@ impl<'a> Dispatcher<'a> {
             },
             self.dry_run,
         );
-        if let Err(e) = queue.save(self.dry_run) {
-            queue.notifier().discard_pending();
-            queue.notifier().flush(self.dry_run);
-            return Err(e);
-        }
-        // The save succeeded: send the notifications this outcome
-        // recorded, so they cannot be lost to a later entry's failed
-        // save (see the doc comment above).
-        queue.notifier().flush(self.dry_run);
-        Ok(())
+        // The last save on the entry's path: a failed save aborts
+        // the batch, so no later flush exists to send the retries
+        // (see `Queue::save_and_flush_last`).
+        queue.save_and_flush_last(self.dry_run)
     }
 
     /// Dispatch the pending queue entries. Returns the report. Each run
@@ -1890,25 +1882,11 @@ impl<'a> Dispatcher<'a> {
         // dry-run the records are not persisted (`record_decision`
         // is dry-run guarded).
         // Save the queue (a no-op in dry-run); a failed save is an
-        // error (see the doc comment above).
-        if let Err(e) = queue.save(self.dry_run) {
-            // The save failed: drop the notifications the run
-            // recorded, so the next stage's flush cannot send
-            // them for state that never landed (see the flush
-            // above: the pending set is shared across views of
-            // the store) — then flush the retries: they report
-            // state that already landed, and the dispatcher is
-            // the last stage, so no later flush exists to send
-            // them. The flush sends retries-only: the recorded
-            // events were just discarded.
-            queue.notifier().discard_pending();
-            queue.notifier().flush(self.dry_run);
-            return Err(e);
-        }
-        // The save succeeded: send the notifications the run
-        // recorded (see the flush above: a failed save means
-        // nothing was sent).
-        queue.notifier().flush(self.dry_run);
+        // error (see the doc comment above). The last save in the
+        // run: a failed save flushes the retries before returning,
+        // because no later flush exists to send them (see
+        // `Queue::save_and_flush_last`).
+        queue.save_and_flush_last(self.dry_run)?;
         Ok(report)
     }
 }
