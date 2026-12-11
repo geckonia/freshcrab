@@ -435,7 +435,7 @@ fn handle_connection(
                 respond(
                     stream,
                     &Response::service_unavailable(
-                        request.path.starts_with("/api/"),
+                        is_api_target(Some(&request.path)),
                         "no queue snapshot yet, try again after the first cycle",
                     ),
                 );
@@ -445,7 +445,7 @@ fn handle_connection(
                 respond(
                     stream,
                     &Response::service_unavailable(
-                        request.path.starts_with("/api/"),
+                        is_api_target(Some(&request.path)),
                         "no budget snapshot yet, try again after the first cycle",
                     ),
                 );
@@ -816,132 +816,109 @@ impl Response {
         }
     }
 
-    /// The error shape follows the path, like `not_found` and
-    /// `method_not_allowed`: `/api/*` errors are JSON, page errors
-    /// are text.
-    fn bad_request(json: bool) -> Self {
+    /// One error constructor. The error shape follows the path,
+    /// like `not_found` and `method_not_allowed`: `/api/*` errors
+    /// are JSON, page errors are HTML or text. `json` selects the
+    /// JSON body (application/json); otherwise `page_body` is the
+    /// page body, sent as text/html when it is HTML, text/plain
+    /// otherwise. Every named error delegates here, so the branch
+    /// and the page content-type contract live in one place.
+    fn error(
+        status: u16,
+        reason: &'static str,
+        json: bool,
+        json_body: &str,
+        page_body: &str,
+    ) -> Self {
+        let (content_type, body) = if json {
+            ("application/json", format!("{json_body}\n"))
+        } else if page_body.trim_start().starts_with("<!DOCTYPE html>") {
+            ("text/html; charset=utf-8", format!("{page_body}\n"))
+        } else {
+            ("text/plain; charset=utf-8", format!("{page_body}\n"))
+        };
         Self {
-            status: 400,
-            reason: "Bad Request",
-            content_type: if json {
-                "application/json"
-            } else {
-                "text/plain; charset=utf-8"
-            },
-            body: if json {
-                "{\"error\":\"bad request\"}\n".to_string()
-            } else {
-                "bad request\n".to_string()
-            },
+            status,
+            reason,
+            content_type,
+            body,
         }
+    }
+
+    fn bad_request(json: bool) -> Self {
+        Self::error(
+            400,
+            "Bad Request",
+            json,
+            "{\"error\":\"bad request\"}",
+            "bad request",
+        )
     }
 
     /// A 400 for a query matching more than one item: distinct
     /// from `bad_request`, so an ambiguous lookup is never
     /// confused with a malformed one.
     fn ambiguous_item(json: bool) -> Self {
-        Self {
-            status: 400,
-            reason: "Bad Request",
-            content_type: if json {
-                "application/json"
-            } else {
-                "text/plain; charset=utf-8"
-            },
-            body: if json {
-                "{\"error\":\"ambiguous item\"}\n".to_string()
-            } else {
-                "ambiguous item\n".to_string()
-            },
-        }
+        Self::error(
+            400,
+            "Bad Request",
+            json,
+            "{\"error\":\"ambiguous item\"}",
+            "ambiguous item",
+        )
     }
 
     fn not_found(json: bool) -> Self {
-        Self {
-            status: 404,
-            reason: "Not Found",
-            content_type: if json {
-                "application/json"
-            } else {
-                "text/html; charset=utf-8"
-            },
-            body: if json {
-                "{\"error\":\"no such item\"}\n".to_string()
-            } else {
-                "<!DOCTYPE html><html><body><h1>404 no such item</h1><p><a href=\"/\">back to the queue</a></p></body></html>\n".to_string()
-            },
-        }
+        Self::error(
+            404,
+            "Not Found",
+            json,
+            "{\"error\":\"no such item\"}",
+            "<!DOCTYPE html><html><body><h1>404 no such item</h1><p><a href=\"/\">back to the queue</a></p></body></html>",
+        )
     }
 
     /// A 404 for an unknown route: distinct from `not_found`, so
     /// a bad path is never confused with a valid lookup that
     /// missed ("no such route" vs "no such item").
     fn not_found_route(json: bool) -> Self {
-        Self {
-            status: 404,
-            reason: "Not Found",
-            content_type: if json {
-                "application/json"
-            } else {
-                "text/html; charset=utf-8"
-            },
-            body: if json {
-                "{\"error\":\"no such route\"}\n".to_string()
-            } else {
-                "<!DOCTYPE html><html><body><h1>404 no such route</h1><p><a href=\"/\">back to the queue</a></p></body></html>\n".to_string()
-            },
-        }
+        Self::error(
+            404,
+            "Not Found",
+            json,
+            "{\"error\":\"no such route\"}",
+            "<!DOCTYPE html><html><body><h1>404 no such route</h1><p><a href=\"/\">back to the queue</a></p></body></html>",
+        )
     }
 
     fn method_not_allowed(json: bool) -> Self {
-        Self {
-            status: 405,
-            reason: "Method Not Allowed",
-            content_type: if json {
-                "application/json"
-            } else {
-                "text/plain; charset=utf-8"
-            },
-            body: if json {
-                "{\"error\":\"method not allowed, use GET\"}\n".to_string()
-            } else {
-                "method not allowed, use GET\n".to_string()
-            },
-        }
+        Self::error(
+            405,
+            "Method Not Allowed",
+            json,
+            "{\"error\":\"method not allowed, use GET\"}",
+            "method not allowed, use GET",
+        )
     }
 
     fn payload_too_large(json: bool) -> Self {
-        Self {
-            status: 413,
-            reason: "Payload Too Large",
-            content_type: if json {
-                "application/json"
-            } else {
-                "text/plain; charset=utf-8"
-            },
-            body: if json {
-                "{\"error\":\"request too large\"}\n".to_string()
-            } else {
-                "request too large\n".to_string()
-            },
-        }
+        Self::error(
+            413,
+            "Payload Too Large",
+            json,
+            "{\"error\":\"request too large\"}",
+            "request too large",
+        )
     }
 
     fn service_unavailable(json: bool, message: &str) -> Self {
-        Self {
-            status: 503,
-            reason: "Service Unavailable",
-            content_type: if json {
-                "application/json"
-            } else {
-                "text/plain; charset=utf-8"
-            },
-            body: if json {
-                format!("{{\"error\":\"{message}\"}}\n")
-            } else {
-                format!("{message}\n")
-            },
-        }
+        Self::error(
+            503,
+            "Service Unavailable",
+            json,
+            &format!("{{\"error\":\"{message}\"}}"),
+            message,
+        )
     }
 
     fn render(&self) -> String {
@@ -981,7 +958,7 @@ fn route(
     config: &Config,
     scan_cache: &mut ScanCache,
 ) -> Response {
-    let json = request.path.starts_with("/api/");
+    let json = is_api_target(Some(&request.path));
     // The path is matched before the method: POST to an unknown
     // path is a 404 (there is no such route), not a 405.
     if !matches!(
@@ -4622,6 +4599,43 @@ mod tests {
         assert!(rendered.contains("Content-Length: 10\r\n"));
         assert!(rendered.contains("Connection: close\r\n"));
         assert!(rendered.ends_with("\r\n\r\n<h1>x</h1>"));
+    }
+
+    #[test]
+    fn error_constructors_agree_on_the_content_type_contract() {
+        // JSON errors are application/json; page errors are
+        // text/html for the HTML 404s, text/plain otherwise.
+        for (json, expected) in [
+            (true, "application/json"),
+            (false, "text/plain; charset=utf-8"),
+        ] {
+            assert_eq!(Response::bad_request(json).content_type, expected);
+            assert_eq!(Response::ambiguous_item(json).content_type, expected);
+            assert_eq!(Response::method_not_allowed(json).content_type, expected);
+            assert_eq!(Response::payload_too_large(json).content_type, expected);
+            assert_eq!(
+                Response::service_unavailable(json, "down").content_type,
+                expected
+            );
+        }
+        assert_eq!(Response::not_found(true).content_type, "application/json");
+        assert_eq!(
+            Response::not_found(false).content_type,
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            Response::not_found_route(true).content_type,
+            "application/json"
+        );
+        assert_eq!(
+            Response::not_found_route(false).content_type,
+            "text/html; charset=utf-8"
+        );
+        // The bodies agree too: JSON carries the error key, the
+        // page carries the plain message.
+        assert!(Response::bad_request(true).body.contains("\"error\""));
+        assert_eq!(Response::bad_request(false).body, "bad request\n");
+        assert!(Response::not_found(false).body.contains("404 no such item"));
     }
 
     #[test]
