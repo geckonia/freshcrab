@@ -2065,7 +2065,7 @@ impl<'a> ReviewQueue<'a> {
     /// the store's save, on the written copy only.
     pub fn save(&mut self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
         *self.store.reviews_mut() = self.records.clone();
-        self.store.save(dry_run).map_err(|e| ReviewQueueError(e.0))
+        self.store.save(dry_run).map_err(ReviewQueueError::from)
     }
 
     /// Clear the cooldown-expiry marker on the given records, in
@@ -8487,7 +8487,7 @@ pub fn route_hotfix_fix_work(
     // in report-only mode there is no dispatcher, so they would
     // be lost and re-routed next run.
     if report.routed > 0 {
-        queue.save(dry_run).map_err(|e| ReviewQueueError(e.0))?;
+        queue.save(dry_run).map_err(ReviewQueueError::from)?;
     }
     Ok(report)
 }
