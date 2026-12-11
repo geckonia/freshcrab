@@ -2970,7 +2970,9 @@ fn record_has_activity_on_day(record: &ReviewRecord, activity: &str, day: u64) -
 /// Whether a record carries the named activity in [from, to)
 /// (leaf 6). Activities are the per-day table's columns:
 /// `reviewed` is any decided-outcome event (a posted action or
-/// a human decision); `req-changes` a posted request-changes;
+/// a human decision — the decision plus its timestamp, like the
+/// stats, never a bare timestamp); `req-changes` a posted
+/// request-changes;
 /// `human` a human decision (the decision plus its timestamp —
 /// a bare timestamp with no decision is not one, like the
 /// stats); `forwards` a decided forward on a self-filed record;
@@ -2983,7 +2985,8 @@ fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: 
                 .action_history
                 .iter()
                 .any(|a| a.at.parse::<u64>().is_ok_and(in_range))
-                || ts_secs(record.human_decision_at.as_deref()).is_some_and(in_range)
+                || (record.human_decision.is_some()
+                    && ts_secs(record.human_decision_at.as_deref()).is_some_and(in_range))
         }
         "req-changes" => record
             .action_history
@@ -3469,6 +3472,24 @@ fn render_activity_graph(per_day: &[DayActivity]) -> String {
     out
 }
 
+/// The From/To values the form and the JSON link carry (leaf 6,
+/// issue #465): normally the resolved range the stats cover, but
+/// an empty range resolves to (from, from) with days 0, which
+/// re-resolves as a 1-day range — so an empty range carries the
+/// original custom query instead, which re-resolves to the same
+/// empty range. A side the query never named stays absent, so a
+/// lone `from` or `to` round-trips too.
+fn activity_link_range(
+    query: &ActivityQuery,
+    stats: &ActivityStats,
+) -> (Option<String>, Option<String>) {
+    if stats.days == 0 && (query.from.is_some() || query.to.is_some()) {
+        (query.from.map(day_key), query.to.map(day_key))
+    } else {
+        (Some(stats.from.clone()), Some(stats.to.clone()))
+    }
+}
+
 /// The activity page (leaf 6): the headline percentages, the
 /// reason breakdowns, the supporting counts, the per-day table
 /// with links to the list view filtered to that day, and the
@@ -3501,14 +3522,15 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
         STORE_READ_NOTE
     ));
     out.push_str("<p>[<a href=\"/activity?range=7\">7d</a>] [<a href=\"/activity?range=30\">30d</a>] [<a href=\"/activity?range=90\">90d</a>]</p>\n");
+    let (link_from, link_to) = activity_link_range(query, &stats);
     out.push_str("<form method=\"get\" action=\"/activity\">\n");
     out.push_str(&format!(
         "<label>From <input type=\"date\" name=\"from\" value=\"{}\"></label>\n",
-        escape_html(&stats.from)
+        escape_html(link_from.as_deref().unwrap_or(""))
     ));
     out.push_str(&format!(
         "<label>To <input type=\"date\" name=\"to\" value=\"{}\"></label>\n",
-        escape_html(&stats.to)
+        escape_html(link_to.as_deref().unwrap_or(""))
     ));
     out.push_str("<button type=\"submit\">Show</button>\n</form>\n");
     out.push_str(&format!(
@@ -3580,9 +3602,16 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
     out.push_str(&render_activity_graph(&stats.per_day));
     out.push_str("<p><span style=\"display:inline-block;width:12px;height:3px;background:#2a7\"></span> % accepted &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#c00\"></span> % rejected by us &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#e80\"></span> % rejected to us</p>\n");
     out.push_str("<p class=\"store-read\">Terminal reviews older than 90 days are pruned; counts cover recorded forward declines only.</p>\n");
+    let json_query = match (&link_from, &link_to) {
+        (Some(from), Some(to)) => format!("from={from}&to={to}"),
+        (Some(from), None) => format!("from={from}"),
+        (None, Some(to)) => format!("to={to}"),
+        // Unreachable: the helper always yields at least one
+        // side (the resolved range when the query named none).
+        (None, None) => format!("from={}&to={}", stats.from, stats.to),
+    };
     out.push_str(&format!(
-        "<p><a href=\"/\">back to the queue</a> &middot; <a href=\"/api/activity?from={}&to={}\">JSON</a></p>\n",
-        stats.from, stats.to
+        "<p><a href=\"/\">back to the queue</a> &middot; <a href=\"/api/activity?{json_query}\">JSON</a></p>\n",
     ));
     out.push_str("</body>\n</html>\n");
     out
@@ -6339,6 +6368,44 @@ mod tests {
     }
 
     #[test]
+    fn activity_reviewed_requires_a_decision_not_just_a_timestamp() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        // A bare timestamp is not a decided outcome: the
+        // ?activity=reviewed list must not show it, like the stats.
+        let mut bare = test_record("obs:209", "default");
+        bare.human_decision_at = Some((day0 + 3600).to_string());
+        assert!(!record_has_activity(&bare, "reviewed"));
+        assert!(!record_has_activity_on_day(&bare, "reviewed", day0));
+        let mut decided = test_record("obs:210", "default");
+        decided.human_decision = Some("approved".to_string());
+        decided.human_decision_at = Some((day0 + 3600).to_string());
+        assert!(record_has_activity(&decided, "reviewed"));
+        assert!(record_has_activity_on_day(&decided, "reviewed", day0));
+        // List vs totals: the reviewed list over the day matches
+        // the stats over the same day exactly.
+        let snapshot = QueueSnapshot {
+            entries: vec![],
+            reviews: vec![bare, decided],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: now,
+        };
+        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
+        assert_eq!(stats.reviewed, 1);
+        assert_eq!(stats.reviewed_records, 1);
+        assert_eq!(
+            snapshot
+                .reviews
+                .iter()
+                .filter(|r| record_has_activity_on_day(r, "reviewed", day0))
+                .count(),
+            stats.reviewed_records as usize
+        );
+    }
+
+    #[test]
     fn activity_stats_srs_filed_requires_sr_id_and_counts_forwards_once() {
         let now = 1_800_000_000;
         let day0 = day_start(now);
@@ -6431,6 +6498,55 @@ mod tests {
         assert!(stats.per_day.is_empty());
         assert_eq!(stats.reviewed, 0);
         assert_eq!(stats.from, stats.to);
+    }
+
+    #[test]
+    fn activity_empty_range_link_and_form_round_trip() {
+        let now = 1_800_000_000;
+        let snapshot = canned_activity_snapshot(now);
+        // Entirely before retention: the page shows 0 days, and
+        // the JSON link and the From/To form carry the original
+        // custom query — not the resolved (from, from), which
+        // would re-resolve as a 1-day range.
+        let query = ActivityQuery {
+            from: parse_day("2020-01-01"),
+            to: parse_day("2020-01-31"),
+            ..Default::default()
+        };
+        let html = render_activity(&snapshot, &query, now);
+        assert!(html.contains("0 days"));
+        assert!(html.contains("name=\"from\" value=\"2020-01-01\""));
+        assert!(html.contains("name=\"to\" value=\"2020-01-31\""));
+        assert!(html.contains("/api/activity?from=2020-01-01&to=2020-01-31"));
+        // Following the JSON link re-resolves to the same empty range.
+        let href = html
+            .split("/api/activity?")
+            .nth(1)
+            .expect("JSON link")
+            .split('"')
+            .next()
+            .expect("link end");
+        let params: Vec<(String, String)> = href
+            .split('&')
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                Some((k.to_string(), v.to_string()))
+            })
+            .collect();
+        let relinked = ActivityQuery::from_query(&params);
+        let (from, to) = resolve_activity_range(&relinked, now);
+        assert_eq!(from, to);
+        assert_eq!(activity_stats(&snapshot, from, to, now).days, 0);
+        // A lone `from` in the future round-trips the same way:
+        // the form leaves To blank and the link carries `from` only.
+        let query = ActivityQuery {
+            from: parse_day("2028-01-01"),
+            ..Default::default()
+        };
+        let html = render_activity(&snapshot, &query, now);
+        assert!(html.contains("name=\"from\" value=\"2028-01-01\""));
+        assert!(html.contains("name=\"to\" value=\"\""));
+        assert!(html.contains("/api/activity?from=2028-01-01\""));
     }
 
     #[test]
