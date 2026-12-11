@@ -195,11 +195,16 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
     let mut cached: Option<Arc<QueueSnapshot>> = None;
     let mut config = initial;
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else {
-            // A persistent accept failure (e.g. EMFILE) must not
-            // busy-loop the thread: back off briefly and retry.
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                // A persistent accept failure (e.g. EMFILE) must not
+                // busy-loop the thread: log the cause, back off
+                // briefly, and retry.
+                eprintln!("freshcrab-ui: accept failed ({e}), backing off");
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
@@ -232,10 +237,9 @@ fn handle_connection(
                 );
                 return;
             };
-            if let Ok(reloaded) = load_config(&state.config_path) {
-                *config = reloaded;
-            } else {
-                eprintln!("freshcrab-ui: config reload failed, keeping last good");
+            match load_config(&state.config_path) {
+                Ok(reloaded) => *config = reloaded,
+                Err(e) => eprintln!("freshcrab-ui: config reload failed ({e}), keeping last good"),
             }
             route(&request, &snapshot, config)
         }
