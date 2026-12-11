@@ -204,12 +204,13 @@
 //! (`maintainers(project, package)`, the union of the OBS
 //! `_meta` and git `_maintainership.json` indexes) and of the
 //! target project (`project_maintainers(project)`) — the
-//! package tier (7 days) when the package list holds a name
-//! the project list does not; the project tier (3 days) when
-//! every package name is also a project name and the project
-//! list is non-empty; the factory tier (1 day) when both lists
-//! are empty; a failed maintainer read fails closed and the
-//! item is skipped. On Gitea the tier cannot be resolved through
+//! package tier (7 days) when the expanded package logins hold
+//! a login the expanded project logins do not; the project tier
+//! (3 days) when every expanded package login is also an
+//! expanded project login and the expanded project logins are
+//! non-empty; the factory tier (1 day) when both expanded
+//! login lists are empty; a failed maintainer read fails closed
+//! and the item is skipped. On Gitea the tier cannot be resolved through
 //! the existing reads at all, so the record is escalated for a
 //! human instead of acted on. The pull request is re-read right
 //! before acting and must be Open with the exact recorded
@@ -11485,11 +11486,12 @@ pub fn request_changes_on(
 /// tier resolved from the authority indexes
 /// (`maintainers(project, package)` and
 /// `project_maintainers(project)`), the deadline `now` plus
-/// the tier's days. The tier is a read, not a guess: a
-/// package-maintainer name missing from the project list is
-/// the package tier (7 days); every package name also a
-/// project name, with a non-empty project list, is the project
-/// tier (3 days); empty lists are the factory tier (1 day); a
+/// the tier's days. The tier is a read, not a guess: an
+/// expanded package login missing from the expanded project
+/// logins is the package tier (7 days); every expanded package
+/// login also an expanded project login, with non-empty
+/// expanded project logins, is the project tier (3 days);
+/// empty expanded login lists are the factory tier (1 day); a
 /// failed maintainer read fails closed and the item is skipped,
 /// retried next run.
 /// On Gitea the tier
@@ -11925,11 +11927,13 @@ fn select_fresh_approval<'a>(
 /// stale verdict, never a stale comment. The grace tier is
 /// resolved from the authority indexes
 /// (`maintainers(project, package)` and
-/// `project_maintainers(project)`): a package-maintainer name
-/// missing from the project list is the package tier (7 days),
-/// every package name also a project name is the project tier
-/// (3 days), and empty lists are the factory tier (1 day); a
-/// failed maintainer read fails closed and the item is skipped.
+/// `project_maintainers(project)`): an expanded package login
+/// missing from the expanded project logins is the package tier
+/// (7 days), every expanded package login also an expanded
+/// project login with non-empty expanded project logins is the
+/// project tier (3 days), and empty expanded login lists are
+/// the factory tier (1 day); a failed maintainer read fails
+/// closed and the item is skipped.
 /// On Gitea the tier cannot be
 /// resolved through the existing reads at all, so the record is
 /// escalated for a human instead of acted on. A re-run acts only
