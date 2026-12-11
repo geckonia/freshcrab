@@ -591,6 +591,7 @@ pub fn run_status_on_with_search_deadline(
         }
     }
     out.push_str(&held_filings_section(&data, packages));
+    out.push_str(&held_forwards_section(&data, packages));
     out.push_str(&escalated_section(&data, packages));
     out.push_str(&in_progress_section(&data, packages));
     out.push_str(&parked_section(&data));
@@ -662,6 +663,29 @@ pub(crate) fn held_filings(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &Pending
         .filter(|entry| entry.testing)
         .filter_map(|entry| entry.pending_filing.as_ref().map(|filing| (entry, filing)))
         .collect()
+}
+
+/// The testing-held forwards: review records whose forward the
+/// submitter held in a testing run (R-H2). The store-read
+/// predicate, shared by the status view and the web UI dashboard
+/// like `held_filings`: both render the same sections from the
+/// same data, so the filtering lives once, here.
+pub(crate) fn held_forwards(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
+    reviews
+        .iter()
+        .filter(|record| record.testing_held)
+        .collect()
+}
+
+/// The devel package a held forward files under, from the
+/// record's binding target repository (`devel-project/package`).
+/// None when the record carries no binding or the repository
+/// names no package: the row still renders, without a package.
+fn held_forward_package(record: &ReviewRecord) -> Option<&str> {
+    record
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.target_repository.split('/').nth(1))
 }
 
 /// The entries the daemon parked for human triage.
@@ -761,6 +785,74 @@ fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> Strin
         out.push_str(&format!("{}\n", held_row(entry, filing)));
     }
     out
+}
+
+/// The held-forwards section: testing-held forwards the submitter
+/// held for human review, read from the queue store (never the
+/// forges). A held forward is a record whose `testing_held` mark
+/// is set; a filed forward clears the mark and leaves the section
+/// with it. The section renders whenever the store reads, with its
+/// count, so an empty store reads as "none held" instead of a
+/// missing section. `--packages` scopes the rows to those packages
+/// by devel package name (see `held_forward_package`).
+fn held_forwards_section(data: &StatusData, packages: Option<&[String]>) -> String {
+    let mut out = String::new();
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("held forwards");
+    };
+    let held: Vec<&ReviewRecord> = held_forwards(queue.reviews())
+        .into_iter()
+        .filter(|record| {
+            packages.is_none_or(|packages| {
+                held_forward_package(record)
+                    .is_some_and(|package| packages.iter().any(|p| p == package))
+            })
+        })
+        .collect();
+    if held.is_empty() {
+        out.push_str(&format!(
+            "== held forwards (store-read from {}): none held\n",
+            strip_newlines(&data.queue_path)
+        ));
+        return out;
+    }
+    out.push_str(&format!(
+        "== held forwards (store-read from {}): {} held\n",
+        strip_newlines(&data.queue_path),
+        held.len()
+    ));
+    for record in held {
+        out.push_str(&format!("{}\n", held_forward_row(record)));
+    }
+    out
+}
+
+/// One held forward, one line: devel package, reference, the
+/// fingerprint for the testing review (the handle for `freshcrab
+/// decide --fingerprint`), and whether the exact forward is
+/// approved. Store-controlled fields render stripped, like the
+/// held-filings rows: a newline in a project name would forge
+/// rows in the operator view. A held forward with no fingerprint
+/// carries no snapshot to decide on, so the fingerprint reads as
+/// a dash and the state stays awaiting review.
+fn held_forward_row(record: &ReviewRecord) -> String {
+    let package = held_forward_package(record).unwrap_or("—");
+    let fingerprint = record
+        .testing_review_fingerprint()
+        .map(|fingerprint| strip_newlines(&fingerprint))
+        .unwrap_or_else(|| "—".to_string());
+    let state = if record.testing_review_approved() {
+        "approved"
+    } else {
+        "awaiting review"
+    };
+    format!(
+        "{} forward {} fingerprint {} {}",
+        strip_newlines(package),
+        strip_newlines(&record.reference),
+        fingerprint,
+        state
+    )
 }
 
 /// The review-action caps section: today's per-kind usage
@@ -1655,16 +1747,17 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Twelve lines: the live header, its credential-source
+        // Thirteen lines: the live header, its credential-source
         // row (unknown: the missing store names no source), the
-        // held-filings, escalated-entries, in-progress, parked,
-        // and orphaned sections (all store-read sections render
-        // even for a missing store), the caps usage line, the
-        // last-cycle dispatch line, the budget warning line (no
-        // ledger beside the missing store), and the config warning
-        // twice — once for the default caps, once for the default
-        // budget (no config file, so both sections warn).
-        assert_eq!(view.lines().count(), 12, "view was: {view}");
+        // held-filings, held-forwards, escalated-entries,
+        // in-progress, parked, and orphaned sections (all
+        // store-read sections render even for a missing store),
+        // the caps usage line, the last-cycle dispatch line, the
+        // budget warning line (no ledger beside the missing
+        // store), and the config warning twice — once for the
+        // default caps, once for the default budget (no config
+        // file, so both sections warn).
+        assert_eq!(view.lines().count(), 13, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -3439,6 +3532,70 @@ mod tests {
         );
         assert!(!view.contains("bar submit"), "view was: {view}");
         assert!(!view.contains("baz"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_forwards_section_lists_a_testing_held_forward() {
+        // R-H2: a testing-held forward renders in its own section
+        // with the decide fingerprint; an unheld record never
+        // appears there.
+        let path = missing_queue_path();
+        let mut store = Queue::open(&path).unwrap();
+        let mut records = ReviewQueue::new(&mut store);
+        let mut held = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(crate::review_queue::ReviewBinding {
+                source_repository: "home:alice:branches:devel:languages:python".to_string(),
+                source_commit: Some("abc".to_string()),
+                target_repository: "devel:languages:python/foo".to_string(),
+                target_commit: Some("def".to_string()),
+            }),
+        );
+        held.signal_snapshot = Some(
+            serde_json::to_value(crate::review_queue::SignalSnapshot::unknown(vec![]))
+                .expect("snapshot serializes"),
+        );
+        held.ruleset_version = Some("1".to_string());
+        records.upsert(held);
+        records.upsert(ReviewRecord::new(
+            "obs:124", "default", "obs", "bump bar", "someone", None,
+        ));
+        records.record_testing_held("default", "obs:123", &live());
+        records.save(&live()).unwrap();
+        let fingerprint = records
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        drop(records);
+        drop(store);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "== held forwards (store-read from {path}): 1 held"
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "foo forward obs:123 fingerprint {fingerprint} awaiting review"
+            )),
+            "view was: {view}"
+        );
+        assert!(!view.contains("obs:124"), "view was: {view}");
         let _ = std::fs::remove_file(&path);
     }
 

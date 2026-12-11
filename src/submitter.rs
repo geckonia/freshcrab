@@ -51,7 +51,7 @@ use crate::obs_gateway::ObsGateway;
 use crate::queue::{
     now_iso, now_unix, DecisionRecord, PendingFiling, Queue, QueueEntry, VerdictProof,
 };
-use crate::review_queue::{classification_fingerprint, ReviewQueue, ReviewRecord, SignalSnapshot};
+use crate::review_queue::{ReviewQueue, ReviewRecord};
 use crate::sources::ForgeKind;
 use crate::version::is_newer;
 use crate::worker::{OcrVerdict, MAINTENANCE_PROJECT};
@@ -1472,29 +1472,6 @@ enum ForwardOutcome {
     AuthFailed,
 }
 
-/// The current classification fingerprint of a record: the
-/// fingerprint `classify_records` would compute over the stored
-/// snapshot and the stored ruleset version (this run's discovery
-/// snapshot — discovery runs before the submitter in the same
-/// cycle). Empty when the record carries no stored snapshot (or an
-/// unparsable one): a proof never binds to an empty fingerprint,
-/// so the forward waits instead of filing on an unproven approval.
-/// It doubles as the escalation fingerprint: the snapshot the
-/// escalation was raised on.
-fn current_fingerprint(record: &ReviewRecord) -> String {
-    match &record.signal_snapshot {
-        Some(stored) => match serde_json::from_value::<SignalSnapshot>(stored.clone()) {
-            Ok(snapshot) => classification_fingerprint(
-                record.ruleset_version.as_deref().unwrap_or(""),
-                &snapshot,
-                &record.binding,
-            ),
-            Err(_) => String::new(),
-        },
-        None => String::new(),
-    }
-}
-
 /// True when the record's waits let its forward be evaluated now:
 /// no wait, or a parseable wait already past. A self-filed record
 /// cools down for a day before its forward is evaluated again, and a
@@ -1551,7 +1528,7 @@ fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCan
                 package: devel_package.to_string(),
                 devel_project: devel_project.to_string(),
                 binding_head: binding.source_commit.clone(),
-                fingerprint: current_fingerprint(record),
+                fingerprint: record.forward_fingerprint(),
                 hold: record.hold,
                 approver: record.approval_approver.clone(),
                 review_id: record.approval_review_id.clone(),
@@ -1701,12 +1678,21 @@ fn run_forward_evaluations(
     let now = now_unix();
     let candidates = forward_candidates(queue, instance, now);
     // Testing mode holds the forwards too: a testing run files
-    // nothing, and a forward is a filing. The records stay DUE for
-    // the next cycle — evaluation itself waits with them, so each
-    // held candidate is counted and recorded per record instead of
-    // vanishing into a silent return. Dry-run plans, never holds:
-    // in dry-run nothing files, so the hold has nothing to withhold.
+    // nothing, and a forward is a filing. The hold is recorded
+    // on the record (R-H2) — sticky across runs, so a later live
+    // run skips the held forward until a human approves the exact
+    // forward or it is filed. Each held candidate is counted and
+    // reported per record instead of vanishing into a silent
+    // return. Dry-run plans, never holds: in dry-run nothing
+    // files, so the hold has nothing to withhold.
     if dry_run.live() && testing {
+        {
+            let mut reviews = ReviewQueue::new(queue);
+            for candidate in &candidates {
+                reviews.record_testing_held(&candidate.instance, &candidate.reference, dry_run);
+            }
+            save_reviews(&mut reviews, dry_run)?;
+        }
         for candidate in &candidates {
             report.forwards_held += 1;
             report.outcomes.push(SubmitterEntryOutcome {
@@ -1726,6 +1712,31 @@ fn run_forward_evaluations(
         return Ok(());
     }
     for candidate in candidates {
+        // A testing-held forward stays held on a later live run
+        // until a human approves the exact forward (R-H2): the
+        // hold is sticky, and a live run must not file it
+        // unreviewed. An approved hold releases for this run;
+        // filing clears the mark (see `record_self_filed`).
+        let held = queue
+            .reviews()
+            .iter()
+            .find(|record| {
+                record.instance == candidate.instance && record.reference == candidate.reference
+            })
+            .is_some_and(|record| record.testing_held && !record.testing_review_approved());
+        if held {
+            report.forwards_held += 1;
+            report.outcomes.push(SubmitterEntryOutcome {
+                package: candidate.package.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: candidate.instance.clone(),
+                outcome: "held".to_string(),
+                reason: "testing mode: forward held for human review".to_string(),
+                sr_id: None,
+                forward: true,
+            });
+            continue;
+        }
         report.forwards_evaluated += 1;
         match evaluate_forward_for_record(
             queue,

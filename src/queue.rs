@@ -3571,13 +3571,15 @@ impl Queue {
     /// from escalated, false when a testing-review decision was
     /// recorded on an already-pending entry.
     ///
-    /// Errors when there is no entry, when the entry is a Hotfix
-    /// entry, when a testing-held entry's fingerprint does not match
-    /// its testing review, when a non-testing entry is not
-    /// escalated, or when the fingerprint does not match the stored
-    /// handoff. Those checks run before the dry-run gate, so a
-    /// dry-run decision errors the same way; a valid decision in
-    /// dry-run logs the would-do and changes nothing.
+    /// Errors when there is no entry and no held forward
+    /// answers the fingerprint, when the entry is a Hotfix entry,
+    /// when a testing-held entry's fingerprint does not match its
+    /// testing review, when a non-testing entry is not escalated
+    /// and no held forward answers it, or when the fingerprint
+    /// does not match the stored handoff. Those checks run before
+    /// the dry-run gate, so a dry-run decision errors the same
+    /// way; a valid decision in dry-run logs the would-do and
+    /// changes nothing.
     pub fn record_handoff_decision(
         &mut self,
         package: &str,
@@ -3588,11 +3590,17 @@ impl Queue {
         // run before the dry-run gate, so a dry-run decision for a
         // missing, Hotfix, or mismatched entry errors like the live
         // path instead of reporting a would-do.
-        let at = self
-            .entries
-            .iter()
-            .position(|e| e.package == package)
-            .ok_or_else(|| QueueError(format!("no queue entry for package {package:?}")))?;
+        let Some(at) = self.entries.iter().position(|e| e.package == package) else {
+            // No entry: the decision may answer a held forward on
+            // a review record (R-H2) — a forward has no queue
+            // entry to decide on.
+            if let Some(changed) = self.try_record_forward_testing_decision(&decision, dry_run)? {
+                return Ok(changed);
+            }
+            return Err(QueueError(format!(
+                "no queue entry for package {package:?}"
+            )));
+        };
         if self.entries[at].kind == UpdateKind::Hotfix {
             return Err(QueueError(format!(
                 "cannot record handoff decision for {package}: Hotfix entries take no handoff decision; the fix work re-routes on new content"
@@ -3656,35 +3664,76 @@ impl Queue {
             }
             return Ok(false);
         }
-        if self.entries[at].status != "escalated" {
-            return Err(QueueError(format!(
-                "cannot record handoff decision for {package}: entry is {}, not escalated",
-                self.entries[at].status
-            )));
-        }
-        if let Some(handoff) = &self.entries[at].handoff {
-            // The decision fingerprint is capped at
-            // `HANDOFF_TEXT_CAP` at construction, while the stored
-            // fingerprint is step + unknown with each side capped
-            // — up to twice the cap. Compare the capped stored
-            // fingerprint, so a decision still answers an unknown
-            // past 2000 chars.
-            if truncate_handoff_text(&handoff.fingerprint) != decision.fingerprint {
-                return Err(QueueError(format!(
+        if self.entries[at].status == "escalated" {
+            if let Some(handoff) = &self.entries[at].handoff {
+                // The decision fingerprint is capped at
+                // `HANDOFF_TEXT_CAP` at construction, while the stored
+                // fingerprint is step + unknown with each side capped
+                // — up to twice the cap. Compare the capped stored
+                // fingerprint, so a decision still answers an unknown
+                // past 2000 chars.
+                if truncate_handoff_text(&handoff.fingerprint) != decision.fingerprint {
+                    return Err(QueueError(format!(
                     "handoff decision fingerprint {:?} does not match the escalated unknown {:?}",
                     decision.fingerprint, handoff.fingerprint
                 )));
+                }
             }
-        }
-        if !Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run) {
+            if !Self::record_handoff_tail(&mut self.entries[at], package, decision, dry_run) {
+                return Ok(true);
+            }
+            let entry = &mut self.entries[at];
+            entry.status = "pending".to_string();
+            entry.escalation_reason = None;
+            entry.escalated_at = None;
+            entry.lock = None;
             return Ok(true);
         }
-        let entry = &mut self.entries[at];
-        entry.status = "pending".to_string();
-        entry.escalation_reason = None;
-        entry.escalated_at = None;
-        entry.lock = None;
-        Ok(true)
+        // The entry is in no decidable state: the decision may
+        // answer a held forward on a review record (R-H2).
+        if let Some(changed) = self.try_record_forward_testing_decision(&decision, dry_run)? {
+            return Ok(changed);
+        }
+        Err(QueueError(format!(
+            "cannot record handoff decision for {package}: entry is {}, not escalated",
+            self.entries[at].status
+        )))
+    }
+
+    /// Record a human decision answering a testing-held forward
+    /// (R-H2): scan the review records for a held forward whose
+    /// testing-review fingerprint is the decision's, and record
+    /// the decision on it. Returns `Some(false)` when a decision
+    /// was recorded — no unpark, no status change, the forward
+    /// stays held until the submitter files it or the record
+    /// changes — and `None` when no held forward answers the
+    /// fingerprint, so the caller errors as if there were nothing
+    /// to decide on. The lookup runs before the dry-run gate, so a
+    /// dry-run decision for a missing forward errors like the live
+    /// path. The tail mirrors `record_handoff_tail` (allow-check,
+    /// assignment, stamp) for the record type: one tail per target
+    /// type, the same three steps.
+    fn try_record_forward_testing_decision(
+        &mut self,
+        decision: &HandoffDecision,
+        dry_run: &DryRun,
+    ) -> Result<Option<bool>, QueueError> {
+        let Some(i) = self.reviews.iter().position(|record| {
+            record
+                .testing_review_fingerprint()
+                .is_some_and(|fingerprint| fingerprint == decision.fingerprint)
+        }) else {
+            return Ok(None);
+        };
+        if !dry_run.allow(&format!(
+            "record handoff decision for {}: {}",
+            self.reviews[i].reference, decision.decision
+        )) {
+            return Ok(Some(false));
+        }
+        self.reviews[i].testing_review_decision = Some(decision.clone());
+        self.reviews[i].updated_at = now_iso();
+        Ok(Some(false))
     }
 
     /// Record a human's graduation decision for a package
@@ -8030,6 +8079,88 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.0.contains("not escalated"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    fn held_forward_record() -> ReviewRecord {
+        // A review record whose forward the submitter held in a
+        // testing run: the snapshot gives it a forward
+        // fingerprint to decide on.
+        let mut record =
+            ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        record.signal_snapshot = Some(
+            serde_json::to_value(crate::review_queue::SignalSnapshot::unknown(vec![]))
+                .expect("snapshot serializes"),
+        );
+        record.ruleset_version = Some("1".to_string());
+        record.testing_held = true;
+        record
+    }
+
+    #[test]
+    fn record_handoff_decision_answers_a_held_forward() {
+        // R-H2: a decision for a held forward records on the
+        // review record — a forward has no queue entry to decide
+        // on. A wrong fingerprint errors, and a dry-run decision
+        // changes nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.reviews_mut().push(held_forward_record());
+        let fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        let err = q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("testing-review:deadbeef", "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("no queue entry"), "{err:?}");
+        assert!(!q.reviews()[0].testing_review_approved());
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &dry(),
+            )
+            .is_ok());
+        assert!(!q.reviews()[0].testing_review_approved());
+        assert!(!q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap());
+        assert!(q.reviews()[0].testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_falls_through_to_a_held_forward() {
+        // R-H2: an entry in no decidable state does not block the
+        // forward arm — a done entry for the package falls through
+        // to the held forward on the record.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.reviews_mut().push(held_forward_record());
+        let fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        q.mark_filed_for("foo", "", "1", &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "done");
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert!(q.reviews()[0].testing_review_approved());
+        assert_eq!(q.find("foo").unwrap().status, "done");
         drop(q);
         let _ = fs::remove_file(&path);
     }

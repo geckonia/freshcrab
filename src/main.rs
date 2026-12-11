@@ -867,6 +867,15 @@ fn main() -> ExitCode {
                             eprintln!(
                                 "recorded testing-review approval for {package}; the submitter files the held filing next cycle"
                             );
+                        } else if queue.reviews().iter().any(|record| {
+                            record.testing_review_approved()
+                                && record.binding.as_ref().is_some_and(|binding| {
+                                    binding.target_repository.ends_with(&format!("/{package}"))
+                                })
+                        }) {
+                            eprintln!(
+                                "recorded testing-review approval for {package}; the submitter files the held forward next cycle"
+                            );
                         } else {
                             eprintln!(
                                 "recorded testing-review decision for {package}; the worker resumes from the feedback next dispatch"

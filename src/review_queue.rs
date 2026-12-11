@@ -261,8 +261,9 @@ use crate::forward::ForwardDecision;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
 use crate::queue::{
-    is_today, now_iso, now_unix, unreadable_wait, DedupChecks, HandoffKind, HandoffProgress,
-    HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport, UpdateKind,
+    is_today, now_iso, now_unix, unreadable_wait, DedupChecks, HandoffDecision, HandoffKind,
+    HandoffProgress, HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport, UpdateKind,
+    TESTING_REVIEW_STEP,
 };
 use crate::sources::ForgeKind;
 use crate::target::Target;
@@ -708,6 +709,22 @@ pub struct ReviewRecord {
     /// daily SR cap. None alongside `self_filed_id`.
     #[serde(default)]
     pub self_filed_at: Option<String>,
+    /// True when this record's forward was held in a testing run
+    /// (R-H2): the work is real, the filing is not filed. The hold
+    /// is sticky — a testing-held forward stays held when the
+    /// daemon later runs live, until a human approves the exact
+    /// forward (see `testing_review_approved`) or the forward is
+    /// filed (see `record_self_filed`). A server detection never
+    /// clears it: the verdict was not spent, only observed.
+    #[serde(default)]
+    pub testing_held: bool,
+    /// The recorded testing-review decision for a held forward: a
+    /// human decision answering the `testing-review` fingerprint
+    /// for the forward (see `testing_review_fingerprint`). None
+    /// until a human decides; kept after filing as the audit
+    /// trail of what released the hold.
+    #[serde(default)]
+    pub testing_review_decision: Option<HandoffDecision>,
     /// Whether the cooldown-expiry notification has been sent
     /// for the current cooldown period. The expiry is a
     /// persistent state, not a transition, so the marker is
@@ -1146,6 +1163,8 @@ impl ReviewRecord {
             cooldown_until: None,
             self_filed_id: None,
             self_filed_at: None,
+            testing_held: false,
+            testing_review_decision: None,
             cooldown_expired_notified: false,
             grace_until: None,
             grace_tier: None,
@@ -1169,6 +1188,75 @@ impl ReviewRecord {
     /// format for machine matching, not this one.
     pub(crate) fn location(&self) -> String {
         format!("{} {}", self.instance, self.reference)
+    }
+
+    /// The forward fingerprint for this record: the
+    /// classification fingerprint of the signal snapshot the
+    /// forward decision reads (ruleset version + snapshot +
+    /// binding). Empty when the record carries no snapshot or it
+    /// does not parse — an empty fingerprint binds nothing, so
+    /// no decision can answer it. The single computation of the
+    /// forward fingerprint: the submitter's candidate builder and
+    /// the hold/release paths all read it through here. It doubles
+    /// as the escalation fingerprint: the snapshot the escalation
+    /// was raised on.
+    pub fn forward_fingerprint(&self) -> String {
+        match &self.signal_snapshot {
+            Some(stored) => match serde_json::from_value::<SignalSnapshot>(stored.clone()) {
+                Ok(snapshot) => classification_fingerprint(
+                    self.ruleset_version.as_deref().unwrap_or(""),
+                    &snapshot,
+                    &self.binding,
+                ),
+                Err(_) => String::new(),
+            },
+            None => String::new(),
+        }
+    }
+
+    /// The fingerprint a testing-review decision must carry to
+    /// answer this record's held forward (testing-operation leaf
+    /// 4, forward half): the `testing-review` step with the
+    /// forward fingerprint. None when the record is not held or
+    /// carries no forward fingerprint — there is nothing to
+    /// review. Mirrors `QueueEntry::testing_review_fingerprint`:
+    /// the same step, the same shape, the forward fingerprint
+    /// in place of the tree.
+    pub fn testing_review_fingerprint(&self) -> Option<String> {
+        if !self.testing_held {
+            return None;
+        }
+        let fingerprint = self.forward_fingerprint();
+        if fingerprint.is_empty() {
+            return None;
+        }
+        Some(HandoffRecord::fingerprint_for(
+            TESTING_REVIEW_STEP,
+            &fingerprint,
+        ))
+    }
+
+    /// Whether the record carries an approved testing review for
+    /// its held forward: a recorded decision whose value is exactly
+    /// `approve` and whose fingerprint is the testing-review
+    /// fingerprint for the forward. Mirrors
+    /// `QueueEntry::testing_review_approved` — the single
+    /// definition of the approval rule for a held forward. A
+    /// changed record moves the fingerprint, so an approval for
+    /// the old forward never releases the new one: the human
+    /// must decide again, against the fingerprint the listing
+    /// shows.
+    pub fn testing_review_approved(&self) -> bool {
+        let Some(decision) = self.testing_review_decision.as_ref() else {
+            return false;
+        };
+        if decision.decision != "approve" {
+            return false;
+        }
+        let Some(fingerprint) = self.testing_review_fingerprint() else {
+            return false;
+        };
+        decision.fingerprint == fingerprint
     }
 
     /// True when this record's cooldown has run out: it was
@@ -2289,6 +2377,8 @@ impl<'a> ReviewQueue<'a> {
                 let cooldown_until = self.records[i].cooldown_until.clone();
                 let self_filed_id = self.records[i].self_filed_id.clone();
                 let self_filed_at = self.records[i].self_filed_at.clone();
+                let testing_held = self.records[i].testing_held;
+                let testing_review_decision = self.records[i].testing_review_decision.clone();
                 // The marker carries across — consumed without
                 // notifying when the dropped record was hotfix
                 // past its deadline: the period was never waited
@@ -2306,6 +2396,8 @@ impl<'a> ReviewQueue<'a> {
                 record.cooldown_until = cooldown_until;
                 record.self_filed_id = self_filed_id;
                 record.self_filed_at = self_filed_at;
+                record.testing_held = testing_held;
+                record.testing_review_decision = testing_review_decision;
                 record.cooldown_expired_notified = notified;
                 record.audit_log.push(format!(
                     "{now}: instance alias rebound from {stored_url} to {}; record reset",
@@ -2916,6 +3008,12 @@ impl<'a> ReviewQueue<'a> {
         if clear_verdict {
             record.forward_verdict = None;
             record.forward_decided_at = None;
+            // Filing releases the testing hold (R-H2): the forward
+            // is filed, so there is nothing held anymore. The
+            // decision stays as the audit trail of what released
+            // it. A detection never clears it — see
+            // `record_self_filed_detected`.
+            record.testing_held = false;
         }
         // Saturating: `now` is clock-derived, so overflow needs a
         // clock within a day of u64::MAX; saturating avoids an
@@ -2925,6 +3023,32 @@ impl<'a> ReviewQueue<'a> {
         // notification: the marker only ever covers the period
         // it was set for.
         record.cooldown_expired_notified = false;
+        record.updated_at = now_iso();
+        true
+    }
+
+    /// Mark the record's forward as held in a testing run (R-H2):
+    /// the work is real, the filing is not filed. The hold is
+    /// sticky — a later live run skips the held forward until a
+    /// human approves the exact forward (see
+    /// `ReviewRecord::testing_review_approved`) or the forward is
+    /// filed (see `record_self_filed`). Dry-run plans, never
+    /// holds: in dry-run nothing files, so the hold has nothing
+    /// to withhold.
+    pub fn record_testing_held(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        dry_run: &DryRun,
+    ) -> bool {
+        if !dry_run.allow(&format!("hold {reference} for testing review")) {
+            return false;
+        }
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        let record = &mut self.records[i];
+        record.testing_held = true;
         record.updated_at = now_iso();
         true
     }
@@ -35793,6 +35917,105 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.forward_verdict, None);
         assert_eq!(record.forward_decided_at, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn testing_held_forward_needs_an_exact_approval() {
+        // R-H2: a held forward answers only a decision whose
+        // value is exactly `approve` and whose fingerprint is the
+        // testing-review fingerprint for the current forward. A
+        // changed record moves the fingerprint, so an approval
+        // for the old forward never releases the new one.
+        let mut record = review_record("obs:123");
+        record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        record.ruleset_version = Some("1".to_string());
+        assert!(!record.testing_held);
+        assert_eq!(record.testing_review_fingerprint(), None);
+        assert!(!record.testing_review_approved());
+        record.testing_held = true;
+        let fingerprint = record
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        assert!(fingerprint.starts_with("testing-review:"));
+        assert_eq!(
+            record.forward_fingerprint(),
+            classification_fingerprint("1", &base_snapshot(), &None)
+        );
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "decline",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(!record.testing_review_approved());
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "approve",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(record.testing_review_approved());
+        // The record changed: the approval no longer answers it.
+        let mut changed = base_snapshot();
+        changed.build.status = "any_failed".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(changed).unwrap());
+        assert!(!record.testing_review_approved());
+    }
+
+    #[test]
+    fn testing_hold_clears_on_filing_not_on_detection() {
+        // R-H2: filing releases the testing hold; a server
+        // detection only observes the filing and never clears it
+        // — the hold was not spent, only observed.
+        let path = tmp_path("testing-hold-clear");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(q.record_testing_held("default", "obs:123", &live()));
+        assert!(q.find("default", "obs:123").unwrap().testing_held);
+        assert!(q.record_self_filed_detected("default", "obs:123", 1000, &live()));
+        assert!(q.find("default", "obs:123").unwrap().testing_held);
+        assert!(q.record_self_filed("default", "obs:123", "123", 2000, &live()));
+        assert!(!q.find("default", "obs:123").unwrap().testing_held);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_rebind_carries_testing_hold() {
+        // R-H2: the testing hold and its recorded decision carry
+        // across an instance rebind with the record, like the
+        // self-filed cooldown — the hold is record state, not
+        // instance state.
+        let path = tmp_path("upsert-rebind-testing-hold");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = review_record("obs:123");
+        record.instance_url = "https://api.opensuse.org".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        record.ruleset_version = Some("1".to_string());
+        q.upsert(record);
+        assert!(q.record_testing_held("default", "obs:123", &live()));
+        let fingerprint = q
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        let mut rebound = review_record("obs:123");
+        rebound.instance_url = "https://gitea.opensuse.org".to_string();
+        rebound.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        rebound.ruleset_version = Some("1".to_string());
+        assert!(q.upsert(rebound));
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.testing_held);
+        assert_eq!(
+            record.testing_review_fingerprint().as_deref(),
+            Some(fingerprint.as_str())
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
