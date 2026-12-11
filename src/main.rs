@@ -791,7 +791,7 @@ fn main() -> ExitCode {
                     snapshot_hash,
                 );
                 match queue.record_handoff_decision(&package, record, &dry_run) {
-                    Ok(()) => {
+                    Ok(unparked) => {
                         if let Err(e) = queue.save(&dry_run) {
                             eprintln!("{e}");
                             return ExitCode::from(1);
@@ -800,9 +800,20 @@ fn main() -> ExitCode {
                             eprintln!(
                                 "would record handoff decision for {package} (fingerprint {fingerprint})"
                             );
-                        } else {
+                        } else if unparked {
                             eprintln!(
                                 "recorded handoff decision for {package}; entry unparked to pending"
+                            );
+                        } else if queue
+                            .find(&package)
+                            .is_some_and(|entry| entry.testing_review_approved())
+                        {
+                            eprintln!(
+                                "recorded testing-review approval for {package}; the submitter files the held filing next cycle"
+                            );
+                        } else {
+                            eprintln!(
+                                "recorded testing-review decision for {package}; the worker resumes from the feedback next dispatch"
                             );
                         }
                         return ExitCode::from(0);

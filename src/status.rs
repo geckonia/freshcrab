@@ -988,11 +988,12 @@ fn held_gate_verdict(entry: &QueueEntry, filing: &PendingFiling) -> &'static str
 }
 
 /// One held filing, one line: package, kind, target, tree (first
-/// 12 hex), gate verdict, branch project, and the filing
-/// description's first line. Store-controlled fields render
-/// stripped, like the forge-controlled live rows: a newline in a
-/// description or project name would forge rows in the operator
-/// view.
+/// 12 hex), gate verdict, branch project, the fingerprint for the
+/// testing review (`testing-review:<full tree>`, the handle for
+/// `freshcrab decide --fingerprint`), and the filing description's
+/// first line. Store-controlled fields render stripped, like the
+/// forge-controlled live rows: a newline in a description or
+/// project name would forge rows in the operator view.
 fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
     let tree = filing.tree.get(..12).unwrap_or(&filing.tree);
     // The branch project names the branch for OBS filings; a
@@ -1015,14 +1016,21 @@ fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
     } else {
         format!(" — {description}")
     };
+    // Each trailing part carries its own leading space when present,
+    // so the row reads clean with or without a fingerprint.
+    let fingerprint = entry
+        .testing_review_fingerprint()
+        .map(|fingerprint| format!(" fingerprint {}", strip_newlines(&fingerprint)))
+        .unwrap_or_default();
     format!(
-        "{} {} {} tree {} gate {} branch {}{}",
+        "{} {} {} tree {} gate {} branch {}{}{}",
         strip_newlines(&entry.package),
         strip_newlines(&filing.kind),
         strip_newlines(&filing.target_project),
         strip_newlines(tree),
         held_gate_verdict(entry, filing),
         strip_newlines(branch),
+        fingerprint,
         description
     )
 }
@@ -3412,8 +3420,8 @@ mod tests {
         );
         assert!(
             view.contains(&format!(
-                "foo submit devel:languages:python tree {} gate GREEN branch home:alice:branches:devel:languages:python — Update foo to 2.0",
-                &tree[..12]
+                "foo submit devel:languages:python tree {} gate GREEN branch home:alice:branches:devel:languages:python fingerprint testing-review:{} — Update foo to 2.0",
+                &tree[..12], tree.as_str()
             )),
             "view was: {view}"
         );

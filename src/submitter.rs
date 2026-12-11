@@ -338,7 +338,12 @@ fn run_direct_filings(
         // filing spends none of the daily SR cap: it is not filed.
         // Dry-run plans, never holds: in dry-run nothing files, so
         // the hold has nothing to withhold.
-        if dry_run.live() && (testing || entry.testing) {
+        // An approved testing review releases the hold for this
+        // filing's tree only: the submitter files it below, and
+        // `file_pending_filing` re-checks the stamp — a moved tree
+        // goes Stale and the worker rebuilds it. Any other decision
+        // (or none) holds, like an unreviewed filing.
+        if dry_run.live() && (testing || entry.testing) && !entry.testing_review_approved() {
             queue
                 .mark_testing_for(&package, &instance, dry_run)
                 .map_err(|err| {
@@ -2735,7 +2740,7 @@ pub fn cves_in_changes_entry(entry: &str) -> Vec<CveId> {
 mod tests {
     use super::*;
     use crate::obs_gateway::FakeObsGateway;
-    use crate::queue::{DedupChecks, HandoffKind, HandoffProgress, HandoffRecord};
+    use crate::queue::{DedupChecks, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord};
     use crate::target::Target;
     use crate::worker::{OcrFinding, OcrGrade};
     use geectl::obs::parse_request;
@@ -4350,6 +4355,151 @@ mod tests {
         assert_eq!(entry.status, "pending");
         // A held filing spends none of the daily SR cap.
         assert_eq!(queue.srs_filed_today(), 0);
+    }
+
+    /// Build a testing-held entry for `foo` with a stamped filing and
+    /// a clean GO verdict, and record a testing-review decision for
+    /// its tree. Returns the filing's tree.
+    fn add_approved_held(queue: &mut Queue, decision: &str) -> String {
+        let dry = live();
+        let tree = add_stamped_entry(queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        queue
+            .mark_testing_for("foo", "", &dry)
+            .expect("mark testing");
+        let fingerprint = queue
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, decision, "tom", None, None),
+                &dry,
+            )
+            .expect("record decision");
+        tree
+    }
+
+    #[test]
+    fn testing_approved_filing_files_in_testing_mode() {
+        // Approve arm: the submitter files the held filing in a
+        // testing run — no worker re-run — once the stamp still
+        // proves the tree.
+        let dry = live();
+        let mut queue = test_queue();
+        let _tree = add_approved_held(&mut queue, "approve");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert_eq!(report.direct_held, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "filed");
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn testing_approved_filing_with_moved_tree_goes_stale() {
+        // Moved-tree refusal: the approval answers the recorded
+        // tree, so a branch tree that no longer hashes to it drops
+        // the filing — the worker rebuilds it next cycle.
+        let dry = live();
+        let mut queue = test_queue();
+        let _tree = add_approved_held(&mut queue, "approve");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(BTreeMap::from([
+            (
+                "foo.spec".to_string(),
+                "098f6bcd4621d373cade4e832627b4f6".to_string(),
+            ),
+            (
+                "foo.changes".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+        ]));
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn testing_declined_filing_stays_held() {
+        // A decline is feedback, never a release: the filing stays
+        // held for the worker's rework.
+        let dry = live();
+        let mut queue = test_queue();
+        let _tree = add_approved_held(&mut queue, "rework the bump: version is wrong");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "held");
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.testing);
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn testing_approval_for_another_tree_stays_held() {
+        // An approval fingerprinted for another tree approves
+        // nothing: the worker rebuilt the filing for a new tree
+        // after the review, so the old approval releases nothing
+        // and the new filing stays held.
+        let dry = live();
+        let mut queue = test_queue();
+        let _tree = add_approved_held(&mut queue, "approve");
+        queue
+            .record_pending_filing("foo", submit_filing("1".repeat(64)), &dry)
+            .expect("record rebuilt filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "held");
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.testing);
     }
 
     #[test]

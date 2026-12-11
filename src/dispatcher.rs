@@ -975,6 +975,30 @@ impl<'a> Dispatcher<'a> {
                 self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
                 continue;
             }
+            // An approved testing filing waits for the submitter,
+            // not the worker: the human reviewed this exact tree,
+            // and re-running the worker would rebuild the filing —
+            // a new tree voids the approval, so the approval would
+            // never take effect. The entry spends no batch slot
+            // and the cursor moves on, like a backoff entry. The
+            // submitter files it later in this run; a moved tree
+            // goes Stale there and the worker rebuilds it next
+            // cycle. Live runs only: in dry-run the worker rebuilds
+            // nothing, so the approval cannot be voided.
+            if self.dry_run.live() && entry.testing_review_approved() {
+                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: entry.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: entry.instance.clone(),
+                    outcome: "skipped".to_string(),
+                    reason: "approved testing filing: the submitter files it".to_string(),
+                    sr_id: None,
+                    forward: false,
+                });
+                self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
+                continue;
+            }
             // The cap is exhausted: an entry that can only file an
             // SR skips with an outcome, and the loop continues —
             // breaking here would starve every entry behind it,
@@ -1904,7 +1928,7 @@ mod tests {
     use crate::notify::{Notifier, NotifyEvent};
     use crate::obs_gateway::{FakeObsGateway, ObsGateway};
     use crate::queue::HandoffProgress;
-    use crate::queue::{DedupChecks, PendingFiling, QueueEntry, UpdateKind};
+    use crate::queue::{DedupChecks, HandoffDecision, PendingFiling, QueueEntry, UpdateKind};
     use crate::sources::registry::{ForgePoll, PollOutcome};
     use crate::target::Target;
     use crate::worker::{
@@ -4507,6 +4531,69 @@ mod tests {
                 .is_some(),
             "the backoff survives the skip"
         );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_skips_approved_testing_filing_without_running_the_worker() {
+        // An approved held filing waits for the submitter: the
+        // dispatcher records a skip without running the worker — a
+        // live DryRunExecutor would escalate, so a skip proves the
+        // worker never ran, and the filing stays for the submitter
+        // to file later in this run.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        queue.mark_testing_for("foo", "", &live).unwrap();
+        let fingerprint = queue
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for("foo", "1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
+        let cfg = config(4, 20);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("approved testing filing"),
+            "skip names the approval: {}",
+            report.outcomes[0].reason
+        );
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "pending");
+        assert!(found.pending_filing.is_some());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
