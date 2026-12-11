@@ -5857,6 +5857,7 @@ mod tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 1,
                     skipped: 0,
+                    cap_stopped: 0,
                 },
             )]),
         );
@@ -5893,11 +5894,12 @@ mod tests {
             crate::dispatcher::ForgeDispatchCounts {
                 dispatched: 2,
                 skipped: 1,
+                cap_stopped: 0,
             },
         )]);
         assert_eq!(
             pipeline_by_forge_line(&by_forge),
-            "pipeline by forge: obs/default dispatched 2 skipped 1"
+            "pipeline by forge: obs/default dispatched 2 skipped 1 cap-stopped 0"
         );
     }
 

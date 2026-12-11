@@ -121,6 +121,19 @@ pub struct SubmitterReport {
     /// dispatch report's per-forge map, so the folded map sums
     /// equal the folded `skipped` total.
     pub skipped_by_forge: BTreeMap<String, usize>,
+    /// Direct filings stopped by the daily SR cap: counted apart
+    /// from `direct_skipped`, so cap exhaustion is visible in the
+    /// counts instead of folding into skips. The pipeline fold
+    /// carries this into the dispatch report's `cap_stopped`
+    /// (see `count_direct_cap_stopped`).
+    pub direct_cap_stopped: usize,
+    /// Per-forge cap-stop counts, keyed `"{forge}/{instance}"`
+    /// (gap 10, leaf 3): the same events the `direct_cap_stopped`
+    /// / `forwards_cap_stopped` totals count, broken down by the
+    /// (forge, instance) pair. The pipeline fold merges this into
+    /// the dispatch report's per-forge map, so the folded map sums
+    /// equal the folded `cap_stopped` total.
+    pub cap_stopped_by_forge: BTreeMap<String, usize>,
     /// Forward candidates stopped by the daily SR cap (see
     /// `ForwardOutcome::CapStopped`): counted apart from the hour
     /// deferrals in `forwards_skipped`, so cap exhaustion is
@@ -178,6 +191,18 @@ impl SubmitterReport {
         self.direct_skipped += 1;
         *self
             .skipped_by_forge
+            .entry(forge_dispatch_key(forge, instance))
+            .or_default() += 1;
+    }
+
+    /// Count one direct filing stopped by the daily SR cap, for
+    /// the (forge, instance) pair: the `direct_cap_stopped` total
+    /// and its per-forge count move together, like the skipped
+    /// accounting above.
+    fn count_direct_cap_stopped(&mut self, forge: &str, instance: &str) {
+        self.direct_cap_stopped += 1;
+        *self
+            .cap_stopped_by_forge
             .entry(forge_dispatch_key(forge, instance))
             .or_default() += 1;
     }
@@ -368,12 +393,12 @@ fn run_direct_filings(
         if filing.kind != "maintenance-gitea"
             && queue.srs_filed_today() as u32 >= config.daily_sr_cap
         {
-            report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
+            report.count_direct_cap_stopped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
                 forge: ForgeKind::Obs.as_str().to_string(),
                 instance: instance.clone(),
-                outcome: "skipped".to_string(),
+                outcome: "cap-stopped".to_string(),
                 reason: "daily SR cap reached".to_string(),
                 sr_id: None,
                 forward: false,
@@ -1753,6 +1778,13 @@ fn run_forward_evaluations(
             }
             ForwardOutcome::CapStopped(reason) => {
                 report.forwards_cap_stopped += 1;
+                *report
+                    .cap_stopped_by_forge
+                    .entry(forge_dispatch_key(
+                        ForgeKind::Obs.as_str(),
+                        &candidate.instance,
+                    ))
+                    .or_default() += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
                     package: candidate.package.clone(),
                     forge: ForgeKind::Obs.as_str().to_string(),
@@ -4312,7 +4344,9 @@ mod tests {
         let report = run_submitter(&mut queue, &gateway, &config(0), None, None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
-        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.direct_skipped, 0);
+        assert_eq!(report.direct_cap_stopped, 1);
+        assert_eq!(report.outcomes[0].outcome, "cap-stopped");
         let entry = queue
             .entries()
             .iter()

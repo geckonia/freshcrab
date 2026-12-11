@@ -1851,6 +1851,13 @@ pub struct LastCycleDispatch {
     /// `"{forge}/{instance}"` (see
     /// `crate::dispatcher::ForgeDispatchCounts`).
     pub by_forge: std::collections::BTreeMap<String, crate::dispatcher::ForgeDispatchCounts>,
+    /// Entries stopped by the daily SR cap in that pass: the sum
+    /// of the per-forge `cap_stopped` counts above, so the status
+    /// view can mark cap exhaustion without summing the map.
+    /// Queue files without the field load with zero (no pass
+    /// recorded a cap stop yet).
+    #[serde(default)]
+    pub cap_stopped: usize,
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -2723,9 +2730,13 @@ impl Queue {
         {
             return false;
         }
+        // The cap-stopped total is the per-forge sum, so the
+        // record and the map can never disagree.
+        let cap_stopped = by_forge.values().map(|counts| counts.cap_stopped).sum();
         self.last_cycle_dispatch = Some(LastCycleDispatch {
             at: at.to_string(),
             by_forge,
+            cap_stopped,
         });
         true
     }
@@ -5333,6 +5344,7 @@ mod tests {
             crate::dispatcher::ForgeDispatchCounts {
                 dispatched: 2,
                 skipped: 1,
+                cap_stopped: 0,
             },
         )]);
         assert!(q.record_last_cycle_dispatch(1_700_000_000, by_forge.clone()));
@@ -5344,6 +5356,9 @@ mod tests {
             .expect("last-cycle record persisted");
         assert_eq!(record.at, "1700000000");
         assert_eq!(record.by_forge, by_forge);
+        // The cap-stopped total is the per-forge sum (zero here:
+        // this pass stopped nothing for the cap).
+        assert_eq!(record.cap_stopped, 0);
         // Re-recording the identical pass changes nothing.
         assert!(!q2.record_last_cycle_dispatch(1_700_000_000, by_forge.clone()));
         // A pass with the same counts but a newer timestamp changes

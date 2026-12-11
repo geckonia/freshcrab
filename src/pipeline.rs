@@ -134,10 +134,13 @@ fn fold_submitter_report(
     report.filed += submitter.direct_filed + submitter.forwards_filed;
     report.planned += submitter.direct_planned + submitter.forwards_planned;
     report.skipped += submitter.direct_skipped + submitter.forwards_skipped;
-    // Forward cap stops are counted apart from `skipped`, like the
-    // submitter counts them apart from `forwards_skipped`: the
-    // totals show cap exhaustion instead of folding it into skips.
-    report.cap_stopped += submitter.forwards_cap_stopped;
+    // Cap stops are counted apart from `skipped`, like the
+    // submitter counts them apart from `direct_skipped` /
+    // `forwards_skipped`: the totals show cap exhaustion instead
+    // of folding it into skips. The dispatcher's own pre-check cap
+    // stops already counted into `cap_stopped` above the fold; the
+    // submitter's land here.
+    report.cap_stopped += submitter.direct_cap_stopped + submitter.forwards_cap_stopped;
     report.held += submitter.direct_held + submitter.forwards_held;
     report.escalated += submitter.escalated;
     // Merge the submitter's per-forge skipped counts: every skipped
@@ -146,6 +149,12 @@ fn fold_submitter_report(
     for (key, count) in &submitter.skipped_by_forge {
         let counts = report.dispatch_by_forge.entry(key.clone()).or_default();
         counts.skipped += count;
+    }
+    // Merge the submitter's per-forge cap-stop counts the same way,
+    // so the folded map sums equal the folded `cap_stopped` total.
+    for (key, count) in &submitter.cap_stopped_by_forge {
+        let counts = report.dispatch_by_forge.entry(key.clone()).or_default();
+        counts.cap_stopped += count;
     }
     for outcome in &submitter.outcomes {
         let mapped = crate::dispatcher::DispatchEntryOutcome {
@@ -226,7 +235,22 @@ fn fold_submitter_report(
                     // render as counts instead of their none branch.
                     let zeroed = if let Some(counts) = report.dispatch_by_forge.get_mut(&old_key) {
                         counts.skipped = counts.skipped.saturating_sub(1);
-                        counts.dispatched == 0 && counts.skipped == 0
+                        counts.dispatched == 0 && counts.skipped == 0 && counts.cap_stopped == 0
+                    } else {
+                        false
+                    };
+                    if zeroed {
+                        report.dispatch_by_forge.remove(&old_key);
+                    }
+                }
+                "cap-stopped" => {
+                    report.cap_stopped = report.cap_stopped.saturating_sub(1);
+                    // The superseded row's cap-stop count leaves the
+                    // per-forge map with the row, like the skipped
+                    // count above.
+                    let zeroed = if let Some(counts) = report.dispatch_by_forge.get_mut(&old_key) {
+                        counts.cap_stopped = counts.cap_stopped.saturating_sub(1);
+                        counts.dispatched == 0 && counts.skipped == 0 && counts.cap_stopped == 0
                     } else {
                         false
                     };
@@ -1546,7 +1570,7 @@ pub fn run_pipeline_once(
         submitter_report.forwards_filed,
         submitter_report.direct_planned + submitter_report.forwards_planned,
         submitter_report.direct_skipped + submitter_report.forwards_skipped,
-        submitter_report.forwards_cap_stopped,
+        submitter_report.direct_cap_stopped + submitter_report.forwards_cap_stopped,
         submitter_report.direct_held + submitter_report.forwards_held
     );
     // The one-shot path prints this report and fails the run
@@ -6994,6 +7018,7 @@ mod gate_tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 2,
                     skipped: 1,
+                    cap_stopped: 0,
                 },
             )]),
             outcomes: vec![
@@ -7026,6 +7051,8 @@ mod gate_tests {
             forwards_filed: 1,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::from([("obs/default".to_string(), 1)]),
@@ -7146,6 +7173,7 @@ mod gate_tests {
                     crate::dispatcher::ForgeDispatchCounts {
                         dispatched: 1,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 ),
                 (
@@ -7153,6 +7181,7 @@ mod gate_tests {
                     crate::dispatcher::ForgeDispatchCounts {
                         dispatched: 1,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 ),
             ]),
@@ -7186,6 +7215,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7259,6 +7290,7 @@ mod gate_tests {
                     crate::dispatcher::ForgeDispatchCounts {
                         dispatched: 1,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 ),
                 (
@@ -7266,6 +7298,7 @@ mod gate_tests {
                     crate::dispatcher::ForgeDispatchCounts {
                         dispatched: 1,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 ),
             ]),
@@ -7299,6 +7332,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7364,6 +7399,7 @@ mod gate_tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 1,
                     skipped: 1,
+                    cap_stopped: 0,
                 },
             )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
@@ -7385,6 +7421,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7440,6 +7478,7 @@ mod gate_tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 1,
                     skipped: 1,
+                    cap_stopped: 0,
                 },
             )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
@@ -7461,6 +7500,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7513,6 +7554,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7569,6 +7612,7 @@ mod gate_tests {
                     crate::dispatcher::ForgeDispatchCounts {
                         dispatched: 1,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 ),
                 (
@@ -7576,6 +7620,7 @@ mod gate_tests {
                     crate::dispatcher::ForgeDispatchCounts {
                         dispatched: 1,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 ),
             ]),
@@ -7609,6 +7654,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7654,6 +7701,7 @@ mod gate_tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 0,
                     skipped: 1,
+                    cap_stopped: 0,
                 },
             )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
@@ -7675,6 +7723,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7729,6 +7779,7 @@ mod gate_tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 1,
                     skipped: 0,
+                    cap_stopped: 0,
                 },
             )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
@@ -7750,6 +7801,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7799,6 +7852,7 @@ mod gate_tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 1,
                     skipped: 0,
+                    cap_stopped: 0,
                 },
             )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
@@ -7820,6 +7874,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 1,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7879,6 +7935,7 @@ mod gate_tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 0,
                     skipped: 1,
+                    cap_stopped: 0,
                 },
             )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
@@ -7900,6 +7957,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),
@@ -7974,6 +8033,7 @@ mod gate_tests {
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 0,
                     skipped: 1,
+                    cap_stopped: 0,
                 },
             )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
@@ -7995,6 +8055,8 @@ mod gate_tests {
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::from([("obs/default".to_string(), 1)]),
@@ -8026,15 +8088,17 @@ mod gate_tests {
 
     #[test]
     fn fold_submitter_report_splits_cap_stops_out_of_skipped() {
-        // Forward cap stops are counted apart from `skipped` in
-        // the totals: a `jq` consumer of the stdout JSON must see
-        // cap exhaustion, not a skip.
+        // Cap stops are counted apart from `skipped` in the totals:
+        // a `jq` consumer of the stdout JSON must see cap
+        // exhaustion, not a skip. Both stages record the direct cap
+        // stop as a `cap-stopped` row now, and the fold counts it
+        // once via the take-back.
         let mut report = crate::dispatcher::DispatchReport {
             dispatched: 1,
             filed: 0,
             planned: 0,
-            skipped: 1,
-            cap_stopped: 0,
+            skipped: 0,
+            cap_stopped: 1,
             escalated: 0,
             save_failed: false,
             stuck: 0,
@@ -8044,14 +8108,15 @@ mod gate_tests {
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
                     dispatched: 1,
-                    skipped: 1,
+                    skipped: 0,
+                    cap_stopped: 1,
                 },
             )]),
             outcomes: vec![crate::dispatcher::DispatchEntryOutcome {
                 package: "foo".to_string(),
                 forge: "obs".to_string(),
                 instance: "default".to_string(),
-                outcome: "skipped".to_string(),
+                outcome: "cap-stopped".to_string(),
                 reason: "daily SR cap reached".to_string(),
                 sr_id: None,
                 forward: false,
@@ -8060,21 +8125,26 @@ mod gate_tests {
         let submitter = crate::submitter::SubmitterReport {
             direct_filed: 0,
             direct_planned: 0,
-            direct_skipped: 1,
+            direct_skipped: 0,
             direct_held: 0,
             forwards_evaluated: 2,
             forwards_filed: 0,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 1,
+            cap_stopped_by_forge: std::collections::BTreeMap::from([(
+                "obs/default".to_string(),
+                3,
+            )]),
             forwards_cap_stopped: 2,
             forwards_held: 0,
-            skipped_by_forge: std::collections::BTreeMap::from([("obs/default".to_string(), 1)]),
+            skipped_by_forge: std::collections::BTreeMap::new(),
             outcomes: vec![
                 crate::submitter::SubmitterEntryOutcome {
                     package: "foo".to_string(),
                     forge: "obs".to_string(),
                     instance: "default".to_string(),
-                    outcome: "skipped".to_string(),
+                    outcome: "cap-stopped".to_string(),
                     reason: "daily SR cap reached".to_string(),
                     sr_id: None,
                     forward: false,
@@ -8103,14 +8173,23 @@ mod gate_tests {
         fold_submitter_report(&mut report, &submitter, 0);
         // The direct cap stop is the same event both stages
         // recorded, so it counts once; the two forward cap stops
-        // count apart from skipped.
-        assert_eq!(report.skipped, 1);
-        assert_eq!(report.cap_stopped, 2);
+        // count apart from skipped. Nothing is a skip anymore.
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.cap_stopped, 3);
         assert_eq!(report.cap_remaining, 0);
         assert_eq!(report.outcomes.len(), 3);
+        assert_eq!(
+            report
+                .dispatch_by_forge
+                .get("obs/default")
+                .expect("obs/default counts")
+                .cap_stopped,
+            3,
+            "per-forge cap-stopped sum must equal the cap-stopped total"
+        );
         let json = serde_json::to_string(&report).expect("serialize");
-        assert!(json.contains("\"cap_stopped\":2"), "{json}");
-        assert!(json.contains("\"skipped\":1"), "{json}");
+        assert!(json.contains("\"cap_stopped\":3"), "{json}");
+        assert!(json.contains("\"skipped\":0"), "{json}");
     }
 
     #[test]
@@ -8145,6 +8224,8 @@ mod gate_tests {
             forwards_filed: 1,
             forwards_planned: 0,
             forwards_skipped: 0,
+            direct_cap_stopped: 0,
+            cap_stopped_by_forge: std::collections::BTreeMap::new(),
             forwards_cap_stopped: 0,
             forwards_held: 0,
             skipped_by_forge: std::collections::BTreeMap::new(),

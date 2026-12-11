@@ -3256,6 +3256,7 @@ mod tests {
                     crate::dispatcher::ForgeDispatchCounts {
                         dispatched: 2,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 ),
                 (
@@ -3263,6 +3264,7 @@ mod tests {
                     crate::dispatcher::ForgeDispatchCounts {
                         dispatched: 0,
                         skipped: 1,
+                        cap_stopped: 0,
                     },
                 ),
             ]),
@@ -3313,7 +3315,7 @@ mod tests {
             "cycle time missing; view was: {view}"
         );
         assert!(
-            view.contains("obs/default dispatched 2 skipped 1"),
+            view.contains("obs/default dispatched 2 skipped 1 cap-stopped 0"),
             "obs/default counts missing; view was: {view}"
         );
         assert!(
