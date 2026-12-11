@@ -40,8 +40,10 @@ use geectl::pull_request::{
     OpinionState, PullRequestBackend, PullRequestRef, PullRequestSearch, PullRequestStatus,
     PullRequestSummary,
 };
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::str::FromStr;
 
 /// Error raised when discovery cannot evaluate. A leg that fails is
 /// usually NOT this error: it reads UNKNOWN in the report, so the
@@ -104,6 +106,62 @@ impl LegOutcome {
     /// not an UNKNOWN outcome — see `IsUnknown` in `crate::error`.
     pub fn is_known(&self) -> bool {
         matches!(self, LegOutcome::Known)
+    }
+}
+
+impl fmt::Display for LegOutcome {
+    /// The stored leg string: `known`, `unknown: <reason>`,
+    /// `truncated: <shown>`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LegOutcome::Known => write!(f, "known"),
+            LegOutcome::Unknown(reason) => write!(f, "unknown: {reason}"),
+            LegOutcome::Truncated { shown } => write!(f, "truncated: {shown}"),
+        }
+    }
+}
+
+impl FromStr for LegOutcome {
+    type Err = String;
+
+    /// Parse the stored leg string. A string the writer never
+    /// produces is an error: the reader is looking at a corrupt
+    /// or newer record.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "known" {
+            return Ok(LegOutcome::Known);
+        }
+        if let Some(reason) = s.strip_prefix("unknown: ") {
+            return Ok(LegOutcome::Unknown(reason.to_string()));
+        }
+        if let Some(shown) = s.strip_prefix("truncated: ") {
+            return shown
+                .parse::<usize>()
+                .map(|shown| LegOutcome::Truncated { shown })
+                .map_err(|_| "truncated leg has no row count".to_string());
+        }
+        Err("unrecognized leg outcome".to_string())
+    }
+}
+
+impl Serialize for LegOutcome {
+    /// The stored form is the leg string: queue files written
+    /// before this type keep loading byte-identical.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for LegOutcome {
+    /// A stored string that does not parse reads as UNKNOWN with
+    /// the string as the reason, never as Known: a corrupt or
+    /// newer record fails closed.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.parse() {
+            Ok(outcome) => Ok(outcome),
+            Err(_) => Ok(LegOutcome::Unknown(s)),
+        }
     }
 }
 
@@ -3769,6 +3827,43 @@ mod tests {
             unscoped.obs_leg,
             LegOutcome::Truncated { shown: 2 }
         ));
+    }
+
+    #[test]
+    fn leg_outcome_round_trips_through_its_stored_string() {
+        for outcome in [
+            LegOutcome::Known,
+            LegOutcome::Unknown("no acting identity".to_string()),
+            LegOutcome::Truncated { shown: 50 },
+        ] {
+            let stored = serde_json::to_string(&outcome).unwrap();
+            let back: LegOutcome = serde_json::from_str(&stored).unwrap();
+            assert_eq!(back, outcome);
+        }
+        assert_eq!(LegOutcome::Known.to_string(), "known");
+        assert_eq!(
+            LegOutcome::Unknown("x".to_string()).to_string(),
+            "unknown: x"
+        );
+        assert_eq!(
+            LegOutcome::Truncated { shown: 3 }.to_string(),
+            "truncated: 3"
+        );
+    }
+
+    #[test]
+    fn leg_outcome_from_str_fails_closed_on_garbage() {
+        // A string the writer never produces is an error to the
+        // parser, and reads as UNKNOWN — never Known — to a
+        // stored-record reader: a corrupt or newer record fails
+        // closed.
+        assert!("bogus".parse::<LegOutcome>().is_err());
+        assert!("truncated: abc".parse::<LegOutcome>().is_err());
+        assert!("".parse::<LegOutcome>().is_err());
+        let back: LegOutcome = serde_json::from_str(r#""bogus""#).unwrap();
+        assert_eq!(back, LegOutcome::Unknown("bogus".to_string()));
+        let back: LegOutcome = serde_json::from_str(r#""truncated: abc""#).unwrap();
+        assert_eq!(back, LegOutcome::Unknown("truncated: abc".to_string()));
     }
 
     #[test]

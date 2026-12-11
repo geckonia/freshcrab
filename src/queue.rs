@@ -27,6 +27,7 @@
 
 use crate::cli::HEARTBEAT_STEPS;
 use crate::config::Priority;
+use crate::discovery::LegOutcome;
 use crate::dry_run::DryRun;
 use crate::gates::{record_gate_run, GateRecord, GateRun};
 use crate::ident::{forge_of_backend, package_of_target};
@@ -375,26 +376,27 @@ pub struct ReviewerDiscoveryBucketItem {
 }
 
 /// One instance's reviewer-discovery outcome (issue #40): the leg
-/// outcomes as strings (`known`, `unknown: <reason>`,
-/// `truncated: <shown>`), the five buckets, the unreadable
-/// items, and the loud warnings. Persisted so a partial read is
-/// durable state: a later run never reads "nothing pending" from
-/// a leg that was UNKNOWN or truncated.
+/// outcomes as typed `LegOutcome`s — stored as their leg strings
+/// (`known`, `unknown: <reason>`, `truncated: <shown>`) — the
+/// five buckets, the unreadable items, and the loud warnings.
+/// Persisted so a partial read is durable state: a later run
+/// never reads "nothing pending" from a leg that was UNKNOWN or
+/// truncated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ReviewerDiscoveryInstance {
     pub alias: String,
     pub user: String,
-    #[serde(default)]
-    pub obs_leg: String,
-    #[serde(default)]
-    pub gitea_leg: String,
-    /// Queue files written before the GitHub/GitLab legs load
-    /// with an empty string here: no leg ran, so nothing pending
-    /// was read from that forge.
-    #[serde(default)]
-    pub github_leg: String,
-    #[serde(default)]
-    pub gitlab_leg: String,
+    #[serde(default = "missing_leg")]
+    pub obs_leg: LegOutcome,
+    #[serde(default = "missing_leg")]
+    pub gitea_leg: LegOutcome,
+    /// Queue files written before the GitHub/GitLab legs load as
+    /// UNKNOWN here: no leg ran, so nothing pending was read from
+    /// that forge.
+    #[serde(default = "missing_leg")]
+    pub github_leg: LegOutcome,
+    #[serde(default = "missing_leg")]
+    pub gitlab_leg: LegOutcome,
     #[serde(default)]
     pub bucket_a: Vec<ReviewerDiscoveryBucketItem>,
     #[serde(default)]
@@ -407,16 +409,16 @@ pub struct ReviewerDiscoveryInstance {
     pub bucket_github: Vec<ReviewerDiscoveryBucketItem>,
     #[serde(default)]
     pub bucket_gitlab: Vec<ReviewerDiscoveryBucketItem>,
-    /// Per-host GitHub legs (gap 6 leaf 4): host → leg string.
+    /// Per-host GitHub legs (gap 6 leaf 4): host → leg outcome.
     /// The single `github_leg` above stays the primary host's
     /// leg (the default host when one is configured, else the
     /// first configured host); queue files written before this
     /// leaf load with an empty map here.
     #[serde(default)]
-    pub github_legs: BTreeMap<String, String>,
+    pub github_legs: BTreeMap<String, LegOutcome>,
     /// Per-host GitLab legs, as above.
     #[serde(default)]
-    pub gitlab_legs: BTreeMap<String, String>,
+    pub gitlab_legs: BTreeMap<String, LegOutcome>,
     /// Per-host GitHub buckets: host → that host's bucket items.
     #[serde(default)]
     pub bucket_github_by_host: BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
@@ -428,10 +430,34 @@ pub struct ReviewerDiscoveryInstance {
     pub unknown_items: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
-    /// True only when all four legs are known and no item is
-    /// unreadable (see `discovery::ReviewerDiscovery::is_complete`).
-    #[serde(default)]
-    pub complete: bool,
+}
+
+/// A leg outcome missing from a stored record: queue files
+/// written before a leg existed load as UNKNOWN, never Known —
+/// no leg ran, so nothing pending was read from that forge. The
+/// Rust `Default` for a freshly built instance stays Known (a
+/// leg that is not an arm of this deployment), like
+/// `discovery::ReviewerDiscovery::default`; only a stored record
+/// that lacks the field reads Unknown.
+fn missing_leg() -> LegOutcome {
+    LegOutcome::Unknown("no leg recorded".to_string())
+}
+
+impl ReviewerDiscoveryInstance {
+    /// True when the stored record proves nothing pending: all
+    /// four legs known, every per-host leg known, and no item
+    /// unreadable. The single completeness judgment over the
+    /// stored record — the pipeline and the gate read this, never
+    /// a re-derived string comparison.
+    pub fn is_complete(&self) -> bool {
+        self.unknown_items.is_empty()
+            && self.obs_leg.is_known()
+            && self.gitea_leg.is_known()
+            && self.github_leg.is_known()
+            && self.gitlab_leg.is_known()
+            && self.github_legs.values().all(|leg| leg.is_known())
+            && self.gitlab_legs.values().all(|leg| leg.is_known())
+    }
 }
 
 /// The latest reviewer-discovery run (issue #40), one outcome per
@@ -5044,10 +5070,10 @@ mod tests {
                 instances: vec![ReviewerDiscoveryInstance {
                     alias: "default".to_string(),
                     user: "carol".to_string(),
-                    obs_leg: "known".to_string(),
-                    gitea_leg: "unknown: search failed".to_string(),
-                    github_leg: "known".to_string(),
-                    gitlab_leg: "known".to_string(),
+                    obs_leg: LegOutcome::Known,
+                    gitea_leg: LegOutcome::Unknown("search failed".to_string()),
+                    github_leg: LegOutcome::Known,
+                    gitlab_leg: LegOutcome::Known,
                     bucket_a: vec![ReviewerDiscoveryBucketItem {
                         reference: "obs:123".to_string(),
                         package: "foo".to_string(),
@@ -5065,7 +5091,6 @@ mod tests {
                     bucket_gitlab_by_host: BTreeMap::new(),
                     unknown_items: vec!["obs:124: detail failed".to_string()],
                     warnings: vec!["gitea leg failed".to_string()],
-                    complete: false,
                 }],
             },
             &live(),
@@ -5080,7 +5105,11 @@ mod tests {
         assert_eq!(record.instances[0].alias, "default");
         assert_eq!(record.instances[0].bucket_a[0].package, "foo");
         assert_eq!(record.instances[0].bucket_github[0].package, "freshcrab");
-        assert!(!record.instances[0].complete);
+        assert!(!record.instances[0].is_complete());
+        // The stored form stays the leg string: a file written
+        // before this type loads byte-identical.
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""gitea_leg": "unknown: search failed""#));
         let _ = fs::remove_file(&path);
     }
 
@@ -5100,10 +5129,12 @@ mod tests {
                 instances: vec![ReviewerDiscoveryInstance {
                     alias: "default".to_string(),
                     user: "carol".to_string(),
-                    obs_leg: "known".to_string(),
-                    gitea_leg: "known".to_string(),
-                    github_leg: "known".to_string(),
-                    gitlab_leg: "unknown: no acting identity on the GitLab arm".to_string(),
+                    obs_leg: LegOutcome::Known,
+                    gitea_leg: LegOutcome::Known,
+                    github_leg: LegOutcome::Known,
+                    gitlab_leg: LegOutcome::Unknown(
+                        "no acting identity on the GitLab arm".to_string(),
+                    ),
                     bucket_a: vec![],
                     bucket_b: vec![],
                     bucket_c: vec![],
@@ -5118,7 +5149,6 @@ mod tests {
                     bucket_gitlab_by_host: BTreeMap::new(),
                     unknown_items: vec![],
                     warnings: vec![],
-                    complete: false,
                 }],
             },
             &live(),
@@ -5154,17 +5184,17 @@ mod tests {
         let record = reloaded.reviewer_discovery().expect("old record loads");
         assert_eq!(record.instances.len(), 1);
         let instance = &record.instances[0];
-        assert_eq!(instance.obs_leg, "known");
-        assert_eq!(instance.gitea_leg, "known");
-        assert!(instance.github_leg.is_empty());
-        assert!(instance.gitlab_leg.is_empty());
+        assert_eq!(instance.obs_leg, LegOutcome::Known);
+        assert_eq!(instance.gitea_leg, LegOutcome::Known);
+        assert!(matches!(instance.github_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(instance.gitlab_leg, LegOutcome::Unknown(_)));
         assert!(instance.bucket_github.is_empty());
         assert!(instance.bucket_gitlab.is_empty());
         assert!(instance.github_legs.is_empty());
         assert!(instance.gitlab_legs.is_empty());
         assert!(instance.bucket_github_by_host.is_empty());
         assert!(instance.bucket_gitlab_by_host.is_empty());
-        assert!(!instance.complete);
+        assert!(!instance.is_complete());
         let _ = fs::remove_file(&path);
     }
 
