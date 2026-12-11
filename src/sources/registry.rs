@@ -30,7 +30,7 @@
 //! transient HTTP 5xx is not malformed: it is the forge down for
 //! this cycle, skipped like any other down forge.
 
-use crate::config::Config;
+use crate::config::{Config, ForgeEntry};
 use crate::error::map_search_error;
 use crate::http::HttpClient;
 use crate::sources::bugwarden::BugwardenSource;
@@ -47,6 +47,45 @@ use geectl::pull_request::{
     PullRequestSearchResult, PullRequestStatus, PullRequestSummary,
 };
 use std::collections::HashSet;
+
+/// The (forge kind, instance label) for one `forges:` entry: the
+/// label is the host the registry polls, and the alias is the label
+/// itself for forges with no geectl instance (GitHub, GitLab,
+/// Bugzilla). `None` for a forge name this mapping does not know —
+/// the caller skips it. One mapping: the daemon's poll and the
+/// status view's orphan check both read through it, so the next
+/// forge (Jira) is added once, not in both.
+pub fn forge_instance_label(entry: &ForgeEntry) -> Option<(ForgeKind, String)> {
+    match entry.forge.as_str() {
+        "github" => Some((
+            ForgeKind::GitHub,
+            ForgeKind::GitHub.normalize_host(&entry.instance),
+        )),
+        "gitlab" => Some((
+            ForgeKind::GitLab,
+            ForgeKind::GitLab.normalize_host(&entry.instance),
+        )),
+        "bugwarden" => Some((
+            ForgeKind::Bugwarden,
+            crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// The instance labels the config's `forges:` list names, for
+/// forges with no geectl instance: the hosts the registry polls.
+/// The status view's orphan check reads this — a record whose
+/// instance is absent from the scan and from these labels left
+/// the configuration.
+pub fn forge_instance_labels(config: &Config) -> HashSet<String> {
+    config
+        .forges
+        .iter()
+        .filter_map(forge_instance_label)
+        .map(|(_, label)| label)
+        .collect()
+}
 
 /// Check a geectl search answer for the arm the search ran on: an
 /// arm geectl skipped for missing credentials is NotConfigured
@@ -610,6 +649,40 @@ mod tests {
     use super::*;
     use crate::config::load_config_text;
     use crate::http::FakeHttpClient;
+
+    #[test]
+    fn forge_instance_labels_maps_each_forge_once() {
+        let config = Config {
+            forges: vec![
+                ForgeEntry {
+                    forge: "github".to_string(),
+                    instance: "github.example.com".to_string(),
+                },
+                ForgeEntry {
+                    forge: "gitlab".to_string(),
+                    instance: "gitlab.example.com".to_string(),
+                },
+                ForgeEntry {
+                    forge: "bugwarden".to_string(),
+                    instance: String::new(),
+                },
+                ForgeEntry {
+                    forge: "obs".to_string(),
+                    instance: "api.opensuse.org".to_string(),
+                },
+                ForgeEntry {
+                    forge: "jira".to_string(),
+                    instance: "jira.example.com".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let labels = forge_instance_labels(&config);
+        assert!(labels.contains("github.example.com"));
+        assert!(labels.contains("gitlab.example.com"));
+        assert!(labels.contains("bugzilla.opensuse.org"));
+        assert_eq!(labels.len(), 3);
+    }
 
     /// One host's token as a per-host map, for the single-host fixtures.
     fn token_map(host: &str, token: &str) -> HostTokens {
