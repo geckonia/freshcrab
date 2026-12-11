@@ -861,14 +861,15 @@ fn detail<T>(
 /// outcome, including a failure — a failed directory read still
 /// reads UNKNOWN per item, never a run failure, and items that
 /// never need the directory (a proven direct Yes answers first)
-/// never pay for it.
-struct GroupDirectory<'a> {
+/// never pay for it. The review-queue signal and grace paths
+/// share one directory per arm the same way.
+pub struct GroupDirectory<'a> {
     source: &'a dyn PullRequestSource,
     cached: Option<Result<BTreeSet<String>, String>>,
 }
 
 impl<'a> GroupDirectory<'a> {
-    fn new(source: &'a dyn PullRequestSource) -> Self {
+    pub fn new(source: &'a dyn PullRequestSource) -> Self {
         GroupDirectory {
             source,
             cached: None,
@@ -877,7 +878,7 @@ impl<'a> GroupDirectory<'a> {
 
     /// The directory, reading it on first need. The error text is
     /// the per-item UNKNOWN reason, formatted once here.
-    fn get(&mut self) -> &Result<BTreeSet<String>, String> {
+    pub fn get(&mut self) -> &Result<BTreeSet<String>, String> {
         self.cached.get_or_insert_with(|| {
             self.source
                 .group_list()
