@@ -104,8 +104,10 @@ forge and run no timed or threshold cleanup.
 # its own token (`GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`),
 # and discovery reads every configured host, one arm per host.
 # The single leg fields carry the primary host's leg: the default
-# host when one is configured, else the first configured host. A
-# label never contains a colon, so an
+# host when one is configured, else the first configured host.
+# That primary is deliberate: a deployment that adds a second
+# host keeps the legs it had before per-host discovery. A label
+# never contains a colon, so an
 # instance whose URL carries a port is addressed by its geectl
 # alias, or by a bare entry. Empty (the default) polls no forge; a
 # newly listed forge or instance is picked up on the next poll
@@ -144,18 +146,15 @@ bugzilla_assignees:
 # no repos polls nothing. Each entry is validated at load; an
 # entry that is not `owner/repo` fails the config. GitLab needs no
 # list: it polls the instance-wide open merge request list.
-# One shared list for every GitHub host: there are no per-host
-# lists, and a `github_repos_<HOST>` key is unknown — config load
-# rejects unknown top-level keys. The GitHub source polls the
-# first `github` forges entry on its host over this list; entries
-# are validated at load and duplicates dropped first-seen wins.
+# One list per GitHub host: the default host reads this list, a
+# second host reads its own suffixed key (`github_repos_<HOST>`,
+# the host spelled the way the per-host token variables spell
+# it); a host with no list polls nothing, and a repo listed for
+# one host never polls on another. Entries are validated at load
+# and duplicates dropped first-seen wins.
 github_repos:
   - geckonia/freshcrab
 
-# A second GitHub host reads its own list from a suffixed key
-# (`github_repos_<HOST>`, the host spelled the way the per-host
-# token variables spell it); a host with no list polls nothing,
-# and a repo listed for one host never polls on another.
 # github_repos_GHE_EXAMPLE_COM:
 #   - geckonia/other-repo
 
