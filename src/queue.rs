@@ -8825,6 +8825,27 @@ mod tests {
     }
 
     #[test]
+    fn load_migrates_lock_carried_action_intent_from_store_object() {
+        // The store-object shape ({entries: [...]}) shares the
+        // post-convergence migration in Queue::load, so a
+        // lock-carried intent moves onto the entry there too —
+        // pin both shapes, not just the legacy bare array.
+        let path = tmp_path();
+        let text = r#"{"entries":[{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"1000","updated_at":"1000","lock":{"locked_by":"worker-1","locked_at":"1000","last_progress_at":"1000","action_intent":"file SR 1401757 for foo"}}]}"#;
+        fs::write(&path, text).unwrap();
+        let q = Queue::open(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(
+            entry.action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
+        assert!(entry.lock.as_ref().unwrap().action_intent.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn lock_without_content_fields_loads_empty() {
         // A lock written before the content fields exist loads
         // with no step, no refs, and content as old as the lock.
