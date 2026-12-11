@@ -12,6 +12,18 @@
 //! and no live forge section: every value is store-read, from the
 //! last poll, labelled as such on every page.
 //!
+//! Leaf 6 is the activity view (issue #39): `GET /activity` (the
+//! server-rendered page) and `GET /api/activity` (the same stats
+//! as JSON). The stats are an aggregation over the snapshot's
+//! review records and updater entries — % rejected by us, %
+//! rejected to us, the supporting counts, and a per-day table
+//! with a per-day % graph — over a 7 / 30 / 90-day preset or a
+//! custom range, default 30 days, capped at 90 days back
+//! (terminal records older than `TERMINAL_RETENTION_DAYS` are
+//! pruned, so older would silently undercount). Every stat traces
+//! to a recorded field; nothing is invented. See the mock in
+//! `web-ui-activity-view-mock-2026-12-11.md`.
+//!
 //! The server thread serves from the daemon's in-memory queue:
 //! each request takes a fresh snapshot under a `try_lock` (the
 //! daemon holds the lock for the whole of a cycle, which runs for
@@ -27,7 +39,7 @@
 //! lab tool, and a single-threaded accept loop with socket
 //! timeouts bounds what one slow client can hold up.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -42,7 +54,9 @@ use serde::Serialize;
 use crate::config::{load_config, Config, Priority};
 use crate::notify::submission_url;
 use crate::queue::{now_unix, LastCycleDispatch, Queue, QueueEntry, UpdateKind};
-use crate::review_queue::{enumerate_instances, InstanceScan, ReviewRecord};
+use crate::review_queue::{
+    enumerate_instances, InstanceScan, ReviewRecord, TERMINAL_RETENTION_DAYS,
+};
 use crate::status::{
     credential_sources, escalated_entries, escalated_records, format_cycle_time, held_filings,
     in_progress_entries, in_progress_records, orphaned_records, parked_records,
@@ -66,6 +80,9 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const CONNECTION_TIMEOUT_SECS: u64 = 10;
 /// The dashboard page size (§2.3): 100 rows, the cut disclosed.
 const PAGE_SIZE: usize = 100;
+/// The page stylesheet, shared by the dashboard and the activity
+/// page: one look for both, defined once.
+const PAGE_STYLE: &str = "body{font-family:sans-serif;margin:1em;max-width:1200px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}th{background:#eee}.store-read{color:#555}.banner{background:#fdd;padding:8px;border:1px solid #c00}code{font-size:90%}";
 /// The store-read label: every value on the page comes from the
 /// queue store as of the last poll, never from a fresh forge read.
 /// The dashboard is a view over stored state, and the label says
@@ -807,7 +824,9 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
 
 /// Route one request (§2.2): `GET /` is the dashboard, `GET
 /// /api/queue` the same list as JSON, `GET /item?...` and `GET
-/// /api/item?...` one item as HTML or JSON. The path is matched
+/// /api/item?...` one item as HTML or JSON, `GET /activity` the
+/// activity page and `GET /api/activity` the same stats as JSON.
+/// The path is matched
 /// first: an unknown path is 404 whatever the method, a known
 /// path with anything but GET is 405. A route 404 and an item
 /// 404 are different errors ("no such route" vs "no such item").
@@ -824,7 +843,7 @@ fn route(
     // path is a 404 (there is no such route), not a 405.
     if !matches!(
         request.path.as_str(),
-        "/" | "/api/queue" | "/item" | "/api/item"
+        "/" | "/api/queue" | "/item" | "/api/item" | "/activity" | "/api/activity"
     ) {
         return Response::not_found_route(json);
     }
@@ -868,6 +887,23 @@ fn route(
             Response::ok(
                 "application/json",
                 serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string()),
+            )
+        }
+        "/activity" => {
+            let now = now_unix();
+            Response::ok(
+                "text/html; charset=utf-8",
+                render_activity(snapshot, &ActivityQuery::from_query(&request.query), now),
+            )
+        }
+        "/api/activity" => {
+            let now = now_unix();
+            let query = ActivityQuery::from_query(&request.query);
+            let (from, to) = resolve_activity_range(&query, now);
+            Response::ok(
+                "application/json",
+                serde_json::to_string_pretty(&activity_stats(snapshot, from, to, now))
+                    .unwrap_or_else(|_| "{}".to_string()),
             )
         }
         "/item" => match item_from_query(snapshot, &request.query) {
@@ -991,6 +1027,17 @@ fn item_from_query<'a>(
 const QUEUE_FILTER_VALUES: &[&str] = &["updater", "reviewer", "submitter", "hotfix", "cleanup"];
 /// The kind values the dashboard filter offers.
 const KIND_FILTER_VALUES: &[&str] = &["routine", "security", "hotfix"];
+/// The activity values the per-day table links use (leaf 6): the
+/// select lists exactly these, so anything else in the query
+/// string is ignored (treated as "any") rather than rendering
+/// the select with nothing selected.
+const ACTIVITY_VALUES: &[&str] = &[
+    "reviewed",
+    "req-changes",
+    "human",
+    "forwards",
+    "declined-to-us",
+];
 
 /// The dashboard list filters (§2.3), parsed from the query
 /// string: the queue, the state, the forge/instance, the kind,
@@ -1005,6 +1052,15 @@ struct ListQuery {
     text: Option<String>,
     needs_human: bool,
     page: usize,
+    /// The day filter (`day=YYYY-MM-DD`): only items active on
+    /// that UTC day. Parsed once, as the day-start epoch.
+    day: Option<u64>,
+    /// The activity filter (`activity=reviewed|req-changes|human|
+    /// forwards|declined-to-us`, leaf 6): only review records
+    /// carrying that activity (on `day` when one is set, any day
+    /// otherwise). An updater entry carries no review activity,
+    /// so an activity filter excludes entries.
+    activity: Option<String>,
 }
 
 impl ListQuery {
@@ -1026,6 +1082,14 @@ impl ListQuery {
                 "q" if !value.is_empty() => list.text = Some(value.clone()),
                 "human" if value == "1" || value.eq_ignore_ascii_case("true") => {
                     list.needs_human = true;
+                }
+                "day" if !value.is_empty() => {
+                    if let Some(day) = parse_day(value) {
+                        list.day = Some(day);
+                    }
+                }
+                "activity" if !value.is_empty() && ACTIVITY_VALUES.contains(&value.as_str()) => {
+                    list.activity = Some(value.clone())
                 }
                 "page" => {
                     if let Ok(page) = value.parse::<usize>() {
@@ -1062,6 +1126,12 @@ impl ListQuery {
         }
         if self.needs_human {
             parts.push("human=1".to_string());
+        }
+        if let Some(day) = self.day {
+            parts.push(format!("day={}", day_key(day)));
+        }
+        if let Some(activity) = &self.activity {
+            parts.push(format!("activity={}", encode_query_value(activity)));
         }
         parts.push(format!("page={page}"));
         format!("?{}", parts.join("&"))
@@ -1186,6 +1256,33 @@ fn updated_at_secs(updated_at: &str) -> u64 {
     updated_at.parse::<u64>().unwrap_or(0)
 }
 
+/// Whether an updater entry passes the list day/activity
+/// filters (leaf 6): an entry carries no review activity, so an
+/// activity filter excludes it; a day filter keeps it only when
+/// its last update falls on that UTC day.
+fn list_day_matches_entry(entry: &QueueEntry, query: &ListQuery) -> bool {
+    if query.activity.is_some() {
+        return false;
+    }
+    match query.day {
+        Some(day) => day_start(updated_at_secs(&entry.updated_at)) == day,
+        None => true,
+    }
+}
+
+/// Whether a review record passes the list day/activity filters
+/// (leaf 6): an activity filter keeps only records carrying that
+/// activity (on `day` when one is set, any day otherwise); a day
+/// filter alone keeps records last updated on that UTC day.
+fn list_day_matches_record(record: &ReviewRecord, query: &ListQuery) -> bool {
+    match (&query.day, &query.activity) {
+        (Some(day), Some(activity)) => record_has_activity_on_day(record, activity, *day),
+        (Some(day), None) => day_start(updated_at_secs(&record.updated_at)) == *day,
+        (None, Some(activity)) => record_has_activity(record, activity),
+        (None, None) => true,
+    }
+}
+
 /// The seconds remaining until an epoch-seconds deadline, or
 /// None when the deadline is absent, unparsable, or past.
 fn remaining_secs(until: Option<&str>, now: u64) -> Option<u64> {
@@ -1268,11 +1365,13 @@ fn filtered_sorted_rows(
     let mut rows: Vec<QueueRow> = snapshot
         .entries
         .iter()
+        .filter(|entry| list_day_matches_entry(entry, query))
         .map(|entry| entry_row(entry, snapshot, config))
         .chain(
             snapshot
                 .reviews
                 .iter()
+                .filter(|record| list_day_matches_record(record, query))
                 .map(|record| record_row(record, config, now)),
         )
         .collect();
@@ -1415,8 +1514,11 @@ fn render_dashboard(
     let (page_rows, page) = paginate(rows, query.page);
     let shown = page_rows.len();
     let mut out = String::new();
-    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>freshcrab queue</title>\n<style>body{font-family:sans-serif;margin:1em;max-width:1200px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}th{background:#eee}.store-read{color:#555}.banner{background:#fdd;padding:8px;border:1px solid #c00}code{font-size:90%}</style></head>\n<body>\n");
+    out.push_str(&format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>freshcrab queue</title>\n<style>{PAGE_STYLE}</style></head>\n<body>\n"
+    ));
     out.push_str("<h1>freshcrab queue</h1>\n");
+    out.push_str("<p><a href=\"/activity\">Activity</a> &mdash; % rejected by us / % rejected to us over the last 30 days.</p>\n");
     out.push_str(&format!(
         "<p class=\"store-read\">Store-read snapshot as of {} &mdash; {}.</p>\n",
         escape_html(&format_cycle_time(&snapshot.snapshot_at.to_string())),
@@ -1449,6 +1551,14 @@ fn render_dashboard(
     out.push_str(&format!(
         "<label><input type=\"checkbox\" name=\"human\" value=\"1\"{}> Needs a human</label>\n",
         if query.needs_human { " checked" } else { "" }
+    ));
+    out.push_str(&format!(
+        "<label>Day <input type=\"date\" name=\"day\" value=\"{}\"></label>\n",
+        escape_html(query.day.map(day_key).as_deref().unwrap_or(""))
+    ));
+    out.push_str(&format!(
+        "<label>Activity <select name=\"activity\">{}</select></label>\n",
+        select_options(ACTIVITY_VALUES, query.activity.as_deref())
     ));
     out.push_str("<button type=\"submit\">Filter</button>\n</form>\n");
     out.push_str(&format!("<p>{shown} of {total} shown (page {page})</p>\n"));
@@ -1957,11 +2067,721 @@ fn item_field(out: &mut String, name: &str, value: &str) {
     ));
 }
 
+// The activity view (leaf 6, issue #39).
+//
+// The stats are an aggregation over the snapshot's review
+// records and updater entries, over a 7 / 30 / 90-day preset or
+// a custom range, default 30 days, capped at 90 days back
+// (terminal records older than `TERMINAL_RETENTION_DAYS` are
+// pruned, so older would silently undercount). Every count
+// traces to a recorded field: decided-outcome events are posted
+// actions (`action_history`, each entry one event at `at`) plus
+// human decisions (`human_decision` at `human_decision_at`); a
+// forward decision is a `forward_verdict` at
+// `forward_decided_at` on a self-filed record; an SR filing is
+// an updater entry's `filed_at`; a cooldown expiry is a
+// `cooldown_until` in range that has passed (`cooldown_until <=
+// now`). Counts are events, not records: one record can carry
+// several posted actions plus a human decision, and each counts
+// — except `reviewed_records`, which counts distinct records
+// with a decided outcome in range.
+
+/// Seconds in a UTC day.
+const DAY_SECS: u64 = 86_400;
+
+/// The longest activity range, in days: terminal records older
+/// than this are pruned, so a longer range would silently
+/// undercount.
+const MAX_ACTIVITY_DAYS: u64 = TERMINAL_RETENTION_DAYS;
+
+/// The default activity range, in days.
+const DEFAULT_ACTIVITY_DAYS: u64 = 30;
+
+/// The start (00:00 UTC) of the day an epoch timestamp falls on.
+fn day_start(ts: u64) -> u64 {
+    ts - ts % DAY_SECS
+}
+
+/// A UTC day as `YYYY-MM-DD`, the day key for the per-day table
+/// and the `day` list filter. An out-of-range timestamp (past
+/// year 9999) reads as the epoch date; store timestamps are
+/// real times, so this is unreachable for recorded data.
+fn day_key(ts: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(ts as i64) {
+        Ok(dt) => {
+            let date = dt.date();
+            format!(
+                "{:04}-{:02}-{:02}",
+                date.year(),
+                u8::from(date.month()),
+                date.day()
+            )
+        }
+        Err(_) => "1970-01-01".to_string(),
+    }
+}
+
+/// Parse a `YYYY-MM-DD` date as the start of that UTC day, or
+/// None when malformed or not a real date.
+fn parse_day(value: &str) -> Option<u64> {
+    let (year, rest) = value.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    let year: i32 = year.parse().ok()?;
+    let month: u8 = month.parse().ok()?;
+    let day: u8 = day.parse().ok()?;
+    let month = time::Month::try_from(month).ok()?;
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let ts = date.midnight().assume_utc().unix_timestamp();
+    if ts < 0 {
+        None
+    } else {
+        Some(ts as u64)
+    }
+}
+
+/// The activity range query (leaf 6): a preset (`range=7|30|90`,
+/// days back from today) or a custom range (`from` + `to` as
+/// `YYYY-MM-DD`). Anything malformed falls back to the default,
+/// like the list filters: the page always shows the range it
+/// actually used, so a bad value is visible, never silent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ActivityQuery {
+    range: Option<u64>,
+    from: Option<u64>,
+    to: Option<u64>,
+}
+
+impl ActivityQuery {
+    fn from_query(query: &[(String, String)]) -> Self {
+        let mut parsed = Self::default();
+        for (key, value) in query {
+            match key.as_str() {
+                "range" => {
+                    if let Ok(days) = value.parse::<u64>() {
+                        if matches!(days, 7 | 30 | 90) {
+                            parsed.range = Some(days);
+                        }
+                    }
+                }
+                "from" if !value.is_empty() => {
+                    if let Some(day) = parse_day(value) {
+                        parsed.from = Some(day);
+                    }
+                }
+                "to" if !value.is_empty() => {
+                    if let Some(day) = parse_day(value) {
+                        parsed.to = Some(day);
+                    }
+                }
+                _ => {}
+            }
+        }
+        parsed
+    }
+}
+
+/// Resolve the query to the day range the stats cover, as
+/// (from, to) day-start epochs with `to` exclusive: the range is
+/// whole UTC days, `to` clamped to the end of today, `from`
+/// clamped to `MAX_ACTIVITY_DAYS` back, and a malformed range
+/// (from after to) falls back to the default 30 days. A custom
+/// from/to wins over a preset when both are present.
+fn resolve_activity_range(query: &ActivityQuery, now: u64) -> (u64, u64) {
+    let today = day_start(now);
+    let earliest = today.saturating_sub(MAX_ACTIVITY_DAYS * DAY_SECS);
+    let (from, to) = match (query.from, query.to) {
+        (Some(from), Some(to)) => (from, to + DAY_SECS),
+        _ => {
+            let days = query.range.unwrap_or(DEFAULT_ACTIVITY_DAYS);
+            (today.saturating_sub(days * DAY_SECS), today + DAY_SECS)
+        }
+    };
+    let from = from.max(earliest);
+    let to = to.min(today + DAY_SECS);
+    if from >= to {
+        let days = DEFAULT_ACTIVITY_DAYS;
+        (today.saturating_sub(days * DAY_SECS), today + DAY_SECS)
+    } else {
+        (from, to)
+    }
+}
+
+/// The forward verdicts that count as "rejected to us" (leaf 6):
+/// a self-filed forward whose verdict came back declined. An
+/// older foreign declined forward (`FOREIGN-DECLINED`) is not
+/// one of ours, so it is not counted here.
+const DECLINED_FORWARD_VERDICTS: &[&str] = &["MINE-DECLINED", "DECLINED", "DEVEL-DECLINED"];
+
+/// The epoch seconds a stored timestamp names, or None when it
+/// does not parse (a store written by hand).
+fn ts_secs(value: Option<&str>) -> Option<u64> {
+    value?.parse::<u64>().ok()
+}
+
+/// Whether a record carries the named activity at any time
+/// (leaf 6): the list `activity` filter without a day.
+fn record_has_activity(record: &ReviewRecord, activity: &str) -> bool {
+    record_has_activity_in(record, activity, u64::MIN, u64::MAX)
+}
+
+/// Whether a record carries the named activity on one UTC day
+/// (leaf 6): the list `activity` filter with a day.
+fn record_has_activity_on_day(record: &ReviewRecord, activity: &str, day: u64) -> bool {
+    record_has_activity_in(record, activity, day, day + DAY_SECS)
+}
+
+/// Whether a record carries the named activity in [from, to)
+/// (leaf 6). Activities are the per-day table's columns:
+/// `reviewed` is any decided-outcome event (a posted action or
+/// a human decision); `req-changes` a posted request-changes;
+/// `human` a human decision; `forwards` a decided forward on a
+/// self-filed record; `declined-to-us` a declined forward on a
+/// self-filed record.
+fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: u64) -> bool {
+    let in_range = |ts: u64| ts >= from && ts < to;
+    match activity {
+        "reviewed" => {
+            record
+                .action_history
+                .iter()
+                .any(|a| a.at.parse::<u64>().is_ok_and(in_range))
+                || ts_secs(record.human_decision_at.as_deref()).is_some_and(in_range)
+        }
+        "req-changes" => record
+            .action_history
+            .iter()
+            .any(|a| a.action == "request-changes" && a.at.parse::<u64>().is_ok_and(in_range)),
+        "human" => ts_secs(record.human_decision_at.as_deref()).is_some_and(in_range),
+        "forwards" => {
+            record.self_filed
+                && record.forward_verdict.is_some()
+                && ts_secs(record.forward_decided_at.as_deref()).is_some_and(in_range)
+        }
+        "declined-to-us" => {
+            record.self_filed
+                && record
+                    .forward_verdict
+                    .as_deref()
+                    .is_some_and(|v| DECLINED_FORWARD_VERDICTS.contains(&v))
+                && ts_secs(record.forward_decided_at.as_deref()).is_some_and(in_range)
+        }
+        _ => false,
+    }
+}
+
+/// One day of the per-day table (leaf 6): the counts for that
+/// UTC day, zero-filled — a day with no activity still renders,
+/// so the table (and the graph) never hides a quiet day.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct DayActivity {
+    date: String,
+    reviewed: u64,
+    req_changes: u64,
+    human: u64,
+    /// Human declines that day: the subset of `human` that
+    /// counts toward % rejected by us. Carried for the graph;
+    /// the table shows the `human` column only.
+    human_declined: u64,
+    forwards: u64,
+    declined_to_us: u64,
+    /// % accepted by us that day, or null when nothing was
+    /// decided (no denominator).
+    accepted_pct: Option<f64>,
+    /// % rejected by us that day, or null when nothing was decided.
+    rejected_by_us_pct: Option<f64>,
+    /// % rejected to us that day, or null when no forward was decided.
+    rejected_to_us_pct: Option<f64>,
+}
+
+/// The activity stats for one range (leaf 6): the two headline
+/// percentages, the supporting counts, the reason breakdowns,
+/// and the per-day table the graph plots from.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct ActivityStats {
+    from: String,
+    to: String,
+    days: u64,
+    reviewed: u64,
+    rejected_by_us: u64,
+    rejected_by_us_pct: f64,
+    rejected_to_us: u64,
+    forwards_decided: u64,
+    rejected_to_us_pct: f64,
+    /// Distinct records with a decided outcome in range.
+    reviewed_records: u64,
+    /// Decided-outcome events in range, by the record's tier
+    /// (`unclassified` when the record carries none).
+    reviewed_by_tier: BTreeMap<String, u64>,
+    /// Decided-outcome events in range, by the record's backend
+    /// (`unknown` when the record carries none).
+    reviewed_by_backend: BTreeMap<String, u64>,
+    /// Decided-outcome events in range on self-filed records.
+    reviewed_self_filed: u64,
+    /// Posted actions in range, by kind.
+    actions_by_kind: BTreeMap<String, u64>,
+    /// Human decisions in range, by decision.
+    human_decisions: BTreeMap<String, u64>,
+    escalations: u64,
+    escalations_by_reason: BTreeMap<String, u64>,
+    srs_filed: u64,
+    cooldowns_expired: u64,
+    /// Rejected-by-us events in range, by reason: the record's
+    /// matched rule for a posted request-changes, `human
+    /// declined` for a declined human decision.
+    rejected_by_us_by_reason: BTreeMap<String, u64>,
+    /// Self-filed forwards decided in range, by verdict.
+    forward_verdicts: BTreeMap<String, u64>,
+    per_day: Vec<DayActivity>,
+}
+
+/// A percentage with one decimal, or 0.0 with no denominator
+/// (an empty range decides nothing, and 0 of 0 is 0%, never NaN).
+fn pct(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        ((part as f64) * 1000.0 / (whole as f64)).round() / 10.0
+    }
+}
+
+/// A per-day percentage, or None with no denominator (the graph
+/// breaks the line there instead of plotting a false 0).
+fn pct_or_none(part: u64, whole: u64) -> Option<f64> {
+    if whole == 0 {
+        None
+    } else {
+        Some(pct(part, whole))
+    }
+}
+
+/// Apply `f` to the per-day bucket an in-range timestamp falls
+/// in; a timestamp outside the table (a range that is not
+/// day-aligned) is dropped, never indexed out of bounds.
+fn bump_day(per_day: &mut [DayActivity], from: u64, ts: u64, f: impl FnOnce(&mut DayActivity)) {
+    let idx = usize::try_from(ts.saturating_sub(from) / DAY_SECS).unwrap_or(0);
+    if let Some(day) = per_day.get_mut(idx) {
+        f(day);
+    }
+}
+
+/// Aggregate the activity stats for [from, to) (leaf 6). `now`
+/// bounds the cooldown expiry (a cooldown counts as expired only
+/// once its time has passed). `from` and `to` are day-start
+/// epochs with `to` exclusive, as `resolve_activity_range`
+/// returns them.
+fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> ActivityStats {
+    let days = to.saturating_sub(from) / DAY_SECS;
+    let mut per_day: Vec<DayActivity> = (0..days)
+        .map(|i| DayActivity {
+            date: day_key(from + i * DAY_SECS),
+            reviewed: 0,
+            req_changes: 0,
+            human: 0,
+            human_declined: 0,
+            forwards: 0,
+            declined_to_us: 0,
+            accepted_pct: None,
+            rejected_by_us_pct: None,
+            rejected_to_us_pct: None,
+        })
+        .collect();
+    let mut reviewed = 0u64;
+    let mut rejected_by_us = 0u64;
+    let mut rejected_to_us = 0u64;
+    let mut forwards_decided = 0u64;
+    let mut reviewed_records = 0u64;
+    let mut reviewed_by_tier: BTreeMap<String, u64> = BTreeMap::new();
+    let mut reviewed_by_backend: BTreeMap<String, u64> = BTreeMap::new();
+    let mut reviewed_self_filed = 0u64;
+    let mut actions_by_kind: BTreeMap<String, u64> = BTreeMap::new();
+    let mut human_decisions: BTreeMap<String, u64> = BTreeMap::new();
+    let mut escalations = 0u64;
+    let mut escalations_by_reason: BTreeMap<String, u64> = BTreeMap::new();
+    let mut srs_filed = 0u64;
+    let mut cooldowns_expired = 0u64;
+    let mut rejected_by_us_by_reason: BTreeMap<String, u64> = BTreeMap::new();
+    let mut forward_verdicts: BTreeMap<String, u64> = BTreeMap::new();
+    let in_range = |ts: u64| ts >= from && ts < to;
+    for record in &snapshot.reviews {
+        let tier = if record.tier.is_empty() {
+            "unclassified"
+        } else {
+            record.tier.as_str()
+        };
+        let backend = if record.backend.is_empty() {
+            "unknown"
+        } else {
+            record.backend.as_str()
+        };
+        let mut had_outcome = false;
+        // Posted actions: one decided-outcome event each.
+        for action in &record.action_history {
+            let Ok(ts) = action.at.parse::<u64>() else {
+                continue;
+            };
+            if !in_range(ts) {
+                continue;
+            }
+            reviewed += 1;
+            had_outcome = true;
+            *reviewed_by_tier.entry(tier.to_string()).or_insert(0) += 1;
+            *reviewed_by_backend.entry(backend.to_string()).or_insert(0) += 1;
+            if record.self_filed {
+                reviewed_self_filed += 1;
+            }
+            *actions_by_kind.entry(action.action.clone()).or_insert(0) += 1;
+            bump_day(&mut per_day, from, ts, |day| day.reviewed += 1);
+            if action.action == "request-changes" {
+                rejected_by_us += 1;
+                let reason = match &record.matched_rule {
+                    Some(rule) => format!("rule \"{rule}\""),
+                    None => "no matched rule".to_string(),
+                };
+                *rejected_by_us_by_reason.entry(reason).or_insert(0) += 1;
+                bump_day(&mut per_day, from, ts, |day| day.req_changes += 1);
+            }
+        }
+        // A human decision: one decided-outcome event.
+        if let Some(decision) = &record.human_decision {
+            if let Some(ts) = ts_secs(record.human_decision_at.as_deref()) {
+                if in_range(ts) {
+                    reviewed += 1;
+                    had_outcome = true;
+                    *reviewed_by_tier.entry(tier.to_string()).or_insert(0) += 1;
+                    *reviewed_by_backend.entry(backend.to_string()).or_insert(0) += 1;
+                    if record.self_filed {
+                        reviewed_self_filed += 1;
+                    }
+                    *human_decisions.entry(decision.clone()).or_insert(0) += 1;
+                    bump_day(&mut per_day, from, ts, |day| {
+                        day.reviewed += 1;
+                        day.human += 1;
+                    });
+                    if decision == "declined" {
+                        rejected_by_us += 1;
+                        *rejected_by_us_by_reason
+                            .entry("human declined".to_string())
+                            .or_insert(0) += 1;
+                        bump_day(&mut per_day, from, ts, |day| day.human_declined += 1);
+                    }
+                }
+            }
+        }
+        // An escalation in range.
+        if let Some(ts) = ts_secs(record.escalated_at.as_deref()) {
+            if in_range(ts) {
+                escalations += 1;
+                let reason = record
+                    .escalation_reason
+                    .clone()
+                    .unwrap_or_else(|| "no reason".to_string());
+                *escalations_by_reason.entry(reason).or_insert(0) += 1;
+            }
+        }
+        // A forward decision on a self-filed record.
+        if record.self_filed {
+            if let Some(verdict) = &record.forward_verdict {
+                if let Some(ts) = ts_secs(record.forward_decided_at.as_deref()) {
+                    if in_range(ts) {
+                        forwards_decided += 1;
+                        *forward_verdicts.entry(verdict.clone()).or_insert(0) += 1;
+                        bump_day(&mut per_day, from, ts, |day| day.forwards += 1);
+                        if DECLINED_FORWARD_VERDICTS.contains(&verdict.as_str()) {
+                            rejected_to_us += 1;
+                            bump_day(&mut per_day, from, ts, |day| day.declined_to_us += 1);
+                        }
+                    }
+                }
+            }
+        }
+        // A cooldown expiry in range, once its time has passed.
+        if let Some(until) = ts_secs(record.cooldown_until.as_deref()) {
+            if in_range(until) && until <= now {
+                cooldowns_expired += 1;
+            }
+        }
+        if had_outcome {
+            reviewed_records += 1;
+        }
+    }
+    // SRs filed in range.
+    for entry in &snapshot.entries {
+        if let Some(ts) = ts_secs(entry.filed_at.as_deref()) {
+            if in_range(ts) {
+                srs_filed += 1;
+            }
+        }
+    }
+    for day in &mut per_day {
+        let rejected = day.req_changes + day.human_declined;
+        day.accepted_pct = pct_or_none(day.reviewed - rejected, day.reviewed);
+        day.rejected_by_us_pct = pct_or_none(rejected, day.reviewed);
+        day.rejected_to_us_pct = pct_or_none(day.declined_to_us, day.forwards);
+    }
+    ActivityStats {
+        from: day_key(from),
+        to: day_key(to.saturating_sub(DAY_SECS)),
+        days,
+        reviewed,
+        rejected_by_us,
+        rejected_by_us_pct: pct(rejected_by_us, reviewed),
+        rejected_to_us,
+        forwards_decided,
+        rejected_to_us_pct: pct(rejected_to_us, forwards_decided),
+        reviewed_records,
+        reviewed_by_tier,
+        reviewed_by_backend,
+        reviewed_self_filed,
+        actions_by_kind,
+        human_decisions,
+        escalations,
+        escalations_by_reason,
+        srs_filed,
+        cooldowns_expired,
+        rejected_by_us_by_reason,
+        forward_verdicts,
+        per_day,
+    }
+}
+
+/// One breakdown as an HTML table (leaf 6): rows sorted by
+/// count descending, then name ascending, so the top reasons
+/// read first. An empty map renders a "none" line instead of an
+/// empty table.
+fn breakdown_table(title: &str, map: &BTreeMap<String, u64>) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("<h2>{}</h2>\n", escape_html(title)));
+    if map.is_empty() {
+        out.push_str("<p>none</p>\n");
+        return out;
+    }
+    let mut rows: Vec<(&String, &u64)> = map.iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    out.push_str("<table><thead><tr><th>Reason</th><th>Count</th></tr></thead>\n<tbody>\n");
+    for (name, count) in rows {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td></tr>\n",
+            escape_html(name),
+            count
+        ));
+    }
+    out.push_str("</tbody></table>\n");
+    out
+}
+
+/// One graph series: the per-day percentage a line plots, or
+/// None on a day with no denominator.
+type ActivitySeries = fn(&DayActivity) -> Option<f64>;
+
+/// The per-day % graph (leaf 6, Tom 2026-12-11): % accepted, %
+/// rejected by us, % rejected to us over the selected range, one
+/// line each, from the same per-day aggregation as the table.
+/// Server-rendered inline SVG — no JavaScript, no static files,
+/// like the rest of the page. A day with no denominator leaves a
+/// gap in that line instead of plotting a false 0; the table
+/// stays as the exact numbers.
+fn render_activity_graph(per_day: &[DayActivity]) -> String {
+    if per_day.is_empty() {
+        return "<p>No days in range.</p>\n".to_string();
+    }
+    const WIDTH: f64 = 720.0;
+    const HEIGHT: f64 = 240.0;
+    const LEFT: f64 = 36.0;
+    const RIGHT: f64 = 8.0;
+    const TOP: f64 = 12.0;
+    const BOTTOM: f64 = 28.0;
+    let plot_w = WIDTH - LEFT - RIGHT;
+    let plot_h = HEIGHT - TOP - BOTTOM;
+    let n = per_day.len();
+    let x = |i: usize| -> f64 {
+        if n <= 1 {
+            LEFT + plot_w / 2.0
+        } else {
+            LEFT + (i as f64) * plot_w / (n - 1) as f64
+        }
+    };
+    let y = |pct: f64| -> f64 { TOP + (100.0 - pct.clamp(0.0, 100.0)) / 100.0 * plot_h };
+    // One polyline per contiguous run of defined points; a
+    // single defined day renders as a dot, not a line.
+    fn polyline(points: &[(f64, f64)], color: &str) -> String {
+        match points {
+            [] => String::new(),
+            [(x, y)] => format!("<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"3\" fill=\"{color}\"/>\n"),
+            _ => {
+                let pts: Vec<String> = points
+                    .iter()
+                    .map(|(x, y)| format!("{x:.1},{y:.1}"))
+                    .collect();
+                format!(
+                    "<polyline points=\"{}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"2\"/>\n",
+                    pts.join(" ")
+                )
+            }
+        }
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<svg width=\"{WIDTH}\" height=\"{HEIGHT}\" viewBox=\"0 0 {WIDTH} {HEIGHT}\" role=\"img\" aria-label=\"Per-day percentages\">\n"
+    ));
+    for pct in [0.0, 25.0, 50.0, 75.0, 100.0] {
+        let gy = y(pct);
+        out.push_str(&format!(
+            "<line x1=\"{LEFT}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"#ddd\"/>\n<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10\" fill=\"#555\">{pct:.0}%</text>\n",
+            LEFT + plot_w,
+            LEFT - 4.0,
+            gy + 3.0
+        ));
+    }
+    let series: [(ActivitySeries, &str); 3] = [
+        (|d: &DayActivity| d.accepted_pct, "#2a7"),
+        (|d: &DayActivity| d.rejected_by_us_pct, "#c00"),
+        (|d: &DayActivity| d.rejected_to_us_pct, "#e80"),
+    ];
+    for (get, color) in series {
+        let mut run: Vec<(f64, f64)> = Vec::new();
+        for (i, day) in per_day.iter().enumerate() {
+            match get(day) {
+                Some(pct) => run.push((x(i), y(pct))),
+                None => {
+                    out.push_str(&polyline(&run, color));
+                    run.clear();
+                }
+            }
+        }
+        out.push_str(&polyline(&run, color));
+    }
+    if let Some(first) = per_day.first() {
+        out.push_str(&format!(
+            "<text x=\"{LEFT}\" y=\"{:.1}\" font-size=\"10\" fill=\"#555\">{}</text>\n",
+            HEIGHT - 8.0,
+            escape_html(&first.date)
+        ));
+    }
+    if n > 1 {
+        if let Some(last) = per_day.last() {
+            out.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10\" fill=\"#555\" text-anchor=\"end\">{}</text>\n",
+                LEFT + plot_w,
+                HEIGHT - 8.0,
+                escape_html(&last.date)
+            ));
+        }
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+/// The activity page (leaf 6): the headline percentages, the
+/// reason breakdowns, the supporting counts, the per-day table
+/// with links to the list view filtered to that day, and the
+/// per-day % graph — all from `activity_stats` over the
+/// requested range. Store-read, like the dashboard: every value
+/// comes from the queue store as of the last poll.
+fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) -> String {
+    let (from, to) = resolve_activity_range(query, now);
+    let stats = activity_stats(snapshot, from, to, now);
+    let preset = query.from.is_none() && query.to.is_none();
+    let range_label = if preset {
+        format!("last {} days ({} to {})", stats.days, stats.from, stats.to)
+    } else {
+        format!("{} days ({} to {})", stats.days, stats.from, stats.to)
+    };
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>freshcrab activity</title>\n<style>{PAGE_STYLE}</style></head>\n<body>\n"
+    ));
+    out.push_str(&format!(
+        "<h1>Activity &mdash; {}</h1>\n",
+        escape_html(&range_label)
+    ));
+    out.push_str(&format!(
+        "<p class=\"store-read\">Store-read snapshot as of {} &mdash; {}.</p>\n",
+        escape_html(&format_cycle_time(&snapshot.snapshot_at.to_string())),
+        STORE_READ_NOTE
+    ));
+    out.push_str("<p>[<a href=\"/activity?range=7\">7d</a>] [<a href=\"/activity?range=30\">30d</a>] [<a href=\"/activity?range=90\">90d</a>]</p>\n");
+    out.push_str("<form method=\"get\" action=\"/activity\">\n");
+    out.push_str(&format!(
+        "<label>From <input type=\"date\" name=\"from\" value=\"{}\"></label>\n",
+        escape_html(&stats.from)
+    ));
+    out.push_str(&format!(
+        "<label>To <input type=\"date\" name=\"to\" value=\"{}\"></label>\n",
+        escape_html(&stats.to)
+    ));
+    out.push_str("<button type=\"submit\">Show</button>\n</form>\n");
+    out.push_str(&format!(
+        "<p>Reviewed {} &nbsp; Rejected by us {:.1}% ({} of {}) &nbsp; Rejected to us {:.1}% ({} of {})</p>\n",
+        stats.reviewed,
+        stats.rejected_by_us_pct,
+        stats.rejected_by_us,
+        stats.reviewed,
+        stats.rejected_to_us_pct,
+        stats.rejected_to_us,
+        stats.forwards_decided
+    ));
+    out.push_str(&format!(
+        "<p>Escalated {} &nbsp; SRs filed {} &nbsp; Forwards decided {} &nbsp; Cooldowns expired {}</p>\n",
+        stats.escalations, stats.srs_filed, stats.forwards_decided, stats.cooldowns_expired
+    ));
+    out.push_str(&format!(
+        "<p>Reviewed records: {} distinct; {} of the decided events on self-filed records.</p>\n",
+        stats.reviewed_records, stats.reviewed_self_filed
+    ));
+    out.push_str(&breakdown_table(
+        "Rejected by us — by reason",
+        &stats.rejected_by_us_by_reason,
+    ));
+    out.push_str(&breakdown_table(
+        "Rejected to us — by forward verdict",
+        &stats.forward_verdicts,
+    ));
+    out.push_str(&breakdown_table(
+        "Reviewed by tier",
+        &stats.reviewed_by_tier,
+    ));
+    out.push_str(&breakdown_table(
+        "Reviewed by backend",
+        &stats.reviewed_by_backend,
+    ));
+    out.push_str(&breakdown_table("Actions by kind", &stats.actions_by_kind));
+    out.push_str(&breakdown_table("Human decisions", &stats.human_decisions));
+    out.push_str(&breakdown_table(
+        "Escalations by reason",
+        &stats.escalations_by_reason,
+    ));
+    out.push_str("<h2>Per day</h2>\n");
+    out.push_str("<table><thead><tr><th>Date</th><th>Reviewed</th><th>Req-changes</th><th>Human</th><th>Forwards</th><th>Declined to us</th></tr></thead>\n<tbody>\n");
+    for day in &stats.per_day {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td><a href=\"/?day={}&activity=reviewed\">{}</a></td><td><a href=\"/?day={}&activity=req-changes\">{}</a></td><td><a href=\"/?day={}&activity=human\">{}</a></td><td><a href=\"/?day={}&activity=forwards\">{}</a></td><td><a href=\"/?day={}&activity=declined-to-us\">{}</a></td></tr>\n",
+            escape_html(&day.date),
+            day.date, day.reviewed,
+            day.date, day.req_changes,
+            day.date, day.human,
+            day.date, day.forwards,
+            day.date, day.declined_to_us
+        ));
+    }
+    out.push_str("</tbody></table>\n");
+    out.push_str("<h2>Per-day %</h2>\n");
+    out.push_str(&render_activity_graph(&stats.per_day));
+    out.push_str("<p><span style=\"display:inline-block;width:12px;height:3px;background:#2a7\"></span> % accepted &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#c00\"></span> % rejected by us &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#e80\"></span> % rejected to us</p>\n");
+    out.push_str("<p class=\"store-read\">Terminal reviews older than 90 days are pruned; counts cover recorded forward declines only.</p>\n");
+    out.push_str(&format!(
+        "<p><a href=\"/\">back to the queue</a> &middot; <a href=\"/api/activity?from={}&to={}\">JSON</a></p>\n",
+        stats.from, stats.to
+    ));
+    out.push_str("</body>\n</html>\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dispatcher::ForgeDispatchCounts;
     use crate::queue::{DedupChecks, ItemLock, PendingFiling};
+    use crate::review_queue::ReviewAction;
     use crate::target::Target;
     use std::collections::BTreeMap;
 
@@ -3175,5 +3995,380 @@ mod tests {
             .current_with(Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)))
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &third));
+    }
+
+    /// One posted action at an epoch timestamp, for the activity
+    /// fixture.
+    fn activity_action(action: &str, at: u64) -> ReviewAction {
+        ReviewAction {
+            action: action.to_string(),
+            id: "1".to_string(),
+            at: at.to_string(),
+            fingerprint: String::new(),
+        }
+    }
+
+    /// A canned snapshot for the activity view: records with
+    /// dated events around a fixed `now`, so the aggregation is
+    /// deterministic. Day 2: one self-filed FORWARDED forward and
+    /// one accept. Day 1: one comment plus one request-changes
+    /// (rule "no-spec-change") and one filed SR. Day 0: one human
+    /// decline, one MINE-DECLINED forward, one escalation, one
+    /// expired cooldown. One old record sits outside the range.
+    fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
+        let day0 = day_start(now);
+        let day1 = day0 - DAY_SECS;
+        let day2 = day0 - 2 * DAY_SECS;
+        let mut a = test_record("obs:101", "default");
+        a.tier = "auto".to_string();
+        a.backend = "gitea".to_string();
+        a.matched_rule = Some("no-spec-change".to_string());
+        a.action_history = vec![
+            activity_action("comment", day1 + 3600),
+            activity_action("request-changes", day1 + 7200),
+        ];
+        a.updated_at = (day1 + 7200).to_string();
+        let mut b = test_record("obs:102", "default");
+        b.tier = "human".to_string();
+        b.backend = "obs".to_string();
+        b.self_filed = true;
+        b.human_decision = Some("declined".to_string());
+        b.human_decision_at = Some((day0 + 3600).to_string());
+        b.forward_verdict = Some("MINE-DECLINED".to_string());
+        b.forward_decided_at = Some((day0 + 7200).to_string());
+        b.escalation_reason = Some("needs a human".to_string());
+        b.escalated_at = Some((day0 + 100).to_string());
+        b.cooldown_until = Some((day0 + 50).to_string());
+        b.updated_at = (day0 + 7200).to_string();
+        let mut c = test_record("obs:103", "default");
+        c.tier = "mid".to_string();
+        c.backend = "gitea".to_string();
+        c.self_filed = true;
+        c.forward_verdict = Some("FORWARDED".to_string());
+        c.forward_decided_at = Some((day2 + 3600).to_string());
+        c.action_history = vec![activity_action("accept", day2 + 7200)];
+        c.updated_at = (day2 + 7200).to_string();
+        let mut old = test_record("obs:104", "default");
+        old.action_history = vec![activity_action("request-changes", day2 - 4 * DAY_SECS)];
+        old.updated_at = (day2 - 4 * DAY_SECS).to_string();
+
+        let mut e1 = test_entry("filed-pkg", UpdateKind::Routine);
+        e1.sr_id = Some("123".to_string());
+        e1.filed_at = Some((day1 + 3600).to_string());
+        e1.updated_at = (day1 + 3600).to_string();
+        let mut e2 = test_entry("unfiled-pkg", UpdateKind::Routine);
+        e2.updated_at = (day1 + 100).to_string();
+
+        QueueSnapshot {
+            entries: vec![e1, e2],
+            reviews: vec![a, b, c, old],
+            last_cycle_dispatch: None,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: now,
+        }
+    }
+
+    #[test]
+    fn day_key_and_parse_day_round_trip() {
+        assert_eq!(day_key(0), "1970-01-01");
+        assert_eq!(day_key(1_700_000_000), "2023-11-14");
+        assert_eq!(
+            parse_day(&day_key(1_700_000_000)),
+            Some(day_start(1_700_000_000))
+        );
+        assert_eq!(parse_day("2026-13-01"), None);
+        assert_eq!(parse_day("2026-02-30"), None);
+        assert_eq!(parse_day("2026-12"), None);
+        assert_eq!(parse_day("not-a-date"), None);
+        assert_eq!(parse_day("2026-12-11T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn pct_rounds_to_one_decimal_and_zero_of_zero_is_zero() {
+        assert_eq!(pct(1, 3), 33.3);
+        assert_eq!(pct(2, 3), 66.7);
+        assert_eq!(pct(0, 0), 0.0);
+        assert_eq!(pct(1, 2), 50.0);
+        assert_eq!(pct_or_none(1, 2), Some(50.0));
+        assert_eq!(pct_or_none(1, 0), None);
+    }
+
+    #[test]
+    fn resolve_activity_range_pins_defaults_presets_and_caps() {
+        let now = 1_800_000_000;
+        let today = day_start(now);
+        // Default: 30 days.
+        let (from, to) = resolve_activity_range(&ActivityQuery::default(), now);
+        assert_eq!((from, to), (today - 30 * DAY_SECS, today + DAY_SECS));
+        // Presets.
+        let q = ActivityQuery {
+            range: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_activity_range(&q, now),
+            (today - 7 * DAY_SECS, today + DAY_SECS)
+        );
+        let q = ActivityQuery {
+            range: Some(90),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_activity_range(&q, now),
+            (today - 90 * DAY_SECS, today + DAY_SECS)
+        );
+        // Custom range.
+        let q = ActivityQuery {
+            from: parse_day("2026-11-01"),
+            to: parse_day("2026-11-15"),
+            ..Default::default()
+        };
+        let (from, to) = resolve_activity_range(&q, now);
+        assert_eq!(day_key(from), "2026-11-01");
+        assert_eq!(day_key(to - DAY_SECS), "2026-11-15");
+        // From older than 90 days clamps to the cap.
+        let q = ActivityQuery {
+            from: parse_day("2020-01-01"),
+            to: parse_day("2027-01-15"),
+            ..Default::default()
+        };
+        let (from, to) = resolve_activity_range(&q, now);
+        assert_eq!(from, today - 90 * DAY_SECS);
+        assert_eq!(to, today + DAY_SECS);
+        // From after to falls back to the default.
+        let q = ActivityQuery {
+            from: parse_day("2027-01-15"),
+            to: parse_day("2027-01-10"),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_activity_range(&q, now),
+            (today - 30 * DAY_SECS, today + DAY_SECS)
+        );
+        // An unknown preset falls back to the default.
+        let q = ActivityQuery::from_query(&[("range".to_string(), "45".to_string())]);
+        assert_eq!(
+            resolve_activity_range(&q, now),
+            (today - 30 * DAY_SECS, today + DAY_SECS)
+        );
+    }
+
+    #[test]
+    fn activity_stats_pins_the_mock_shape() {
+        let now = 1_800_000_000;
+        let snapshot = canned_activity_snapshot(now);
+        let day0 = day_start(now);
+        let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+        // Headline: 4 decided-outcome events, 2 rejected by us,
+        // 2 forwards decided, 1 rejected to us.
+        assert_eq!(stats.reviewed, 4);
+        assert_eq!(stats.rejected_by_us, 2);
+        assert_eq!(stats.rejected_by_us_pct, 50.0);
+        assert_eq!(stats.forwards_decided, 2);
+        assert_eq!(stats.rejected_to_us, 1);
+        assert_eq!(stats.rejected_to_us_pct, 50.0);
+        assert_eq!(stats.reviewed_records, 3);
+        assert_eq!(
+            stats.reviewed_by_tier,
+            BTreeMap::from([
+                ("auto".to_string(), 2),
+                ("human".to_string(), 1),
+                ("mid".to_string(), 1),
+            ])
+        );
+        assert_eq!(
+            stats.reviewed_by_backend,
+            BTreeMap::from([("gitea".to_string(), 3), ("obs".to_string(), 1),])
+        );
+        assert_eq!(stats.reviewed_self_filed, 2);
+        assert_eq!(
+            stats.actions_by_kind,
+            BTreeMap::from([
+                ("accept".to_string(), 1),
+                ("comment".to_string(), 1),
+                ("request-changes".to_string(), 1),
+            ])
+        );
+        assert_eq!(
+            stats.human_decisions,
+            BTreeMap::from([("declined".to_string(), 1)])
+        );
+        assert_eq!(stats.escalations, 1);
+        assert_eq!(
+            stats.escalations_by_reason,
+            BTreeMap::from([("needs a human".to_string(), 1)])
+        );
+        assert_eq!(stats.srs_filed, 1);
+        assert_eq!(stats.cooldowns_expired, 1);
+        assert_eq!(
+            stats.rejected_by_us_by_reason,
+            BTreeMap::from([
+                ("human declined".to_string(), 1),
+                ("rule \"no-spec-change\"".to_string(), 1),
+            ])
+        );
+        assert_eq!(
+            stats.forward_verdicts,
+            BTreeMap::from([
+                ("FORWARDED".to_string(), 1),
+                ("MINE-DECLINED".to_string(), 1),
+            ])
+        );
+        // Per day, zero-filled, oldest first.
+        assert_eq!(stats.per_day.len(), 3);
+        let day2 = &stats.per_day[0];
+        assert_eq!(day2.reviewed, 1);
+        assert_eq!(day2.req_changes, 0);
+        assert_eq!(day2.human, 0);
+        assert_eq!(day2.forwards, 1);
+        assert_eq!(day2.declined_to_us, 0);
+        assert_eq!(day2.accepted_pct, Some(100.0));
+        assert_eq!(day2.rejected_by_us_pct, Some(0.0));
+        assert_eq!(day2.rejected_to_us_pct, Some(0.0));
+        let day1 = &stats.per_day[1];
+        assert_eq!(day1.reviewed, 2);
+        assert_eq!(day1.req_changes, 1);
+        assert_eq!(day1.human, 0);
+        assert_eq!(day1.forwards, 0);
+        assert_eq!(day1.declined_to_us, 0);
+        assert_eq!(day1.accepted_pct, Some(50.0));
+        assert_eq!(day1.rejected_by_us_pct, Some(50.0));
+        assert_eq!(day1.rejected_to_us_pct, None);
+        let day0 = &stats.per_day[2];
+        assert_eq!(day0.reviewed, 1);
+        assert_eq!(day0.req_changes, 0);
+        assert_eq!(day0.human, 1);
+        assert_eq!(day0.human_declined, 1);
+        assert_eq!(day0.forwards, 1);
+        assert_eq!(day0.declined_to_us, 1);
+        assert_eq!(day0.accepted_pct, Some(0.0));
+        assert_eq!(day0.rejected_by_us_pct, Some(100.0));
+        assert_eq!(day0.rejected_to_us_pct, Some(100.0));
+    }
+
+    #[test]
+    fn activity_stats_empty_range_is_zero() {
+        let snapshot = QueueSnapshot {
+            entries: vec![],
+            reviews: vec![],
+            last_cycle_dispatch: None,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: 0,
+        };
+        let stats = activity_stats(&snapshot, 0, 7 * DAY_SECS, 0);
+        assert_eq!(stats.reviewed, 0);
+        assert_eq!(stats.rejected_by_us_pct, 0.0);
+        assert_eq!(stats.rejected_to_us_pct, 0.0);
+        assert_eq!(stats.per_day.len(), 7);
+        assert!(stats.per_day.iter().all(|d| d.accepted_pct.is_none()));
+        assert!(stats.per_day.iter().all(|d| d.reviewed == 0));
+    }
+
+    #[test]
+    fn activity_graph_breaks_on_undefined_days() {
+        let now = 1_800_000_000;
+        let snapshot = canned_activity_snapshot(now);
+        let day0 = day_start(now);
+        let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+        let svg = render_activity_graph(&stats.per_day);
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("stroke=\"#2a7\""));
+        assert!(svg.contains("stroke=\"#c00\""));
+        // % rejected to us is undefined on day 1 (no forward
+        // decided), so its line breaks: two dots, no polyline
+        // in orange.
+        assert_eq!(svg.matches("<polyline").count(), 2);
+        assert_eq!(svg.matches("<circle").count(), 2);
+        assert!(svg.contains("fill=\"#e80\""));
+    }
+
+    #[test]
+    fn activity_routes_render_stats_graph_and_dashboard_link() {
+        let now = now_unix();
+        let snapshot = canned_activity_snapshot(now);
+        let config = canned_config();
+        let page = route_test(&get("/activity"), &snapshot, &config);
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains("Activity"));
+        // The default 30-day range also catches the old record's
+        // request-changes (6 days back), so the route totals are
+        // 5 reviewed / 3 rejected, not the 3-day totals.
+        assert!(page.body.contains("Rejected by us 60.0% (3 of 5)"));
+        assert!(page.body.contains("Rejected to us 50.0% (1 of 2)"));
+        assert!(page.body.contains("<svg"));
+        assert!(page.body.contains("Per-day %"));
+        let api = route_test(&get("/api/activity"), &snapshot, &config);
+        assert_eq!(api.status, 200);
+        let value: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(value["reviewed"], 5);
+        assert_eq!(value["rejected_by_us"], 3);
+        // 31 days: 30 days back plus today.
+        assert_eq!(value["per_day"].as_array().unwrap().len(), 31);
+        let dash = route_test(&get("/"), &snapshot, &config);
+        assert!(dash.body.contains("href=\"/activity\""));
+    }
+
+    #[test]
+    fn list_day_and_activity_filters_pin() {
+        let now = 1_800_000_000;
+        let snapshot = canned_activity_snapshot(now);
+        let config = canned_config();
+        let day0 = day_key(day_start(now));
+        let day1 = day_key(day_start(now) - DAY_SECS);
+        // Day filter alone: items last updated that day.
+        let query = ListQuery {
+            day: parse_day(&day0),
+            ..Default::default()
+        };
+        assert_eq!(
+            handles(&filtered_sorted_rows(&snapshot, &config, &query)),
+            vec!["obs:102"]
+        );
+        // Request-changes on day 1.
+        let query = ListQuery {
+            day: parse_day(&day1),
+            activity: Some("req-changes".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            handles(&filtered_sorted_rows(&snapshot, &config, &query)),
+            vec!["obs:101"]
+        );
+        // Human decisions on day 0.
+        let query = ListQuery {
+            day: parse_day(&day0),
+            activity: Some("human".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            handles(&filtered_sorted_rows(&snapshot, &config, &query)),
+            vec!["obs:102"]
+        );
+        // Declined-to-us on day 0; nothing declined on day 1.
+        let query = ListQuery {
+            day: parse_day(&day0),
+            activity: Some("declined-to-us".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            handles(&filtered_sorted_rows(&snapshot, &config, &query)),
+            vec!["obs:102"]
+        );
+        let query = ListQuery {
+            day: parse_day(&day1),
+            activity: Some("declined-to-us".to_string()),
+            ..Default::default()
+        };
+        assert!(filtered_sorted_rows(&snapshot, &config, &query).is_empty());
+        // An unknown activity value is ignored, like any other
+        // unknown filter value: parsing drops it, so only the day
+        // filter applies.
+        let query = ListQuery::from_query(&[
+            ("day".to_string(), day0.clone()),
+            ("activity".to_string(), "bogus".to_string()),
+        ]);
+        assert_eq!(query.activity, None);
+        let rows = filtered_sorted_rows(&snapshot, &config, &query);
+        assert_eq!(handles(&rows), vec!["obs:102"]);
     }
 }
