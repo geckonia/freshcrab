@@ -716,6 +716,13 @@ pub struct HandoffRecord {
     /// `with_tokens_remaining`).
     #[serde(default)]
     pub tokens_remaining: Option<u64>,
+    /// Micro-dollars left in the observer's daily allowance when
+    /// the record was written, beside `tokens_remaining`: the money
+    /// allowance binds first when the model is expensive. None
+    /// when uncapped or when no observer runs on this path (see
+    /// `with_micros_remaining`).
+    #[serde(default)]
+    pub micros_remaining: Option<u64>,
 }
 
 impl HandoffRecord {
@@ -763,6 +770,7 @@ impl HandoffRecord {
             at: now_iso(),
             time_remaining_secs,
             tokens_remaining: None,
+            micros_remaining: None,
         }
     }
 
@@ -772,6 +780,14 @@ impl HandoffRecord {
     /// the record, never the live observer.
     pub fn with_tokens_remaining(mut self, tokens_remaining: Option<u64>) -> Self {
         self.tokens_remaining = tokens_remaining;
+        self
+    }
+
+    /// Stamp the micro-dollars left in the observer's daily
+    /// allowance onto the record, beside `with_tokens_remaining`:
+    /// the same routing-time write, the same refuse decision.
+    pub fn with_micros_remaining(mut self, micros_remaining: Option<u64>) -> Self {
+        self.micros_remaining = micros_remaining;
         self
     }
 
