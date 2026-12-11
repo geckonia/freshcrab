@@ -1020,10 +1020,6 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
         Priority::Routine
     };
     let (priority, overridden) = effective_priority(config, &record.reference, default);
-    let cooldown_until = record
-        .cooldown_until
-        .as_deref()
-        .and_then(|s| s.parse::<u64>().ok());
     QueueRow {
         handle: record.reference.clone(),
         title: record.title.clone(),
@@ -1040,7 +1036,7 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
         priority: priority.as_str().to_string(),
         priority_overridden: overridden,
         updated_at: record.updated_at.clone(),
-        cooldown_expired: cooldown_until.is_some_and(|until| until <= now),
+        cooldown_expired: record.cooldown_expired(now),
         lock_holder: record.lock.as_ref().map(|lock| lock.locked_by.clone()),
         lock_step: record.lock.as_ref().and_then(|lock| lock.step.clone()),
         cooldown_remaining_secs: remaining_secs(record.cooldown_until.as_deref(), now),
@@ -1821,6 +1817,9 @@ mod tests {
         three.forward_verdict = Some("DUE".to_string());
         three.updated_at = "350".to_string();
         let mut four = test_record("obs:4", "default");
+        // Self-filed, so the lapsed cooldown counts as expired:
+        // the needs-human and expired-render tests pin that state.
+        four.self_filed = true;
         four.cooldown_until = Some((now_unix() - 60).to_string());
         four.updated_at = "450".to_string();
         let mut five = test_record("obs:5", "default");
@@ -1983,6 +1982,44 @@ mod tests {
             handles(&filtered_sorted_rows(&snapshot, &config, &query)),
             vec!["obs:2", "obs:4", "epsilon"]
         );
+    }
+
+    #[test]
+    fn cooldown_expired_requires_self_filed_and_excludes_hotfix() {
+        let config = canned_config();
+        let now = now_unix();
+        // Self-filed, lapsed cooldown: expired, as before.
+        let mut self_filed = test_record("obs:10", "default");
+        self_filed.self_filed = true;
+        self_filed.cooldown_until = Some((now - 60).to_string());
+        assert!(record_row(&self_filed, &config, now).cooldown_expired);
+        // Self-filed hotfix, lapsed cooldown: the cooldown never
+        // held it back, so the row is not expired and the cell
+        // reads like no cooldown, not "expired".
+        let mut hotfix = test_record("obs:11", "default");
+        hotfix.self_filed = true;
+        hotfix.hotfix = true;
+        hotfix.cooldown_until = Some((now - 60).to_string());
+        let hotfix_row = record_row(&hotfix, &config, now);
+        assert!(!hotfix_row.cooldown_expired);
+        assert_eq!(cooldown_text(&hotfix_row), "—");
+        // Never self-filed, lapsed cooldown: no cooldown to expire.
+        let mut never_filed = test_record("obs:12", "default");
+        never_filed.cooldown_until = Some((now - 60).to_string());
+        assert!(!record_row(&never_filed, &config, now).cooldown_expired);
+        // Neither gated-out row matches the needs-human filter
+        // through its cooldown.
+        let mut snapshot = canned_snapshot();
+        snapshot.reviews.push(hotfix);
+        snapshot.reviews.push(never_filed);
+        let query = ListQuery {
+            needs_human: true,
+            ..ListQuery::default()
+        };
+        let rows = filtered_sorted_rows(&snapshot, &config, &query);
+        let found = handles(&rows);
+        assert!(!found.contains(&"obs:11"));
+        assert!(!found.contains(&"obs:12"));
     }
 
     #[test]

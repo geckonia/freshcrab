@@ -1117,6 +1117,25 @@ impl ReviewRecord {
     pub(crate) fn location(&self) -> String {
         format!("{} {}", self.instance, self.reference)
     }
+
+    /// True when this record's cooldown has run out: it was
+    /// self-filed, a cooldown was recorded, and `now` is at or past
+    /// it. This is the state the cooldown-expired notification
+    /// event and the dashboard row read. A hotfix record never
+    /// counts as expired (its cooldown never held it back), and a
+    /// record that was never self-filed has no cooldown to expire.
+    /// An unreadable cooldown time counts as not expired.
+    pub fn cooldown_expired(&self, now: u64) -> bool {
+        if !self.self_filed {
+            return false;
+        }
+        if self.hotfix {
+            return false;
+        }
+        self.cooldown_until
+            .as_ref()
+            .is_some_and(|until| until.parse::<u64>().is_ok_and(|t| now >= t))
+    }
 }
 
 /// The canonical JSON for a stamp key: sorted keys, compact
@@ -3393,10 +3412,10 @@ impl<'a> ReviewQueue<'a> {
     /// expiry marker is consumed without notifying (see
     /// `record_verdict`).
     fn cooldown_deadline_passed(record: &ReviewRecord, now: u64, exclude_hotfix: bool) -> bool {
-        if !record.self_filed {
-            return false;
+        if exclude_hotfix {
+            return record.cooldown_expired(now);
         }
-        if exclude_hotfix && record.hotfix {
+        if !record.self_filed {
             return false;
         }
         record
