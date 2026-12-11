@@ -583,9 +583,9 @@ pub trait ForgeSource {
 
 /// An inert source: registered so the poll report names the forge,
 /// but polling nothing. Used when a forge's source is missing or
-/// NotConfigured — for any kind, including Jira, whose own type
-/// (`src/sources/jira.rs`) reports NotConfigured until its
-/// selection and credential land.
+/// NotConfigured — for any kind. The registry registers the inert
+/// stand-in with the reason and builds the live source when the
+/// forge is configured.
 pub struct InertSource {
     kind: ForgeKind,
     instance: String,
