@@ -176,6 +176,47 @@ where
     }
 }
 
+/// Run an update-queue operator action: open the queue store, run
+/// the act, save when the act changed the store, and hand the
+/// act's value back for the caller to report. The update-queue
+/// mirror of `run_review_record_action`: the `decide` and
+/// `clear-backoff` bodies inline this open/act/save skeleton, so
+/// it lives once, here. The act returns its value and whether it
+/// changed the store, so a read-only act never writes. Any store
+/// failure (open, act, save) exits 1 — the operator-action
+/// contract: exit 2 is reserved for usage errors, so a store
+/// error never exits 2.
+fn run_queue_action<F, T>(
+    queue_path: &str,
+    dry_run: &freshcrab::dry_run::DryRun,
+    act: F,
+) -> Result<T, ExitCode>
+where
+    F: FnOnce(&mut Queue) -> Result<(T, bool), freshcrab::queue::QueueError>,
+{
+    match Queue::open(queue_path) {
+        Ok(mut queue) => match act(&mut queue) {
+            Ok((value, changed)) => {
+                if changed {
+                    if let Err(e) = queue.save(dry_run) {
+                        eprintln!("{e}");
+                        return Err(ExitCode::from(1));
+                    }
+                }
+                Ok(value)
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                Err(ExitCode::from(1))
+            }
+        },
+        Err(e) => {
+            eprintln!("{e}");
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // The prioritize subcommand predates the clap CLI: intercept it
     // before parsing so it keeps its hand-rolled parsing. It is the
@@ -448,44 +489,51 @@ fn main() -> ExitCode {
         // `--queue` pointing at state the report-only sweeps never
         // read. The check is presence-based, so a default change
         // cannot drift it.
-        if let Some(code) = refuse_unused(
-            cli.live && !enforce,
-            "live",
-            "hygiene",
-            "the sweeps are report-only without --enforce",
-        ) {
-            return code;
-        }
-        // `--packages` is refused before `--queue`: the old
-        // hand-written blocks refused it first, and the table
-        // below runs in order, so the first refused flag wins.
-        if let Some(code) = refuse_unused_flag(
-            &matches,
-            "packages",
-            "hygiene",
-            "the sweeps read their projects from the config",
-        ) {
-            return code;
-        }
-        if let Some(code) = refuse_unused(
-            matches.value_source("queue") == Some(ValueSource::CommandLine) && !enforce,
-            "queue",
-            "hygiene",
-            "the report-only sweeps keep no queue state",
-        ) {
-            return code;
-        }
-        if let Some(code) = refuse_unused_flags(
-            &matches,
-            "hygiene",
-            &[
-                ("review_ruleset", "the sweeps take no review ruleset"),
-                ("review_decide", "the sweeps record no human decision"),
-                ("testing", "the sweeps file nothing"),
-                ("no_testing", "the sweeps file nothing"),
-            ],
-        ) {
-            return code;
+        // The refusal order is the old hand-written order, and
+        // the first refused flag wins: the checks run from one
+        // ordered list, not three statements that can drift
+        // apart.
+        let refusals: [(&str, &str, bool); 7] = [
+            (
+                "live",
+                "the sweeps are report-only without --enforce",
+                cli.live && !enforce,
+            ),
+            (
+                "packages",
+                "the sweeps read their projects from the config",
+                matches.value_source("packages") == Some(ValueSource::CommandLine),
+            ),
+            (
+                "queue",
+                "the report-only sweeps keep no queue state",
+                matches.value_source("queue") == Some(ValueSource::CommandLine) && !enforce,
+            ),
+            (
+                "review-ruleset",
+                "the sweeps take no review ruleset",
+                matches.value_source("review_ruleset") == Some(ValueSource::CommandLine),
+            ),
+            (
+                "review-decide",
+                "the sweeps record no human decision",
+                matches.value_source("review_decide") == Some(ValueSource::CommandLine),
+            ),
+            (
+                "testing",
+                "the sweeps file nothing",
+                matches.value_source("testing") == Some(ValueSource::CommandLine),
+            ),
+            (
+                "no-testing",
+                "the sweeps file nothing",
+                matches.value_source("no_testing") == Some(ValueSource::CommandLine),
+            ),
+        ];
+        for (flag, reason, present) in refusals {
+            if let Some(code) = refuse_unused(present, flag, "hygiene", reason) {
+                return code;
+            }
         }
         let config_path = config.unwrap_or(cli.config);
         if enforce {
@@ -634,41 +682,34 @@ fn main() -> ExitCode {
     // waits are cleared — a live wait is never shortened. Dry-run
     // by default: pass --live before clear-backoff to write.
     if let Some(package) = &clear_backoff_package {
-        match Queue::open(&queue_path) {
-            Ok(mut store) => {
-                let outcome = store.clear_unreadable_waits(package, &dry_run);
-                if !outcome.known {
-                    eprintln!("no queue entry or review record for {package}");
-                    return ExitCode::from(1);
-                }
-                if !outcome.cleared.is_empty() {
-                    if let Err(e) = store.save(&dry_run) {
-                        eprintln!("{e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "package": package,
-                        "dry_run": dry_run.enabled(),
-                        "cleared": outcome
-                            .cleared
-                            .iter()
-                            .map(|w| serde_json::json!({
-                                "location": w.location,
-                                "field": w.field,
-                            }))
-                            .collect::<Vec<_>>(),
-                    })
-                );
-                return ExitCode::from(0);
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
+        let outcome = match run_queue_action(&queue_path, &dry_run, |store| {
+            let outcome = store.clear_unreadable_waits(package, &dry_run);
+            let changed = !outcome.cleared.is_empty();
+            Ok((outcome, changed))
+        }) {
+            Ok(outcome) => outcome,
+            Err(code) => return code,
+        };
+        if !outcome.known {
+            eprintln!("no queue entry or review record for {package}");
+            return ExitCode::from(1);
         }
+        println!(
+            "{}",
+            serde_json::json!({
+                "package": package,
+                "dry_run": dry_run.enabled(),
+                "cleared": outcome
+                    .cleared
+                    .iter()
+                    .map(|w| serde_json::json!({
+                        "location": w.location,
+                        "field": w.field,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        );
+        return ExitCode::from(0);
     }
 
     // Stage a verdict grade on a review record (record-verdict):
@@ -800,114 +841,98 @@ fn main() -> ExitCode {
             eprintln!("--review-event-id and --snapshot-hash travel together (the approval-evidence triple)");
             return ExitCode::from(2);
         }
-        match Queue::open(&queue_path) {
-            Ok(mut queue) => {
-                let record = HandoffDecision::new(
-                    &fingerprint,
-                    &decision,
-                    &decided_by,
-                    review_event_id,
-                    snapshot_hash,
-                );
-                // A graduation decision answers the graduation
-                // question for the package (fingerprint
-                // `testing-graduation:<package>`): it graduates an
-                // eligible package, never an unreviewed filing.
-                if fingerprint == testing_graduation_fingerprint_for(&package) {
-                    match queue.record_graduation_decision(
+        let record = HandoffDecision::new(
+            &fingerprint,
+            &decision,
+            &decided_by,
+            review_event_id,
+            snapshot_hash,
+        );
+        // A graduation decision answers the graduation
+        // question for the package (fingerprint
+        // `testing-graduation:<package>`): it graduates an
+        // eligible package, never an unreviewed filing.
+        if fingerprint == testing_graduation_fingerprint_for(&package) {
+            let graduated = match run_queue_action(&queue_path, &dry_run, |queue| {
+                queue
+                    .record_graduation_decision(
                         &package,
                         record,
                         config.testing_graduate_after,
                         &dry_run,
-                    ) {
-                        Ok(graduated) => {
-                            if let Err(e) = queue.save(&dry_run) {
-                                eprintln!("{e}");
-                                return ExitCode::from(1);
-                            }
-                            if dry_run.enabled() {
-                                eprintln!(
-                                    "would record graduation decision for {package} (fingerprint {fingerprint})"
-                                );
-                            } else if graduated {
-                                eprintln!(
-                                    "recorded graduation for {package}; it files live in testing runs"
-                                );
-                            } else {
-                                eprintln!(
-                                    "recorded graduation decision for {package}; the package stays in testing"
-                                );
-                            }
-                            return ExitCode::from(0);
-                        }
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(1);
-                        }
-                    }
-                }
-                match queue.record_handoff_decision(&package, record, &dry_run) {
-                    Ok(unparked) => {
-                        if let Err(e) = queue.save(&dry_run) {
-                            eprintln!("{e}");
-                            return ExitCode::from(1);
-                        }
-                        if dry_run.enabled() {
-                            eprintln!(
-                                "would record handoff decision for {package} (fingerprint {fingerprint})"
-                            );
-                        } else if unparked {
-                            eprintln!(
-                                "recorded handoff decision for {package}; entry unparked to pending"
-                            );
-                        } else if queue
-                            .find(&package)
-                            .is_some_and(|entry| entry.testing_review_approved())
-                        {
-                            eprintln!(
-                                "recorded testing-review approval for {package}; the submitter files the held filing next cycle"
-                            );
-                        } else if queue.reviews().iter().any(|record| {
-                            // Only the forward this decide just
-                            // recorded: the recorded decision's
-                            // fingerprint, an approved forward for
-                            // this package, and never a terminal
-                            // record (the submitter files no
-                            // terminal forward). The package read is
-                            // the unified forward-package
-                            // derivation, not a suffix match — so
-                            // no per-record format! either.
-                            record.status != "terminal"
-                                && record.testing_review_approved()
-                                && record
-                                    .testing_review_decision
-                                    .as_ref()
-                                    .is_some_and(|d| d.fingerprint == fingerprint)
-                                && record
-                                    .forward_package()
-                                    .is_some_and(|forward_package| forward_package == package)
-                        }) {
-                            eprintln!(
-                                "recorded testing-review approval for {package}; the submitter files the held forward next cycle"
-                            );
-                        } else {
-                            eprintln!(
-                                "recorded testing-review decision for {package}; the worker resumes from the feedback next dispatch"
-                            );
-                        }
-                        return ExitCode::from(0);
-                    }
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return ExitCode::from(1);
-                    }
-                }
+                    )
+                    .map(|graduated| (graduated, true))
+            }) {
+                Ok(graduated) => graduated,
+                Err(code) => return code,
+            };
+            if dry_run.enabled() {
+                eprintln!(
+                    "would record graduation decision for {package} (fingerprint {fingerprint})"
+                );
+            } else if graduated {
+                eprintln!("recorded graduation for {package}; it files live in testing runs");
+            } else {
+                eprintln!(
+                    "recorded graduation decision for {package}; the package stays in testing"
+                );
             }
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
+            return ExitCode::from(0);
         }
+        // The approval the message reports is read inside the act,
+        // while the queue is open: an approved entry files the held
+        // filing, an approved forward files the held forward — the
+        // two branches report different filings, so they stay
+        // separate flags.
+        let (unparked, entry_approved, forward_approved) =
+            match run_queue_action(&queue_path, &dry_run, |queue| {
+                let unparked = queue.record_handoff_decision(&package, record, &dry_run)?;
+                let entry_approved = queue
+                    .find(&package)
+                    .is_some_and(|entry| entry.testing_review_approved());
+                let forward_approved = queue.reviews().iter().any(|record| {
+                    // Only the forward this decide just
+                    // recorded: the recorded decision's
+                    // fingerprint, an approved forward for
+                    // this package, and never a terminal
+                    // record (the submitter files no
+                    // terminal forward). The package read is
+                    // the unified forward-package
+                    // derivation, not a suffix match — so
+                    // no per-record format! either.
+                    record.status != "terminal"
+                        && record.testing_review_approved()
+                        && record
+                            .testing_review_decision
+                            .as_ref()
+                            .is_some_and(|d| d.fingerprint == fingerprint)
+                        && record
+                            .forward_package()
+                            .is_some_and(|forward_package| forward_package == package)
+                });
+                Ok(((unparked, entry_approved, forward_approved), true))
+            }) {
+                Ok(value) => value,
+                Err(code) => return code,
+            };
+        if dry_run.enabled() {
+            eprintln!("would record handoff decision for {package} (fingerprint {fingerprint})");
+        } else if unparked {
+            eprintln!("recorded handoff decision for {package}; entry unparked to pending");
+        } else if entry_approved {
+            eprintln!(
+                "recorded testing-review approval for {package}; the submitter files the held filing next cycle"
+            );
+        } else if forward_approved {
+            eprintln!(
+                "recorded testing-review approval for {package}; the submitter files the held forward next cycle"
+            );
+        } else {
+            eprintln!(
+                "recorded testing-review decision for {package}; the worker resumes from the feedback next dispatch"
+            );
+        }
+        return ExitCode::from(0);
     }
 
     // Report progress on a locked queue item (`heartbeat`): an
