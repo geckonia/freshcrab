@@ -9930,6 +9930,100 @@ pub(crate) fn acting_login(
     }
 }
 
+/// The shared per-arm setup (M7): target selection plus the
+/// pre-loop gates, run once per arm. The four arm drivers used to
+/// repeat this preamble — actionable list, target filter, priority
+/// sort, work guard, acting identity, canary probe — with only
+/// the action string varying (and the follow-up arm's extra
+/// grace-expiry predicate, which arrives as `extra_filter`).
+pub struct ArmSetup {
+    /// The records to act on, in actionable order.
+    pub targets: Vec<ReviewRecord>,
+    /// The acting identity, resolved once per arm after the work
+    /// guard (see H6).
+    pub acting: Option<String>,
+}
+
+impl ArmSetup {
+    /// Select this arm's targets and run the pre-loop gates.
+    /// Returns `None` when the arm has no work — the caller
+    /// returns its (empty) report. The acting identity resolves
+    /// only after the guard, so a target-less arm with no pending
+    /// canary pays no `whoami`; the canary probe runs last, so
+    /// the loop never acts while the kind's canary is outstanding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        source: &dyn PullRequestSource,
+        backend: PullRequestBackend,
+        instance: &Instance,
+        queue: &mut ReviewQueue,
+        config: &Config,
+        now: u64,
+        ruleset: &Ruleset,
+        budget: &ActionBudget,
+        freshness: Option<&str>,
+        kind: ReviewActionKind,
+        action: &str,
+        extra_filter: impl Fn(&ReviewRecord) -> bool,
+    ) -> Option<ArmSetup> {
+        // The daemon core dispatches from `actionable_prioritized`
+        // (see `ReviewQueue::actionable_prioritized`): the stage
+        // takes its targets in that order — effective priority,
+        // already-attempted first, hotfix first behind security — so
+        // the shared action budget is spent on the highest-priority
+        // items first. Records already actioned still re-scan, in
+        // queue order after the actionable ones: re-scanning
+        // re-verifies them, it is not a new action.
+        let actionable: Vec<ReviewRecord> = queue
+            .actionable_prioritized(config, now)
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut targets: Vec<ReviewRecord> = queue
+            .entries()
+            .iter()
+            .filter(|r| {
+                r.instance == instance.alias
+                    && r.backend == backend.as_str()
+                    && r.status != "terminal"
+                    && r.status != "escalated"
+                    && r.action.as_deref() == Some(action)
+                    && extra_filter(r)
+            })
+            .cloned()
+            .collect();
+        targets.sort_by_key(|r| {
+            actionable
+                .iter()
+                .position(|a| a.instance == r.instance && a.reference == r.reference)
+                .unwrap_or(usize::MAX)
+        });
+        if !arm_has_work(&targets, kind, budget, queue) {
+            return None;
+        }
+        // The acting identity is resolved once per arm, not once per
+        // record, so a flaky `whoami` cannot change the arm's
+        // decisions mid-arm.
+        let acting = acting_login(source, backend, instance);
+        // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+        // canary is outstanding, re-read this arm's canary actions
+        // before the loop acts — the kind pauses until they verify
+        // landed cleanly.
+        verify_canary(
+            source,
+            backend,
+            instance,
+            queue,
+            budget,
+            kind,
+            &|| acting.clone(),
+            ruleset,
+            freshness,
+        );
+        Some(ArmSetup { targets, acting })
+    }
+}
+
 /// The reviewer string an outstanding ask must carry for the
 /// acting identity to hold it: geectl reads an OBS review's
 /// asked-of target as `user <login>` (see
@@ -10525,59 +10619,23 @@ pub fn comment_on(
         ..CommentInstanceReport::default()
     };
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-    // The daemon core dispatches from `actionable_prioritized`
-    // (see `ReviewQueue::actionable_prioritized`): the stage
-    // takes its targets in that order — effective priority,
-    // already-attempted first, hotfix first behind security — so
-    // the shared action budget is spent on the highest-priority
-    // items first. Records already actioned still re-scan, in
-    // queue order after the actionable ones: their skip/adopt
-    // accounting is re-verification, not a new action.
-    let actionable: Vec<ReviewRecord> = queue
-        .actionable_prioritized(config, now)
-        .into_iter()
-        .cloned()
-        .collect();
-    let mut targets: Vec<ReviewRecord> = queue
-        .entries()
-        .iter()
-        .filter(|r| {
-            r.instance == *instance_alias
-                && r.backend == backend.as_str()
-                && r.status != "terminal"
-                && r.status != "escalated"
-                && r.action.as_deref() == Some("comment")
-        })
-        .cloned()
-        .collect();
-    targets.sort_by_key(|r| {
-        actionable
-            .iter()
-            .position(|a| a.instance == r.instance && a.reference == r.reference)
-            .unwrap_or(usize::MAX)
-    });
-    if !arm_has_work(&targets, ReviewActionKind::Comment, budget, queue) {
-        return report;
-    }
-    // The acting identity is resolved once per arm, not once per
-    // record, so a flaky `whoami` cannot change the adoption
-    // decision mid-arm.
-    let acting = acting_login(source, backend, instance);
-    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
-    // canary is outstanding, re-read this arm's canary actions
-    // before the loop acts — the kind pauses until they verify
-    // landed cleanly.
-    verify_canary(
+    let Some(setup) = ArmSetup::prepare(
         source,
         backend,
         instance,
         queue,
-        budget,
-        ReviewActionKind::Comment,
-        &|| acting.clone(),
+        config,
+        now,
         ruleset,
+        budget,
         freshness,
-    );
+        ReviewActionKind::Comment,
+        "comment",
+        |_| true,
+    ) else {
+        return report;
+    };
+    let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
         // A record still in its self-filed cooldown is never
         // acted on: the cooldown is a timer before the reviewer
@@ -11215,59 +11273,23 @@ pub fn request_changes_on(
         ..RequestChangesInstanceReport::default()
     };
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-    // The daemon core dispatches from `actionable_prioritized`
-    // (see `ReviewQueue::actionable_prioritized`): the stage
-    // takes its targets in that order — effective priority,
-    // already-attempted first, hotfix first behind security — so
-    // the shared action budget is spent on the highest-priority
-    // items first. Records already actioned still re-scan, in
-    // queue order after the actionable ones: their skip/adopt
-    // accounting is re-verification, not a new action.
-    let actionable: Vec<ReviewRecord> = queue
-        .actionable_prioritized(config, now)
-        .into_iter()
-        .cloned()
-        .collect();
-    let mut targets: Vec<ReviewRecord> = queue
-        .entries()
-        .iter()
-        .filter(|r| {
-            r.instance == *instance_alias
-                && r.backend == backend.as_str()
-                && r.status != "terminal"
-                && r.status != "escalated"
-                && r.action.as_deref() == Some("request-changes")
-        })
-        .cloned()
-        .collect();
-    targets.sort_by_key(|r| {
-        actionable
-            .iter()
-            .position(|a| a.instance == r.instance && a.reference == r.reference)
-            .unwrap_or(usize::MAX)
-    });
-    if !arm_has_work(&targets, ReviewActionKind::RequestChanges, budget, queue) {
-        return report;
-    }
-    // The acting identity is resolved once per arm, not once per
-    // record, so a flaky `whoami` cannot change the adoption or
-    // authority decision mid-arm.
-    let acting = acting_login(source, backend, instance);
-    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
-    // canary is outstanding, re-read this arm's canary actions
-    // before the loop acts — the kind pauses until they verify
-    // landed cleanly.
-    verify_canary(
+    let Some(setup) = ArmSetup::prepare(
         source,
         backend,
         instance,
         queue,
-        budget,
-        ReviewActionKind::RequestChanges,
-        &|| acting.clone(),
+        config,
+        now,
         ruleset,
+        budget,
         freshness,
-    );
+        ReviewActionKind::RequestChanges,
+        "request-changes",
+        |_| true,
+    ) else {
+        return report;
+    };
+    let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
         // A record still in its self-filed cooldown is never
         // acted on: the cooldown is a timer before the reviewer
@@ -12200,59 +12222,23 @@ pub fn accept_trivial_on(
         ..AcceptInstanceReport::default()
     };
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-    // The daemon core dispatches from `actionable_prioritized`
-    // (see `ReviewQueue::actionable_prioritized`): the stage
-    // takes its targets in that order — effective priority,
-    // already-attempted first, hotfix first behind security — so
-    // the shared action budget is spent on the highest-priority
-    // items first. Records already actioned still re-scan, in
-    // queue order after the actionable ones: their skip/adopt
-    // accounting is re-verification, not a new action.
-    let actionable: Vec<ReviewRecord> = queue
-        .actionable_prioritized(config, now)
-        .into_iter()
-        .cloned()
-        .collect();
-    let mut targets: Vec<ReviewRecord> = queue
-        .entries()
-        .iter()
-        .filter(|r| {
-            r.instance == *instance_alias
-                && r.backend == backend.as_str()
-                && r.status != "terminal"
-                && r.status != "escalated"
-                && r.action.as_deref() == Some("accept-trivial")
-        })
-        .cloned()
-        .collect();
-    targets.sort_by_key(|r| {
-        actionable
-            .iter()
-            .position(|a| a.instance == r.instance && a.reference == r.reference)
-            .unwrap_or(usize::MAX)
-    });
-    if !arm_has_work(&targets, ReviewActionKind::Accept, budget, queue) {
-        return report;
-    }
-    // The acting identity is resolved once per arm, not once per
-    // record, so a flaky `whoami` cannot change the adoption
-    // decision mid-arm.
-    let acting = acting_login(source, backend, instance);
-    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
-    // canary is outstanding, re-read this arm's canary actions
-    // before the loop acts — the kind pauses until they verify
-    // landed cleanly.
-    verify_canary(
+    let Some(setup) = ArmSetup::prepare(
         source,
         backend,
         instance,
         queue,
-        budget,
-        ReviewActionKind::Accept,
-        &|| acting.clone(),
+        config,
+        now,
         ruleset,
+        budget,
         freshness,
-    );
+        ReviewActionKind::Accept,
+        "accept-trivial",
+        |_| true,
+    ) else {
+        return report;
+    };
+    let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
         // A record still in its self-filed cooldown is never
         // acted on: the cooldown is a timer before the reviewer
@@ -12846,69 +12832,33 @@ pub fn follow_up_trivial_on(
         ..FollowUpInstanceReport::default()
     };
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-    // The daemon core dispatches from `actionable_prioritized`
-    // (see `ReviewQueue::actionable_prioritized`): the stage
-    // takes its targets in that order — effective priority,
-    // already-attempted first, hotfix first behind security — so
-    // the shared action budget is spent on the highest-priority
-    // items first. Records already actioned still re-scan, in
-    // queue order after the actionable ones: their skip
-    // accounting is re-verification, not a new action.
-    let actionable: Vec<ReviewRecord> = queue
-        .actionable_prioritized(config, now)
-        .into_iter()
-        .cloned()
-        .collect();
-    let mut targets: Vec<ReviewRecord> = queue
-        .entries()
-        .iter()
-        .filter(|r| {
-            r.instance == *instance_alias
-                && r.backend == backend.as_str()
-                && r.status != "terminal"
-                && r.status != "escalated"
-                && r.action.as_deref() == Some("accept-trivial")
-                && r.grace_until
-                    .as_ref()
-                    .is_some_and(|until| match until.parse::<u64>() {
-                        // Expired: a target. Unparsable: also a target,
-                        // so the loop can warn and fail closed instead
-                        // of silently dropping the record with no
-                        // repair path.
-                        Ok(t) => now >= t,
-                        Err(_) => true,
-                    })
-        })
-        .cloned()
-        .collect();
-    targets.sort_by_key(|r| {
-        actionable
-            .iter()
-            .position(|a| a.instance == r.instance && a.reference == r.reference)
-            .unwrap_or(usize::MAX)
-    });
-    if !arm_has_work(&targets, ReviewActionKind::FollowUp, budget, queue) {
-        return report;
-    }
-    // The acting identity is resolved once per arm, not once per
-    // record, so a flaky `whoami` cannot change the approval
-    // decision mid-arm.
-    let acting = acting_login(source, backend, instance);
-    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
-    // canary is outstanding, re-read this arm's canary actions
-    // before the loop acts — the kind pauses until they verify
-    // landed cleanly.
-    verify_canary(
+    let Some(setup) = ArmSetup::prepare(
         source,
         backend,
         instance,
         queue,
-        budget,
-        ReviewActionKind::FollowUp,
-        &|| acting.clone(),
+        config,
+        now,
         ruleset,
+        budget,
         freshness,
-    );
+        ReviewActionKind::FollowUp,
+        "accept-trivial",
+        |r| {
+            r.grace_until
+                .as_ref()
+                .is_some_and(|until| match until.parse::<u64>() {
+                    // Expired: a target. Unparsable: also a target, so
+                    // the loop can warn and fail closed instead of
+                    // silently dropping the record with no repair path.
+                    Ok(t) => now >= t,
+                    Err(_) => true,
+                })
+        },
+    ) else {
+        return report;
+    };
+    let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
         // A grace deadline that does not parse is a target (see
         // the filter above), never silently dropped: warn and
