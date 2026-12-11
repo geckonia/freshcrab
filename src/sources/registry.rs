@@ -940,6 +940,59 @@ mod tests {
     }
 
     #[test]
+    fn down_set_normalize_keeps_shared_host_aliases_per_forge() {
+        // One host can serve two forges under different aliases
+        // (#389, #398): the same poll label must resolve to each
+        // forge's own alias, not to one shared alias. A
+        // forge-agnostic label map would collapse both entries
+        // onto one alias and fail this test.
+        let outcomes = vec![
+            ForgePoll {
+                forge: ForgeKind::Obs,
+                instance: "forge.example.com".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+            ForgePoll {
+                forge: ForgeKind::Gitea,
+                instance: "forge.example.com".to_string(),
+                outcome: PollOutcome::SkippedDown {
+                    reason: "down".to_string(),
+                },
+            },
+        ];
+        let mut label_to_alias: std::collections::HashMap<(ForgeKind, String), String> =
+            std::collections::HashMap::new();
+        label_to_alias.insert(
+            (ForgeKind::Obs, "forge.example.com".to_string()),
+            "obs-prod".to_string(),
+        );
+        label_to_alias.insert(
+            (ForgeKind::Gitea, "forge.example.com".to_string()),
+            "gitea-prod".to_string(),
+        );
+        let mut down = DownSet::from_outcomes(&outcomes);
+        down.normalize_instances(&label_to_alias);
+        // Two entries, one per forge, each under its own alias.
+        assert_eq!(down.entries.len(), 2);
+        assert_eq!(
+            down.matching(ForgeKind::Obs, "obs-prod"),
+            Some((ForgeKind::Obs, "obs-prod".to_string()))
+        );
+        assert_eq!(
+            down.matching(ForgeKind::Gitea, "gitea-prod"),
+            Some((ForgeKind::Gitea, "gitea-prod".to_string()))
+        );
+        // Neither alias leaks across forges, and the raw host
+        // label resolves to nothing.
+        assert_eq!(down.matching(ForgeKind::Obs, "gitea-prod"), None);
+        assert_eq!(down.matching(ForgeKind::Gitea, "obs-prod"), None);
+        assert_eq!(down.matching(ForgeKind::Obs, "forge.example.com"), None);
+        assert_eq!(down.matching(ForgeKind::Gitea, "forge.example.com"), None);
+    }
+
+    #[test]
     fn wrong_response_is_a_named_outcome_and_polling_continues() {
         // A malformed forge response is a per-forge outcome, not a
         // failed cycle: the forge is named, its items wait, and
