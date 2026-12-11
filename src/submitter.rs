@@ -377,7 +377,15 @@ fn run_direct_filings(
         // `file_pending_filing` re-checks the stamp — a moved tree
         // goes Stale and the worker rebuilds it. Any other decision
         // (or none) holds, like an unreviewed filing.
-        if dry_run.live() && (testing || entry.testing) && !entry.testing_review_approved() {
+        // A graduated package files live in a testing run
+        // (testing-operation leaf 5): the human confirmed
+        // graduation, so the hold does not apply to it — every
+        // other package is still held.
+        if dry_run.live()
+            && (testing || entry.testing)
+            && !entry.testing_review_approved()
+            && !entry.testing_graduated
+        {
             queue
                 .mark_testing_for(&package, &instance, dry_run)
                 .map_err(|err| {
@@ -4509,6 +4517,69 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn testing_graduated_filing_files_in_testing_mode() {
+        // Graduation arm: a graduated package files live in a
+        // testing run — the hold does not apply to it. The entry
+        // graduates through the real path (clean GO, approve,
+        // graduation decision), then a decline answers the same
+        // held filing: the decline resets the streak but does not
+        // revoke graduation, and the submitter still files the
+        // filing on graduation alone — the approval is gone, so
+        // the graduation exemption is the only release.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        queue
+            .mark_testing_for("foo", "", &dry)
+            .expect("mark testing");
+        let fingerprint = queue
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &dry,
+            )
+            .expect("approve records");
+        assert_eq!(queue.find("foo").unwrap().testing_graduation_streak, 1);
+        let graduation = queue.find("foo").unwrap().testing_graduation_fingerprint();
+        queue
+            .record_graduation_decision(
+                "foo",
+                HandoffDecision::new(&graduation, "approve", "tom", None, None),
+                None,
+                &dry,
+            )
+            .expect("graduation records");
+        assert!(queue.find("foo").unwrap().testing_graduated);
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "rework the bump", "tom", None, None),
+                &dry,
+            )
+            .expect("decline records");
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.testing_graduation_streak, 0);
+        assert!(!entry.testing_review_approved());
+        assert!(entry.testing_graduated);
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(10), None, None, &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert_eq!(report.direct_held, 0);
+        assert_eq!(queue.srs_filed_today(), 1);
     }
 
     #[test]

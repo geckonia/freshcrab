@@ -26,7 +26,9 @@ use freshcrab::dry_run::{parse_env_bool, resolve as resolve_dry_run};
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
-use freshcrab::queue::{now_unix, HandoffDecision, HandoffProgress, Queue};
+use freshcrab::queue::{
+    now_unix, testing_graduation_fingerprint_for, HandoffDecision, HandoffProgress, Queue,
+};
 use freshcrab::review_queue::{PendingGrade, ReviewQueue, VerdictFinding};
 use freshcrab::sources::registry::DownSet;
 use freshcrab::testing::resolve as resolve_testing;
@@ -807,6 +809,43 @@ fn main() -> ExitCode {
                     review_event_id,
                     snapshot_hash,
                 );
+                // A graduation decision answers the graduation
+                // question for the package (fingerprint
+                // `testing-graduation:<package>`): it graduates an
+                // eligible package, never an unreviewed filing.
+                if fingerprint == testing_graduation_fingerprint_for(&package) {
+                    match queue.record_graduation_decision(
+                        &package,
+                        record,
+                        config.testing_graduate_after,
+                        &dry_run,
+                    ) {
+                        Ok(graduated) => {
+                            if let Err(e) = queue.save(&dry_run) {
+                                eprintln!("{e}");
+                                return ExitCode::from(1);
+                            }
+                            if dry_run.enabled() {
+                                eprintln!(
+                                    "would record graduation decision for {package} (fingerprint {fingerprint})"
+                                );
+                            } else if graduated {
+                                eprintln!(
+                                    "recorded graduation for {package}; it files live in testing runs"
+                                );
+                            } else {
+                                eprintln!(
+                                    "recorded graduation decision for {package}; the package stays in testing"
+                                );
+                            }
+                            return ExitCode::from(0);
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
                 match queue.record_handoff_decision(&package, record, &dry_run) {
                     Ok(unparked) => {
                         if let Err(e) = queue.save(&dry_run) {
