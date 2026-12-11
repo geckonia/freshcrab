@@ -694,6 +694,20 @@ pub struct ReviewRecord {
     /// time is still recorded.
     #[serde(default)]
     pub cooldown_until: Option<String>,
+    /// The filed submit-request id for a self-filed forward
+    /// (R-H1): the durable cap record beside `self_filed` — a
+    /// forward has no queue entry to mark, so the filed id and
+    /// filed-at time live on the record itself instead of only in
+    /// the bounded decision ledger. None when the record was never
+    /// self-filed, or when the filing was only detected on the
+    /// server (a detection knows no filed id).
+    #[serde(default)]
+    pub self_filed_id: Option<String>,
+    /// The filed-at time (epoch seconds, like `updated_at`) for
+    /// `self_filed_id`: the day the forward counts toward the
+    /// daily SR cap. None alongside `self_filed_id`.
+    #[serde(default)]
+    pub self_filed_at: Option<String>,
     /// Whether the cooldown-expiry notification has been sent
     /// for the current cooldown period. The expiry is a
     /// persistent state, not a transition, so the marker is
@@ -1130,6 +1144,8 @@ impl ReviewRecord {
             attempts: 0,
             self_filed: false,
             cooldown_until: None,
+            self_filed_id: None,
+            self_filed_at: None,
             cooldown_expired_notified: false,
             grace_until: None,
             grace_tier: None,
@@ -2271,6 +2287,8 @@ impl<'a> ReviewQueue<'a> {
             {
                 let self_filed = self.records[i].self_filed;
                 let cooldown_until = self.records[i].cooldown_until.clone();
+                let self_filed_id = self.records[i].self_filed_id.clone();
+                let self_filed_at = self.records[i].self_filed_at.clone();
                 // The marker carries across — consumed without
                 // notifying when the dropped record was hotfix
                 // past its deadline: the period was never waited
@@ -2286,6 +2304,8 @@ impl<'a> ReviewQueue<'a> {
                 let mut record = record;
                 record.self_filed = self_filed;
                 record.cooldown_until = cooldown_until;
+                record.self_filed_id = self_filed_id;
+                record.self_filed_at = self_filed_at;
                 record.cooldown_expired_notified = notified;
                 record.audit_log.push(format!(
                     "{now}: instance alias rebound from {stored_url} to {}; record reset",
@@ -2840,14 +2860,19 @@ impl<'a> ReviewQueue<'a> {
     /// evaluation after the cooldown re-decides from the live
     /// state. A detection (see `record_self_filed_detected`)
     /// never clears it: the verdict was not spent, only observed.
+    /// The filed SR id and filed-at time are recorded beside
+    /// `self_filed`: the durable cap record for the forward
+    /// (R-H1) — the count reads the record, not the bounded
+    /// decision ledger.
     pub fn record_self_filed(
         &mut self,
         instance: &str,
         reference: &str,
+        filed_id: &str,
         now: u64,
         dry_run: &DryRun,
     ) -> bool {
-        self.record_self_filed_inner(instance, reference, now, dry_run, true)
+        self.record_self_filed_inner(instance, reference, Some(filed_id), now, dry_run, true)
     }
 
     /// Mark the record as self-filed from a server-confirmed
@@ -2864,13 +2889,14 @@ impl<'a> ReviewQueue<'a> {
         now: u64,
         dry_run: &DryRun,
     ) -> bool {
-        self.record_self_filed_inner(instance, reference, now, dry_run, false)
+        self.record_self_filed_inner(instance, reference, None, now, dry_run, false)
     }
 
     fn record_self_filed_inner(
         &mut self,
         instance: &str,
         reference: &str,
+        filed_id: Option<&str>,
         now: u64,
         dry_run: &DryRun,
         clear_verdict: bool,
@@ -2883,6 +2909,10 @@ impl<'a> ReviewQueue<'a> {
         };
         let record = &mut self.records[i];
         record.self_filed = true;
+        if let Some(id) = filed_id {
+            record.self_filed_id = Some(id.to_string());
+            record.self_filed_at = Some(now.to_string());
+        }
         if clear_verdict {
             record.forward_verdict = None;
             record.forward_decided_at = None;
@@ -17351,7 +17381,7 @@ mod tests {
         store.set_notifier(notifier);
         let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(review_record("obs:123"));
-        queue.record_self_filed("default", "obs:123", 1000, &live());
+        queue.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(queue
             .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
@@ -17398,7 +17428,7 @@ mod tests {
         queue.upsert(review_record("obs:123"));
         // 1_900_000_000 is past the wall clock: the deadline
         // (plus 24h) is still in the future at verdict time.
-        queue.record_self_filed("default", "obs:123", 1_900_000_000, &live());
+        queue.record_self_filed("default", "obs:123", "123", 1_900_000_000, &live());
         let key = &"a".repeat(64);
         assert!(queue
             .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
@@ -17442,7 +17472,7 @@ mod tests {
         store.set_notifier(notifier);
         let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(review_record("obs:123"));
-        queue.record_self_filed("default", "obs:123", 1000, &live());
+        queue.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(queue
             .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
@@ -17540,7 +17570,7 @@ mod tests {
         let (notifier, client) = test_notifier();
         let mut queue = ReviewQueue::with_notifier(&mut store, notifier);
         queue.upsert(review_record("obs:123"));
-        queue.record_self_filed("default", "obs:123", 1000, &live());
+        queue.record_self_filed("default", "obs:123", "123", 1000, &live());
         // Still in the cooldown: nothing to notify.
         assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_399));
         queue.notifier().flush(&live());
@@ -17563,7 +17593,7 @@ mod tests {
         queue.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
         // A new cooldown period re-arms the notification.
-        queue.record_self_filed("default", "obs:123", 200_000, &live());
+        queue.record_self_filed("default", "obs:123", "123", 200_000, &live());
         assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 200_000 + 86_399));
         assert!(queue.notify_cooldown_expired_for("default", "obs:123", 200_000 + 86_400));
         queue.notifier().flush(&live());
@@ -17585,7 +17615,7 @@ mod tests {
         let mut record = review_record("obs:123");
         record.status = "terminal".to_string();
         queue.upsert(record);
-        queue.record_self_filed("default", "obs:123", 1000, &live());
+        queue.record_self_filed("default", "obs:123", "123", 1000, &live());
         assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
         assert!(
             !queue
@@ -17608,7 +17638,7 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(review_record("obs:123"));
-        queue.record_self_filed("default", "obs:123", 1000, &live());
+        queue.record_self_filed("default", "obs:123", "123", 1000, &live());
         assert!(!queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
         assert!(
             !queue
@@ -17643,10 +17673,10 @@ mod tests {
             queue.upsert(review_record("obs:123"));
             queue.upsert(review_record("obs:124"));
             queue.upsert(review_record("obs:125"));
-            queue.record_self_filed("default", "obs:123", 1000, &live());
+            queue.record_self_filed("default", "obs:123", "123", 1000, &live());
             // obs:124 was filed later, so its cooldown has not
             // expired at the sweep time below.
-            queue.record_self_filed("default", "obs:124", 2000, &live());
+            queue.record_self_filed("default", "obs:124", "124", 2000, &live());
             // obs:125 was never self-filed: no cooldown, no
             // notification.
             queue.save(&live()).unwrap();
@@ -17696,7 +17726,7 @@ mod tests {
         {
             let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(review_record("obs:123"));
-            queue.record_self_filed("default", "obs:123", 1000, &live());
+            queue.record_self_filed("default", "obs:123", "123", 1000, &live());
             queue.save(&live()).unwrap();
         }
         // Force the save to fail: the queue path becomes a
@@ -17735,7 +17765,7 @@ mod tests {
         {
             let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(review_record("obs:123"));
-            queue.record_self_filed("default", "obs:123", 1000, &live());
+            queue.record_self_filed("default", "obs:123", "123", 1000, &live());
             queue.save(&live()).unwrap();
         }
         // The sweep sees the expired cooldown, but dry-run sends
@@ -17986,7 +18016,7 @@ mod tests {
         {
             let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(review_record("obs:123"));
-            queue.record_self_filed("default", "obs:123", 1000, &live());
+            queue.record_self_filed("default", "obs:123", "123", 1000, &live());
             // The expiry notified (recorded into pending) but was
             // never flushed: the marker is set, the send is pending.
             assert!(queue.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
@@ -23411,7 +23441,7 @@ mod tests {
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
         // Already self-filed at 1000: the cooldown runs to 87400.
-        assert!(queue.record_self_filed("default", "obs:123", 1000, &live_run));
+        assert!(queue.record_self_filed("default", "obs:123", "123", 1000, &live_run));
         queue.save(&live_run).unwrap();
         let report = refresh_on(
             &source,
@@ -28258,7 +28288,7 @@ mod tests {
         let mut queue = ReviewQueue::new(&mut store);
         // Mark the record self-filed at epoch 1000: the reviewer
         // must not act until 87400 (24 hours).
-        assert!(queue.record_self_filed("default", "obs:123", 1000, &live_run));
+        assert!(queue.record_self_filed("default", "obs:123", "123", 1000, &live_run));
         queue.save(&live_run).unwrap();
         // During the cooldown the stage posts nothing and counts
         // the skip; the record stays open with its action decided.
@@ -33258,7 +33288,7 @@ mod tests {
         let mut queue = ReviewQueue::new(&mut store);
         // Mark the record self-filed at epoch 1000: the reviewer
         // must not act until 87400 (24 hours).
-        assert!(queue.record_self_filed("default", "obs:123", 1000, &live_run));
+        assert!(queue.record_self_filed("default", "obs:123", "123", 1000, &live_run));
         queue.save(&live_run).unwrap();
         // During the cooldown the stage requests nothing and counts
         // the skip; the record stays open with its action decided.
@@ -35694,7 +35724,7 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let mut q = ReviewQueue::new(&mut store);
         q.upsert(review_record("obs:123"));
-        assert!(q.record_self_filed("default", "obs:123", 1000, &live()));
+        assert!(q.record_self_filed("default", "obs:123", "123", 1000, &live()));
         let record = q.find("default", "obs:123").unwrap();
         assert!(record.self_filed);
         assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
@@ -35705,13 +35735,37 @@ mod tests {
         assert!(q.cooldown_expired("default", "obs:123", 1000 + 86_400));
         // A re-call restarts the cooldown from the new call: the
         // old expiry no longer ends it.
-        assert!(q.record_self_filed("default", "obs:123", 2000, &live()));
+        assert!(q.record_self_filed("default", "obs:123", "123", 2000, &live()));
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.cooldown_until.as_deref(), Some("88400"));
         assert!(ReviewQueue::cooldown_active(record, 1000 + 86_400));
         assert!(!ReviewQueue::cooldown_active(record, 2000 + 86_400));
-        assert!(!q.record_self_filed("default", "obs:999", 1000, &live()));
+        assert!(!q.record_self_filed("default", "obs:999", "999", 1000, &live()));
         assert!(!q.cooldown_expired("default", "obs:999", 1000 + 86_400));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_self_filed_stores_the_cap_record_detection_stores_none() {
+        // R-H1: the filed path records the filed SR id and
+        // filed-at time beside `self_filed` — the durable cap
+        // record for the forward. A detection knows no filed id,
+        // so it records neither.
+        let path = tmp_path("self-filed-cap-record");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(q.record_self_filed("default", "obs:123", "123", 1000, &live()));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.self_filed_id.as_deref(), Some("123"));
+        assert_eq!(record.self_filed_at.as_deref(), Some("1000"));
+        q.upsert(review_record("obs:124"));
+        assert!(q.record_self_filed_detected("default", "obs:124", 2000, &live()));
+        let record = q.find("default", "obs:124").unwrap();
+        assert!(record.self_filed);
+        assert_eq!(record.self_filed_id, None);
+        assert_eq!(record.self_filed_at, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -35735,7 +35789,7 @@ mod tests {
         assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
         assert!(record.forward_decided_at.is_some());
         // The filed path clears the verdict it spends.
-        assert!(q.record_self_filed("default", "obs:123", 2000, &live()));
+        assert!(q.record_self_filed("default", "obs:123", "123", 2000, &live()));
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.forward_verdict, None);
         assert_eq!(record.forward_decided_at, None);
@@ -35751,7 +35805,7 @@ mod tests {
         let mut record = review_record("obs:123");
         record.hotfix = true;
         q.upsert(record);
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         let record = q.find("default", "obs:123").unwrap();
         // The cooldown is recorded, but never active for a hotfix.
         assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
@@ -35818,7 +35872,7 @@ mod tests {
         let mut record = review_record("obs:123");
         record.hotfix = true;
         q.upsert(record);
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         // Re-discovery sights the same ref without the hotfix
         // flag: the record stays a hotfix.
         let mut fresh = review_record("obs:123");
@@ -35843,7 +35897,7 @@ mod tests {
         hotfix.hotfix = true;
         q.upsert(hotfix);
         q.upsert(review_record("obs:3"));
-        q.record_self_filed("default", "obs:3", 1000, &live());
+        q.record_self_filed("default", "obs:3", "3", 1000, &live());
         let order: Vec<&str> = q
             .actionable(1000)
             .iter()
@@ -36079,7 +36133,7 @@ mod tests {
             Some(fake_pr_binding()),
         );
         q.upsert(record.clone());
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(q
             .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
@@ -36122,7 +36176,7 @@ mod tests {
         let mut record = review_record("obs:123");
         record.instance_url = "https://api.opensuse.org".to_string();
         q.upsert(record);
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(q
             .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
@@ -36200,7 +36254,7 @@ mod tests {
         store.set_notifier(notifier);
         let mut q = ReviewQueue::new(&mut store);
         q.upsert(review_record("obs:123"));
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         assert!(q.mark_terminal("default", "obs:123"));
         let key = &"a".repeat(64);
         assert!(q
@@ -36246,7 +36300,7 @@ mod tests {
         store.set_notifier(notifier);
         let mut q = ReviewQueue::new(&mut store);
         q.upsert(review_record("obs:123"));
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
         assert!(q
             .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
@@ -36288,7 +36342,7 @@ mod tests {
         let mut record = review_record("obs:123");
         record.instance_url = "https://api.opensuse.org".to_string();
         q.upsert(record);
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         // The expiry was already notified for this period: the
         // marker must carry across the rebind with the cooldown,
         // or the next sweep would emit a duplicate.
@@ -36335,7 +36389,7 @@ mod tests {
         q.upsert(record);
         q.lock_record("default", "obs:123", "worker-1", 1000, &live())
             .unwrap();
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         q.save(&live()).unwrap();
         drop(q);
         drop(store);
@@ -36497,7 +36551,7 @@ mod tests {
         ));
         assert!(!q.unlock_record("default", "obs:123", &dry_run));
         assert!(!q.record_action_intent("default", "obs:123", "comment", &dry_run));
-        assert!(!q.record_self_filed("default", "obs:124", 1000, &dry_run));
+        assert!(!q.record_self_filed("default", "obs:124", "124", 1000, &dry_run));
         let report = q.reclaim_stale_records(1000 + 3600, &dry_run);
         assert_eq!(
             report,
@@ -36527,7 +36581,7 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let mut q = ReviewQueue::new(&mut store);
         q.upsert(review_record("obs:123"));
-        q.record_self_filed("default", "obs:123", 1000, &live());
+        q.record_self_filed("default", "obs:123", "123", 1000, &live());
         q.lock_record("default", "obs:123", "worker-1", 1000, &live())
             .unwrap();
         // Re-discovery refreshes the title in place; the cooldown,

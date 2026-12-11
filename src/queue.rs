@@ -4542,20 +4542,24 @@ impl Queue {
     /// Count distinct OBS submit requests filed on the given UTC day
     /// (the day number from [`day_of_epoch`]). Direct filings count
     /// through the entry's `sr_id` and its `filed_at`; forward
-    /// filings count through the `filed` decision the submitter
-    /// records for them (a forward has no queue entry to mark). A
-    /// direct filing leaves both, so the ids are deduplicated. An
-    /// entry with an `sr_id` but no `filed_at` — a filing recorded
-    /// before `filed_at` existed — counts through the `filed`
-    /// decision, never through `updated_at`: any store write bumps
-    /// `updated_at`, so reading the filing date from it re-dates
-    /// the filing. The decision leg is bounded by the ledger cap
-    /// (`DECISION_LEDGER_CAP`, oldest-first drain): a filing
-    /// counts through it only while its `filed` decision is still
-    /// in the ledger, which needs fewer than 1,000 decisions
-    /// recorded after it, on the queried day or any later day. A
-    /// `gitea:` pull-request handle is not an SR
-    /// and never counts.
+    /// filings count through the durable mark on the review record
+    /// (`self_filed_id` and `self_filed_at`, R-H1) — a forward has
+    /// no queue entry to mark, so the record carries the filed id
+    /// and time instead of only the bounded decision ledger. A
+    /// direct filing leaves both an entry mark and a decision, so
+    /// the ids are deduplicated. An entry with an `sr_id` but no
+    /// `filed_at` — a filing recorded before `filed_at` existed —
+    /// counts through the `filed` decision, never through
+    /// `updated_at`: any store write bumps `updated_at`, so reading
+    /// the filing date from it re-dates the filing. The decision
+    /// leg is bounded by the ledger cap (`DECISION_LEDGER_CAP`,
+    /// oldest-first drain): a filing counts through it only while
+    /// its `filed` decision is still in the ledger, which needs
+    /// fewer than 1,000 decisions recorded after it, on the
+    /// queried day or any later day. The record leg has no such
+    /// bound: the mark lives on the record until a refresh drops
+    /// it with the old version. A `gitea:` pull-request handle is
+    /// not an SR and never counts.
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
         let mut ids = std::collections::BTreeSet::new();
         for entry in &self.entries {
@@ -4564,6 +4568,13 @@ impl Queue {
                     if is_obs_sr_id(id) && filed_on_day(filed_at, day) {
                         ids.insert(id.clone());
                     }
+                }
+            }
+        }
+        for record in &self.reviews {
+            if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at) {
+                if is_obs_sr_id(id) && filed_on_day(at, day) {
+                    ids.insert(id.clone());
                 }
             }
         }
@@ -7060,6 +7071,48 @@ mod tests {
             &live(),
         );
         assert_eq!(q.srs_filed_today(), 2);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn srs_filed_today_counts_forward_after_ledger_drain() {
+        // R-H1: a filed forward counts through the durable record
+        // mark, not only through the bounded decision ledger — so
+        // flooding the ledger past its cap cannot drain it out of
+        // today's count.
+        let _clock = crate::observer::PinnedToday::pin();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut reviews = crate::review_queue::ReviewQueue::new(&mut q);
+        reviews.upsert(crate::review_queue::ReviewRecord::new(
+            "obs:1400002",
+            "default",
+            "obs",
+            "bump bar",
+            "someone",
+            None,
+        ));
+        reviews.record_self_filed("default", "obs:1400002", "1400002", now_unix(), &live());
+        reviews.save(&live()).unwrap();
+        drop(reviews);
+        // The forward counts through the record mark alone, with
+        // no `filed` decision in the ledger at all.
+        assert_eq!(q.srs_filed_today(), 1);
+        // Flood the ledger past its cap with later decisions: the
+        // forward still counts.
+        for i in 0..(DECISION_LEDGER_CAP + 10) {
+            q.record_decision(
+                DecisionRecord {
+                    package: format!("pkg{i}"),
+                    decision: "skipped".to_string(),
+                    landed_id: None,
+                    at: now_iso(),
+                },
+                &live(),
+            );
+        }
+        assert_eq!(q.srs_filed_today(), 1);
         drop(q);
         let _ = fs::remove_file(&path);
     }
