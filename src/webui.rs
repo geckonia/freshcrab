@@ -59,9 +59,9 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 /// The socket timeout for one dashboard connection, and the total
 /// deadline for reading its request: a slow client holds the
 /// (single-threaded) accept loop for at most this long in total.
-/// Each read is bounded by the socket timeout, and the read loop
-/// stops at the deadline, so a client that trickles one byte at a
-/// time cannot hold the loop past it.
+/// Each read is bounded by the smaller of the time left until
+/// the deadline and the socket timeout, so a client that trickles
+/// one byte at a time cannot hold the loop past the deadline.
 const CONNECTION_TIMEOUT_SECS: u64 = 10;
 /// The dashboard page size (§2.3): 100 rows, the cut disclosed.
 const PAGE_SIZE: usize = 100;
@@ -222,9 +222,13 @@ fn handle_connection(
     cached: &mut Option<Arc<QueueSnapshot>>,
     config: &mut Config,
 ) {
+    let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let response = match read_request(
-        stream,
-        Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS),
+        &mut DeadlineReader {
+            inner: &mut *stream,
+            deadline,
+        },
+        deadline,
     ) {
         Ok(request) => {
             let Some(snapshot) = snapshot_for(&state.queue, cached) else {
@@ -308,11 +312,36 @@ fn is_api_target(target: Option<&str>) -> bool {
     target.is_some_and(|t| t.starts_with("/api/"))
 }
 
+/// A reader that bounds each read by the time left until the
+/// connection deadline: the socket timeout for a read is the
+/// smaller of the remaining time and CONNECTION_TIMEOUT_SECS, so
+/// a read that starts just before the deadline cannot block for
+/// a full timeout past it. The loop-top check in `read_request`
+/// is the backstop for readers that ignore the timeout (the
+/// test readers below).
+struct DeadlineReader<'a> {
+    inner: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(CONNECTION_TIMEOUT_SECS));
+        self.inner.set_read_timeout(Some(remaining))?;
+        self.inner.read(buf)
+    }
+}
+
 /// Read one request from a stream: the head first (capped), then
 /// exactly the Content-Length body (capped). The read stops at
-/// `deadline` with an `Incomplete`: the socket timeout bounds one
-/// read, the deadline bounds the whole request. Generic over `Read`
-/// so tests feed byte slices instead of binding a socket.
+/// `deadline` with an `Incomplete`: the loop checks it before
+/// every read, and a socket reader (`DeadlineReader`) also bounds
+/// each read by the time left until it, so the deadline bounds
+/// the whole request. Generic over `Read` so tests feed byte
+/// slices instead of binding a socket.
 fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRequest, ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -2387,6 +2416,44 @@ mod tests {
         assert_eq!(
             read_request(&mut reader, Instant::now() - Duration::from_secs(1)),
             Err(ParseError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn read_request_times_out_a_stalled_client_at_the_deadline() {
+        // The Slowloris pin: a client that connects, sends a
+        // partial head, then stalls must not hold the read past
+        // the deadline — each read is bounded by the time left
+        // until it, not by the full socket timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Mirror serve(): the socket carries the full
+            // CONNECTION_TIMEOUT_SECS read timeout; the deadline
+            // reader tightens each read to the time left.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let started = Instant::now();
+            let result = read_request(
+                &mut DeadlineReader {
+                    inner: &mut stream,
+                    deadline,
+                },
+                deadline,
+            );
+            (result, started.elapsed())
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        // Stall: hold the connection open, send nothing more.
+        let (result, elapsed) = server.join().unwrap();
+        assert_eq!(result, Err(ParseError::Malformed(None)));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stalled client held the read for {elapsed:?}"
         );
     }
 
