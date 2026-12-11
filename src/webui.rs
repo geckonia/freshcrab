@@ -205,7 +205,7 @@ impl ConfigCache {
             Err(e) => {
                 let message = e.to_string();
                 if self.last_error.as_deref() != Some(message.as_str()) {
-                    eprintln!("freshcrab-ui: config reload failed, keeping last good");
+                    eprintln!("freshcrab-ui: config reload failed: {message}, keeping last good");
                     self.last_error = Some(message);
                 }
             }
@@ -216,11 +216,13 @@ impl ConfigCache {
 /// The per-request instance-scan cache: the geectl config mtime
 /// at the last scan, the last scan, and the last scan failure.
 /// The scan runs only when the geectl config file changed since
-/// the last scan; a missing/unreadable geectl config path has no
-/// mtime and rescans on every request, with the failure logged
-/// once per distinct error instead of once per request. Last-good
-/// on failure, as before: a failed rescan keeps serving the last
-/// scan, and a request before any good scan renders the warning.
+/// the last scan; the mtime is compared by equality, so a missing
+/// config file (no mtime, default config) caches like any other
+/// unchanged file, while a file appearing later still rescans.
+/// Last-good on failure, as before: a failed rescan keeps serving
+/// the last scan and rescans on the next request, with the failure
+/// logged once per distinct error instead of once per request,
+/// and a request before any good scan renders the warning.
 /// The scan also reads credentials from the process environment,
 /// which does not change mid-process; the file mtime is what the
 /// cache keys on.
@@ -245,7 +247,13 @@ impl ScanCache {
     /// The scan for a given geectl config mtime, so tests pin the
     /// caching without touching the real config file.
     fn current_with(&mut self, mtime: Option<SystemTime>) -> Option<Arc<InstanceScan>> {
-        if self.scan.is_some() && !mtime_changed(self.mtime, mtime) {
+        // Equality, not mtime_changed: a missing config file has
+        // no mtime, and a successful scan with mtime None (the
+        // default config) caches like any other unchanged file.
+        // mtime_changed treats unknown as changed, which is right
+        // for the ConfigCache failure path but would rescan here
+        // on every request.
+        if self.scan.is_some() && self.mtime == mtime {
             return self.scan.clone();
         }
         match enumerate_instances() {
@@ -4557,6 +4565,17 @@ mod tests {
         assert_eq!(config.ui_port, 9002);
         assert!(cache.last_error.is_some());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scan_cache_reuses_the_scan_when_the_config_file_is_missing() {
+        let mut cache = ScanCache::default();
+        let first = cache.current_with(None).unwrap();
+        let second = cache.current_with(None).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        // A config file appearing later still rescans.
+        let third = cache.current_with(Some(SystemTime::UNIX_EPOCH)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
     }
 
     #[test]
