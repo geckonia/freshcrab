@@ -3139,6 +3139,21 @@ impl Queue {
             .find(|record| record.instance == instance && record.reference == reference)
     }
 
+    /// The review record for (`instance`, `reference`), mutably, if
+    /// the store holds one. The mutable sibling of `find_review`
+    /// (R3b-L3): the fix-work routing marks the record it found,
+    /// so the (instance, reference) match lives once for both read
+    /// and mark callers.
+    pub fn find_review_mut(
+        &mut self,
+        instance: &str,
+        reference: &str,
+    ) -> Option<&mut ReviewRecord> {
+        self.reviews
+            .iter_mut()
+            .find(|record| record.instance == instance && record.reference == reference)
+    }
+
     /// The packages the cleanup sweep is currently watching under
     /// its hygiene grace (issue #39, leaf 1: the dashboard's
     /// cleanup-queue filter). The first-seen keys are
