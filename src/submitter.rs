@@ -1827,12 +1827,7 @@ fn run_forward_evaluations(
             .iter()
             .map(|candidate| {
                 queue
-                    .reviews()
-                    .iter()
-                    .find(|record| {
-                        record.instance == candidate.instance
-                            && record.reference == candidate.reference
-                    })
+                    .find_review(&candidate.instance, &candidate.reference)
                     .is_some_and(|record| forward_released_by_graduation(queue, record))
             })
             .collect();
@@ -1932,11 +1927,7 @@ fn run_forward_evaluations(
         // direct leg: a graduated package files live, unless this
         // forward was declined for its own tree.
         let held = queue
-            .reviews()
-            .iter()
-            .find(|record| {
-                record.instance == candidate.instance && record.reference == candidate.reference
-            })
+            .find_review(&candidate.instance, &candidate.reference)
             .is_some_and(|record| {
                 testing_hold_withholds(
                     record.testing_held || record.testing_hold_refused,

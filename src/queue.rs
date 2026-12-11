@@ -3126,6 +3126,19 @@ impl Queue {
         &self.reviews
     }
 
+    /// The review record for (`instance`, `reference`), if the store
+    /// holds one. The one (instance, reference) record lookup for
+    /// callers holding the store (R3-L3): the forward evaluation
+    /// scans read it instead of spelling the match per scan, so the
+    /// record identity gains a third key in one place. The review
+    /// queue side reads the same key through its index (see
+    /// `ReviewQueue::find`).
+    pub fn find_review(&self, instance: &str, reference: &str) -> Option<&ReviewRecord> {
+        self.reviews
+            .iter()
+            .find(|record| record.instance == instance && record.reference == reference)
+    }
+
     /// The packages the cleanup sweep is currently watching under
     /// its hygiene grace (issue #39, leaf 1: the dashboard's
     /// cleanup-queue filter). The first-seen keys are
