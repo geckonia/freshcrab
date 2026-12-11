@@ -1174,12 +1174,15 @@ mod tests {
         // stamped tree, so a red run that drops the stamp drops the
         // verdict with it.
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-        entry.ocr_verdict = Some(OcrVerdict::go(
-            tree,
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-        ));
+        entry.ocr_verdict = Some(
+            OcrVerdict::go(
+                tree,
+                "ocr-run-1".to_string(),
+                None,
+                "2026-12-09T17:30:00Z".to_string(),
+            )
+            .expect("grader names the OCR run"),
+        );
 
         let mut results = all_pass();
         with_outcome(
