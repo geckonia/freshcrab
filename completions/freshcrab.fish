@@ -58,7 +58,7 @@ complete -c freshcrab -n "__fish_freshcrab_using_subcommand status" -s h -l help
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand clear-backoff" -l package -d 'the package whose unreadable waits to clear' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand clear-backoff" -l packages -d 'check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status --packages foo`)' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand clear-backoff" -s h -l help -d 'Print help'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand decide" -l fingerprint -d 'the fingerprint of the unknown the decision answers (step + question, as recorded on the entry)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand decide" -l fingerprint -d 'the fingerprint of the unknown the decision answers (step + question, as recorded on the entry) — a testing review is `testing-review:<tree>`, a graduation decision is `testing-graduation:<package>`' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand decide" -l decision -d 'the decision itself: a value where the answer is one (approve / decline / a value), free text where it is not' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand decide" -l decided-by -d 'who decided' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand decide" -l review-event-id -d 'the server-side review-event id (review items: part of the approval-evidence triple with --snapshot-hash)' -r
