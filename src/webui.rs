@@ -1400,6 +1400,14 @@ fn updated_at_secs(updated_at: &str) -> u64 {
     updated_at.parse::<u64>().unwrap_or(0)
 }
 
+/// The start of the UTC day a stored timestamp falls on, or None
+/// when it does not parse (a store written by hand): an
+/// unparseable timestamp matches no day filter, not even the
+/// epoch day.
+fn updated_day(updated_at: &str) -> Option<u64> {
+    updated_at.parse::<u64>().ok().map(day_start)
+}
+
 /// Whether an updater entry passes the list day/activity
 /// filters (leaf 6): an entry carries no review activity, so an
 /// activity filter excludes it; a day filter keeps it only when
@@ -1409,7 +1417,7 @@ fn list_day_matches_entry(entry: &QueueEntry, query: &ListQuery) -> bool {
         return false;
     }
     match query.day {
-        Some(day) => day_start(updated_at_secs(&entry.updated_at)) == day,
+        Some(day) => updated_day(&entry.updated_at) == Some(day),
         None => true,
     }
 }
@@ -1421,7 +1429,7 @@ fn list_day_matches_entry(entry: &QueueEntry, query: &ListQuery) -> bool {
 fn list_day_matches_record(record: &ReviewRecord, query: &ListQuery) -> bool {
     match (&query.day, &query.activity) {
         (Some(day), Some(activity)) => record_has_activity_on_day(record, activity, *day),
-        (Some(day), None) => day_start(updated_at_secs(&record.updated_at)) == *day,
+        (Some(day), None) => updated_day(&record.updated_at) == Some(*day),
         (None, Some(activity)) => record_has_activity(record, activity),
         (None, None) => true,
     }
@@ -2524,9 +2532,10 @@ fn parse_day(value: &str) -> Option<u64> {
 
 /// The activity range query (leaf 6): a preset (`range=7|30|90`,
 /// days back from today) or a custom range (`from` + `to` as
-/// `YYYY-MM-DD`). Anything malformed falls back to the default,
-/// like the list filters: the page always shows the range it
-/// actually used, so a bad value is visible, never silent.
+/// `YYYY-MM-DD`); a lone `from` runs to today, a lone `to` runs
+/// from the 90-day cap. Anything malformed falls back to the
+/// default, like the list filters: the page always shows the range
+/// it actually used, so a bad value is visible, never silent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ActivityQuery {
     range: Option<u64>,
@@ -2568,12 +2577,15 @@ impl ActivityQuery {
 /// whole UTC days, `to` clamped to the end of today, `from`
 /// clamped to `MAX_ACTIVITY_DAYS` back, and a malformed range
 /// (from after to) falls back to the default 30 days. A custom
-/// from/to wins over a preset when both are present.
+/// from/to wins over a preset when both are present; a lone
+/// `from` runs to today, a lone `to` runs from the cap.
 fn resolve_activity_range(query: &ActivityQuery, now: u64) -> (u64, u64) {
     let today = day_start(now);
     let earliest = today.saturating_sub(MAX_ACTIVITY_DAYS * DAY_SECS);
     let (from, to) = match (query.from, query.to) {
         (Some(from), Some(to)) => (from, to + DAY_SECS),
+        (Some(from), None) => (from, today + DAY_SECS),
+        (None, Some(to)) => (earliest, to + DAY_SECS),
         _ => {
             let days = query.range.unwrap_or(DEFAULT_ACTIVITY_DAYS);
             (today.saturating_sub(days * DAY_SECS), today + DAY_SECS)
@@ -2683,6 +2695,9 @@ struct DayActivity {
 struct ActivityStats {
     from: String,
     to: String,
+    /// Calendar days the range covers, inclusive of both ends:
+    /// a 30-day preset covers 31 days (30 back plus today), so
+    /// this equals `per_day.len()`, not the preset lookback.
     days: u64,
     reviewed: u64,
     rejected_by_us: u64,
@@ -3065,7 +3080,15 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
     let stats = activity_stats(snapshot, from, to, now);
     let preset = query.from.is_none() && query.to.is_none();
     let range_label = if preset {
-        format!("last {} days ({} to {})", stats.days, stats.from, stats.to)
+        // The preset names the lookback (30 days back), while the
+        // range covers that plus today: label the lookback, with
+        // the covered dates in parens.
+        format!(
+            "last {} days ({} to {})",
+            query.range.unwrap_or(DEFAULT_ACTIVITY_DAYS),
+            stats.from,
+            stats.to
+        )
     } else {
         format!("{} days ({} to {})", stats.days, stats.from, stats.to)
     };
@@ -4898,6 +4921,26 @@ mod tests {
             resolve_activity_range(&q, now),
             (today - 30 * DAY_SECS, today + DAY_SECS)
         );
+        // A lone from runs to today; a lone to runs from the cap.
+        let q = ActivityQuery {
+            from: parse_day("2026-11-01"),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_activity_range(&q, now),
+            (parse_day("2026-11-01").unwrap(), today + DAY_SECS)
+        );
+        let q = ActivityQuery {
+            to: parse_day("2026-11-15"),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_activity_range(&q, now),
+            (
+                today - 90 * DAY_SECS,
+                parse_day("2026-11-15").unwrap() + DAY_SECS
+            )
+        );
         // An unknown preset falls back to the default.
         let q = ActivityQuery::from_query(&[("range".to_string(), "45".to_string())]);
         assert_eq!(
@@ -5044,6 +5087,10 @@ mod tests {
         let page = route_test(&get("/activity"), &snapshot, &config);
         assert_eq!(page.status, 200);
         assert!(page.body.contains("Activity"));
+        // The heading labels the 30-day lookback, not the 31
+        // calendar days the range covers.
+        assert!(page.body.contains("last 30 days ("));
+        assert!(!page.body.contains("last 31 days"));
         // The default 30-day range also catches the old record's
         // request-changes (6 days back), so the route totals are
         // 5 reviewed / 3 rejected, not the 3-day totals.
@@ -5124,5 +5171,19 @@ mod tests {
         assert_eq!(query.activity, None);
         let rows = filtered_sorted_rows(&snapshot, &config, &query);
         assert_eq!(handles(&rows), vec!["obs:102"]);
+    }
+
+    #[test]
+    fn unparseable_updated_at_matches_no_day() {
+        let mut record = test_record("obs:201", "default");
+        record.updated_at = "hand-written".to_string();
+        let mut entry = test_entry("bad-pkg", UpdateKind::Routine);
+        entry.updated_at = "hand-written".to_string();
+        let query = ListQuery {
+            day: parse_day("1970-01-01"),
+            ..Default::default()
+        };
+        assert!(!list_day_matches_record(&record, &query));
+        assert!(!list_day_matches_entry(&entry, &query));
     }
 }
