@@ -63,8 +63,8 @@ use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
-    day_key, day_start, now_unix, parse_day, LastCycleDispatch, Queue, QueueEntry, UpdateKind,
-    DAY_SECS,
+    day_key, day_start, is_obs_sr_id, now_unix, parse_day, LastCycleDispatch, Queue, QueueEntry,
+    UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
     enumerate_instances, today_action_usage, InstanceScan, ReviewActionKind, ReviewRecord,
@@ -2508,9 +2508,13 @@ fn item_field(out: &mut String, name: &str, value: &str) {
 // human decisions (`human_decision` at `human_decision_at`); a
 // forward decision is a `forward_verdict` at
 // `forward_decided_at` on a self-filed record; an SR filing is
-// an updater entry's `filed_at`; a cooldown expiry is a
-// `cooldown_until` in range that has passed (`cooldown_until <=
-// now`). Counts are events, not records: one record can carry
+// a distinct filed id — an updater entry's `sr_id` at
+// `filed_at`, or a self-filed record's `self_filed_id` at
+// `self_filed_at` (the decision-ledger leg is not in the
+// snapshot, so ledger-only filings are not counted); a cooldown
+// expiry is a `cooldown_until` in range that has passed
+// (`cooldown_until <= now`) on a self-filed, non-hotfix record.
+// Counts are events, not records: one record can carry
 // several posted actions plus a human decision, and each counts
 // — except `reviewed_records`, which counts distinct records
 // with a decided outcome in range.
@@ -2568,27 +2572,46 @@ impl ActivityQuery {
 /// Resolve the query to the day range the stats cover, as
 /// (from, to) day-start epochs with `to` exclusive: the range is
 /// whole UTC days, `to` clamped to the end of today, `from`
-/// clamped to `MAX_ACTIVITY_DAYS` back, and a malformed range
-/// (from after to) falls back to the default 30 days. A custom
+/// clamped to `MAX_ACTIVITY_DAYS` back. A preset names the
+/// calendar days it covers (a 30-day preset covers 30 days: 29
+/// back plus today), so the lookback is `days - 1`. A custom
 /// from/to wins over a preset when both are present; a lone
-/// `from` runs to today, a lone `to` runs from the cap.
+/// `from` runs to today, a lone `to` runs from the cap. A
+/// malformed range (from after to) falls back to the default 30
+/// days; a well-formed custom range with no overlap with
+/// retention returns empty (from, from) instead, so an
+/// out-of-retention request shows nothing rather than unrelated
+/// recent data.
 fn resolve_activity_range(query: &ActivityQuery, now: u64) -> (u64, u64) {
     let today = day_start(now);
     let earliest = today.saturating_sub(MAX_ACTIVITY_DAYS * DAY_SECS);
+    let preset_range = |days: u64| {
+        (
+            today.saturating_sub(days.saturating_sub(1) * DAY_SECS),
+            today + DAY_SECS,
+        )
+    };
     let (from, to) = match (query.from, query.to) {
         (Some(from), Some(to)) => (from, to + DAY_SECS),
         (Some(from), None) => (from, today + DAY_SECS),
         (None, Some(to)) => (earliest, to + DAY_SECS),
-        _ => {
-            let days = query.range.unwrap_or(DEFAULT_ACTIVITY_DAYS);
-            (today.saturating_sub(days * DAY_SECS), today + DAY_SECS)
-        }
+        _ => preset_range(query.range.unwrap_or(DEFAULT_ACTIVITY_DAYS)),
     };
     let from = from.max(earliest);
     let to = to.min(today + DAY_SECS);
     if from >= to {
-        let days = DEFAULT_ACTIVITY_DAYS;
-        (today.saturating_sub(days * DAY_SECS), today + DAY_SECS)
+        // A custom range the retention window never overlaps is
+        // empty, not the default: the caller asked for dates
+        // outside retention, and showing the default 30 days
+        // would answer a question nobody asked. A malformed
+        // range (from after to as given) still falls back to
+        // the default, like a preset.
+        let malformed = matches!((query.from, query.to), (Some(f), Some(t)) if f > t);
+        if !malformed && (query.from.is_some() || query.to.is_some()) {
+            (from, from)
+        } else {
+            preset_range(DEFAULT_ACTIVITY_DAYS)
+        }
     } else {
         (from, to)
     }
@@ -2616,9 +2639,10 @@ fn record_has_activity_on_day(record: &ReviewRecord, activity: &str, day: u64) -
 /// (leaf 6). Activities are the per-day table's columns:
 /// `reviewed` is any decided-outcome event (a posted action or
 /// a human decision); `req-changes` a posted request-changes;
-/// `human` a human decision; `forwards` a decided forward on a
-/// self-filed record; `declined-to-us` a declined forward on a
-/// self-filed record.
+/// `human` a human decision (the decision plus its timestamp —
+/// a bare timestamp with no decision is not one, like the
+/// stats); `forwards` a decided forward on a self-filed record;
+/// `declined-to-us` a declined forward on a self-filed record.
 fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: u64) -> bool {
     let in_range = |ts: u64| ts >= from && ts < to;
     match activity {
@@ -2633,7 +2657,10 @@ fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: 
             .action_history
             .iter()
             .any(|a| a.action == "request-changes" && a.at.parse::<u64>().is_ok_and(in_range)),
-        "human" => ts_secs(record.human_decision_at.as_deref()).is_some_and(in_range),
+        "human" => {
+            record.human_decision.is_some()
+                && ts_secs(record.human_decision_at.as_deref()).is_some_and(in_range)
+        }
         "forwards" => {
             record.self_filed
                 && record.forward_verdict.is_some()
@@ -2684,8 +2711,8 @@ struct ActivityStats {
     from: String,
     to: String,
     /// Calendar days the range covers, inclusive of both ends:
-    /// a 30-day preset covers 31 days (30 back plus today), so
-    /// this equals `per_day.len()`, not the preset lookback.
+    /// a 30-day preset covers 30 days (29 back plus today), so
+    /// this equals `per_day.len()`.
     days: u64,
     reviewed: u64,
     rejected_by_us: u64,
@@ -2741,10 +2768,17 @@ fn pct_or_none(part: u64, whole: u64) -> Option<f64> {
 }
 
 /// Apply `f` to the per-day bucket an in-range timestamp falls
-/// in; a timestamp outside the table (a range that is not
-/// day-aligned) is dropped, never indexed out of bounds.
+/// in; a timestamp outside the table is dropped, never indexed
+/// out of bounds — before the range (which `saturating_sub`
+/// would otherwise fold onto day 0), past its end, or too large
+/// to index (the conversion refuses instead of wrapping to 0).
 fn bump_day(per_day: &mut [DayActivity], from: u64, ts: u64, f: impl FnOnce(&mut DayActivity)) {
-    let idx = usize::try_from(ts.saturating_sub(from) / DAY_SECS).unwrap_or(0);
+    if ts < from {
+        return;
+    }
+    let Ok(idx) = usize::try_from((ts - from) / DAY_SECS) else {
+        return;
+    };
     if let Some(day) = per_day.get_mut(idx) {
         f(day);
     }
@@ -2783,7 +2817,6 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
     let mut human_decisions: BTreeMap<String, u64> = BTreeMap::new();
     let mut escalations = 0u64;
     let mut escalations_by_reason: BTreeMap<String, u64> = BTreeMap::new();
-    let mut srs_filed = 0u64;
     let mut cooldowns_expired = 0u64;
     let mut rejected_by_us_by_reason: BTreeMap<String, u64> = BTreeMap::new();
     let mut forward_verdicts: BTreeMap<String, u64> = BTreeMap::new();
@@ -2880,24 +2913,65 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
                 }
             }
         }
-        // A cooldown expiry in range, once its time has passed.
-        if let Some(until) = ts_secs(record.cooldown_until.as_deref()) {
-            if in_range(until) && until <= now {
-                cooldowns_expired += 1;
+        // A cooldown expiry in range, once its time has passed —
+        // gated like `ReviewRecord::cooldown_expired`: only a
+        // self-filed, non-hotfix record has a cooldown to expire.
+        if record.self_filed && !record.hotfix {
+            if let Some(until) = ts_secs(record.cooldown_until.as_deref()) {
+                if in_range(until) && until <= now {
+                    cooldowns_expired += 1;
+                }
             }
         }
         if had_outcome {
             reviewed_records += 1;
         }
     }
-    // SRs filed in range.
+    // SRs filed in range: distinct ids, the entry leg (an
+    // `sr_id` with a `filed_at` in range) plus the forward leg
+    // (a record's durable `self_filed_id`/`self_filed_at`
+    // mark) — the same two legs `Queue::srs_filed_on_day`
+    // reads, minus the decision-ledger leg, which the snapshot
+    // does not carry: a filing whose record mark was dropped by
+    // a refresh and whose entry is gone counts through the
+    // ledger only, so the display undercounts those. A `gitea:`
+    // pull-request handle is not an SR and never counts.
+    // Entry escalations in range count too, like the dashboard
+    // escalated section (which counts entries and records).
+    let mut filed_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for entry in &snapshot.entries {
-        if let Some(ts) = ts_secs(entry.filed_at.as_deref()) {
+        if let Some(id) = &entry.sr_id {
+            if is_obs_sr_id(id) {
+                if let Some(ts) = ts_secs(entry.filed_at.as_deref()) {
+                    if in_range(ts) {
+                        filed_ids.insert(id.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ts) = ts_secs(entry.escalated_at.as_deref()) {
             if in_range(ts) {
-                srs_filed += 1;
+                escalations += 1;
+                let reason = entry
+                    .escalation_reason
+                    .clone()
+                    .unwrap_or_else(|| "no reason".to_string());
+                *escalations_by_reason.entry(reason).or_insert(0) += 1;
             }
         }
     }
+    for record in &snapshot.reviews {
+        if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at) {
+            if is_obs_sr_id(id) {
+                if let Some(ts) = ts_secs(Some(at.as_str())) {
+                    if in_range(ts) {
+                        filed_ids.insert(id.clone());
+                    }
+                }
+            }
+        }
+    }
+    let srs_filed: u64 = filed_ids.len() as u64;
     for day in &mut per_day {
         let rejected = day.req_changes + day.human_declined;
         day.accepted_pct = pct_or_none(day.reviewed - rejected, day.reviewed);
@@ -2906,7 +2980,13 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
     }
     ActivityStats {
         from: day_key(from),
-        to: day_key(to.saturating_sub(DAY_SECS)),
+        // An empty range covers no day: its end is its start,
+        // not the day before (there is no last covered day).
+        to: if days == 0 {
+            day_key(from)
+        } else {
+            day_key(to.saturating_sub(DAY_SECS))
+        },
         days,
         reviewed,
         rejected_by_us,
@@ -3068,15 +3148,10 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
     let stats = activity_stats(snapshot, from, to, now);
     let preset = query.from.is_none() && query.to.is_none();
     let range_label = if preset {
-        // The preset names the lookback (30 days back), while the
-        // range covers that plus today: label the lookback, with
-        // the covered dates in parens.
-        format!(
-            "last {} days ({} to {})",
-            query.range.unwrap_or(DEFAULT_ACTIVITY_DAYS),
-            stats.from,
-            stats.to
-        )
+        // The preset names the lookback; label the days the range
+        // actually covers (the same number, unless the retention
+        // cap clamped it), with the covered dates in parens.
+        format!("last {} days ({} to {})", stats.days, stats.from, stats.to)
     } else {
         format!("{} days ({} to {})", stats.days, stats.from, stats.to)
     };
@@ -3126,9 +3201,20 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
         "Rejected by us — by reason",
         &stats.rejected_by_us_by_reason,
     ));
+    // The table is the declined forwards only: the full
+    // `forward_verdicts` map carries every verdict (FORWARDED
+    // included), which the title would misread as rejections.
+    let declined_to_us: BTreeMap<String, u64> = stats
+        .forward_verdicts
+        .iter()
+        .filter(|(verdict, _)| {
+            ForwardVerdict::parse(verdict).is_some_and(|v| v.is_declined_to_us())
+        })
+        .map(|(verdict, count)| (verdict.clone(), *count))
+        .collect();
     out.push_str(&breakdown_table(
         "Rejected to us — by forward verdict",
-        &stats.forward_verdicts,
+        &declined_to_us,
     ));
     out.push_str(&breakdown_table(
         "Reviewed by tier",
@@ -5022,7 +5108,7 @@ mod tests {
         let today = day_start(now);
         // Default: 30 days.
         let (from, to) = resolve_activity_range(&ActivityQuery::default(), now);
-        assert_eq!((from, to), (today - 30 * DAY_SECS, today + DAY_SECS));
+        assert_eq!((from, to), (today - 29 * DAY_SECS, today + DAY_SECS));
         // Presets.
         let q = ActivityQuery {
             range: Some(7),
@@ -5030,7 +5116,7 @@ mod tests {
         };
         assert_eq!(
             resolve_activity_range(&q, now),
-            (today - 7 * DAY_SECS, today + DAY_SECS)
+            (today - 6 * DAY_SECS, today + DAY_SECS)
         );
         let q = ActivityQuery {
             range: Some(90),
@@ -5038,7 +5124,7 @@ mod tests {
         };
         assert_eq!(
             resolve_activity_range(&q, now),
-            (today - 90 * DAY_SECS, today + DAY_SECS)
+            (today - 89 * DAY_SECS, today + DAY_SECS)
         );
         // Custom range.
         let q = ActivityQuery {
@@ -5066,7 +5152,7 @@ mod tests {
         };
         assert_eq!(
             resolve_activity_range(&q, now),
-            (today - 30 * DAY_SECS, today + DAY_SECS)
+            (today - 29 * DAY_SECS, today + DAY_SECS)
         );
         // A lone from runs to today; a lone to runs from the cap.
         let q = ActivityQuery {
@@ -5092,7 +5178,7 @@ mod tests {
         let q = ActivityQuery::from_query(&[("range".to_string(), "45".to_string())]);
         assert_eq!(
             resolve_activity_range(&q, now),
-            (today - 30 * DAY_SECS, today + DAY_SECS)
+            (today - 29 * DAY_SECS, today + DAY_SECS)
         );
     }
 
@@ -5190,6 +5276,190 @@ mod tests {
     }
 
     #[test]
+    fn activity_stats_cooldown_expired_requires_self_filed_and_not_hotfix() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        // Never self-filed, lapsed cooldown: no cooldown to expire.
+        let mut never_filed = test_record("obs:201", "default");
+        never_filed.cooldown_until = Some((day0 + 50).to_string());
+        // Self-filed hotfix, lapsed cooldown: the cooldown never
+        // held it back.
+        let mut hotfix = test_record("obs:202", "default");
+        hotfix.self_filed = true;
+        hotfix.hotfix = true;
+        hotfix.cooldown_until = Some((day0 + 50).to_string());
+        // Self-filed, lapsed cooldown: expired, as before.
+        let mut filed = test_record("obs:203", "default");
+        filed.self_filed = true;
+        filed.cooldown_until = Some((day0 + 50).to_string());
+        let snapshot = QueueSnapshot {
+            entries: vec![],
+            reviews: vec![never_filed, hotfix, filed],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: now,
+        };
+        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
+        assert_eq!(stats.cooldowns_expired, 1);
+    }
+
+    #[test]
+    fn activity_human_requires_a_decision_not_just_a_timestamp() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let mut bare = test_record("obs:204", "default");
+        bare.human_decision_at = Some((day0 + 3600).to_string());
+        assert!(!record_has_activity(&bare, "human"));
+        assert!(!record_has_activity_on_day(&bare, "human", day0));
+        let mut decided = test_record("obs:205", "default");
+        decided.human_decision = Some("approved".to_string());
+        decided.human_decision_at = Some((day0 + 3600).to_string());
+        assert!(record_has_activity(&decided, "human"));
+        assert!(record_has_activity_on_day(&decided, "human", day0));
+    }
+
+    #[test]
+    fn activity_stats_srs_filed_requires_sr_id_and_counts_forwards_once() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let mut with_id = test_entry("filed-pkg", UpdateKind::Routine);
+        with_id.sr_id = Some("1400001".to_string());
+        with_id.filed_at = Some((day0 + 3600).to_string());
+        // A filed_at with no sr_id is not a filing.
+        let mut no_id = test_entry("noid-pkg", UpdateKind::Routine);
+        no_id.filed_at = Some((day0 + 3600).to_string());
+        // A Gitea pull-request handle is not an SR.
+        let mut gitea = test_entry("gitea-pkg", UpdateKind::Routine);
+        gitea.sr_id = Some("gitea:owner/repo#3".to_string());
+        gitea.filed_at = Some((day0 + 3600).to_string());
+        // The same SR through the forward leg: counts once.
+        let mut forward = test_record("obs:206", "default");
+        forward.self_filed = true;
+        forward.self_filed_id = Some("1400001".to_string());
+        forward.self_filed_at = Some((day0 + 3600).to_string());
+        // A forward-only filing: no entry, only the record mark.
+        let mut forward_only = test_record("obs:207", "default");
+        forward_only.self_filed = true;
+        forward_only.self_filed_id = Some("1400002".to_string());
+        forward_only.self_filed_at = Some((day0 + 7200).to_string());
+        let snapshot = QueueSnapshot {
+            entries: vec![with_id, no_id, gitea],
+            reviews: vec![forward, forward_only],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: now,
+        };
+        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
+        assert_eq!(stats.srs_filed, 2);
+    }
+
+    #[test]
+    fn activity_stats_counts_entry_escalations_too() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let mut entry = test_entry("esc-pkg", UpdateKind::Routine);
+        entry.status = "escalated".to_string();
+        entry.escalated_at = Some((day0 + 3600).to_string());
+        entry.escalation_reason = Some("needs a human".to_string());
+        let mut record = test_record("obs:208", "default");
+        record.escalated_at = Some((day0 + 7200).to_string());
+        record.escalation_reason = Some("needs a human".to_string());
+        let snapshot = QueueSnapshot {
+            entries: vec![entry],
+            reviews: vec![record],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: now,
+        };
+        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
+        assert_eq!(stats.escalations, 2);
+        assert_eq!(
+            stats.escalations_by_reason,
+            BTreeMap::from([("needs a human".to_string(), 2)])
+        );
+    }
+
+    #[test]
+    fn resolve_activity_range_returns_empty_for_no_retention_overlap() {
+        let now = 1_800_000_000;
+        let today = day_start(now);
+        // Entirely before retention: empty at the cap, not the default.
+        let q = ActivityQuery {
+            from: parse_day("2020-01-01"),
+            to: parse_day("2020-01-31"),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_activity_range(&q, now),
+            (today - 90 * DAY_SECS, today - 90 * DAY_SECS)
+        );
+        // Entirely after today: empty at the requested start.
+        let q = ActivityQuery {
+            from: parse_day("2028-01-01"),
+            to: parse_day("2028-01-31"),
+            ..Default::default()
+        };
+        let (from, to) = resolve_activity_range(&q, now);
+        assert_eq!(from, to);
+        assert_eq!(from, parse_day("2028-01-01").unwrap());
+        // And the stats on an empty range are zero with no per-day rows.
+        let snapshot = canned_activity_snapshot(now);
+        let stats = activity_stats(&snapshot, from, to, now);
+        assert_eq!(stats.days, 0);
+        assert!(stats.per_day.is_empty());
+        assert_eq!(stats.reviewed, 0);
+        assert_eq!(stats.from, stats.to);
+    }
+
+    #[test]
+    fn bump_day_drops_timestamps_outside_the_table() {
+        let from = 1_800_000_000;
+        let mut per_day = vec![DayActivity {
+            date: "2027-01-15".to_string(),
+            reviewed: 0,
+            req_changes: 0,
+            human: 0,
+            human_declined: 0,
+            forwards: 0,
+            declined_to_us: 0,
+            accepted_pct: None,
+            rejected_by_us_pct: None,
+            rejected_to_us_pct: None,
+        }];
+        // Before the range: no longer folded onto day 0.
+        bump_day(&mut per_day, from, from - 1, |day| day.reviewed += 1);
+        assert_eq!(per_day[0].reviewed, 0);
+        // Past the end: dropped.
+        bump_day(&mut per_day, from, from + DAY_SECS, |day| day.reviewed += 1);
+        assert_eq!(per_day[0].reviewed, 0);
+        // In range: counted.
+        bump_day(&mut per_day, from, from + 3600, |day| day.reviewed += 1);
+        assert_eq!(per_day[0].reviewed, 1);
+    }
+
+    #[test]
+    fn activity_page_rejected_to_us_table_shows_declined_verdicts_only() {
+        let now = now_unix();
+        let snapshot = canned_activity_snapshot(now);
+        let config = canned_config();
+        let page = route_test(&get("/activity"), &snapshot, &config);
+        assert_eq!(page.status, 200);
+        assert!(
+            page.body.contains("<td>MINE-DECLINED</td>"),
+            "got: {}",
+            page.body
+        );
+        assert!(
+            !page.body.contains("<td>FORWARDED</td>"),
+            "got: {}",
+            page.body
+        );
+    }
+
+    #[test]
     fn activity_stats_empty_range_is_zero() {
         let snapshot = QueueSnapshot {
             entries: vec![],
@@ -5234,8 +5504,8 @@ mod tests {
         let page = route_test(&get("/activity"), &snapshot, &config);
         assert_eq!(page.status, 200);
         assert!(page.body.contains("Activity"));
-        // The heading labels the 30-day lookback, not the 31
-        // calendar days the range covers.
+        // The heading labels the 30-day lookback, which the
+        // range covers exactly.
         assert!(page.body.contains("last 30 days ("));
         assert!(!page.body.contains("last 31 days"));
         // The default 30-day range also catches the old record's
@@ -5250,8 +5520,8 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&api.body).unwrap();
         assert_eq!(value["reviewed"], 5);
         assert_eq!(value["rejected_by_us"], 3);
-        // 31 days: 30 days back plus today.
-        assert_eq!(value["per_day"].as_array().unwrap().len(), 31);
+        // 30 days: 29 days back plus today.
+        assert_eq!(value["per_day"].as_array().unwrap().len(), 30);
         let dash = route_test(&get("/"), &snapshot, &config);
         assert!(dash.body.contains("href=\"/activity\""));
     }
