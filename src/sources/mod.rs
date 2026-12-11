@@ -21,9 +21,11 @@
 //! (`src/http.rs`). GitHub and GitLab are not geectl-covered
 //! either, so their sources read them directly over the shared
 //! HTTP client the same way. Jira is registered as an inert
-//! source: it reports NotConfigured and polls nothing. Jira stays
-//! inert until plusky's Jira client lands — no Jira client is
-//! invented here.
+//! source: it reports NotConfigured and polls nothing — the poll
+//! is not built yet (gap 4 leaf 2). The client route is decided:
+//! direct REST over the shared HTTP client against
+//! `GET/POST /rest/api/3/search/jql`, Basic auth via `get_auth` —
+//! no client crate (see `jira.rs`).
 //!
 //! These modules compute and describe; they do not persist. The
 //! daemon core wires polled items into the single queue store
@@ -56,8 +58,10 @@ pub enum ForgeKind {
     /// GitLab: polled directly over the shared HTTP client
     /// (GitLab is not geectl-covered).
     GitLab,
-    /// Jira: the source interface is built, but plusky's Jira
-    /// client is not up yet, so the source stays inert.
+    /// Jira: the source interface is built, but the poll is not
+    /// built yet (gap 4 leaf 2), so the source stays inert. The
+    /// route is decided — direct REST, no client crate — see
+    /// `jira.rs`.
     Jira,
 }
 
