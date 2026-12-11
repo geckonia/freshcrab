@@ -770,11 +770,13 @@ every arm holding a canary record verifies it, and only then
 continues to its cap. Verification re-runs every run while the
 canary is outstanding: each run re-reads each canary action's
 record from the server. The re-read requires the record present
-and not escalated, the request readable — a failed read fails
+and not escalated, a reference that parses, the request
+readable — a failed read fails
 closed — a status of Open, Merged, Withdrawn or Superseded,
 the recorded binding, and the kind's own proof: the comment id
 on the server, by the acting identity when it resolves; the
-review by the recorded reviewer, on the recorded head when one
+review by the recorded reviewer, still in ChangesRequested
+state, on the recorded head when one
 was pinned; or the follow-up proof: a recorded snapshot
 that parses, matching freshness when a token is given,
 a recorded fingerprint and the action in the history,
