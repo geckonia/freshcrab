@@ -26,6 +26,7 @@
 use crate::collectors::encode_path;
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
+use crate::ident::split_repository;
 use crate::sources::{
     github_handle, parse_failure_description, parse_list_rows, reject_schemed_host,
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
@@ -129,15 +130,10 @@ pub(crate) fn normalize_host(host: &str) -> String {
 /// empty selection.
 fn split_repo_entry(repo: &str) -> Option<(&str, &str)> {
     let trimmed = repo.trim();
-    let (owner, name) = trimmed.split_once('/')?;
-    if owner.is_empty()
-        || name.is_empty()
-        || name.contains('/')
-        || trimmed.contains(char::is_whitespace)
-    {
+    if trimmed.contains(char::is_whitespace) {
         return None;
     }
-    Some((owner, name))
+    split_repository(ForgeKind::GitHub, trimmed)
 }
 
 /// Charge one skipped repo against the shared page budget: a 404

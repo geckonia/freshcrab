@@ -36,7 +36,6 @@
 //! exiting 0 with the mutation in memory only.
 
 use crate::config::Config;
-use crate::discovery::split_repository;
 use crate::dispatcher::forge_dispatch_key;
 use crate::dry_run::DryRun;
 use crate::error::store_error;
@@ -47,6 +46,7 @@ use crate::forward::{
 };
 use crate::gates::{pool_gate_input, pool_route, record_pool_stamp_from_gate, PoolRoute};
 use crate::hygiene::is_branch_of;
+use crate::ident::split_repository;
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
     now_iso, now_unix, DecisionRecord, PendingFiling, Queue, QueueEntry, VerdictProof,
@@ -1489,7 +1489,8 @@ fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCan
         })
         .filter_map(|record| {
             let binding = record.binding.as_ref()?;
-            let (devel_project, devel_package) = split_repository(&binding.target_repository)?;
+            let (devel_project, devel_package) =
+                split_repository(ForgeKind::Obs, &binding.target_repository)?;
             Some(ForwardCandidate {
                 instance: record.instance.clone(),
                 reference: record.reference.clone(),

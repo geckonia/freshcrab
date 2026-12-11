@@ -28,6 +28,8 @@
 //! other invalid value.
 
 use crate::collectors::valid_obs_name;
+use crate::ident::{last_segment_package, split_repository};
+use crate::sources::ForgeKind;
 use crate::target::Target;
 use noyalib::compat::serde_yaml;
 use std::collections::{BTreeMap, HashSet};
@@ -582,9 +584,10 @@ impl Config {
         if repository.starts_with('/') || repository.ends_with('/') || repository.contains("//") {
             return false;
         }
-        let Some((_, package)) = repository.rsplit_once('/') else {
+        let package = last_segment_package(repository);
+        if package.is_empty() {
             return false;
-        };
+        }
         if self.exclusions.iter().any(|e| e == package) {
             return false;
         }
@@ -2169,15 +2172,8 @@ fn validate_github_repos(key: &str, repos: Vec<String>) -> Result<Vec<String>, C
     let mut entries = Vec::new();
     for repo in &repos {
         let trimmed = repo.trim();
-        let valid = match trimmed.split_once('/') {
-            Some((owner, name)) => {
-                !owner.is_empty()
-                    && !name.is_empty()
-                    && !name.contains('/')
-                    && !trimmed.contains(char::is_whitespace)
-            }
-            None => false,
-        };
+        let valid = split_repository(ForgeKind::GitHub, trimmed).is_some()
+            && !trimmed.contains(char::is_whitespace);
         if !valid {
             return Err(ConfigError(format!(
                 "invalid {key} entry {repo:?}: expected owner/repo"
