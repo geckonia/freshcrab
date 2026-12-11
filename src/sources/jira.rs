@@ -35,11 +35,11 @@
 //! JQL — all as fixed strings, never the forge's text.
 
 use crate::config::build_jira_jql;
+use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    jira_handle, map_keyed_error, parse_failure_description, ForgeDescription, ForgeKind,
-    ForgeSource, ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
-    MAX_POLL_PAGES, POLL_LIMIT,
+    jira_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
+    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
 };
 use serde::Deserialize;
 
@@ -860,14 +860,14 @@ mod tests {
     }
 
     #[test]
-    fn poll_maps_auth_rejection_to_down() {
+    fn poll_maps_auth_rejection_to_auth_rejected() {
         for status in [401, 403] {
             let http = FakeHttpClient::new().with_status(&expected_url(None), status, "denied");
             let source = configured_source(&http);
             let err = source.poll(&PollScope::default()).unwrap_err();
             assert_eq!(
                 err,
-                SourceError::Down("jira rejected the credentials".to_string())
+                SourceError::AuthRejected("jira rejected the credentials".to_string())
             );
         }
     }
