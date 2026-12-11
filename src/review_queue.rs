@@ -7507,6 +7507,43 @@ fn reconcile_with_scan(
 /// means the forge answers nothing: the record is skipped, not
 /// parked, and retried next cycle; any other read failure is
 /// inconclusive.
+/// The outcome of re-reading the request a reconcile branch
+/// needs: the fresh request plus whether its binding still matches
+/// the recorded one, or the read failure the branch counts.
+enum ReconcileInputs {
+    /// The fresh request and whether its binding matches the record's.
+    Ready(PullRequest, bool),
+    /// The forge is unreachable: the branch counts skipped_down.
+    SkippedDown(GeectlError),
+    /// The request cannot be re-read: the branch counts inconclusive.
+    Inconclusive(GeectlError),
+}
+
+/// Re-read the request for a reconcile branch and check its binding
+/// against the record: the one place the fresh-read + binding
+/// prelude lives, so the two branches stop hand-rolling it. A fix
+/// to the prelude — which read errors count as down — lands here
+/// instead of twice in one function.
+fn reconcile_inputs(
+    source: &dyn PullRequestSource,
+    record: &ReviewRecord,
+    reference: &PullRequestRef,
+) -> ReconcileInputs {
+    match source.show(reference) {
+        Ok(fresh) => {
+            let binding_matches = record
+                .binding
+                .as_ref()
+                .is_some_and(|stored| binding_of(&fresh) == *stored);
+            ReconcileInputs::Ready(fresh, binding_matches)
+        }
+        Err(e) if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) => {
+            ReconcileInputs::SkippedDown(e)
+        }
+        Err(e) => ReconcileInputs::Inconclusive(e),
+    }
+}
+
 fn reconcile_on(
     source: &dyn PullRequestSource,
     backend: PullRequestBackend,
@@ -7590,31 +7627,27 @@ fn reconcile_on(
                     // recorded binding — so a state or binding the
                     // proof refuses stays parked here, the same
                     // proof the canary leg and the arm guard use.
-                    let fresh = match source.show(&reference) {
-                        Ok(fresh) => fresh,
-                        Err(e)
-                            if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) =>
-                        {
+                    let (fresh, binding_matches) = match reconcile_inputs(
+                        source, &record, &reference,
+                    ) {
+                        ReconcileInputs::Ready(fresh, binding_matches) => (fresh, binding_matches),
+                        ReconcileInputs::SkippedDown(e) => {
                             eprintln!(
-                                "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
-                                record.reference
-                            );
+                                    "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
+                                    record.reference
+                                );
                             report.skipped_down += 1;
                             continue;
                         }
-                        Err(e) => {
+                        ReconcileInputs::Inconclusive(e) => {
                             eprintln!(
-                                "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request state: {e}; staying parked",
-                                record.reference
-                            );
+                                    "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request state: {e}; staying parked",
+                                    record.reference
+                                );
                             report.inconclusive += 1;
                             continue;
                         }
                     };
-                    let binding_matches = record
-                        .binding
-                        .as_ref()
-                        .is_some_and(|stored| binding_of(&fresh) == *stored);
                     if !matches!(
                         follow_up_landed(fresh.status, binding_matches, &signal),
                         LandedProof::Landed
@@ -7679,31 +7712,27 @@ fn reconcile_on(
                     // left the lifecycle has no fresh attempt to
                     // requeue for — either way the record stays
                     // parked instead of clearing the guard.
-                    let fresh = match source.show(&reference) {
-                        Ok(fresh) => fresh,
-                        Err(e)
-                            if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) =>
-                        {
+                    let (fresh, binding_matches) = match reconcile_inputs(
+                        source, &record, &reference,
+                    ) {
+                        ReconcileInputs::Ready(fresh, binding_matches) => (fresh, binding_matches),
+                        ReconcileInputs::SkippedDown(e) => {
                             eprintln!(
-                                "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
-                                record.reference
-                            );
+                                    "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
+                                    record.reference
+                                );
                             report.skipped_down += 1;
                             continue;
                         }
-                        Err(e) => {
+                        ReconcileInputs::Inconclusive(e) => {
                             eprintln!(
-                                "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request: {e}; staying parked",
-                                record.reference
-                            );
+                                    "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request: {e}; staying parked",
+                                    record.reference
+                                );
                             report.inconclusive += 1;
                             continue;
                         }
                     };
-                    let binding_matches = record
-                        .binding
-                        .as_ref()
-                        .is_some_and(|stored| binding_of(&fresh) == *stored);
                     if !matches!(
                         follow_up_landed(fresh.status, binding_matches, &signal),
                         LandedProof::NotLanded
