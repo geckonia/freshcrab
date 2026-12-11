@@ -731,10 +731,12 @@ continues to its cap. Verification is a re-read of each canary
 action's record: the record is not escalated, the pull request
 still reads with the recorded binding, and the server shows the
 action with the identity the acting arm recorded. A merged,
-withdrawn, superseded, or closed request verifies — the write
-landed; a declined request does not, because the decline is new
-review state since the action landed, and a deleted request
-does not, because its id no longer exists. A failed read fails
+withdrawn, or superseded request verifies — the write landed;
+a declined request does not, because the decline is new review
+state since the action landed, and a closed request does not
+either — a close without merging pauses the kind like a
+decline. A deleted request does not, because its id no longer
+exists. A failed read fails
 closed. The gate is global per kind: a failure on one arm pauses
 the kind on every arm until that arm verifies. A canary that
 never verifies stays paused for the day, and the pause is
