@@ -671,12 +671,19 @@ impl Config {
     pub fn admits_target(&self, forge: ForgeKind, target: &str) -> bool {
         match self.forge_scope(forge) {
             ForgeScope::ExclusionsOnly => self.watched_bug(target),
-            ForgeScope::Listed(projects) => {
-                !target.is_empty() && projects.iter().any(|p| p == target)
-            }
+            ForgeScope::Listed(projects) => listed_admits(projects, target),
             ForgeScope::Shared => self.watched_repository(target),
         }
     }
+}
+
+/// True when `target` is admitted by a Listed scope: membership
+/// in the list — and an empty list admits nothing, unlike the broad
+/// default whose empty list admits everything. The one Listed
+/// membership rule on the ingest side; the poll side reads the same
+/// rule through `PollScope::listed` (see `scope_for_forge`).
+pub(crate) fn listed_admits(projects: &[String], target: &str) -> bool {
+    !target.is_empty() && projects.iter().any(|p| p == target)
 }
 
 /// Which scope rule governs one forge: the single per-forge

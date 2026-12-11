@@ -683,6 +683,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["openSUSE Tumbleweed/foo".to_string()],
             limit: Some(1),
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         // Two bugs matched, one in scope: the limit took it, and
@@ -730,6 +731,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(1),
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(page.truncated);
@@ -879,6 +881,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["p/foo".to_string()],
             limit: Some(1),
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(!page.truncated);
@@ -909,6 +912,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["p/foo".to_string()],
             limit: Some(1),
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(page.truncated);
@@ -936,6 +940,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["p/foo".to_string()],
             limit: Some(1),
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(page.truncated);
@@ -1007,6 +1012,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(1),
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(!page.truncated);

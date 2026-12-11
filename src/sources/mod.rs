@@ -521,6 +521,12 @@ pub struct PollScope {
     /// `owner/repo` on Gitea, `product/component` on Bugzilla), or
     /// empty for the broad default (every repository).
     pub repositories: Vec<String>,
+    /// True when the scope admits nothing: a Listed scope with an
+    /// empty list. Distinct from the broad default — an empty
+    /// `repositories` admits everything, while an empty Listed list
+    /// names no target, so it admits none (R3-L1). Set only by
+    /// `PollScope::listed`; every other scope leaves it false.
+    pub admit_none: bool,
     /// The most items one poll takes from one source, or None for
     /// the source's default (Bugzilla: its `POLL_LIMIT`; the geectl
     /// arms: no cap — the search itself is unbounded, so the cap
@@ -529,9 +535,27 @@ pub struct PollScope {
 }
 
 impl PollScope {
+    /// A Listed scope for `projects`: exactly these targets — and
+    /// none when the list is empty, unlike the broad default whose
+    /// empty list admits everything. The one place the Listed
+    /// empty-means-none rule lives on the poll side; the ingest
+    /// side reads the same rule through `listed_admits` (see
+    /// `Config::admits_target`).
+    pub fn listed(projects: &[String]) -> Self {
+        Self {
+            repositories: projects.to_vec(),
+            limit: None,
+            admit_none: projects.is_empty(),
+        }
+    }
+
     /// True when `target` is in scope: every repository is in
-    /// scope when the scope names none.
+    /// scope when the scope names none — unless the scope admits
+    /// nothing (see `listed`).
     pub fn admits(&self, target: &str) -> bool {
+        if self.admit_none {
+            return false;
+        }
         self.repositories.is_empty() || self.repositories.iter().any(|r| r == target)
     }
 }

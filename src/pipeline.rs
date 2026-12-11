@@ -2293,6 +2293,7 @@ fn run_reviewer_discovery_with(
         |source| PollScope {
             repositories: github_scope_repositories(source.repos(), &packages),
             limit: Some(row_limit),
+            admit_none: false,
         },
     );
     let gitlab_polls: Vec<(String, PolledForgeRows)> = poll_direct_forge_hosts(
@@ -2302,6 +2303,7 @@ fn run_reviewer_discovery_with(
         |_source| PollScope {
             repositories: Vec::new(),
             limit: Some(row_limit),
+            admit_none: false,
         },
     );
     // The single leg fields stay the primary host's legs: the

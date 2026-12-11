@@ -1185,6 +1185,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(1),
+            admit_none: false,
         };
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
@@ -1229,6 +1230,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(1),
+            admit_none: false,
         };
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
@@ -1254,6 +1256,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["geckonia/geectl".to_string()],
             limit: None,
+            admit_none: false,
         };
         let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
             &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
@@ -1282,6 +1285,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(10_000),
+            admit_none: false,
         };
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         for page in 1..=MAX_POLL_PAGES {
@@ -1334,6 +1338,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(10_000),
+            admit_none: false,
         };
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         let mut repos = Vec::new();
@@ -1403,6 +1408,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["geckonia/freshcrab".to_string()],
             limit: Some(10_000),
+            admit_none: false,
         };
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         for page in 1..=4 {
@@ -1465,6 +1471,7 @@ mod tests {
                 "geckonia/geectl".to_string(),
             ],
             limit: Some(10_000),
+            admit_none: false,
         };
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         for page in 1..=MAX_POLL_PAGES {
@@ -1518,6 +1525,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(10_000),
+            admit_none: false,
         };
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         http = http.with(
@@ -1641,6 +1649,7 @@ mod tests {
         let scope = PollScope {
             repositories: Vec::new(),
             limit: Some(1),
+            admit_none: false,
         };
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
@@ -1759,6 +1768,7 @@ mod tests {
         let scope = PollScope {
             repositories: vec!["geckonia/geectl".to_string()],
             limit: None,
+            admit_none: false,
         };
         let page = source.poll(&scope).unwrap();
         assert!(!page.truncated);
