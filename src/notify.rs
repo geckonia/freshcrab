@@ -2039,6 +2039,7 @@ mod tests {
             escalated_at: None,
             handoff: None,
             handoff_decision: None,
+            graduation_decision: None,
             gate_stamp: None,
             ocr_verdict: None,
             pending_filing: None,
