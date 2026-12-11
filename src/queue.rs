@@ -8689,6 +8689,48 @@ mod tests {
     }
 
     #[test]
+    fn testing_refused_decision_leaves_graduation_streak() {
+        // The streak/tail composition (rebase onto #434): the tail's
+        // dry-run gate refuses the record, so the streak must not
+        // move — a refused approve bumps nothing, a refused decline
+        // resets nothing. The streak inputs are read before the
+        // tail, the streak itself only after it allows the record.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let fingerprint = q
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        let dry = DryRun::new(true);
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &dry,
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 1);
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "rework the bump", "tom", None, None),
+            &dry,
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 1);
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .handoff_decision
+                .as_ref()
+                .unwrap()
+                .decision,
+            "approve"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn ocr_no_go_verdict_resets_graduation_streak() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
