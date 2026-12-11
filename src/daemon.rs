@@ -54,7 +54,7 @@ use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
 use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollScope, SourceItem};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
-use crate::webui::{lock_queue, spawn_ui_server, UiState};
+use crate::webui::{lock_observer, lock_queue, spawn_ui_server, UiState};
 use geectl::auth::Credentials;
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
@@ -1802,7 +1802,7 @@ pub fn run_daemon(
     // attention. The webhooks come from the environment; without
     // them the sink is a no-op and the run behaves exactly as before.
     queue.set_notifier(Notifier::from_env());
-    let mut observer = match Observer::initialize(&config.observer, queue_path, dry_run) {
+    let observer = match Observer::initialize(&config.observer, queue_path, dry_run) {
         Ok(observer) => observer,
         Err(e) => {
             eprintln!("cannot initialize the budget observer ({e})");
@@ -1838,9 +1838,16 @@ pub fn run_daemon(
     // intentionally dropped: the thread is detached and serves
     // until the process exits.
     let shared_queue = Arc::new(Mutex::new(queue));
+    // The observer is shared with the dashboard server thread
+    // the same way (issue #39, leaf 2): the thread snapshots the
+    // budget from the in-memory observer, never the ledger file,
+    // so the panel shows live reservations. The daemon loop locks
+    // it per cycle, like the queue.
+    let shared_observer = Arc::new(Mutex::new(observer));
     let _ui_server = match spawn_ui_server(
         Arc::new(UiState {
             queue: Arc::clone(&shared_queue),
+            observer: Arc::clone(&shared_observer),
             config_path: config_path.to_string(),
         }),
         &current.ui_bind,
@@ -1899,6 +1906,7 @@ pub fn run_daemon(
         }
         let (outcome, clean) = {
             let mut queue = lock_queue(&shared_queue);
+            let mut observer = lock_observer(&shared_observer);
             maybe_reload_queue(&mut queue, queue_clean, dry_run);
             cycle(
                 geectl_http,

@@ -839,7 +839,7 @@ fn review_action_caps_section(data: &StatusData) -> String {
 /// figures the budget section prints. Sub-cent fractions
 /// truncate: the ledger holds whole micros, and the display
 /// resolution is cents.
-fn format_micros(micros: u64) -> String {
+pub(crate) fn format_micros(micros: u64) -> String {
     format!(
         "${}.{:02}",
         micros / 1_000_000,

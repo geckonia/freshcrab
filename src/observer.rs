@@ -909,6 +909,14 @@ impl Observer {
         self.snapshot_at(today_utc())
     }
 
+    /// The degradation, if the ledger could not be saved: a
+    /// degraded observer refuses every check, so the budget panel
+    /// warns instead of showing spend that can no longer be
+    /// recorded.
+    pub fn degraded(&self) -> Option<&BudgetError> {
+        self.degraded.as_ref()
+    }
+
     /// The status snapshot for one captured date: the
     /// single-date-read seam — the caller captures today once,
     /// so the month, the spend, and the allowances it reports
