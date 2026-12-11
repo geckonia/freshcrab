@@ -33,15 +33,16 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use geectl::config as geectl_config;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
 
 use crate::config::{load_config, Config, Priority};
 use crate::notify::submission_url;
 use crate::queue::{now_unix, LastCycleDispatch, Queue, QueueEntry, UpdateKind};
-use crate::review_queue::{enumerate_instances, ReviewRecord};
+use crate::review_queue::{enumerate_instances, InstanceScan, ReviewRecord};
 use crate::status::{
     credential_sources, escalated_entries, escalated_records, format_cycle_time, held_filings,
     in_progress_entries, in_progress_records, orphaned_records, parked_records,
@@ -136,6 +137,108 @@ pub(crate) struct UiState {
     pub(crate) config_path: String,
 }
 
+/// The per-request config reload cache: the mtime of the config
+/// file at the last load, and the last reload failure. A reload
+/// runs only when the file changed since the last load; a
+/// missing/unreadable file has no mtime and reloads on every
+/// request, with the failure logged once per distinct error
+/// instead of once per request. Last-good on failure, as before.
+#[derive(Default)]
+struct ConfigCache {
+    mtime: Option<SystemTime>,
+    last_error: Option<String>,
+}
+
+impl ConfigCache {
+    /// Reload `config` from `path` when the file changed since
+    /// the last load.
+    fn reload_if_stale(&mut self, path: &str, config: &mut Config) {
+        let mtime = std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if !mtime_changed(self.mtime, mtime) {
+            return;
+        }
+        match load_config(path) {
+            Ok(reloaded) => {
+                *config = reloaded;
+                self.mtime = mtime;
+                self.last_error = None;
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if self.last_error.as_deref() != Some(message.as_str()) {
+                    eprintln!("freshcrab-ui: config reload failed, keeping last good");
+                    self.last_error = Some(message);
+                }
+            }
+        }
+    }
+}
+
+/// The per-request instance-scan cache: the geectl config mtime
+/// at the last scan, the last scan, and the last scan failure.
+/// The scan runs only when the geectl config file changed since
+/// the last scan; a missing/unreadable geectl config path has no
+/// mtime and rescans on every request, with the failure logged
+/// once per distinct error instead of once per request. Last-good
+/// on failure, as before: a failed rescan keeps serving the last
+/// scan, and a request before any good scan renders the warning.
+/// The scan also reads credentials from the process environment,
+/// which does not change mid-process; the file mtime is what the
+/// cache keys on.
+#[derive(Default)]
+struct ScanCache {
+    mtime: Option<SystemTime>,
+    scan: Option<Arc<InstanceScan>>,
+    last_error: Option<String>,
+}
+
+impl ScanCache {
+    /// The scan for this request: the cached scan when the geectl
+    /// config file is unchanged since the last scan, a fresh scan
+    /// otherwise.
+    fn current(&mut self) -> Option<Arc<InstanceScan>> {
+        let mtime = geectl_config::config_path()
+            .ok()
+            .and_then(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok());
+        self.current_with(mtime)
+    }
+
+    /// The scan for a given geectl config mtime, so tests pin the
+    /// caching without touching the real config file.
+    fn current_with(&mut self, mtime: Option<SystemTime>) -> Option<Arc<InstanceScan>> {
+        if self.scan.is_some() && !mtime_changed(self.mtime, mtime) {
+            return self.scan.clone();
+        }
+        match enumerate_instances() {
+            Ok(scan) => {
+                self.mtime = mtime;
+                self.scan = Some(Arc::new(scan));
+                self.last_error = None;
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if self.last_error.as_deref() != Some(message.as_str()) {
+                    eprintln!("freshcrab-ui: instance scan failed: {message}");
+                    self.last_error = Some(message);
+                }
+            }
+        }
+        self.scan.clone()
+    }
+}
+
+/// True when `current` is a different mtime from `last`, or when
+/// either side has no mtime to compare: without a mtime the file
+/// cannot be proven unchanged, so the caller reloads.
+fn mtime_changed(last: Option<SystemTime>, current: Option<SystemTime>) -> bool {
+    match (current, last) {
+        (Some(current), Some(last)) => current != last,
+        _ => true,
+    }
+}
+
 /// Lock the shared queue, recovering from a poisoned mutex: a
 /// cycle that panicked while holding the lock must not wedge the
 /// daemon (or the dashboard) forever — the queue it held is still
@@ -202,6 +305,8 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
     let mut cached: Option<Arc<QueueSnapshot>> = None;
     let mut config = initial;
     let mut last_accept_log: Option<Instant> = None;
+    let mut config_cache = ConfigCache::default();
+    let mut scan_cache = ScanCache::default();
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(stream) => stream,
@@ -221,7 +326,14 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
         let result = catch_unwind(AssertUnwindSafe(|| {
-            handle_connection(&mut stream, &state, &mut cached, &mut config)
+            handle_connection(
+                &mut stream,
+                &state,
+                &mut cached,
+                &mut config,
+                &mut config_cache,
+                &mut scan_cache,
+            )
         }));
         if result.is_err() {
             eprintln!("freshcrab-ui: handler panic, connection dropped");
@@ -230,12 +342,15 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
 }
 
 /// One connection: read the request, snapshot the queue, reload
-/// the config (last-good on failure), route, respond.
+/// the config when the file changed (last-good on failure),
+/// route, respond.
 fn handle_connection(
     stream: &mut TcpStream,
     state: &UiState,
     cached: &mut Option<Arc<QueueSnapshot>>,
     config: &mut Config,
+    config_cache: &mut ConfigCache,
+    scan_cache: &mut ScanCache,
 ) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let response = match read_request(
@@ -253,11 +368,8 @@ fn handle_connection(
                 );
                 return;
             };
-            match load_config(&state.config_path) {
-                Ok(reloaded) => *config = reloaded,
-                Err(e) => eprintln!("freshcrab-ui: config reload failed ({e}), keeping last good"),
-            }
-            route(&request, &snapshot, config)
+            config_cache.reload_if_stale(&state.config_path, config);
+            route(&request, &snapshot, config, &mut *scan_cache)
         }
         Err(ParseError::Oversized(target)) => {
             Response::payload_too_large(is_api_target(target.as_deref()))
@@ -650,7 +762,12 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
 /// /api/item?...` one item as HTML or JSON. Anything else is
 /// 404; anything but GET is 405. The error shape follows the
 /// path: `/api/*` errors are JSON, page errors are HTML or text.
-fn route(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Response {
+fn route(
+    request: &HttpRequest,
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    scan_cache: &mut ScanCache,
+) -> Response {
     let json = request.path.starts_with("/api/");
     if request.method != "GET" {
         return Response::method_not_allowed(json);
@@ -659,15 +776,14 @@ fn route(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Re
         "/" => {
             // The orphaned section needs the set of instances
             // still configured: the scan reads the geectl config
-            // file, never the forges. A failed scan renders a
-            // warning in that section, not a failed page.
-            let present = match enumerate_instances() {
-                Ok(scan) => Some(present_instance_names(&scan, config)),
-                Err(e) => {
-                    eprintln!("freshcrab-ui: instance scan failed: {e}");
-                    None
-                }
-            };
+            // file, never the forges. The scan is cached on the
+            // geectl config mtime (see ScanCache): a failed
+            // rescan keeps the last scan, and only a request
+            // before any good scan renders a warning in that
+            // section, not a failed page.
+            let present = scan_cache
+                .current()
+                .map(|scan| present_instance_names(&scan, config));
             Response::ok(
                 "text/html; charset=utf-8",
                 render_dashboard(
@@ -1876,6 +1992,12 @@ mod tests {
         }
     }
 
+    /// Route one request in tests, with a fresh scan cache: the
+    /// production  takes the cache the server thread owns.
+    fn route_test(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Response {
+        route(request, snapshot, config, &mut ScanCache::default())
+    }
+
     #[test]
     fn queue_classification_pins() {
         let snapshot = canned_snapshot();
@@ -2049,7 +2171,7 @@ mod tests {
     fn huge_page_number_does_not_panic_and_renders_empty() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let response = route(
+        let response = route_test(
             &get("/api/queue?page=18446744073709551615"),
             &snapshot,
             &config,
@@ -2230,37 +2352,37 @@ mod tests {
     fn router_serves_pages_json_and_errors() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let response = route(&get("/"), &snapshot, &config);
+        let response = route_test(&get("/"), &snapshot, &config);
         assert_eq!(response.status, 200);
         assert!(response.body.contains("freshcrab queue"));
-        let response = route(&get("/api/queue"), &snapshot, &config);
+        let response = route_test(&get("/api/queue"), &snapshot, &config);
         assert_eq!(response.status, 200);
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["total"], 15);
         assert_eq!(json["shown"], 15);
         assert_eq!(json["rows"][0]["handle"], "beta");
-        let response = route(&get("/api/queue?queue=hotfix"), &snapshot, &config);
+        let response = route_test(&get("/api/queue?queue=hotfix"), &snapshot, &config);
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["total"], 2);
-        let response = route(&get("/api/item?kind=review&ref=obs:1"), &snapshot, &config);
+        let response = route_test(&get("/api/item?kind=review&ref=obs:1"), &snapshot, &config);
         assert_eq!(response.status, 200);
         assert!(response.body.contains("\"kind\": \"review\""));
-        let response = route(&get("/item?kind=updater&package=nope"), &snapshot, &config);
+        let response = route_test(&get("/item?kind=updater&package=nope"), &snapshot, &config);
         assert_eq!(response.status, 404);
-        let response = route(
+        let response = route_test(
             &get("/api/item?kind=updater&package=nope"),
             &snapshot,
             &config,
         );
         assert_eq!(response.status, 404);
         assert!(response.body.contains("\"error\""));
-        let response = route(&get("/item"), &snapshot, &config);
+        let response = route_test(&get("/item"), &snapshot, &config);
         assert_eq!(response.status, 400);
-        let response = route(&get("/nope"), &snapshot, &config);
+        let response = route_test(&get("/nope"), &snapshot, &config);
         assert_eq!(response.status, 404);
         let mut post = get("/");
         post.method = "POST".to_string();
-        let response = route(&post, &snapshot, &config);
+        let response = route_test(&post, &snapshot, &config);
         assert_eq!(response.status, 405);
     }
 
@@ -2268,12 +2390,12 @@ mod tests {
     fn api_errors_are_json() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let response = route(&get("/api/item"), &snapshot, &config);
+        let response = route_test(&get("/api/item"), &snapshot, &config);
         assert_eq!(response.status, 400);
         assert_eq!(response.content_type, "application/json");
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["error"], "bad request");
-        let response = route(&get("/item"), &snapshot, &config);
+        let response = route_test(&get("/item"), &snapshot, &config);
         assert_eq!(response.status, 400);
         assert_eq!(response.content_type, "text/plain; charset=utf-8");
         assert_eq!(response.body, "bad request\n");
@@ -2303,7 +2425,7 @@ mod tests {
     fn dashboard_pagination_hrefs_escape_ampersands() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let response = route(
+        let response = route_test(
             &get("/?page=2&queue=hotfix&kind=security"),
             &snapshot,
             &config,
@@ -2328,7 +2450,7 @@ mod tests {
         assert_eq!(query.queue.as_deref(), Some("hotfix"));
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let response = route(&get("/api/queue?kind=bogus"), &snapshot, &config);
+        let response = route_test(&get("/api/queue?kind=bogus"), &snapshot, &config);
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["total"], 15);
     }
@@ -2774,5 +2896,61 @@ mod tests {
         assert_eq!(sanitize_for_log("a\u{202E}b"), "a\u{202E}b");
         let long = "x".repeat(2000);
         assert!(sanitize_for_log(&long).chars().count() <= 500);
+    }
+
+    #[test]
+    fn mtime_changed_needs_a_new_mtime() {
+        let t0 = SystemTime::UNIX_EPOCH;
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        assert!(!mtime_changed(Some(t0), Some(t0)));
+        assert!(mtime_changed(Some(t0), Some(t1)));
+        assert!(mtime_changed(Some(t0), None));
+        assert!(mtime_changed(None, Some(t0)));
+        assert!(mtime_changed(None, None));
+    }
+
+    #[test]
+    fn config_cache_reloads_only_when_the_file_changed() {
+        let path = std::env::temp_dir().join(format!(
+            "freshcrab-webui-cache-{}.yaml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "ui_port: 9001
+").unwrap();
+        let mut cache = ConfigCache::default();
+        let mut config = Config::default();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(config.ui_port, 9001);
+        assert_eq!(
+            cache.mtime,
+            std::fs::metadata(&path).unwrap().modified().ok()
+        );
+        // A changed file reloads; a missing file keeps last-good.
+        std::fs::write(&path, "ui_port: 9002
+").unwrap();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(config.ui_port, 9002);
+        std::fs::remove_file(&path).unwrap();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(config.ui_port, 9002);
+        assert!(cache.last_error.is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scan_cache_reuses_the_scan_while_the_config_is_unchanged() {
+        let mut cache = ScanCache::default();
+        let first = cache.current_with(Some(SystemTime::UNIX_EPOCH));
+        assert!(first.is_some(), "the empty geectl config still scans");
+        let first = first.unwrap();
+        let second = cache
+            .current_with(Some(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let third = cache
+            .current_with(Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
     }
 }
