@@ -73,7 +73,7 @@ use crate::review_queue::{
 use crate::status::{
     credential_sources, escalated_entries, escalated_records, format_cycle_time, format_micros,
     held_filings, in_progress_entries, in_progress_records, orphaned_records, parked_records,
-    present_instance_names,
+    present_instance_names, StatusData,
 };
 
 /// The largest request the parser accepts (headers + body): 64 KiB.
@@ -234,14 +234,22 @@ impl ReloadGate {
 }
 
 /// The per-request config reload cache: a reload gate plus the
-/// last-good policy — a failed reload keeps serving the
-/// last-good config.
+/// last config-load error. A failed reload falls back to the
+/// defaults, like the status path, and records the error for the
+/// panel warning — a broken config never silently keeps serving
+/// stale values.
 #[derive(Default)]
 struct ConfigCache {
     gate: ReloadGate,
+    config_error: Option<String>,
 }
 
 impl ConfigCache {
+    /// The recorded config-load error, if the last load failed.
+    fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
+    }
+
     /// Reload `config` from `path` when the file changed since
     /// the last load.
     fn reload_if_stale(&mut self, path: &str, config: &mut Config) {
@@ -255,12 +263,17 @@ impl ConfigCache {
             Ok(reloaded) => {
                 *config = reloaded;
                 self.gate.note_success(mtime);
+                self.config_error = None;
             }
             Err(e) => {
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
-                    eprintln!("freshcrab-ui: config reload failed: {message}, keeping last good");
+                    eprintln!(
+                        "freshcrab-ui: config reload failed: {message}, falling back to defaults"
+                    );
                 }
+                *config = Config::default();
+                self.config_error = Some(message);
             }
         }
     }
@@ -487,7 +500,12 @@ fn handle_connection(
                 return;
             };
             config_cache.reload_if_stale(&state.config_path, config);
-            let panel = BudgetPanel::from_snapshots(&budget, &snapshot, config);
+            let panel = BudgetPanel::from_snapshots(
+                &budget,
+                &snapshot,
+                config,
+                config_cache.config_error(),
+            );
             route(&request, &snapshot, &panel, config, &mut *scan_cache)
         }
         Err(ParseError::Oversized(target)) => {
@@ -2071,17 +2089,24 @@ struct BudgetPanel {
     daily_sr_cap: u32,
     last_cycle: Option<LastCycleDispatch>,
     degraded: Option<String>,
+    config_warning: Option<String>,
     snapshot_at: u64,
 }
 
 impl BudgetPanel {
     /// Build the panel from one budget take, the queue snapshot,
-    /// and the config: the snapshot's month / today /
-    /// reservations / pacing, the caps from `today_action_usage`
-    /// against the config's per-kind and total day caps, the SR
-    /// count from the snapshot, the last-cycle dispatch from the
-    /// snapshot.
-    fn from_snapshots(take: &BudgetTake, snapshot: &QueueSnapshot, config: &Config) -> Self {
+    /// the config, and the recorded config-load error, if any: the
+    /// snapshot's month / today / reservations / pacing, the caps
+    /// from `today_action_usage` against the config's per-kind and
+    /// total day caps, the SR count from the snapshot, the
+    /// last-cycle dispatch from the snapshot, and the shared
+    /// config-fallback warning when the config did not load.
+    fn from_snapshots(
+        take: &BudgetTake,
+        snapshot: &QueueSnapshot,
+        config: &Config,
+        config_error: Option<&str>,
+    ) -> Self {
         let usage = today_action_usage(&snapshot.reviews);
         let kinds = [
             (
@@ -2121,6 +2146,7 @@ impl BudgetPanel {
             daily_sr_cap: config.daily_sr_cap,
             last_cycle: snapshot.last_cycle_dispatch.clone(),
             degraded: take.degraded.clone(),
+            config_warning: StatusData::config_warning_for(config_error),
             snapshot_at: take.at,
         }
     }
@@ -2215,6 +2241,12 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
             escape_html(degraded)
         ));
     }
+    if let Some(warning) = &panel.config_warning {
+        out.push_str(&format!(
+            "<p class=\"banner\">warning: {}</p>\n",
+            escape_html(warning)
+        ));
+    }
     match &panel.last_cycle {
         Some(dispatch) => {
             out.push_str(&format!(
@@ -2289,6 +2321,7 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
             })
         }),
         "warning": panel.degraded.clone(),
+        "config_warning": panel.config_warning.clone(),
     })
 }
 
@@ -3285,7 +3318,7 @@ mod tests {
         budget: &BudgetTake,
         config: &Config,
     ) -> Response {
-        let panel = BudgetPanel::from_snapshots(budget, snapshot, config);
+        let panel = BudgetPanel::from_snapshots(budget, snapshot, config, None);
         route(request, snapshot, &panel, config, &mut ScanCache::default())
     }
 
@@ -3309,7 +3342,7 @@ mod tests {
     }
 
     fn canned_panel(snapshot: &QueueSnapshot, config: &Config) -> BudgetPanel {
-        BudgetPanel::from_snapshots(&canned_budget(), snapshot, config)
+        BudgetPanel::from_snapshots(&canned_budget(), snapshot, config, None)
     }
 
     /// An observer for the socket smoke tests: dry-run, so the
@@ -3765,13 +3798,31 @@ mod tests {
         let config = canned_config();
         let mut budget = canned_budget();
         budget.degraded = Some("cannot save budget ledger /tmp/budget.json: disk full".to_string());
-        let panel = BudgetPanel::from_snapshots(&budget, &snapshot, &config);
+        let panel = BudgetPanel::from_snapshots(&budget, &snapshot, &config, None);
         let html = render_budget_panel(&panel);
         assert!(
             html.contains(
                 "warning: budget ledger degraded: cannot save budget ledger /tmp/budget.json"
             ),
             "got: {html}"
+        );
+    }
+
+    #[test]
+    fn budget_panel_shows_the_config_warning() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let panel =
+            BudgetPanel::from_snapshots(&canned_budget(), &snapshot, &config, Some("no such file"));
+        let html = render_budget_panel(&panel);
+        assert!(
+            html.contains("warning: config unreadable: no such file (showing defaults)"),
+            "got: {html}"
+        );
+        let json = budget_json(&panel);
+        assert_eq!(
+            json["config_warning"],
+            "config unreadable: no such file (showing defaults)"
         );
     }
 
@@ -3783,7 +3834,7 @@ mod tests {
         budget.snapshot.month_caps = (None, None);
         budget.snapshot.daily_allowances = (None, None);
         budget.snapshot.pacing = (None, None, 20);
-        let panel = BudgetPanel::from_snapshots(&budget, &snapshot, &config);
+        let panel = BudgetPanel::from_snapshots(&budget, &snapshot, &config, None);
         let html = render_budget_panel(&panel);
         assert!(
             html.contains("month 1000/unlimited tokens, $2.00/unlimited"),
@@ -3824,6 +3875,7 @@ mod tests {
         );
         assert_eq!(json["last_cycle"]["cap_stopped"], 0);
         assert!(json["warning"].is_null());
+        assert!(json["config_warning"].is_null());
     }
 
     #[test]
@@ -4779,7 +4831,8 @@ mod tests {
             cache.gate.mtime,
             std::fs::metadata(&path).unwrap().modified().ok()
         );
-        // A changed file reloads; a missing file keeps last-good.
+        // A changed file reloads; a missing file falls back to
+        // the defaults, like the status path, and records the error.
         std::fs::write(
             &path,
             "ui_port: 9002
@@ -4790,8 +4843,19 @@ mod tests {
         assert_eq!(config.ui_port, 9002);
         std::fs::remove_file(&path).unwrap();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
-        assert_eq!(config.ui_port, 9002);
+        assert_eq!(config.ui_port, crate::config::DEFAULT_UI_PORT);
         assert!(cache.gate.last_error.is_some());
+        assert!(cache.config_error().is_some());
+        // A restored file reloads again and clears the error.
+        std::fs::write(
+            &path,
+            "ui_port: 9003
+",
+        )
+        .unwrap();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(config.ui_port, 9003);
+        assert!(cache.config_error().is_none());
         let _ = std::fs::remove_file(&path);
     }
 
