@@ -96,6 +96,49 @@ impl ForwardVerdict {
         }
     }
 
+    /// Parse the skill's spelling back into a verdict; None for
+    /// an unknown spelling (a store written by hand). The inverse
+    /// of [`as_str`]: callers match the enum, never the string, so
+    /// a renamed variant fails to compile instead of silently
+    /// changing the UI's behavior.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "FORWARDED" => ForwardVerdict::Forwarded,
+            "MINE-OPEN" => ForwardVerdict::MineOpen,
+            "IN-FACTORY" => ForwardVerdict::InFactory,
+            "MINE-DECLINED" => ForwardVerdict::MineDeclined,
+            "DECLINED" => ForwardVerdict::Declined,
+            "FOREIGN-DECLINED" => ForwardVerdict::ForeignDeclined,
+            "NOT-LANDED" => ForwardVerdict::NotLanded,
+            "DEVEL-DECLINED" => ForwardVerdict::DevelDeclined,
+            "GONE" => ForwardVerdict::Gone,
+            "WRONG-DEVEL" => ForwardVerdict::WrongDevel,
+            "NEW-IN-FACTORY" => ForwardVerdict::NewInFactory,
+            "DUE" => ForwardVerdict::Due,
+            "HOLD" => ForwardVerdict::Hold,
+            "MAINTAINERS" => ForwardVerdict::Maintainers,
+            "UNKNOWN" => ForwardVerdict::Unknown,
+            _ => return None,
+        })
+    }
+
+    /// True when the verdict files a forward.
+    pub fn is_due(&self) -> bool {
+        matches!(self, ForwardVerdict::Due)
+    }
+
+    /// True when the verdict is a decline of one of our forwards:
+    /// our own declined forward, a current-revision foreign
+    /// decline, or a devel decline. An older foreign declined
+    /// forward (`FOREIGN-DECLINED`) is not one of ours, so it does
+    /// not count here.
+    pub fn is_declined_to_us(&self) -> bool {
+        matches!(
+            self,
+            ForwardVerdict::MineDeclined | ForwardVerdict::Declined | ForwardVerdict::DevelDeclined
+        )
+    }
+
     /// True when the verdict is a blocking forward state: DUE is
     /// not reachable while one holds. Only DUE files a forward, so
     /// every other verdict blocks it — the predicate is the
@@ -969,6 +1012,61 @@ mod tests {
         assert!(ForwardVerdict::Gone.blocks_due());
         assert!(ForwardVerdict::WrongDevel.blocks_due());
         assert!(ForwardVerdict::NewInFactory.blocks_due());
+    }
+
+    #[test]
+    fn parse_round_trips_every_spelling() {
+        for verdict in [
+            ForwardVerdict::Forwarded,
+            ForwardVerdict::MineOpen,
+            ForwardVerdict::InFactory,
+            ForwardVerdict::MineDeclined,
+            ForwardVerdict::Declined,
+            ForwardVerdict::ForeignDeclined,
+            ForwardVerdict::NotLanded,
+            ForwardVerdict::DevelDeclined,
+            ForwardVerdict::Gone,
+            ForwardVerdict::WrongDevel,
+            ForwardVerdict::NewInFactory,
+            ForwardVerdict::Due,
+            ForwardVerdict::Hold,
+            ForwardVerdict::Maintainers,
+            ForwardVerdict::Unknown,
+        ] {
+            assert_eq!(ForwardVerdict::parse(verdict.as_str()), Some(verdict));
+        }
+        assert_eq!(ForwardVerdict::parse("BOGUS"), None);
+        assert_eq!(ForwardVerdict::parse("due"), None);
+    }
+
+    #[test]
+    fn is_due_and_is_declined_to_us_cover_the_verdicts() {
+        assert!(ForwardVerdict::Due.is_due());
+        assert!(!ForwardVerdict::Hold.is_due());
+        assert!(!ForwardVerdict::Unknown.is_due());
+        for verdict in [
+            ForwardVerdict::MineDeclined,
+            ForwardVerdict::Declined,
+            ForwardVerdict::DevelDeclined,
+        ] {
+            assert!(verdict.is_declined_to_us());
+        }
+        for verdict in [
+            ForwardVerdict::Forwarded,
+            ForwardVerdict::MineOpen,
+            ForwardVerdict::InFactory,
+            ForwardVerdict::ForeignDeclined,
+            ForwardVerdict::NotLanded,
+            ForwardVerdict::Gone,
+            ForwardVerdict::WrongDevel,
+            ForwardVerdict::NewInFactory,
+            ForwardVerdict::Due,
+            ForwardVerdict::Hold,
+            ForwardVerdict::Maintainers,
+            ForwardVerdict::Unknown,
+        ] {
+            assert!(!verdict.is_declined_to_us());
+        }
     }
 
     #[test]

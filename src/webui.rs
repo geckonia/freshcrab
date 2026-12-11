@@ -59,6 +59,7 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC
 use serde::Serialize;
 
 use crate::config::{load_config, Config, Priority};
+use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
@@ -1361,8 +1362,12 @@ fn queue_of_record(record: &ReviewRecord) -> &'static str {
     if record.hotfix {
         return "hotfix";
     }
-    // ForwardVerdict::Due spells "DUE" in the store.
-    if record.forward_verdict.as_deref() == Some("DUE") {
+    if record
+        .forward_verdict
+        .as_deref()
+        .and_then(ForwardVerdict::parse)
+        .is_some_and(|v| v.is_due())
+    {
         return "submitter";
     }
     "reviewer"
@@ -2562,12 +2567,6 @@ fn resolve_activity_range(query: &ActivityQuery, now: u64) -> (u64, u64) {
     }
 }
 
-/// The forward verdicts that count as "rejected to us" (leaf 6):
-/// a self-filed forward whose verdict came back declined. An
-/// older foreign declined forward (`FOREIGN-DECLINED`) is not
-/// one of ours, so it is not counted here.
-const DECLINED_FORWARD_VERDICTS: &[&str] = &["MINE-DECLINED", "DECLINED", "DEVEL-DECLINED"];
-
 /// The epoch seconds a stored timestamp names, or None when it
 /// does not parse (a store written by hand).
 fn ts_secs(value: Option<&str>) -> Option<u64> {
@@ -2618,7 +2617,8 @@ fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: 
                 && record
                     .forward_verdict
                     .as_deref()
-                    .is_some_and(|v| DECLINED_FORWARD_VERDICTS.contains(&v))
+                    .and_then(ForwardVerdict::parse)
+                    .is_some_and(|v| v.is_declined_to_us())
                 && ts_secs(record.forward_decided_at.as_deref()).is_some_and(in_range)
         }
         _ => false,
@@ -2845,7 +2845,7 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
                         forwards_decided += 1;
                         *forward_verdicts.entry(verdict.clone()).or_insert(0) += 1;
                         bump_day(&mut per_day, from, ts, |day| day.forwards += 1);
-                        if DECLINED_FORWARD_VERDICTS.contains(&verdict.as_str()) {
+                        if ForwardVerdict::parse(verdict).is_some_and(|v| v.is_declined_to_us()) {
                             rejected_to_us += 1;
                             bump_day(&mut per_day, from, ts, |day| day.declined_to_us += 1);
                         }

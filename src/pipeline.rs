@@ -32,6 +32,7 @@ use crate::dry_run::DryRun;
 use crate::error::map_obs_credentials_error;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
+use crate::forward::ForwardVerdict;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::strip_newlines;
 use crate::observer::Observer;
@@ -3732,7 +3733,12 @@ impl GateSource for PipelineGateSource<'_, '_> {
             // devel update is stranded: the submitter evaluated it
             // as due to forward, so the gate reports it instead of
             // letting the dispatcher file over it.
-            if record.forward_verdict.as_deref() == Some("DUE") {
+            if record
+                .forward_verdict
+                .as_deref()
+                .and_then(ForwardVerdict::parse)
+                .is_some_and(|v| v.is_due())
+            {
                 stranded_forward = true;
             }
             match record.backend.as_str() {
