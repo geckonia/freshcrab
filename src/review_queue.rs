@@ -9699,7 +9699,11 @@ struct CanaryArm<'a> {
 /// before any arm acts — the driver calls this over the whole
 /// scan first — so an early arm is never starved by a later
 /// holding arm that simply has not run yet. The acting identity
-/// resolves per arm, like the stage's own pass.
+/// resolves per arm, like the stage's own pass — but only when
+/// a canary is outstanding at all: with nothing outstanding
+/// `verify_canary` would return before reading anything, so
+/// resolving the identity first is a wasted server call per
+/// arm (Gitea `whoami`), and an idle deployment issues zero.
 fn verify_canary_for_arms(
     arms: &[CanaryArm<'_>],
     queue: &ReviewQueue,
@@ -9708,6 +9712,17 @@ fn verify_canary_for_arms(
     ruleset: &Ruleset,
     freshness: Option<&str>,
 ) {
+    // No canary outstanding for the kind: nothing below would
+    // read anything (`verify_canary` returns first), so skip
+    // the pass outright instead of resolving an acting
+    // identity per arm.
+    // No canary outstanding for the kind: nothing below would
+    // read anything (`verify_canary` returns first), so skip
+    // the pass outright instead of resolving an acting
+    // identity per arm.
+    if !budget.canary_outstanding(kind, queue) {
+        return;
+    }
     for arm in arms {
         let acting = acting_login(arm.source, arm.backend, arm.instance);
         verify_canary(
@@ -25283,6 +25298,106 @@ mod tests {
         );
         assert_eq!(source.whoami_calls(), 1);
         assert_eq!(report.skipped_other, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_for_arms_issues_no_whoami_when_no_canary_outstanding() {
+        // The joined pass (issues #388/#397): with no canary
+        // outstanding for the kind, the pass resolves no acting
+        // identity at all — the Gitea `whoami` is a server call
+        // per arm, and `verify_canary` would return before
+        // reading anything. An idle deployment issues zero
+        // whoami per run.
+        let path = tmp_path("canary-joined-pass-no-whoami");
+        let ruleset = shipped_ruleset();
+        let source_a = FakeSource::new(vec![]);
+        let source_b = FakeSource::new(vec![]);
+        let config = test_config();
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let budget = ActionBudget::from_config(&config);
+        let other = Instance {
+            alias: "other".to_string(),
+            ..test_instance()
+        };
+        assert!(!budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        verify_canary_for_arms(
+            &[
+                CanaryArm {
+                    source: &source_a,
+                    backend: PullRequestBackend::Gitea,
+                    instance: &test_instance(),
+                },
+                CanaryArm {
+                    source: &source_b,
+                    backend: PullRequestBackend::Gitea,
+                    instance: &other,
+                },
+            ],
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &ruleset,
+            None,
+        );
+        assert_eq!(source_a.whoami_calls(), 0);
+        assert_eq!(source_b.whoami_calls(), 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_for_arms_resolves_whoami_when_canary_outstanding() {
+        // The control for the idle case: an outstanding canary
+        // still resolves the acting identity once per arm — the
+        // verification re-read needs it to match the canary
+        // action's author.
+        let path = tmp_path("canary-joined-pass-outstanding-whoami");
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let config = test_config();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let record = ReviewRecord::new(
+            "owner/repo#1",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            None,
+        );
+        queue.upsert(record);
+        for i in 0..3 {
+            assert!(queue.record_action(
+                "default",
+                "owner/repo#1",
+                "comment",
+                &format!("c{i}"),
+                "fp"
+            ));
+        }
+        let mut record = queue.find("default", "owner/repo#1").unwrap().clone();
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let budget = ActionBudget::from_config(&config);
+        assert!(budget.canary_outstanding(ReviewActionKind::Comment, &queue));
+        verify_canary_for_arms(
+            &[CanaryArm {
+                source: &source,
+                backend: PullRequestBackend::Gitea,
+                instance: &test_instance(),
+            }],
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &ruleset,
+            None,
+        );
+        assert_eq!(source.whoami_calls(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
