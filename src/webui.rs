@@ -1077,15 +1077,18 @@ fn queue_of_entry(entry: &QueueEntry, hygiene_watched: &HashSet<String>) -> &'st
 }
 
 /// The queue a review record belongs to (§2.3). Precedence is
-/// hotfix first, then submitter (a forward verdict of DUE, or a
-/// pending action intent — the submitter has something to file),
-/// then reviewer.
+/// hotfix first, then submitter (a forward verdict of DUE — the
+/// submitter has something to file), then reviewer. A pending
+/// action intent does NOT put a record in the submitter queue:
+/// the only production writer of that field is the reviewer
+/// follow-up path, so an intent-bearing record is still the
+/// reviewer's, not the submitter's.
 fn queue_of_record(record: &ReviewRecord) -> &'static str {
     if record.hotfix {
         return "hotfix";
     }
     // ForwardVerdict::Due spells "DUE" in the store.
-    if record.forward_verdict.as_deref() == Some("DUE") || record.pending_action_intent.is_some() {
+    if record.forward_verdict.as_deref() == Some("DUE") {
         return "submitter";
     }
     "reviewer"
@@ -2138,6 +2141,7 @@ mod tests {
     }
 
     #[test]
+
     fn cooldown_expired_requires_self_filed_and_excludes_hotfix() {
         let config = canned_config();
         let now = now_unix();
@@ -2173,6 +2177,27 @@ mod tests {
         let found = handles(&rows);
         assert!(!found.contains(&"obs:11"));
         assert!(!found.contains(&"obs:12"));
+    }
+
+    #[test]
+    fn pending_action_intent_alone_does_not_put_a_record_in_the_submitter_queue() {
+        // The only production writer of the intent is the reviewer
+        // follow-up path: an intent-bearing record is still the
+        // reviewer's, not the submitter's.
+        let mut intent = test_record("obs:intent", "default");
+        intent.pending_action_intent = Some("comment".to_string());
+        assert_eq!(queue_of_record(&intent), "reviewer");
+        let mut due = test_record("obs:due", "default");
+        due.forward_verdict = Some("DUE".to_string());
+        assert_eq!(queue_of_record(&due), "submitter");
+        let mut both = test_record("obs:both", "default");
+        both.forward_verdict = Some("DUE".to_string());
+        both.pending_action_intent = Some("comment".to_string());
+        assert_eq!(queue_of_record(&both), "submitter");
+        let mut hotfix = test_record("obs:hotfix", "default");
+        hotfix.hotfix = true;
+        hotfix.forward_verdict = Some("DUE".to_string());
+        assert_eq!(queue_of_record(&hotfix), "hotfix");
     }
 
     #[test]
