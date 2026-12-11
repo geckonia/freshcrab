@@ -1299,13 +1299,14 @@ pub(crate) fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
 /// The instance names the current scan covers: the geectl aliases
 /// the scan enumerates — scannable and unscannable both, since an
 /// unscannable instance is still configured, only unreadable —
-/// plus the GitHub/GitLab hosts and the Bugzilla host the config
-/// names, the way `poll_and_ingest` maps them in
-/// `label_to_alias` (a GitHub record is keyed by its host, not by
-/// a geectl alias). A record whose instance is absent from this
-/// set is orphaned: its instance left the configuration. The
-/// scan alone would orphan every GitHub, GitLab, and bug record,
-/// whose instances are hosts, never geectl aliases.
+/// plus the instance labels the config's `forges:` list names,
+/// through the one mapping (`forge_instance_labels`) the daemon's
+/// `poll_and_ingest` builds its `label_to_alias` from (a GitHub
+/// record is keyed by its host, not by a geectl alias). A record
+/// whose instance is absent from this set is orphaned: its
+/// instance left the configuration. The scan alone would orphan
+/// every GitHub, GitLab, and bug record, whose instances are
+/// hosts, never geectl aliases.
 pub(crate) fn present_instance_names(
     scan: &InstanceScan,
     config: &Config,
@@ -1318,17 +1319,7 @@ pub(crate) fn present_instance_names(
     for (alias, _) in &scan.unscannable {
         present.insert(alias.clone());
     }
-    for entry in &config.forges {
-        let Ok(kind) = entry.forge.parse::<ForgeKind>() else {
-            continue;
-        };
-        let label = match kind {
-            ForgeKind::GitHub | ForgeKind::GitLab => kind.normalize_host(&entry.instance),
-            ForgeKind::Bugwarden => crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
-            _ => continue,
-        };
-        present.insert(label);
-    }
+    present.extend(crate::sources::registry::forge_instance_labels(config));
     present
 }
 

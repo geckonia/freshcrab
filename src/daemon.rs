@@ -688,19 +688,19 @@ pub fn poll_and_ingest(
 
 /// The distinct normalized hosts for one forge in the config's
 /// `forges:` list, first-seen order: the hosts the per-host token
-/// map covers. A bare entry names the forge's default host.
+/// map covers. A bare entry names the forge's default host. The
+/// host mapping lives once in the registry
+/// (`forge_instance_label`); this only filters it by forge.
 fn hosts_for(config: &Config, forge: &str) -> Vec<String> {
-    let Ok(kind) = forge.parse::<ForgeKind>() else {
-        return Vec::new();
-    };
     let mut hosts = Vec::new();
     for entry in &config.forges {
         if entry.forge != forge {
             continue;
         }
-        let host = kind.normalize_host(&entry.instance);
-        if !hosts.contains(&host) {
-            hosts.push(host);
+        if let Some((_, host)) = crate::sources::registry::forge_instance_label(entry) {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
         }
     }
     hosts
@@ -786,15 +786,12 @@ fn poll_and_ingest_with_tokens(
     }
     // GitHub, GitLab, and Bugzilla carry no geectl instance: the
     // label is the host the registry polls, and the alias is the
-    // label itself.
+    // label itself. The mapping lives once in the registry
+    // (`forge_instance_label`), shared with the status view's
+    // orphan check.
     for entry in &config.forges {
-        let Ok(kind) = entry.forge.parse::<ForgeKind>() else {
+        let Some((kind, label)) = crate::sources::registry::forge_instance_label(entry) else {
             continue;
-        };
-        let label = match kind {
-            ForgeKind::GitHub | ForgeKind::GitLab => kind.normalize_host(&entry.instance),
-            ForgeKind::Bugwarden => crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
-            _ => continue,
         };
         label_to_host
             .entry((kind, label.clone()))
