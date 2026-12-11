@@ -506,16 +506,13 @@ fn handle_connection(
                 );
                 return;
             };
+            let dashboard = DashboardSnapshot { snapshot, budget };
             config_cache.reload_if_stale(&state.config_path, config);
-            let panel = BudgetPanel::from_snapshots(
-                &budget,
-                &snapshot,
-                config,
-                config_cache.config_error(),
-            );
+            let panel =
+                BudgetPanel::from_snapshots(&dashboard, config, config_cache.config_error());
             route(
                 &request,
-                &snapshot,
+                &dashboard.snapshot,
                 &panel,
                 config,
                 &mut *scan_cache,
@@ -578,6 +575,7 @@ fn snapshot_for(
 /// daemon is between cycles, the last take while a cycle holds
 /// the lock, and nothing when no take exists yet (the daemon has
 /// not finished its first cycle — 503, not a stale page).
+#[derive(Debug, Clone)]
 struct BudgetTake {
     snapshot: BudgetSnapshot,
     degraded: Option<String>,
@@ -603,6 +601,18 @@ fn budget_take_for(
     cached: &mut Option<Arc<BudgetTake>>,
 ) -> Option<Arc<BudgetTake>> {
     take_cached(observer, cached, take_budget)
+}
+
+/// The dashboard request's one take: the queue snapshot and the
+/// budget take acquired together for this request. The two halves
+/// come from different mutexes, so each keeps its own stamp —
+/// the queue snapshot's `snapshot_at` and the budget take's `at`
+/// — and the panel records both, so a pair straddling two cycle
+/// generations is labelled as what it is, never presented as one
+/// instant.
+struct DashboardSnapshot {
+    snapshot: Arc<QueueSnapshot>,
+    budget: Arc<BudgetTake>,
 }
 
 /// One parsed HTTP request: the method, the path, the query
@@ -2024,8 +2034,9 @@ fn render_dashboard(
     out.push_str("<h1>freshcrab queue</h1>\n");
     out.push_str("<p><a href=\"/activity\">Activity</a> &mdash; % rejected by us / % rejected to us over the last 30 days.</p>\n");
     out.push_str(&format!(
-        "<p class=\"store-read\">Store-read snapshot as of {} &mdash; {}.</p>\n",
+        "<p class=\"store-read\">Store-read snapshot as of {} &mdash; budget as of {} &mdash; {}.</p>\n",
         escape_html(&format_cycle_time(&snapshot.snapshot_at.to_string())),
+        escape_html(&format_cycle_time(&panel.snapshot_at.to_string())),
         STORE_READ_NOTE
     ));
     if config.kill_switch {
@@ -2415,36 +2426,43 @@ struct BudgetPanel {
     degraded: Option<String>,
     config_warning: Option<String>,
     snapshot_at: u64,
+    /// The queue snapshot's stamp: the budget half's `snapshot_at`
+    /// is the budget take's `at`, so a pair straddling two cycle
+    /// generations keeps both stamps instead of one.
+    queue_snapshot_at: u64,
 }
 
 impl BudgetPanel {
-    /// Build the panel from one budget take, the queue snapshot,
-    /// the config, and the recorded config-load error, if any: the
-    /// snapshot's month / today / reservations / pacing, the caps
-    /// from `action_cap_rows` against the config's per-kind and
-    /// total day caps, the SR count from the snapshot, the
-    /// last-cycle dispatch from the snapshot, and the shared
-    /// config-fallback warning when the config did not load.
+    /// Build the panel from one dashboard take, the config, and
+    /// the recorded config-load error, if any: the snapshot's
+    /// month / today / reservations / pacing, the caps from
+    /// `action_cap_rows` against the config's per-kind and total
+    /// day caps, the SR count from the snapshot, the last-cycle
+    /// dispatch from the snapshot, and the shared config-fallback
+    /// warning when the config did not load. Both stamps are kept:
+    /// `snapshot_at` is the budget take's stamp,
+    /// `queue_snapshot_at` the queue snapshot's.
     fn from_snapshots(
-        take: &BudgetTake,
-        snapshot: &QueueSnapshot,
+        dashboard: &DashboardSnapshot,
         config: &Config,
         config_error: Option<&str>,
     ) -> Self {
-        let summary = action_cap_rows(&today_action_usage(&snapshot.reviews), config);
+        let summary = action_cap_rows(&today_action_usage(&dashboard.snapshot.reviews), config);
         Self {
-            snapshot: take.snapshot.clone(),
+            snapshot: dashboard.budget.snapshot.clone(),
             caps: summary.rows,
             total_used: summary.total_used,
             total_cap: summary.total_cap,
             total_reached: summary.total_reached,
-            srs_filed_today: snapshot.srs_filed_today,
+            srs_filed_today: dashboard.snapshot.srs_filed_today,
             daily_sr_cap: config.daily_sr_cap,
-            daily_sr_cap_reached: snapshot.srs_filed_today >= config.daily_sr_cap as usize,
-            last_cycle: snapshot.last_cycle_dispatch.clone(),
-            degraded: take.degraded.clone(),
+            daily_sr_cap_reached: dashboard.snapshot.srs_filed_today
+                >= config.daily_sr_cap as usize,
+            last_cycle: dashboard.snapshot.last_cycle_dispatch.clone(),
+            degraded: dashboard.budget.degraded.clone(),
             config_warning: StatusData::config_warning_for(config_error),
-            snapshot_at: take.at,
+            snapshot_at: dashboard.budget.at,
+            queue_snapshot_at: dashboard.snapshot.snapshot_at,
         }
     }
 }
@@ -2575,6 +2593,7 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
     let snapshot = &panel.snapshot;
     serde_json::json!({
         "snapshot_at": panel.snapshot_at,
+        "queue_snapshot_at": panel.queue_snapshot_at,
         "month": snapshot.month.clone(),
         "spent_month": {"tokens": snapshot.spent_month.0, "micros": snapshot.spent_month.1},
         "month_caps": {"tokens": snapshot.month_caps.0, "micros": snapshot.month_caps.1},
@@ -3785,7 +3804,7 @@ mod tests {
         budget: &BudgetTake,
         config: &Config,
     ) -> Response {
-        let panel = BudgetPanel::from_snapshots(budget, snapshot, config, None);
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(snapshot, budget), config, None);
         route(
             request,
             snapshot,
@@ -3817,8 +3836,18 @@ mod tests {
         }
     }
 
+    /// One dashboard take from a snapshot and a budget take, for
+    /// the panel tests: the production pair is built in
+    /// `handle_connection` from the same two takes.
+    fn dashboard_for(snapshot: &QueueSnapshot, budget: &BudgetTake) -> DashboardSnapshot {
+        DashboardSnapshot {
+            snapshot: Arc::new(snapshot.clone()),
+            budget: Arc::new(budget.clone()),
+        }
+    }
+
     fn canned_panel(snapshot: &QueueSnapshot, config: &Config) -> BudgetPanel {
-        BudgetPanel::from_snapshots(&canned_budget(), snapshot, config, None)
+        BudgetPanel::from_snapshots(&dashboard_for(snapshot, &canned_budget()), config, None)
     }
 
     #[test]
@@ -4370,7 +4399,7 @@ mod tests {
         let config = canned_config();
         let mut budget = canned_budget();
         budget.degraded = Some("cannot save budget ledger /tmp/budget.json: disk full".to_string());
-        let panel = BudgetPanel::from_snapshots(&budget, &snapshot, &config, None);
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
         let html = render_budget_panel(&panel);
         assert!(
             html.contains(
@@ -4384,8 +4413,11 @@ mod tests {
     fn budget_panel_shows_the_config_warning() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let panel =
-            BudgetPanel::from_snapshots(&canned_budget(), &snapshot, &config, Some("no such file"));
+        let panel = BudgetPanel::from_snapshots(
+            &dashboard_for(&snapshot, &canned_budget()),
+            &config,
+            Some("no such file"),
+        );
         let html = render_budget_panel(&panel);
         assert!(
             html.contains("warning: config unreadable: no such file (showing defaults)"),
@@ -4406,7 +4438,7 @@ mod tests {
         budget.snapshot.month_caps = (None, None);
         budget.snapshot.daily_allowances = (None, None);
         budget.snapshot.pacing = (None, None, 20);
-        let panel = BudgetPanel::from_snapshots(&budget, &snapshot, &config, None);
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
         let html = render_budget_panel(&panel);
         assert!(
             html.contains("month 1000/unlimited tokens, $2.00/unlimited"),
@@ -4417,6 +4449,40 @@ mod tests {
             "got: {html}"
         );
         assert!(!html.contains("pacing"), "got: {html}");
+    }
+
+    #[test]
+    fn budget_panel_records_both_stamps() {
+        // The torn-read fix, pinned: the panel records the budget
+        // take's stamp and the queue snapshot's stamp separately,
+        // the API carries both, and the dashboard labels each half
+        // with its own — a pair straddling generations is visible,
+        // never silently one instant.
+        let mut snapshot = canned_snapshot();
+        snapshot.snapshot_at = 1_700_000_100;
+        let mut budget = canned_budget();
+        budget.at = 1_700_000_000;
+        let panel =
+            BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &canned_config(), None);
+        assert_eq!(panel.snapshot_at, 1_700_000_000);
+        assert_eq!(panel.queue_snapshot_at, 1_700_000_100);
+        let json = budget_json(&panel);
+        assert_eq!(json["snapshot_at"], 1_700_000_000);
+        assert_eq!(json["queue_snapshot_at"], 1_700_000_100);
+        let response = route_test_with_budget(&get("/"), &snapshot, &budget, &canned_config());
+        assert_eq!(response.status, 200);
+        assert!(
+            response
+                .body
+                .contains("Store-read snapshot as of 2023-11-14T22:15:00Z"),
+            "got: {}",
+            response.body
+        );
+        assert!(
+            response.body.contains("budget as of 2023-11-14T22:13:20Z"),
+            "got: {}",
+            response.body
+        );
     }
 
     #[test]
@@ -4493,8 +4559,7 @@ mod tests {
         // section says unknown instead of listing the record
         // on the missing instance as orphaned.
         let panel = BudgetPanel::from_snapshots(
-            &canned_budget(),
-            &snapshot,
+            &dashboard_for(&snapshot, &canned_budget()),
             &config,
             Some("config unreadable: no such file"),
         );
@@ -4532,8 +4597,7 @@ mod tests {
         let config = canned_config();
         assert!(!config.kill_switch);
         let panel = BudgetPanel::from_snapshots(
-            &canned_budget(),
-            &snapshot,
+            &dashboard_for(&snapshot, &canned_budget()),
             &config,
             Some("config unreadable: no such file"),
         );
