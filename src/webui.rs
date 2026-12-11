@@ -61,7 +61,10 @@ use serde::Serialize;
 use crate::config::{load_config, Config, Priority};
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
-use crate::queue::{now_unix, LastCycleDispatch, Queue, QueueEntry, UpdateKind};
+use crate::queue::{
+    day_key, day_start, now_unix, parse_day, LastCycleDispatch, Queue, QueueEntry, UpdateKind,
+    DAY_SECS,
+};
 use crate::review_queue::{
     enumerate_instances, today_action_usage, InstanceScan, ReviewActionKind, ReviewRecord,
     TERMINAL_RETENTION_DAYS,
@@ -1395,7 +1398,10 @@ fn effective_priority(config: &Config, handle: &str, default: Priority) -> (Prio
 }
 
 /// The epoch seconds a stored timestamp names, or 0 when it does
-/// not parse (a store written by hand).
+/// not parse (a store written by hand): the list sort key — a
+/// corrupt value sorts oldest-first, so it surfaces instead of
+/// hiding. The day filters do not use this; they exclude a
+/// corrupt timestamp (see `updated_day`).
 fn updated_at_secs(updated_at: &str) -> u64 {
     updated_at.parse::<u64>().unwrap_or(0)
 }
@@ -2477,9 +2483,6 @@ fn item_field(out: &mut String, name: &str, value: &str) {
 // — except `reviewed_records`, which counts distinct records
 // with a decided outcome in range.
 
-/// Seconds in a UTC day.
-const DAY_SECS: u64 = 86_400;
-
 /// The longest activity range, in days: terminal records older
 /// than this are pruned, so a longer range would silently
 /// undercount.
@@ -2487,48 +2490,6 @@ const MAX_ACTIVITY_DAYS: u64 = TERMINAL_RETENTION_DAYS;
 
 /// The default activity range, in days.
 const DEFAULT_ACTIVITY_DAYS: u64 = 30;
-
-/// The start (00:00 UTC) of the day an epoch timestamp falls on.
-fn day_start(ts: u64) -> u64 {
-    ts - ts % DAY_SECS
-}
-
-/// A UTC day as `YYYY-MM-DD`, the day key for the per-day table
-/// and the `day` list filter. An out-of-range timestamp (past
-/// year 9999) reads as the epoch date; store timestamps are
-/// real times, so this is unreachable for recorded data.
-fn day_key(ts: u64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(ts as i64) {
-        Ok(dt) => {
-            let date = dt.date();
-            format!(
-                "{:04}-{:02}-{:02}",
-                date.year(),
-                u8::from(date.month()),
-                date.day()
-            )
-        }
-        Err(_) => "1970-01-01".to_string(),
-    }
-}
-
-/// Parse a `YYYY-MM-DD` date as the start of that UTC day, or
-/// None when malformed or not a real date.
-fn parse_day(value: &str) -> Option<u64> {
-    let (year, rest) = value.split_once('-')?;
-    let (month, day) = rest.split_once('-')?;
-    let year: i32 = year.parse().ok()?;
-    let month: u8 = month.parse().ok()?;
-    let day: u8 = day.parse().ok()?;
-    let month = time::Month::try_from(month).ok()?;
-    let date = time::Date::from_calendar_date(year, month, day).ok()?;
-    let ts = date.midnight().assume_utc().unix_timestamp();
-    if ts < 0 {
-        None
-    } else {
-        Some(ts as u64)
-    }
-}
 
 /// The activity range query (leaf 6): a preset (`range=7|30|90`,
 /// days back from today) or a custom range (`from` + `to` as
@@ -4845,18 +4806,45 @@ mod tests {
     }
 
     #[test]
-    fn day_key_and_parse_day_round_trip() {
-        assert_eq!(day_key(0), "1970-01-01");
-        assert_eq!(day_key(1_700_000_000), "2023-11-14");
-        assert_eq!(
-            parse_day(&day_key(1_700_000_000)),
-            Some(day_start(1_700_000_000))
-        );
-        assert_eq!(parse_day("2026-13-01"), None);
-        assert_eq!(parse_day("2026-02-30"), None);
-        assert_eq!(parse_day("2026-12"), None);
-        assert_eq!(parse_day("not-a-date"), None);
-        assert_eq!(parse_day("2026-12-11T00:00:00Z"), None);
+    fn day_filter_excludes_a_corrupt_timestamp() {
+        let now = 1_769_472_000;
+        let mut entry = test_entry("alpha", UpdateKind::Routine);
+        entry.updated_at = "not-a-time".to_string();
+        let mut record = test_record("obs:101", "default");
+        record.updated_at = "not-a-time".to_string();
+        for day in [day_start(now), day_start(now) - DAY_SECS, 0] {
+            let query = ListQuery {
+                day: Some(day),
+                ..Default::default()
+            };
+            assert!(!list_day_matches_entry(&entry, &query));
+            assert!(!list_day_matches_record(&record, &query));
+        }
+    }
+
+    #[test]
+    fn activity_ignores_a_corrupt_action_timestamp() {
+        let now = 1_769_472_000;
+        let mut record = test_record("obs:101", "default");
+        record.action_history = vec![activity_action("comment", 0)];
+        record.action_history[0].at = "not-a-time".to_string();
+        assert!(!record_has_activity(&record, "reviewed"));
+        assert!(!record_has_activity_on_day(
+            &record,
+            "reviewed",
+            day_start(now)
+        ));
+        let snapshot = QueueSnapshot {
+            entries: vec![],
+            reviews: vec![record],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: now,
+        };
+        let stats = activity_stats(&snapshot, 0, now + DAY_SECS, now);
+        assert_eq!(stats.reviewed, 0);
+        assert_eq!(stats.reviewed_records, 0);
     }
 
     #[test]

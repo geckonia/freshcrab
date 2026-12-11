@@ -472,7 +472,10 @@ pub fn today_utc() -> (u32, u32, u32) {
 }
 
 /// Convert days since the Unix epoch to a (year, month, day) civil date.
-fn civil_from_days(z: i64) -> (u32, u32, u32) {
+/// The one civil-date conversion in the crate: the shared day-key
+/// helpers in `queue.rs` build on this, so no second civil-date
+/// implementation can drift from it.
+pub(crate) fn civil_from_days(z: i64) -> (u32, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -488,10 +491,10 @@ fn civil_from_days(z: i64) -> (u32, u32, u32) {
 
 /// Convert a (year, month, day) civil date to days since the Unix
 /// epoch: the inverse of `civil_from_days` (Howard Hinnant's
-/// algorithm), in standard-library-only form. Test-only: its sole
-/// caller is the fixed-date pin.
-#[cfg(test)]
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+/// algorithm), in standard-library-only form. The shared
+/// `queue::parse_day` builds on this; the fixed-date pin is the
+/// other caller.
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -554,8 +557,10 @@ fn valid_month(month: &str) -> bool {
         && (1..=12).contains(&month[5..].parse::<u32>().unwrap_or(0))
 }
 
-/// The day key for a date: `YYYY-MM-DD`.
-fn day_key(year: u32, month: u32, day: u32) -> String {
+/// The day key for a civil date: `YYYY-MM-DD`. Named for its
+/// inputs: the epoch-based `queue::day_key` is the day key for a
+/// timestamp, and the two must never be confused.
+pub(crate) fn day_key_from_civil(year: u32, month: u32, day: u32) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
@@ -895,7 +900,7 @@ impl Observer {
     /// midnight boundary.
     fn spent_today_at(&self, today: (u32, u32, u32)) -> (u64, u64) {
         let (year, month, day) = today;
-        self.ledger.spent_on(&day_key(year, month, day))
+        self.ledger.spent_on(&day_key_from_civil(year, month, day))
     }
 
     /// Raw tokens left in today's allowance: the daily allowance
@@ -1451,7 +1456,7 @@ impl Observer {
     ) -> Result<u64, BudgetError> {
         self.maybe_rollover_at(today)?;
         let (year, month, day) = today;
-        let key = day_key(year, month, day);
+        let key = day_key_from_civil(year, month, day);
         // The ledger-level carried remainder joins this record's
         // cost: sub-micro spends accumulate across records — and
         // across days — instead of truncating to zero each time.
@@ -1891,7 +1896,7 @@ mod tests {
         assert!(observer
             .ledger
             .days
-            .contains_key(&day_key(year, month, today.2)));
+            .contains_key(&day_key_from_civil(year, month, today.2)));
         // The seam takes the caller date directly: a second
         // record through it lands under the same key.
         observer
@@ -1957,7 +1962,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observer.spent_today_at((2026, 2, 15)).0, 10);
-        assert!(observer.ledger.days.contains_key(&day_key(2026, 2, 15)));
+        assert!(observer
+            .ledger
+            .days
+            .contains_key(&day_key_from_civil(2026, 2, 15)));
     }
 
     #[test]
@@ -3528,7 +3536,7 @@ mod tests {
         let day_spend = observer
             .ledger
             .days
-            .get(&day_key(year, month, day))
+            .get(&day_key_from_civil(year, month, day))
             .unwrap();
         assert_eq!(day_spend.clients["obs"].cost_micros, 100_000);
         assert_eq!(day_spend.clients["github"].cost_micros, 15_000_000);
